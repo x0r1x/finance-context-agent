@@ -117,7 +117,20 @@ def build_graph(
                 "pending_tools": calls,
                 "nudge_now": False,
             }
-        text = str(result.get("content") or "")
+        text = str(result.get("content") or "").strip()
+        files = _listed_files(turn)
+        if not text and files is not None:
+            text = _file_line(files)
+        elif not text and not turn and not state.get("nudged") and not state.get("steps"):
+            return {
+                "messages": messages,
+                "turn_messages": [{"role": "user", "content": tool_reminder()}],
+                "pending_tools": [],
+                "nudged": True,
+                "nudge_now": True,
+            }
+        elif not text:
+            text = "Не удалось получить ответ."
         cell_tools = any(
             step.get("name") in _NUMBER_TOOLS for step in (state.get("steps") or [])
         )
@@ -263,6 +276,37 @@ def build_graph(
     builder.add_edge("tools", "model")
     builder.add_edge("check", END)
     return builder.compile(checkpointer=checkpointer)
+
+
+def _listed_files(turn: list[dict[str, Any]]) -> list[str] | None:
+    found: list[str] | None = None
+    for message in turn:
+        if message.get("role") != "tool":
+            continue
+        raw = message.get("content")
+        try:
+            body = json.loads(raw) if isinstance(raw, str) else raw
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(body, dict) or "books" not in body:
+            continue
+        books = body.get("books")
+        if not isinstance(books, list):
+            continue
+        found = []
+        for item in books:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("source_filename") or "").strip()
+            if name:
+                found.append(name)
+    return found
+
+
+def _file_line(names: list[str]) -> str:
+    if not names:
+        return "Готовых книг нет."
+    return ", ".join(names)
 
 
 def _previous_exchange(messages: list[dict[str, Any]], question: str) -> tuple[str, str]:

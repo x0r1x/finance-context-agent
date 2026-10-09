@@ -2,6 +2,7 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
 from finance_context_agent.graph import build_graph
+from finance_context_agent.prompts import system_prompt
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
 from tests.fakes import FakeParser, FakeTopic, ScriptedModel, observation
@@ -18,10 +19,11 @@ async def _turn(graph, question: str, thread: str = "thread-1", job: str | None 
 
 @pytest.mark.asyncio
 async def test_a_greeting_is_a_sentence() -> None:
-    model = ScriptedModel().push_text("Здравствуйте. Я разбираю готовые книги.")
+    model = ScriptedModel().push_text("Здравствуйте. Работаю с готовыми книгами.")
     snap = await _turn(_graph(FakeParser(), model), "Здравствуйте")
     text = snap.values["draft"]
-    assert "готовые книги" in text
+    assert text == "Здравствуйте. Работаю с готовыми книгами."
+    assert "можешь перечислить файлы" not in system_prompt()
     assert "1. Обзор" not in text
     assert snap.values["satisfactory"] is True
     assert snap.next == ()
@@ -291,6 +293,27 @@ async def test_a_promise_to_list_books_names_the_files() -> None:
     assert "packt-project-finance.xlsx" in text
     assert "rvi-project-finance.xlsx" in text
     assert "вызову" not in text.casefold()
+
+
+@pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_blank_lines_after_list_books_name_the_files() -> None:
+    parser = FakeParser()
+    parser.jobs = [
+        {"job_id": "a", "source_filename": "packt-project-finance.xlsx"},
+        {"job_id": "b", "source_filename": "rvi-project-finance.xlsx"},
+    ]
+    model = (
+        ScriptedModel()
+        .push_text("\n\n\n")
+        .push_tools([{"name": "list_books", "arguments": {}}])
+        .push_text("\n\n")
+    )
+    snap = await _turn(_graph(parser, model), "какие книги", job=None)
+    text = snap.values["draft"]
+    assert text == "packt-project-finance.xlsx, rvi-project-finance.xlsx"
+    assert not text.startswith("\n")
+    assert not text.endswith("\n")
 
 
 @pytest.mark.asyncio

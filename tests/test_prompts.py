@@ -12,4 +12,6 @@ def test_the_instruction_is_one_russian_prompt() -> None:
     assert "book_brief" in text
     assert "list_books" in text
     assert "чем могу помочь" in text
+    assert "своими словами" in text
+    assert "можешь перечислить файлы" not in text
     assert "Вне рамок не считай" in text
