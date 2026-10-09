@@ -4,44 +4,45 @@ import httpx
 import pytest
 
 from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.clients.topic import TopicClient, rerank_url
+from finance_context_agent.clients.topic import TopicClient
 from finance_context_agent.scope import IN_SCOPE, OUT_OF_SCOPE, TOPIC_INSTRUCTION
 
 
-def test_rerank_url_appends_the_missing_suffix() -> None:
-    assert rerank_url("http://127.0.0.1:1234/v1") == "http://127.0.0.1:1234/v1/rerank"
-    assert rerank_url("http://127.0.0.1:1234/v1/rerank") == "http://127.0.0.1:1234/v1/rerank"
+def _chat(content: str) -> dict:
+    return {"choices": [{"message": {"content": content}}]}
 
 
 @pytest.mark.asyncio
-async def test_two_scores_keep_document_order() -> None:
+async def test_yes_and_no_become_scores(caplog: pytest.LogCaptureFixture) -> None:
+    seen: list[dict] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/chat/completions"
         body = json.loads(request.content)
+        seen.append(body)
         assert body["model"] == "qwen3-reranker-0.6b"
-        assert body["instruct"] == TOPIC_INSTRUCTION
-        assert body["documents"] == [IN_SCOPE, OUT_OF_SCOPE]
-        assert request.headers["authorization"] == "Bearer secret"
-        return httpx.Response(
-            200,
-            json={
-                "results": [
-                    {"index": 1, "relevance_score": 0.2},
-                    {"index": 0, "relevance_score": 0.8},
-                ]
-            },
-        )
+        assert body["temperature"] == 0
+        user = body["messages"][1]["content"]
+        assert TOPIC_INSTRUCTION in user
+        word = "yes" if IN_SCOPE in user else "no"
+        return httpx.Response(200, json=_chat(word))
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     topic = TopicClient("http://127.0.0.1:1234/v1", "secret", "qwen3-reranker-0.6b", client=client)
-    scores = await topic.score("Какой EBITDA?", [IN_SCOPE, OUT_OF_SCOPE])
-    assert scores == [0.8, 0.2]
+    with caplog.at_level("INFO", logger="finance_context_agent.clients.topic"):
+        scores = await topic.score("Какой EBITDA?", [IN_SCOPE, OUT_OF_SCOPE])
+    assert scores == [1.0, 0.0]
+    assert len(seen) == 2
+    assert "topic post" in caplog.text
+    assert "yes" in caplog.text
+    assert "no" in caplog.text
     await topic.aclose()
 
 
 @pytest.mark.asyncio
-async def test_a_missing_score_is_empty() -> None:
+async def test_a_reply_that_is_not_yes_or_no_has_no_score() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"results": [{"index": 0, "relevance_score": 0.4}]})
+        return httpx.Response(200, json=_chat("maybe"))
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     topic = TopicClient("http://127.0.0.1:1234/v1", "", "qwen3-reranker-0.6b", client=client)

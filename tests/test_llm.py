@@ -1,4 +1,5 @@
 import json
+import logging
 
 import httpx
 import pytest
@@ -24,7 +25,7 @@ def _chat(handler) -> OpenAIChat:
 
 
 @pytest.mark.asyncio
-async def test_text_reply_has_no_tool_calls() -> None:
+async def test_text_reply_has_no_tool_calls(caplog: pytest.LogCaptureFixture) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         assert body["tools"][0]["function"]["name"] == "list_books"
@@ -34,10 +35,13 @@ async def test_text_reply_has_no_tool_calls() -> None:
         )
 
     chat = _chat(handler)
-    parsed = await chat.complete(
-        messages=[{"role": "user", "content": "привет"}],
-        tools=[{"type": "function", "function": {"name": "list_books"}}],
-    )
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.clients.llm"):
+        parsed = await chat.complete(
+            messages=[{"role": "user", "content": "привет"}],
+            tools=[{"type": "function", "function": {"name": "list_books"}}],
+        )
+    assert "llm post" in caplog.text
+    assert "local" in caplog.text
     assert parsed == {"content": "Здравствуйте.", "tool_calls": []}
     await chat.aclose()
 

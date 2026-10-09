@@ -106,8 +106,10 @@ def main() -> None:
         ranker_log.addHandler(handler)
     ranker_log.propagate = False
     embed_log = logging.getLogger("finance_context_agent.clients.embed")
+    llm_log = logging.getLogger("finance_context_agent.clients.llm")
+    topic_log = logging.getLogger("finance_context_agent.clients.topic")
     graph_log = logging.getLogger("finance_context_agent.graph")
-    for item in (embed_log, graph_log):
+    for item in (embed_log, llm_log, topic_log, graph_log):
         item.setLevel(logging.INFO)
         if not item.handlers:
             handler = logging.StreamHandler()

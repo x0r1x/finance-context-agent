@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from finance_context_agent.settings import field_default
+
+logger = logging.getLogger(__name__)
 
 
 class ModelError(Exception):
@@ -78,6 +81,7 @@ class OpenAIChat:
                 body=response.text[:300],
             )
         message = _message(response.json())
+        logger.info("llm post %s %s", self._url, self._model)
         return {
             "content": _content_text(message.get("content")),
             "tool_calls": _tool_calls(message.get("tool_calls")),
