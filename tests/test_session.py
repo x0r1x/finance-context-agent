@@ -46,7 +46,8 @@ def test_finished_thread_starts_a_new_turn() -> None:
         _snap(values={"job_id": "job-1", "citations": [{"row_key": "r"}]}), "А почему?", "job-1"
     )
     assert payload["question"] == "А почему?"
-    assert "citations" not in payload
+    assert payload["citations"] == []
+    assert payload["evidence"] == []
     assert payload["job_id"] == "job-1"
 
 

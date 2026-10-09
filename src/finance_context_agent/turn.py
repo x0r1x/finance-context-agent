@@ -8,36 +8,19 @@ from finance_context_agent.settings import Settings, field_default
 
 
 def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
+    """Start a turn. Dialog messages and the open book stay; this turn's proof does not."""
     payload: dict[str, Any] = {
         "question": question,
-        "human_reply": "",
-        "search_misses": 0,
-        "content_steps": 0,
-        "gaps": [],
-        "gap_keys": [],
-        "user_question": "",
-        "observations": [],
-        "awaiting": "",
-        "pending": "",
-        "terminal": "",
-        "satisfactory": False,
-        "same_gap": False,
-        "reload": False,
-        "search_again": False,
-        "just_bound_job": False,
-        "just_bound_row": False,
-        "offers": [],
-        "clarify_rounds": 0,
-        "last_user_question": "",
-        "menu_question": "",
+        "turn_messages": [],
+        "pending_tools": [],
+        "evidence": [],
+        "calculations": [],
+        "brief_values": [],
         "steps": [],
         "draft": "",
-        "search_note": "",
-        "plan": {},
-        "proposed_citations": [],
-        "schema_error": False,
-        "draft_from_cache": False,
-        "cache_missing": False,
+        "citations": [],
+        "gaps": [],
+        "satisfactory": False,
     }
     if job_id:
         payload["job_id"] = job_id

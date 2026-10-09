@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from finance_context_agent.clients.llm import ModelError, SchemaError
+from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.ranker import Choice
 
@@ -385,74 +385,45 @@ class FakeEmbed:
 
 class ScriptedModel:
     def __init__(self) -> None:
-        self.queues: dict[str, list[Any]] = {"plan": [], "answer": []}
-        self.seen: list[dict[str, str]] = []
+        self.queue: list[Any] = []
+        self.seen: list[dict[str, Any]] = []
 
-    def push(self, role: str, payload: Any) -> ScriptedModel:
-        self.queues.setdefault(role, []).append(payload)
+    def push_text(self, text: str) -> ScriptedModel:
+        self.queue.append({"content": text, "tool_calls": []})
         return self
 
-    async def complete_json(
+    def push_tools(self, calls: list[dict[str, Any]]) -> ScriptedModel:
+        prepared = []
+        for index, call in enumerate(calls):
+            arguments = call.get("arguments") or {}
+            prepared.append(
+                {
+                    "id": call.get("id") or f"call-{index}",
+                    "name": call["name"],
+                    "arguments": arguments,
+                    "raw": json.dumps(arguments, ensure_ascii=False),
+                    "error": call.get("error"),
+                }
+            )
+        self.queue.append({"content": "", "tool_calls": prepared})
+        return self
+
+    def fail(self) -> ScriptedModel:
+        self.queue.append("boom")
+        return self
+
+    async def complete(
         self,
         *,
-        role: str,
-        system: str,
-        user: str,
-        options: list[str] | None = None,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        self.seen.append(
-            {
-                "role": role,
-                "system": system,
-                "user": user,
-                "options": "" if options is None else json.dumps(options, ensure_ascii=False),
-            }
-        )
-        queue = self.queues.setdefault(role, [])
-        if not queue:
-            if role == "view":
-                return {"view": "sentence"}
-            raise AssertionError(f"no script for {role}")
-        item = queue.pop(0)
-        if item == "bad":
-            raise SchemaError("bad")
+        self.seen.append({"messages": messages, "tools": tools or []})
+        if not self.queue:
+            raise AssertionError("no script")
+        item = self.queue.pop(0)
         if item == "boom":
             raise ModelError("boom")
         if not isinstance(item, dict):
             raise AssertionError(item)
         return item
-
-
-class ByQuestion:
-    """Concurrent turns pick a needle from the question text."""
-
-    def __init__(self) -> None:
-        self.seen: list[dict[str, str]] = []
-
-    async def complete_json(
-        self,
-        *,
-        role: str,
-        system: str,
-        user: str,
-        options: list[str] | None = None,
-    ) -> dict[str, Any]:
-        self.seen.append(
-            {
-                "role": role,
-                "system": system,
-                "user": user,
-                "options": "" if options is None else json.dumps(options, ensure_ascii=False),
-            }
-        )
-        if role == "view":
-            return {"view": "sentence"}
-        data = json.loads(user)
-        question = str(data.get("question") or "")
-        if "ALPHA" in question:
-            if role == "plan":
-                return plan(["ALPHA"], [{"year": "2030"}])
-            return answer("ALPHA 1.11 в 2030.", [cite("row-a", "2030", "1.11", "A1")])
-        if role == "plan":
-            return plan(["BETA"], [{"year": "2030"}])
-        return answer("BETA 2.22 в 2030.", [cite("row-b", "2030", "2.22", "B1")])

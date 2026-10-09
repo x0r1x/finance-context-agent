@@ -1,0 +1,166 @@
+import pytest
+
+from finance_context_agent.settings import Settings
+from finance_context_agent.tools import run_tool
+from tests.fakes import FakeParser, catalog_row, observation, page, year_axes
+
+
+@pytest.mark.asyncio
+async def test_search_falls_back_to_words_in_loaded_labels() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [catalog_row("row-dscr", "Average DSCR")]
+    found = await run_tool(
+        "search_rows",
+        {"query": "DSCR"},
+        parser=parser,
+        job_id="job-1",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+    rows = found["result"]["rows"]
+    assert rows[0]["row_key"] == "row-dscr"
+    assert "value" not in rows[0]
+    assert "такой строки нет" not in str(found["result"]).casefold()
+
+
+@pytest.mark.asyncio
+async def test_empty_search_says_it_did_not_find_a_row() -> None:
+    parser = FakeParser()
+    found = await run_tool(
+        "search_rows",
+        {"query": "неттакой"},
+        parser=parser,
+        job_id="job-1",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+    assert found["result"] == {"rows": [], "note": "не нашёл"}
+
+
+@pytest.mark.asyncio
+async def test_open_book_returns_both_names() -> None:
+    parser = FakeParser()
+    parser.jobs = [
+        {"job_id": "a", "source_filename": "packt-project-finance.xlsx"},
+        {"job_id": "b", "source_filename": "rvi-project-finance.xlsx"},
+    ]
+    found = await run_tool(
+        "open_book",
+        {"filename": "project-finance"},
+        parser=parser,
+        job_id="",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+    assert found["result"]["matches"] == [
+        "packt-project-finance.xlsx",
+        "rvi-project-finance.xlsx",
+    ]
+    assert "job_id" not in found
+
+
+@pytest.mark.asyncio
+async def test_read_cells_resolves_the_first_operating_year() -> None:
+    parser = FakeParser()
+    parser.axes = year_axes()
+    parser.pages[("job-1", "ebitda")] = page([catalog_row("row", "EBITDA")])
+    parser.observations[("job-1", "row")] = [
+        observation("row", "Y1", "0", "C1", status="zero_explicit", label="EBITDA")
+    ]
+    found = await run_tool(
+        "read_cells",
+        {"row_keys": ["row"], "periods": ["первый операционный год"]},
+        parser=parser,
+        job_id="job-1",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+    rows = found["observations"]
+    assert rows[0]["period_id"] == "Y1"
+    assert rows[0]["value_status"] == "zero_explicit"
+
+
+@pytest.mark.asyncio
+async def test_calculate_refuses_a_cell_that_was_not_read() -> None:
+    found = await run_tool(
+        "calculate",
+        {"expression": "a/b", "bindings": {"a": {"row_key": "a", "period_id": "Y1"}}},
+        parser=FakeParser(),
+        job_id="job-1",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+    assert found["result"]["ok"] is False
+    assert "calculation" not in found
+
+
+@pytest.mark.asyncio
+async def test_book_brief_keeps_raw_endpoints() -> None:
+    parser = FakeParser()
+    parser.context = {
+        "meta": {"source_filename": "book.xlsx"},
+        "graph": {"artifact": "graph.json"},
+        "blocks": [
+            {
+                "rows": [
+                    {"label": "Uses", "kind": "abstract", "disposition": "header"},
+                    {
+                        "label": "Debt",
+                        "kind": "fact",
+                        "disposition": "mapped",
+                        "concept_id": "secret",
+                        "numeric_summary": {"first": "2", "last": "2", "n": 1},
+                    },
+                    {
+                        "label": "Spare",
+                        "kind": "helper",
+                        "disposition": "excluded",
+                        "numeric_summary": {"first": "99", "last": "99"},
+                    },
+                ]
+            }
+        ],
+    }
+    found = await run_tool(
+        "book_brief",
+        {},
+        parser=parser,
+        job_id="job-1",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+    text = str(found["result"])
+    assert "graph.json" not in text
+    assert "secret" not in text
+    assert "Spare" not in text
+    assert found["result"]["sections"][0]["rows"][0]["first"] == "2"
+    assert "2" in found["brief_values"]
+
+
+@pytest.mark.asyncio
+async def test_data_quality_names_the_exclusion_and_the_warning() -> None:
+    parser = FakeParser()
+    parser.context = {
+        "warnings": ["cache gap"],
+        "workbook": {"formula_count": 10, "missing_cached_values": 2},
+        "mapping_stats": {"mapped": 1},
+        "blocks": [
+            {
+                "rows": [
+                    {"label": "Spare", "disposition": "excluded"},
+                    {"label": "Check row", "article_role": "check", "disposition": "mapped"},
+                ]
+            }
+        ],
+    }
+    found = await run_tool(
+        "data_quality",
+        {},
+        parser=parser,
+        job_id="job-1",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+    assert found["result"]["warnings"] == ["cache gap"]
+    assert found["result"]["excluded"] == ["Spare"]
+    assert found["result"]["checks"] == ["Check row"]

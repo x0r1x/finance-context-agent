@@ -1,15 +1,21 @@
-"""Dialogue-act embeddings. One POST, then cosine against cached anchors."""
+"""Dialogue-act embeddings. One POST, then cosine against cached anchors.
+
+The book dialogue does not call this client. The anchors stay so the process
+can still score a turn if something else asks.
+"""
 
 from __future__ import annotations
 
 import logging
+import math
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.questions import ANCHORS, act_text, class_scores
 from finance_context_agent.settings import field_default
+
+_ACT_PREFIX = "Instruct: Classify the user turn into a dialogue act\nQuery: "
 
 logger = logging.getLogger(__name__)
 
@@ -100,3 +106,86 @@ class EmbedClient:
                     raise ModelError("embed shape")
                 vectors.append([float(value) for value in embedding])
         return vectors
+
+
+def act_text(book: str, last: str, row: str, reply: str) -> str:
+    body = f"книга: {book}\nпрошлый ход: {last}\nстрока: {row}\nреплика: {reply}"
+    return _ACT_PREFIX + body
+
+
+def _anchor_rows() -> list[tuple[str, str, str, str, str]]:
+    rows: list[tuple[str, str, str, str, str]] = []
+    files = (
+        "список готовых файлов",
+        "какие книги лежат у агента",
+        "что загружено в агента",
+        "имена файлов xlsx",
+        "какие данные лежат у тебя",
+        "покажи загруженные файлы",
+    )
+    for book in ("закрыта", "открыта"):
+        for reply in files:
+            rows.append(("files", book, "пусто", "нет", reply))
+    for reply in (
+        "сделай обзор модели",
+        "краткое содержание книги",
+        "саммари по книге целиком",
+        "расскажи про книгу целиком",
+        "что в книге packt-project-finance.xlsx ?",
+    ):
+        rows.append(("overview", "открыта", "пусто", "нет", reply))
+    for reply in (
+        "перечень показателей книги",
+        "какие строки в этой книге",
+        "список подписей на листе",
+        "что есть внутри модели",
+        "покажи атрибуты",
+        "что есть на листе Debt",
+        "покажи содержимое книги",
+        "что внутри открытой книги",
+    ):
+        rows.append(("catalog", "открыта", "пусто", "нет", reply))
+    for reply in ("а на другом листе", "а что на следующем листе", "а на этом листе", "а на Debt?"):
+        rows.append(("catalog", "открыта", "catalog", "нет", reply))
+    for reply in (
+        "какое число у метрики",
+        "сколько составляет показатель",
+        "значение строки по годам",
+        "Какой неизвестный показатель?",
+        "Какое значение у отсутствующей строки?",
+    ):
+        rows.append(("figure", "открыта", "пусто", "нет", reply))
+    for book in ("закрыта", "открыта"):
+        for reply in ("здравствуйте", "спасибо большое", "добрый вечер", "что умеет агент"):
+            rows.append(("greet", book, "пусто", "нет", reply))
+    for last in ("figure", "пусто"):
+        for reply in (
+            "как считается эта строка",
+            "почему так вышло",
+            "из чего состоит число",
+            "какая формула у строки",
+        ):
+            rows.append(("explain", "открыта", last, "открыта", reply))
+    for reply in ("абвгд", "абракадабра", "хм непонятно", "qqq"):
+        rows.append(("unclear", "открыта", "пусто", "нет", reply))
+    return rows
+
+
+ANCHORS = _anchor_rows()
+
+
+def class_scores(query: list[float], by_act: dict[str, list[list[float]]]) -> dict[str, float]:
+    unit_query = _unit(query)
+    scores: dict[str, float] = {}
+    for act, vectors in by_act.items():
+        scores[act] = max(_dot(unit_query, _unit(vector)) for vector in vectors)
+    return scores
+
+
+def _unit(vector: list[float]) -> list[float]:
+    norm = math.sqrt(sum(value * value for value in vector)) or 1.0
+    return [value / norm for value in vector]
+
+
+def _dot(left: list[float], right: list[float]) -> float:
+    return sum(one * other for one, other in zip(left, right, strict=True))

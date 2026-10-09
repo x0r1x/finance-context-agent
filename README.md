@@ -25,7 +25,7 @@ The questions the agent asks the user are in Russian, because the prompts are Ru
 
 ## Where the workbook comes from
 
-Excel is parsed by finance-context-builder. Upload stays on the parser, `POST /v1/context-jobs`, and the agent starts from a finished job. A question about a row calls the parser over HTTP and reads three slices: the summary passport, the catalog (labels and period axes, no cell cache), and observations (the cache for the chosen rows). A book overview also reads `GET /v1/context-jobs/{id}/context.json` and answers with the book's own sections and the stored figures of the live rows. Rows the parser marked excluded, and the workbook audit (formula counts, cache warnings, mapping totals), stay out of that text. The file is not sent to the model. `graph.json` stays on the parser. Formulas stay as the cache stored them. This repository does not import the `finance_context` package.
+Excel is parsed by finance-context-builder. Upload stays on the parser, `POST /v1/context-jobs`, and the agent starts from a finished job. A question about a row calls the parser over HTTP. The model chooses `search_rows` (labels, no cache), `read_cells` (cache, formula, direct inputs), `book_brief` (raw section endpoints), or `data_quality` (excluded rows, check rows, cache warnings, mapping totals). The file is not sent to the model. `graph.json` stays on the parser. Formulas stay as the cache stored them. This repository does not import the `finance_context` package.
 
 A row the parser left without a concept is still found by its label. Its `concept_id` stays empty.
 
@@ -34,7 +34,7 @@ A row the parser left without a concept is still found by its label. Its `concep
 - Python 3.12+ and [uv](https://docs.astral.sh/uv/), or Docker.
 - finance-context-builder listening on `http://127.0.0.1:8080`, with the job in `succeeded`.
 - An OpenAI-compatible model on `http://127.0.0.1:1234/v1`. LM Studio on the host is the expected server.
-- A CLM ranker speaking `POST /v1/systemone` on `http://127.0.0.1:8700`. The agent does not start it. Gemma stays the chat model.
+- Gemma on that chat endpoint is the only model the dialogue calls. The process still constructs the embedding client and the CLM ranker (`POST /v1/systemone` on `http://127.0.0.1:8700`); the turn does not call them.
 - Redis 8 for dialog checkpoints. `docker compose` starts it. A host process needs a Redis you can reach at `REDIS_URL`.
 
 ## Environment
@@ -158,30 +158,9 @@ A finished completion looks like this. `id` and `created` vary.
 }
 ```
 
-`finish_reason` is always `stop`. A pause is `awaiting_user: true`, and `content` is the question. While that flag is true, the next user message on the same `thread_id` resumes the pause. After the graph has finished, the next message is a new question on the same dialog: the chosen book stays, and a follow-up with no new label, such as `А почему?`, keeps the chosen rows and reads their cache again. A different `job_id` on a thread that already has a book is 409 `job_mismatch`.
+`finish_reason` is always `stop`. The model writes the assistant text and decides which tool to call. A follow-up on the same `thread_id` is a new turn: the open book stays, tool results from the previous turn do not, and a question such as `А почему?` makes the model call `read_cells` again. A different `job_id` on a thread that already has a book is 409 `job_mismatch`. `awaiting_user` stays in the response and is false: the graph does not pause.
 
-Several catalog rows, or a period that maps to more than one axis key, produce a question and no cell values. The row question lists labels and `total`:
-
-```text
-Какую строку взять? Напишите номер.
-«DSCR»: 2.
-№1 DSCR observed
-Лист Debt. Раздел dscr.
-№2 DSCR covenant
-Лист Debt. Раздел dscr_covenant.
-```
-
-Reply with the number or the label, on the same `thread_id`. The sheet is written in words and is not copied into the reply. An exact reply is the number, the label, or the printed choice line; the catalog is not searched again and the model is not called for that reply. The number is written with `№`; a phrase that is not equal to an item is mapped by the model over the closed set `none` and the numbers, and a recognized item answers from the cache. When no period was named, every cached period that fits the cap is printed. A later reply that only names a period narrows those same rows and does not open the menu. A catalog miss that does not ask for the book does not open the overview. An empty catalog that asks which books exist lists the finished files and does not open the overview. That reply, including a question about the agent itself, names the agent and what it can do, and does not open or name a book. Repeating the same question while the menu is open shows that menu again and does not close the turn. Showing the menu starts the two replies over (`CLARIFY_BUDGET`).
-
-Other pauses, in the words the agent sends:
-
-| Situation | Question |
-| --- | --- |
-| No catalog hit after a second search | `Такой строки нет. Назовите подпись иначе или выберите другую метрику.` |
-| The period matches several axis keys | `Период подходит нескольким ключам оси. Назовите один.` |
-| The period is not on the row axis | `Период не находится на оси строки. Назовите ключ или год.` |
-| Chosen rows do not share one period | `Период не один на всех выбранных строках. Назовите ключ.` |
-| Observations were truncated and no period was named | `Ряд обрезан лимитом 48. Назовите период, среднее по обрезанному ряду не считается.` |
+Several catalog rows come back from `search_rows` without values. The model asks in words which row is meant and, on the next turn, calls `read_cells` with the chosen `row_key`. An empty search is "не нашёл", not a claim that the row does not exist. `data_quality` returns excluded rows, cache warnings, check rows, scale, and mapping totals for the model to say. A calculated number is a `calculate` result whose every name is a cell read earlier in the turn.
 
 `stream: true` waits until the turn finishes, then returns `text/event-stream`: one chunk whose `delta.content` is the full pause or answer, a second chunk with an empty `delta` and `finish_reason` `stop`, then the line `data: [DONE]`. Newlines in the text stay inside the JSON. This is not token streaming of the model. `stream: false` is the JSON body above. A request that fails before the turn still returns `{"error": "<code>"}`, including when `stream` is true. The `model` field of the request is ignored. An `Authorization` header is ignored.
 
@@ -236,13 +215,11 @@ endpoints:
 
 ## When an answer is accepted
 
-`satisfactory` is true when the citation check passes. A gap that is only a missing scale word still publishes the answer.
+`satisfactory` is true when every number in the assistant text is a cache value from this turn, a formula or precedent number, a period id, a `calculate` result from this turn, or an integer literal of that expression, and a cell citation was published when the text contains a number. A book-brief endpoint with no cell citation is not satisfactory. A scale other than 1 is named; if the model omits it, the scale word from the observation is appended.
 
-The citation check requires every number in the assistant text to equal a citation `value` or `normalized_value`, or to match that citation's `period_id`. The same number may also appear in that observation's formula text or in a direct precedent's `value`, `normalized_value`, or `period_id`. The cell is one of the observations just retrieved. A scale other than 1 has to be named in the answer. A comparison names both sides. When the question asks how a row is calculated (`почему`, `из чего`, `как считается`, `какая формула`, `why`) and the observation has a formula text or a direct precedent, the answer quotes that formula text or a precedent cell. An empty or `not_applicable` citation passes with `value_status` and no number. A number the slice does not confirm is replaced with `Подтверждённого числа в срезе нет.` and the gap ids are appended.
+A number the turn does not confirm is replaced with `Подтверждённого числа в срезе нет.` When the question asks how a row is calculated (`почему`, `из чего`, `как считается`, `какая формула`, `why`) and the observation has a formula text or a direct precedent, the answer quotes that formula text or a precedent cell.
 
-A new code gap sends the agent back for another slice, up to four content steps (`CONTENT_BUDGET`). The same gap, the same clarification question, a plan the model cannot express as JSON, or a spent budget closes the turn with `satisfactory: false`. The agent does not ask whether the user is satisfied.
-
-A series cut at 48 observations (`OBSERVATION_CAP`) is not averaged. The agent asks for a period. A question about what a row affects also retrieves dependent rows, inside the same cap of 48 observations.
+The dialogue does not call the embedding act classifier or the CLM ranker. One Gemma call either requests a tool or finishes the sentence. `OBSERVATION_CAP` still limits a `read_cells` slice. A truncated series is marked on the tool result.
 
 ## Sessions
 
