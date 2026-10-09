@@ -56,7 +56,15 @@ async def lifespan(app: FastAPI):
         settings.redis_url, ttl=settings.saver_ttl()
     ) as checkpointer:
         await checkpointer.asetup()
-        app.state.graph = build_graph(parser, model, checkpointer, settings, topic=topic)
+        app.state.graph = build_graph(
+            parser,
+            model,
+            checkpointer,
+            settings,
+            topic=topic,
+            ranker=ranker,
+            embedder=embedder,
+        )
         app.state.ranker = ranker
         app.state.embedder = embedder
         app.state.redis = redis

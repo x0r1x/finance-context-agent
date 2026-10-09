@@ -34,7 +34,7 @@ A row the parser left without a concept is still found by its label. Its `concep
 - Python 3.12+ and [uv](https://docs.astral.sh/uv/), or Docker.
 - finance-context-builder listening on `http://127.0.0.1:8080`, with the job in `succeeded`.
 - An OpenAI-compatible model on `http://127.0.0.1:1234/v1`. LM Studio on the host is the expected server.
-- Gemma on that chat endpoint writes the reply and calls tools. The same LM Studio also loads `qwen3-reranker-0.6b`. The turn asks that model twice through `/v1/chat/completions`. Each request appends a closed `<think>` block. The client reads `yes` or `no` from `content`, and from `reasoning_content` when `content` is empty. LM Studio has no `/v1/rerank`. A 404 or timeout on the reranker chat does not block a book question. The process still constructs the embedding client and the CLM ranker (`POST /v1/systemone` on `http://127.0.0.1:8700`); the turn does not call them.
+- Gemma on that chat endpoint writes the reply and calls tools. The same LM Studio also loads `qwen3-reranker-0.6b`. A greeting is one Gemma chat after one reranker score. A named summary is that score, then code runs `open_book` and `book_brief`, then Gemma without tools. A row question embeds labels, asks the reranker for at most eight scores, and calls CLM only when the top two are within the margin. Each reranker request is `/v1/chat/completions` with a closed `<think>` block and `max_tokens` 1. The client reads `yes` or `no` from `content`, and from `reasoning_content` when `content` is empty. LM Studio has no `/v1/rerank`. A 404 or timeout on the reranker chat does not block a book question.
 - Redis 8 for dialog checkpoints. `docker compose` starts it. A host process needs a Redis you can reach at `REDIS_URL`.
 
 ## Environment
@@ -51,8 +51,8 @@ A row the parser left without a concept is still found by its label. Its `concep
 | `TOPIC_BASE_URL` | `http://127.0.0.1:1234/v1` | LM Studio reranker. The client calls `/v1/chat/completions` and reads `yes` or `no`. Loopback inside the container becomes `host.docker.internal` |
 | `TOPIC_API_KEY` | empty | Bearer for the reranker. Empty uses `LLM_API_KEY` |
 | `TOPIC_MODEL` | `qwen3-reranker-0.6b` | Loaded reranker name. Not the chat model |
-| `TOPIC_MARGIN` | `0.15` | How far the out-of-scope score must lead. From 0 to 1 |
-| `RANKER_BASE_URL` | `http://127.0.0.1:8700/v1/systemone` | CLM choice. Inside the container a loopback host is rewritten to `host.docker.internal`. The path is kept. The dialogue does not call it |
+| `TOPIC_MARGIN` | `0.15` | A score at or below `(1 − margin) / 2` is outside the book. A row leader needs at least this gap over the next label. From 0 to 1 |
+| `RANKER_BASE_URL` | `http://127.0.0.1:8700/v1/systemone` | CLM choice. Inside the container a loopback host is rewritten to `host.docker.internal`. The path is kept. Called when a summary names several files, or when the top two row scores are within `TOPIC_MARGIN` |
 | `RANKER_API_KEY` | empty | Sent as `Authorization: Bearer …` when set |
 | `RANKER_MODEL` | `clm-latest` | Model name sent to the ranker |
 | `REDIS_URL` | `redis://localhost:6379/0` | Dialog checkpoints. An unset Compose value is `redis://:devpassword@redis:6379/0`. `REDIS_PASSWORD` changes that password |
@@ -223,7 +223,7 @@ endpoints:
 
 A number the turn does not confirm is replaced with `Подтверждённого числа в срезе нет.` When the question asks how a row is calculated (`почему`, `из чего`, `как считается`, `какая формула`, `why`) and the observation has a formula text or a direct precedent, the answer quotes that formula text or a precedent cell.
 
-The dialogue does not call the embedding act classifier or the CLM ranker. One Gemma call either requests a tool or finishes the sentence. `OBSERVATION_CAP` still limits a `read_cells` slice. A truncated series is marked on the tool result.
+A greeting is one Gemma chat after one reranker score. A named summary is that score, then `open_book` and `book_brief` in code, then Gemma without tools. A row question embeds labels, scores at most eight of them with the reranker, and calls CLM only when the top two are within the margin. `OBSERVATION_CAP` still limits a `read_cells` slice. A truncated series is marked on the tool result.
 
 ## Sessions
 

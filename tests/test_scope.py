@@ -1,20 +1,19 @@
 import pytest
 
 from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.scope import outside
+from finance_context_agent.scope import IN_SCOPE, outside
 from tests.fakes import FakeTopic
 
 
 @pytest.mark.asyncio
-async def test_a_clear_gap_is_outside() -> None:
-    topic = FakeTopic([0.2, 0.5])
-    assert await outside(topic, "Расскажи 2+2", "", "", margin=0.15) is True
-
-
-@pytest.mark.asyncio
-async def test_a_tie_stays_inside() -> None:
-    topic = FakeTopic([0.5, 0.55])
-    assert await outside(topic, "Сделай саммари", "", "", margin=0.15) is False
+@pytest.mark.parametrize(
+    ("score", "is_outside"),
+    [(0.2, True), (0.5, False), (0, True), (1, False)],
+)
+async def test_one_score_uses_the_margin(score: float, is_outside: bool) -> None:
+    topic = FakeTopic([score])
+    assert await outside(topic, "Расскажи 2+2", "", "", margin=0.15) is is_outside
+    assert topic.documents == [[IN_SCOPE]]
 
 
 @pytest.mark.asyncio
@@ -29,6 +28,12 @@ async def test_a_dead_reranker_stays_inside() -> None:
 @pytest.mark.asyncio
 async def test_a_short_score_list_stays_inside() -> None:
     topic = FakeTopic([])
+    assert await outside(topic, "привет", "", "", margin=0.15) is False
+
+
+@pytest.mark.asyncio
+async def test_an_unparsed_score_stays_inside() -> None:
+    topic = FakeTopic(none=True)
     assert await outside(topic, "привет", "", "", margin=0.15) is False
 
 

@@ -349,18 +349,24 @@ class FakeRanker:
 
 
 class FakeEmbed:
-    """Scripted act scores. An empty queue abstains so a forgotten push reaches chat."""
+    """Scripted act scores and row-label shortlists. The turn calls shortlist."""
 
     def __init__(self) -> None:
         self.calls: list[str] = []
         self._queue: list[Any] = []
+        self._short: list[Any] = []
 
     def push(self, scores: dict[str, float]) -> FakeEmbed:
         self._queue.append(scores)
         return self
 
+    def push_keys(self, keys: list[str]) -> FakeEmbed:
+        self._short.append(list(keys))
+        return self
+
     def fail(self) -> FakeEmbed:
         self._queue.append("boom")
+        self._short.append("boom")
         return self
 
     async def score(self, text: str) -> dict[str, float]:
@@ -382,6 +388,17 @@ class FakeEmbed:
             raise AssertionError(item)
         return {str(key): float(value) for key, value in item.items()}
 
+    async def shortlist(self, job_id: str, question: str, rows: list[dict[str, Any]]) -> list[str]:
+        self.calls.append(question)
+        if not self._short:
+            return [str(row.get("row_key") or "") for row in rows if row.get("row_key")]
+        item = self._short.pop(0)
+        if item == "boom":
+            raise ModelError("embed")
+        if not isinstance(item, list):
+            raise AssertionError(item)
+        return [str(key) for key in item]
+
 
 class FakeTopic:
     def __init__(
@@ -389,17 +406,46 @@ class FakeTopic:
         scores: list[float] | None = None,
         *,
         error: Exception | None = None,
+        none: bool = False,
     ) -> None:
-        self.scores = [0.8, 0.2] if scores is None else scores
+        self.scores = [1.0] if scores is None else [float(item) for item in scores]
         self.error = error
+        self.none = none
         self.queries: list[str] = []
         self.documents: list[list[str]] = []
+        self.instructions: list[str | None] = []
+        self._queue: list[Any] = []
 
-    async def score(self, query: str, documents: list[str]) -> list[float] | None:
+    def push(self, scores: list[float] | None) -> FakeTopic:
+        self._queue.append(scores)
+        return self
+
+    async def score(
+        self,
+        query: str,
+        documents: list[str],
+        *,
+        instruction: str | None = None,
+    ) -> list[float] | None:
         self.queries.append(query)
         self.documents.append(list(documents))
+        self.instructions.append(instruction)
+        if self._queue:
+            item = self._queue.pop(0)
+            if item is None:
+                return None
+            return [float(value) for value in item]
         if self.error is not None:
             raise self.error
+        if self.none:
+            return None
+        return self._fit(documents)
+
+    def _fit(self, documents: list[str]) -> list[float]:
+        if not documents or not self.scores:
+            return []
+        if len(self.scores) == 1:
+            return [self.scores[0]] * len(documents)
         return list(self.scores)
 
 

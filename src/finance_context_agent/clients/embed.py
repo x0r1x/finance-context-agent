@@ -1,13 +1,14 @@
-"""Dialogue-act embeddings. One POST, then cosine against cached anchors.
+"""Row-label embeddings, plus dialogue-act anchors for other callers.
 
-The book dialogue does not call this client. The anchors stay so the process
-can still score a turn if something else asks.
+The book turn embeds labels with no instruction and the question with one.
+It does not call the act anchors.
 """
 
 from __future__ import annotations
 
 import logging
 import math
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -16,6 +17,7 @@ from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.settings import field_default
 
 _ACT_PREFIX = "Instruct: Classify the user turn into a dialogue act\nQuery: "
+_ROW_TASK = "Find the row label of a finished finance workbook that answers the question"
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +51,40 @@ class EmbedClient:
         self._owns_client = client is None
         self._anchors: dict[str, list[list[float]]] | None = None
         self._anchor_model = ""
+        self._label_vectors: dict[str, tuple[tuple[str, ...], list[list[float]]]] = {}
 
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
+
+    async def shortlist(self, job_id: str, question: str, rows: list[dict[str, Any]]) -> list[str]:
+        """Cosine order of ``row_key``. Labels are cached per job; the question is not."""
+        pairs = [
+            (str(row.get("row_key") or "").strip(), str(row.get("label") or "").strip())
+            for row in rows
+            if str(row.get("row_key") or "").strip() and str(row.get("label") or "").strip()
+        ]
+        if not pairs:
+            return []
+        signature = tuple(label for _key, label in pairs)
+        cached = self._label_vectors.get(job_id)
+        if cached is not None and cached[0] == signature:
+            vectors = cached[1]
+        else:
+            vectors = await self._embed(list(signature))
+            if len(vectors) != len(signature) or any(not vector for vector in vectors):
+                raise ModelError("embed empty")
+            self._label_vectors[job_id] = (signature, vectors)
+        queried = await self._embed([_row_query(question)])
+        if not queried or not queried[0]:
+            raise ModelError("embed empty")
+        unit_query = _unit(queried[0])
+        scored = [
+            (key, _dot(unit_query, _unit(vector)))
+            for (key, _label), vector in zip(pairs, vectors, strict=True)
+        ]
+        scored.sort(key=lambda item: item[1], reverse=True)
+        return [key for key, _score in scored]
 
     async def score(self, text: str) -> dict[str, float]:
         anchors = await self._anchor_vectors()
@@ -106,6 +138,10 @@ class EmbedClient:
                     raise ModelError("embed shape")
                 vectors.append([float(value) for value in embedding])
         return vectors
+
+
+def _row_query(question: str) -> str:
+    return f"Instruct: {_ROW_TASK}\nQuery: {question}"
 
 
 def act_text(book: str, last: str, row: str, reply: str) -> str:

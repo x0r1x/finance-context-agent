@@ -44,22 +44,31 @@ class TopicClient:
         if self._owns_client:
             await self._client.aclose()
 
-    async def score(self, query: str, documents: list[str]) -> list[float] | None:
+    async def score(
+        self,
+        query: str,
+        documents: list[str],
+        *,
+        instruction: str | None = None,
+    ) -> list[float] | None:
         """One yes/no chat per document. ``None`` when a reply is not yes or no."""
-        scored = await asyncio.gather(*(self._one(query, document) for document in documents))
+        guide = instruction or TOPIC_INSTRUCTION
+        scored = await asyncio.gather(
+            *(self._one(query, document, guide) for document in documents)
+        )
         if any(item is None for item in scored):
             return None
         return [float(item) for item in scored if item is not None]
 
-    async def _one(self, query: str, document: str) -> float | None:
+    async def _one(self, query: str, document: str, instruction: str) -> float | None:
         payload = {
             "model": self._model,
             "temperature": 0,
-            "max_tokens": 8,
+            "max_tokens": 1,
             "chat_template_kwargs": {"enable_thinking": False},
             "messages": [
                 {"role": "system", "content": _JUDGE},
-                {"role": "user", "content": _user(query, document)},
+                {"role": "user", "content": _user(query, document, instruction)},
                 {"role": "assistant", "content": _CLOSED_THINK},
             ],
         }
@@ -78,21 +87,22 @@ class TopicClient:
         return value
 
 
-def _user(query: str, document: str) -> str:
-    return f"<Instruct>: {TOPIC_INSTRUCTION}\n<Query>: {query}\n<Document>: {document}"
+def _user(query: str, document: str, instruction: str) -> str:
+    return f"<Instruct>: {instruction}\n<Query>: {query}\n<Document>: {document}"
 
 
 def _verdict(payload: Any) -> tuple[str, float | None]:
-    message, finish = _choice(payload)
+    message, _finish = _choice(payload)
     content = _field(message, "content")
     reasoning = _field(message, "reasoning_content")
     chosen = content if content.strip() else reasoning
-    if not chosen.strip():
-        return _blank(finish), None
-    word, value = _yes_no(chosen)
+    visible = _LEADING_THINK.sub("", chosen, count=1)
+    if not visible.strip():
+        return "unscored", None
+    word, value = _yes_no(visible)
     if value is not None:
         return word, value
-    return f"other {_snippet(chosen)}", None
+    return f"unscored {_snippet(visible)}", None
 
 
 def _choice(payload: Any) -> tuple[dict[str, Any], str]:
@@ -113,12 +123,6 @@ def _field(message: dict[str, Any], name: str) -> str:
     return "" if value is None else str(value)
 
 
-def _blank(finish: str) -> str:
-    if not finish:
-        return "blank"
-    return f"blank {finish}"
-
-
 def _snippet(text: str) -> str:
     return _one_line(text)[:_SNIPPET]
 
@@ -130,13 +134,12 @@ def _one_line(value: Any) -> str:
 
 
 def _yes_no(text: str) -> tuple[str, float | None]:
-    visible = _LEADING_THINK.sub("", text, count=1)
-    parts = visible.strip().casefold().split()
+    parts = text.strip().casefold().split()
     if not parts:
         return "", None
     token = parts[0].strip(".,!?:;\"'")
     if token == "yes":
-        return "yes", 1.0
+        return "yes 1", 1.0
     if token == "no":
-        return "no", 0.0
+        return "no 0", 0.0
     return "", None

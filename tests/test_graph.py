@@ -1,15 +1,40 @@
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
+from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.graph import build_graph
 from finance_context_agent.prompts import system_prompt
+from finance_context_agent.scope import IN_SCOPE, ROW_INSTRUCTION
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
-from tests.fakes import FakeParser, FakeTopic, ScriptedModel, observation
+from tests.fakes import (
+    FakeEmbed,
+    FakeParser,
+    FakeRanker,
+    FakeTopic,
+    ScriptedModel,
+    catalog_row,
+    observation,
+    page,
+)
 
 
-def _graph(parser: FakeParser, model: ScriptedModel, topic: FakeTopic | None = None) -> object:
-    return build_graph(parser, model, InMemorySaver(), Settings(_env_file=None), topic=topic)
+def _graph(
+    parser: FakeParser,
+    model: ScriptedModel,
+    topic: FakeTopic | None = None,
+    ranker: FakeRanker | None = None,
+    embedder: FakeEmbed | None = None,
+) -> object:
+    return build_graph(
+        parser,
+        model,
+        InMemorySaver(),
+        Settings(_env_file=None),
+        topic=topic,
+        ranker=ranker,
+        embedder=embedder,
+    )
 
 
 async def _turn(graph, question: str, thread: str = "thread-1", job: str | None = "job-1"):
@@ -186,9 +211,10 @@ async def test_a_follow_up_reads_the_row_again() -> None:
 @pytest.mark.asyncio
 async def test_arithmetic_returns_to_the_books() -> None:
     model = ScriptedModel()
-    topic = FakeTopic([0.1, 0.9])
+    topic = FakeTopic([0])
     snap = await _turn(_graph(FakeParser(), model, topic), "Расскажи 2+2", job=None)
     assert model.seen == []
+    assert topic.documents == [[IN_SCOPE]]
     text = snap.values["draft"]
     assert "4" not in text
     assert "Подтверждённого числа" not in text
@@ -198,7 +224,7 @@ async def test_arithmetic_returns_to_the_books() -> None:
 @pytest.mark.asyncio
 async def test_a_summary_paraphrase_reaches_the_model() -> None:
     model = ScriptedModel().push_text("Кратко: в книге есть долг.")
-    topic = FakeTopic([0.7, 0.2])
+    topic = FakeTopic([1])
     snap = await _turn(_graph(FakeParser(), model, topic), "кратко перескажи модель", job=None)
     assert model.seen
     assert "Кратко" in snap.values["draft"]
@@ -207,8 +233,6 @@ async def test_a_summary_paraphrase_reaches_the_model() -> None:
 
 @pytest.mark.asyncio
 async def test_a_dead_topic_service_still_calls_the_model() -> None:
-    from finance_context_agent.clients.llm import ModelError
-
     model = ScriptedModel().push_text("Сначала прочитаю EBITDA.")
     topic = FakeTopic(error=ModelError("404", status=404))
     snap = await _turn(_graph(FakeParser(), model, topic), "Какой EBITDA?", job=None)
@@ -366,19 +390,18 @@ async def test_prose_around_a_name_is_not_a_call(spoken: str) -> None:
 async def test_opening_a_book_still_asks_for_the_brief() -> None:
     parser = _brief_parser()
     parser.jobs = [{"job_id": "job-1", "source_filename": "packt-project-finance.xlsx"}]
-    model = (
-        ScriptedModel()
-        .push_tools(
-            [{"name": "open_book", "arguments": {"filename": "packt-project-finance.xlsx"}}]
-        )
-        .push_text("Я открываю packt-project-finance.xlsx.")
-        .push_tools([{"name": "book_brief", "arguments": {}}])
-        .push_text("Долг начинается с 2.")
+    model = ScriptedModel().push_text("Я открываю packt-project-finance.xlsx.").push_text(
+        "Долг начинается с 2."
     )
-    snap = await _turn(_graph(parser, model), "дай краткое саммари packt-project-finance.xlsx")
+    snap = await _turn(
+        _graph(parser, model),
+        "дай краткое саммари packt-project-finance.xlsx",
+        job=None,
+    )
     assert any(step["name"] == "book_brief" for step in snap.values["steps"])
     assert "открываю" not in snap.values["draft"].casefold()
-    reminded = model.seen[-2]["messages"]
+    assert model.seen[0]["tools"] == []
+    reminded = model.seen[1]["messages"]
     assert any("book_brief" in str(item.get("content")) for item in reminded)
 
 
@@ -388,16 +411,17 @@ async def test_a_second_opening_line_does_not_loop() -> None:
     parser.jobs = [{"job_id": "job-1", "source_filename": "packt-project-finance.xlsx"}]
     model = (
         ScriptedModel()
-        .push_tools(
-            [{"name": "open_book", "arguments": {"filename": "packt-project-finance.xlsx"}}]
-        )
         .push_text("Я открываю packt-project-finance.xlsx.")
         .push_text("Я открываю packt-project-finance.xlsx.")
     )
-    snap = await _turn(_graph(parser, model), "дай краткое саммари packt-project-finance.xlsx")
-    assert len(model.seen) == 3
-    assert not any(step.get("name") == "book_brief" for step in snap.values["steps"])
-    assert "открываю" in snap.values["draft"].casefold()
+    snap = await _turn(
+        _graph(parser, model),
+        "дай краткое саммари packt-project-finance.xlsx",
+        job=None,
+    )
+    assert any(step.get("name") == "book_brief" for step in snap.values["steps"])
+    assert "открываю" not in snap.values["draft"].casefold()
+    assert len(model.seen) == 2
 
 
 @pytest.mark.asyncio
@@ -408,3 +432,251 @@ async def test_the_offer_is_removed_from_a_greeting() -> None:
     snap = await _turn(_graph(FakeParser(), model), "привет", job=None)
     assert snap.values["draft"] == "Привет! Я работаю с готовыми книгами."
     assert not any(step.get("kind") == "tool" for step in snap.values["steps"])
+
+
+@pytest.mark.asyncio
+async def test_a_yes_greeting_reaches_the_model() -> None:
+    model = ScriptedModel().push_text("Привет! Я работаю с готовыми книгами.")
+    topic = FakeTopic([1])
+    embedder = FakeEmbed()
+    ranker = FakeRanker()
+    snap = await _turn(
+        _graph(FakeParser(), model, topic, ranker, embedder),
+        "привет",
+        job=None,
+    )
+    assert model.seen
+    assert "Привет" in snap.values["draft"]
+    assert embedder.calls == []
+    assert ranker.calls == []
+    assert topic.documents == [[IN_SCOPE]]
+
+
+@pytest.mark.asyncio
+async def test_a_named_summary_follows_the_score() -> None:
+    parser = _brief_parser()
+    parser.jobs = [{"job_id": "job-1", "source_filename": "packt-project-finance.xlsx"}]
+    model = ScriptedModel().push_text("В книге есть долг.")
+    topic = FakeTopic([1])
+    embedder = FakeEmbed()
+    ranker = FakeRanker()
+    snap = await _turn(
+        _graph(parser, model, topic, ranker, embedder),
+        "дай саммари по packt-project-finance.xlsx",
+        job=None,
+    )
+    assert any(step["name"] == "book_brief" for step in snap.values["steps"])
+    assert model.seen
+    assert model.seen[0]["tools"] == []
+    assert "2" in snap.values["draft"]
+    assert embedder.calls == []
+    assert ranker.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_book_list_does_not_rank_or_embed() -> None:
+    parser = FakeParser()
+    parser.jobs = [
+        {"job_id": "a", "source_filename": "packt-project-finance.xlsx"},
+        {"job_id": "b", "source_filename": "rvi-project-finance.xlsx"},
+    ]
+    model = (
+        ScriptedModel()
+        .push_tools([{"name": "list_books", "arguments": {}}])
+        .push_text("Есть packt-project-finance.xlsx и rvi-project-finance.xlsx.")
+    )
+    embedder = FakeEmbed()
+    ranker = FakeRanker()
+    snap = await _turn(
+        _graph(parser, model, FakeTopic([1]), ranker, embedder),
+        "Какие книги есть?",
+        job=None,
+    )
+    assert "packt-project-finance.xlsx" in snap.values["draft"]
+    assert embedder.calls == []
+    assert ranker.calls == []
+
+
+@pytest.mark.asyncio
+async def test_several_summary_files_are_named_when_the_ranker_misses() -> None:
+    parser = _brief_parser()
+    parser.jobs = [
+        {"job_id": "a", "source_filename": "packt-project-finance.xlsx"},
+        {"job_id": "b", "source_filename": "rvi-project-finance.xlsx"},
+    ]
+    model = ScriptedModel().push_text("Вот саммари.")
+    ranker = FakeRanker()
+    snap = await _turn(
+        _graph(parser, model, FakeTopic([1]), ranker, FakeEmbed()),
+        "саммари project-finance.xlsx",
+        job=None,
+    )
+    assert model.seen == []
+    assert snap.values["draft"] == "packt-project-finance.xlsx, rvi-project-finance.xlsx"
+    assert ranker.calls
+    assert list(ranker.calls[0]["criteria"]) == [
+        "packt-project-finance.xlsx",
+        "rvi-project-finance.xlsx",
+    ]
+    assert not any(step.get("name") == "book_brief" for step in snap.values["steps"])
+
+
+@pytest.mark.asyncio
+async def test_a_ranker_error_on_several_files_names_them() -> None:
+    parser = _brief_parser()
+    parser.jobs = [
+        {"job_id": "a", "source_filename": "packt-project-finance.xlsx"},
+        {"job_id": "b", "source_filename": "rvi-project-finance.xlsx"},
+    ]
+    model = ScriptedModel()
+    ranker = FakeRanker().fail()
+    snap = await _turn(
+        _graph(parser, model, FakeTopic([1]), ranker),
+        "саммари project-finance.xlsx",
+        job=None,
+    )
+    assert model.seen == []
+    assert snap.values["draft"] == "packt-project-finance.xlsx, rvi-project-finance.xlsx"
+
+
+def _two_rows() -> FakeParser:
+    parser = FakeParser()
+    question = "Какой показатель?"
+    rows = [catalog_row("debt", "Debt"), catalog_row("ebitda", "EBITDA")]
+    parser.rows["job-1"] = rows
+    parser.pages[("job-1", question.casefold())] = page(rows)
+    parser.observations[("job-1", "ebitda")] = [
+        observation("ebitda", "Y1", "10", "C1", label="EBITDA")
+    ]
+    parser.observations[("job-1", "debt")] = [observation("debt", "Y1", "3", "C2", label="Debt")]
+    return parser
+
+
+@pytest.mark.asyncio
+async def test_a_leading_row_is_read_without_the_ranker() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [catalog_row("ebitda", "EBITDA")]
+    parser.observations[("job-1", "ebitda")] = [
+        observation("ebitda", "Y1", "10", "C1", label="EBITDA")
+    ]
+    model = ScriptedModel().push_text("EBITDA равен 10.")
+    topic = FakeTopic([1])
+    embedder = FakeEmbed()
+    ranker = FakeRanker()
+    snap = await _turn(
+        _graph(parser, model, topic, ranker, embedder),
+        "Какой EBITDA?",
+    )
+    assert any(step["name"] == "read_cells" for step in snap.values["steps"])
+    assert parser.observation_calls[-1]["row_key"] == "ebitda"
+    assert "10" in snap.values["draft"]
+    assert ranker.calls == []
+    assert embedder.calls == ["Какой EBITDA?"]
+    assert topic.instructions[-1] == ROW_INSTRUCTION
+    assert len(topic.documents[0]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_close_row_score_asks_the_ranker() -> None:
+    parser = _two_rows()
+    model = ScriptedModel().push_text("EBITDA равен 10.")
+    topic = FakeTopic([1]).push([1]).push([0.8, 0.7])
+    ranker = FakeRanker().push("EBITDA", {"EBITDA": 0.9, "Debt": 0.2})
+    embedder = FakeEmbed()
+    snap = await _turn(
+        _graph(parser, model, topic, ranker, embedder),
+        "Какой показатель?",
+    )
+    assert ranker.calls
+    assert set(ranker.calls[0]["criteria"]) == {"EBITDA", "Debt"}
+    assert parser.observation_calls[-1]["row_key"] == "ebitda"
+    assert "10" in snap.values["draft"]
+    assert "3" not in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_a_missed_row_is_asked_without_a_number() -> None:
+    parser = _two_rows()
+    model = ScriptedModel().push_text("Беру 10.")
+    topic = FakeTopic([1]).push([1]).push([0.8, 0.7])
+    ranker = FakeRanker().push("Debt", {"EBITDA": 0.1, "Debt": 0.1})
+    snap = await _turn(
+        _graph(parser, model, topic, ranker, FakeEmbed()),
+        "Какой показатель?",
+    )
+    assert parser.observation_calls == []
+    assert "10" not in snap.values["draft"]
+    assert "3" not in snap.values["draft"]
+    assert "EBITDA" in snap.values["draft"]
+    assert model.seen[0]["tools"] == []
+
+
+@pytest.mark.asyncio
+async def test_an_embed_error_keeps_search_order_without_a_threshold() -> None:
+    parser = _two_rows()
+    model = ScriptedModel().push_text("Какая строка нужна?")
+    topic = FakeTopic([1])
+    ranker = FakeRanker()
+    snap = await _turn(
+        _graph(parser, model, topic, ranker, FakeEmbed().fail()),
+        "Какой показатель?",
+    )
+    assert len(topic.documents) == 1
+    assert ranker.calls == []
+    assert parser.observation_calls == []
+    assert "10" not in snap.values["draft"]
+    assert model.seen[0]["tools"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_rerank_error_does_not_read_a_cell() -> None:
+    parser = _two_rows()
+    model = ScriptedModel().push_text("Какая строка нужна?")
+    topic = FakeTopic(error=ModelError("rerank")).push([1])
+    ranker = FakeRanker()
+    snap = await _turn(
+        _graph(parser, model, topic, ranker, FakeEmbed()),
+        "Какой показатель?",
+    )
+    assert topic.instructions[-1] == ROW_INSTRUCTION
+    assert ranker.calls == []
+    assert parser.observation_calls == []
+    assert "10" not in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_calculate_follows_the_read_row() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [catalog_row("ebitda", "EBITDA")]
+    parser.observations[("job-1", "ebitda")] = [
+        observation("ebitda", "Y5", "10", "C5", label="EBITDA"),
+        observation("ebitda", "Y10", "20", "C10", label="EBITDA"),
+    ]
+    model = (
+        ScriptedModel()
+        .push_tools(
+            [
+                {
+                    "name": "calculate",
+                    "arguments": {
+                        "expression": "b/a",
+                        "bindings": {
+                            "a": {"row_key": "ebitda", "period_id": "Y5"},
+                            "b": {"row_key": "ebitda", "period_id": "Y10"},
+                        },
+                    },
+                }
+            ]
+        )
+        .push_text("Отношение 2.")
+    )
+    snap = await _turn(
+        _graph(parser, model, FakeTopic([1]), FakeRanker(), FakeEmbed()),
+        "Посчитай EBITDA.",
+    )
+    assert [step["name"] for step in snap.values["steps"] if step["kind"] == "tool"] == [
+        "read_cells",
+        "calculate",
+    ]
+    assert "2" in snap.values["draft"]
+

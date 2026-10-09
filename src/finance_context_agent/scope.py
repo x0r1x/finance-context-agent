@@ -1,4 +1,4 @@
-"""Topic gate. The reranker scores two passages; word lists do not."""
+"""Topic gate. One reranker score of the in-scope passage; word lists do not."""
 
 from __future__ import annotations
 
@@ -12,20 +12,19 @@ SCOPE_REPLY = (
 )
 
 TOPIC_INSTRUCTION = (
-    "Decide whether the user message, together with the open-book state, "
-    "is about a finished finance workbook: opening a file, a summary, row labels, "
-    "a cell value, a cache calculation, or a follow-up to that work."
+    "Yes if the message is about opening a file, listing files, a summary, "
+    "a row label, a cell, a cache calculation, a follow-up, or a short greeting. "
+    "No for arithmetic, weather, and unrelated chat."
+)
+
+ROW_INSTRUCTION = (
+    "Yes if this row label of a finished finance workbook answers the question. "
+    "No if it is a different row."
 )
 
 IN_SCOPE = (
-    "The user is working with a finished finance workbook: open a file, "
-    "summarize it, list row labels, read a cell, calculate from the cache, "
-    "or continue that work."
-)
-
-OUT_OF_SCOPE = (
-    "The user is not talking about a finished finance workbook: arithmetic, "
-    "weather, general chat, or any other subject."
+    "A finished finance workbook: opening a file, listing files, a summary, "
+    "a row label, a cell, a cache calculation, a follow-up, or a short greeting."
 )
 
 _BOOK_ASKS = (
@@ -44,6 +43,11 @@ def topic_query(question: str, book_name: str, prior: str) -> str:
     return f"{question.strip()}\n{book}{previous}"
 
 
+def score_is_outside(score: float, margin: float) -> bool:
+    """Yes is 1 and stays inside. No is 0. The cut is ``(1 - margin) / 2``."""
+    return score <= (1.0 - margin) / 2.0
+
+
 async def outside(
     topic: Any,
     question: str,
@@ -52,19 +56,16 @@ async def outside(
     *,
     margin: float,
 ) -> bool:
-    """True only when the out-of-scope passage leads by ``margin``. A failure stays inside."""
+    """True when the single score is at or below the cut. A failure stays inside."""
     if topic is None:
         return False
     try:
-        scores = await topic.score(
-            topic_query(question, book_name, prior),
-            [IN_SCOPE, OUT_OF_SCOPE],
-        )
+        scores = await topic.score(topic_query(question, book_name, prior), [IN_SCOPE])
     except ModelError:
         return False
-    if not scores or len(scores) < 2:
+    if not scores:
         return False
-    return (scores[1] - scores[0]) >= margin
+    return score_is_outside(float(scores[0]), margin)
 
 
 _PROMISES = (
