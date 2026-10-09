@@ -34,7 +34,7 @@ A row the parser left without a concept is still found by its label. Its `concep
 - Python 3.12+ and [uv](https://docs.astral.sh/uv/), or Docker.
 - finance-context-builder listening on `http://127.0.0.1:8080`, with the job in `succeeded`.
 - An OpenAI-compatible model on `http://127.0.0.1:1234/v1`. LM Studio on the host is the expected server.
-- Gemma on that chat endpoint writes the reply and calls tools. The same LM Studio also loads `qwen3-reranker-0.6b`. The turn asks that model twice through `/v1/chat/completions` and reads `yes` or `no`. LM Studio has no `/v1/rerank`. A 404 or timeout on the reranker chat does not block a book question. The process still constructs the embedding client and the CLM ranker (`POST /v1/systemone` on `http://127.0.0.1:8700`); the turn does not call them.
+- Gemma on that chat endpoint writes the reply and calls tools. The same LM Studio also loads `qwen3-reranker-0.6b`. The turn asks that model twice through `/v1/chat/completions`. Each request appends a closed `<think>` block. The client reads `yes` or `no` from `content`, and from `reasoning_content` when `content` is empty. LM Studio has no `/v1/rerank`. A 404 or timeout on the reranker chat does not block a book question. The process still constructs the embedding client and the CLM ranker (`POST /v1/systemone` on `http://127.0.0.1:8700`); the turn does not call them.
 - Redis 8 for dialog checkpoints. `docker compose` starts it. A host process needs a Redis you can reach at `REDIS_URL`.
 
 ## Environment

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 import httpx
@@ -18,6 +19,9 @@ _JUDGE = (
     "Judge whether the Document meets the requirements based on the Query and the Instruct "
     'provided. Note that the answer can only be "yes" or "no".'
 )
+_CLOSED_THINK = "<think>\n\n</think>\n\n"
+_LEADING_THINK = re.compile(r"\A\s*<think>\s*</think>\s*", re.IGNORECASE)
+_SNIPPET = 40
 
 
 class TopicClient:
@@ -52,9 +56,11 @@ class TopicClient:
             "model": self._model,
             "temperature": 0,
             "max_tokens": 8,
+            "chat_template_kwargs": {"enable_thinking": False},
             "messages": [
                 {"role": "system", "content": _JUDGE},
                 {"role": "user", "content": _user(query, document)},
+                {"role": "assistant", "content": _CLOSED_THINK},
             ],
         }
         try:
@@ -67,7 +73,7 @@ class TopicClient:
                 status=response.status_code,
                 body=response.text[:300],
             )
-        word, value = _yes_no(_content(response.json()))
+        word, value = _verdict(response.json())
         logger.info("topic post %s %s %s", self._url, self._model, word)
         return value
 
@@ -76,26 +82,61 @@ def _user(query: str, document: str) -> str:
     return f"<Instruct>: {TOPIC_INSTRUCTION}\n<Query>: {query}\n<Document>: {document}"
 
 
-def _content(payload: Any) -> str:
+def _verdict(payload: Any) -> tuple[str, float | None]:
+    message, finish = _choice(payload)
+    content = _field(message, "content")
+    reasoning = _field(message, "reasoning_content")
+    chosen = content if content.strip() else reasoning
+    if not chosen.strip():
+        return _blank(finish), None
+    word, value = _yes_no(chosen)
+    if value is not None:
+        return word, value
+    return f"other {_snippet(chosen)}", None
+
+
+def _choice(payload: Any) -> tuple[dict[str, Any], str]:
     if not isinstance(payload, dict):
-        return ""
+        return {}, ""
     choices = payload.get("choices") or []
     if not choices or not isinstance(choices[0], dict):
-        return ""
-    message = choices[0].get("message") or {}
+        return {}, ""
+    choice = choices[0]
+    message = choice.get("message") or {}
     if not isinstance(message, dict):
+        message = {}
+    return message, _one_line(choice.get("finish_reason"))
+
+
+def _field(message: dict[str, Any], name: str) -> str:
+    value = message.get(name)
+    return "" if value is None else str(value)
+
+
+def _blank(finish: str) -> str:
+    if not finish:
+        return "blank"
+    return f"blank {finish}"
+
+
+def _snippet(text: str) -> str:
+    return _one_line(text)[:_SNIPPET]
+
+
+def _one_line(value: Any) -> str:
+    if value is None:
         return ""
-    content = message.get("content")
-    return "" if content is None else str(content)
+    return " ".join(str(value).split())
 
 
 def _yes_no(text: str) -> tuple[str, float | None]:
-    parts = text.strip().casefold().split()
+    visible = _LEADING_THINK.sub("", text, count=1)
+    parts = visible.strip().casefold().split()
     if not parts:
-        return "empty", None
+        return "", None
     token = parts[0].strip(".,!?:;\"'")
     if token == "yes":
         return "yes", 1.0
     if token == "no":
         return "no", 0.0
-    return "empty", None
+    return "", None
