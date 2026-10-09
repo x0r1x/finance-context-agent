@@ -19,6 +19,7 @@ from finance_context_agent.api.schemas import (
     first_user_text,
     history_has_assistant,
     last_user_text,
+    prior_dialogue,
 )
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
@@ -69,6 +70,7 @@ async def chat_completions(request: Request, body: ChatRequest) -> JSONResponse 
         derived=derived,
         follow_up=history_has_assistant(body.messages),
         stream=body.stream,
+        history=prior_dialogue(body.messages),
     )
 
 
@@ -81,6 +83,7 @@ async def _run(
     derived: bool,
     follow_up: bool,
     stream: bool,
+    history: list[dict[str, str]] | None = None,
 ) -> JSONResponse | StreamingResponse:
     lock = request.app.state.lock
     token = await lock.acquire(thread_id)
@@ -102,7 +105,7 @@ async def _run(
             if repeat_pause:
                 ensure_same_job(snapshot, job_id)
             else:
-                payload = decide_input(snapshot, text, job_id)
+                payload = decide_input(snapshot, text, job_id, history)
                 try:
                     await graph.ainvoke(payload, config, durability="sync")
                 except GraphInterrupt:

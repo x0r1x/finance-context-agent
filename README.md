@@ -34,7 +34,7 @@ A row the parser left without a concept is still found by its label. Its `concep
 - Python 3.12+ and [uv](https://docs.astral.sh/uv/), or Docker.
 - finance-context-builder listening on `http://127.0.0.1:8080`, with the job in `succeeded`.
 - An OpenAI-compatible model on `http://127.0.0.1:1234/v1`. LM Studio on the host is the expected server.
-- Gemma on that chat endpoint is the only model the dialogue calls. The process still constructs the embedding client and the CLM ranker (`POST /v1/systemone` on `http://127.0.0.1:8700`); the turn does not call them.
+- Gemma on that chat endpoint writes the reply and calls tools. The same LM Studio also loads `qwen3-reranker-0.6b`, and the turn asks it once whether the message is about a book. A 404 or timeout on `/v1/rerank` does not block a book question. The process still constructs the embedding client and the CLM ranker (`POST /v1/systemone` on `http://127.0.0.1:8700`); the turn does not call them.
 - Redis 8 for dialog checkpoints. `docker compose` starts it. A host process needs a Redis you can reach at `REDIS_URL`.
 
 ## Environment
@@ -48,7 +48,11 @@ A row the parser left without a concept is still found by its label. Its `concep
 | `LLM_MODEL` | `local` | Model name sent to the LLM server |
 | `LLM_TIMEOUT_SEC` | `60` | Model HTTP timeout, seconds. Greater than 0 |
 | `LLM_TEMPERATURE` | `0` | Sampling temperature, from 0 to 2 |
-| `RANKER_BASE_URL` | `http://127.0.0.1:8700/v1/systemone` | CLM choice. Inside the container a loopback host is rewritten to `host.docker.internal`. The path is kept |
+| `TOPIC_BASE_URL` | `http://127.0.0.1:1234/v1` | LM Studio reranker. The client appends `/rerank`. Loopback inside the container becomes `host.docker.internal` |
+| `TOPIC_API_KEY` | empty | Bearer for the reranker. Empty uses `LLM_API_KEY` |
+| `TOPIC_MODEL` | `qwen3-reranker-0.6b` | Loaded reranker name. Not the chat model |
+| `TOPIC_MARGIN` | `0.15` | How far the out-of-scope score must lead. From 0 to 1 |
+| `RANKER_BASE_URL` | `http://127.0.0.1:8700/v1/systemone` | CLM choice. Inside the container a loopback host is rewritten to `host.docker.internal`. The path is kept. The dialogue does not call it |
 | `RANKER_API_KEY` | empty | Sent as `Authorization: Bearer …` when set |
 | `RANKER_MODEL` | `clm-latest` | Model name sent to the ranker |
 | `REDIS_URL` | `redis://localhost:6379/0` | Dialog checkpoints. An unset Compose value is `redis://:devpassword@redis:6379/0`. `REDIS_PASSWORD` changes that password |

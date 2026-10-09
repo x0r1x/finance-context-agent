@@ -56,6 +56,30 @@ def test_different_job_on_a_bound_thread_is_rejected() -> None:
         decide_input(_snap(values={"job_id": "job-1"}), "вопрос", "job-2")
 
 
+def test_empty_checkpoint_seeds_the_request_history() -> None:
+    payload = decide_input(
+        _snap(),
+        "какие лейблы",
+        None,
+        [
+            {"role": "user", "content": "открой packt"},
+            {"role": "assistant", "content": "Книга открыта."},
+        ],
+    )
+    assert payload["question"] == "какие лейблы"
+    assert payload["messages"][1]["content"] == "Книга открыта."
+
+
+def test_a_stored_journal_is_not_replaced_by_the_request() -> None:
+    payload = decide_input(
+        _snap(values={"messages": [{"role": "user", "content": "старое"}]}),
+        "новое",
+        None,
+        [{"role": "user", "content": "чужое"}],
+    )
+    assert "messages" not in payload
+
+
 def test_empty_snapshot_accepts_the_request_job() -> None:
     payload = decide_input(_snap(), "вопрос", "job-1")
     assert payload["job_id"] == "job-1"

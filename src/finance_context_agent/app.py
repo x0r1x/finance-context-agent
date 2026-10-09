@@ -17,6 +17,7 @@ from finance_context_agent.clients.llm import OpenAIChat
 from finance_context_agent.clients.lock import RedisThreadLock
 from finance_context_agent.clients.parser import ParserClient
 from finance_context_agent.clients.ranker import RankerClient
+from finance_context_agent.clients.topic import TopicClient
 from finance_context_agent.graph import build_graph
 from finance_context_agent.settings import Settings
 
@@ -38,6 +39,12 @@ async def lifespan(app: FastAPI):
         settings.ranker_model,
         timeout=settings.parser_timeout_sec,
     )
+    topic = TopicClient(
+        settings.resolved_topic_base_url(),
+        settings.topic_bearer(),
+        settings.topic_model,
+        timeout=settings.llm_timeout_sec,
+    )
     embedder = EmbedClient(
         settings.resolved_llm_base_url(),
         settings.llm_api_key,
@@ -49,7 +56,7 @@ async def lifespan(app: FastAPI):
         settings.redis_url, ttl=settings.saver_ttl()
     ) as checkpointer:
         await checkpointer.asetup()
-        app.state.graph = build_graph(parser, model, checkpointer, settings)
+        app.state.graph = build_graph(parser, model, checkpointer, settings, topic=topic)
         app.state.ranker = ranker
         app.state.embedder = embedder
         app.state.redis = redis
@@ -62,6 +69,7 @@ async def lifespan(app: FastAPI):
             await parser.aclose()
             await model.aclose()
             await ranker.aclose()
+            await topic.aclose()
             await embedder.aclose()
             await redis.aclose()
 

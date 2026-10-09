@@ -383,6 +383,26 @@ class FakeEmbed:
         return {str(key): float(value) for key, value in item.items()}
 
 
+class FakeTopic:
+    def __init__(
+        self,
+        scores: list[float] | None = None,
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        self.scores = [0.8, 0.2] if scores is None else scores
+        self.error = error
+        self.queries: list[str] = []
+        self.documents: list[list[str]] = []
+
+    async def score(self, query: str, documents: list[str]) -> list[float] | None:
+        self.queries.append(query)
+        self.documents.append(list(documents))
+        if self.error is not None:
+            raise self.error
+        return list(self.scores)
+
+
 class ScriptedModel:
     def __init__(self) -> None:
         self.queue: list[Any] = []

@@ -34,7 +34,7 @@ Excel разбирает finance-context-builder. Загрузка остаёт�
 - Python 3.12+ и [uv](https://docs.astral.sh/uv/), либо Docker.
 - finance-context-builder на `http://127.0.0.1:8080`, джоба в статусе `succeeded`.
 - OpenAI-совместимая модель на `http://127.0.0.1:1234/v1`. Ожидаемый сервер — LM Studio на хосте.
-- В диалоге говорит только Gemma на этом адресе. Процесс по-прежнему создаёт клиент эмбеддингов и ранкер CLM (`POST /v1/systemone`, `http://127.0.0.1:8700`); ход их не вызывает.
+- Gemma на этом адресе пишет ответ и вызывает инструменты. В той же LM Studio загружен `qwen3-reranker-0.6b`: ход один раз спрашивает его, про книгу ли реплика. 404 или таймаут `/v1/rerank` не блокирует вопрос о книге. Процесс по-прежнему создаёт клиент эмбеддингов и ранкер CLM (`POST /v1/systemone`, `http://127.0.0.1:8700`); ход их не вызывает.
 - Redis 8 для снимков диалога. `docker compose` поднимает его сам. Процессу на хосте нужен Redis, доступный по `REDIS_URL`.
 
 ## Переменные
@@ -48,7 +48,11 @@ Excel разбирает finance-context-builder. Загрузка остаёт�
 | `LLM_MODEL` | `local` | Имя модели в запросе к серверу LLM |
 | `LLM_TIMEOUT_SEC` | `60` | Таймаут HTTP модели, секунды. Больше 0 |
 | `LLM_TEMPERATURE` | `0` | Температура выборки, от 0 до 2 |
-| `RANKER_BASE_URL` | `http://127.0.0.1:8700/v1/systemone` | Выбор CLM. Внутри контейнера loopback-хост переписывается на `host.docker.internal`. Путь сохраняется |
+| `TOPIC_BASE_URL` | `http://127.0.0.1:1234/v1` | Реранкер в LM Studio. Клиент дописывает `/rerank`. Loopback в контейнере становится `host.docker.internal` |
+| `TOPIC_API_KEY` | пусто | Bearer реранкера. Пустое значение берёт `LLM_API_KEY` |
+| `TOPIC_MODEL` | `qwen3-reranker-0.6b` | Имя загруженного реранкера. Это не модель чата |
+| `TOPIC_MARGIN` | `0.15` | Насколько оценка «вне темы» должна обогнать «в теме». От 0 до 1 |
+| `RANKER_BASE_URL` | `http://127.0.0.1:8700/v1/systemone` | Выбор CLM. Внутри контейнера loopback-хост переписывается на `host.docker.internal`. Путь сохраняется. Диалог его не вызывает |
 | `RANKER_API_KEY` | пусто | Уходит как `Authorization: Bearer …`, если задан |
 | `RANKER_MODEL` | `clm-latest` | Имя модели в запросе ранкера |
 | `REDIS_URL` | `redis://localhost:6379/0` | Снимки диалогов. Незаданный в Compose `REDIS_URL` — `redis://:devpassword@redis:6379/0`. Пароль этого Redis — `REDIS_PASSWORD` |

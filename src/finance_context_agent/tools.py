@@ -48,7 +48,7 @@ def tool_schemas() -> list[dict[str, Any]]:
         ),
         _schema(
             "book_brief",
-            "Разделы и сырые итоги живых строк: first, last, minimum, maximum, n.",
+            "Саммари открытой книги: разделы и сырые итоги first, last, minimum, maximum, n.",
             {},
             [],
         ),

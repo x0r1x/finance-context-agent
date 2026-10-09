@@ -39,6 +39,19 @@ def history_has_assistant(messages: list[ChatMessage]) -> bool:
     return any(message.role == "assistant" for message in messages)
 
 
+def prior_dialogue(messages: list[ChatMessage]) -> list[dict[str, str]]:
+    """User and assistant turns before the message that starts this request."""
+    prior: list[dict[str, str]] = []
+    for message in messages[:-1]:
+        if message.role not in {"user", "assistant"}:
+            continue
+        text = _content_text(message.content).strip()
+        if not text:
+            continue
+        prior.append({"role": message.role, "content": text})
+    return prior
+
+
 def last_user_text(messages: list[ChatMessage]) -> str:
     if not messages:
         raise ValueError("messages_required")

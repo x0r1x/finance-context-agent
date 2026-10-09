@@ -216,14 +216,14 @@ async def test_a_failed_model_call_is_continued() -> None:
     model = ScriptedModel().fail().push_text("Продолжаю.")
     app, graph = _app(parser, model)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
-        failed = await client.post("/v1/chat/completions", json=_payload("Какой?"))
+        failed = await client.post("/v1/chat/completions", json=_payload("Какой EBITDA?"))
         assert failed.status_code == 503
         assert failed.json()["error"] == "upstream_unavailable"
         continued = await client.post("/v1/chat/completions", json=_payload("другой вопрос"))
     assert continued.status_code == 200
     assert continued.json()["choices"][0]["message"]["content"] == "Продолжаю."
     snap = await graph.aget_state(run_config(THREAD))
-    assert snap.values["question"] == "Какой?"
+    assert snap.values["question"] == "Какой EBITDA?"
 
 
 @pytest.mark.asyncio
@@ -294,3 +294,28 @@ async def test_job_and_thread_headers_are_accepted() -> None:
     assert response.status_code == 200
     assert response.json()["thread_id"] == THREAD
     assert response.json()["satisfactory"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_empty_thread_keeps_the_request_history() -> None:
+    model = ScriptedModel().push_text("Продолжаю по открытой книге.")
+    app, _graph = _app(FakeParser(), model)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "thread_id": "fresh-history",
+                "messages": [
+                    {"role": "user", "content": "открой packt"},
+                    {
+                        "role": "assistant",
+                        "content": "Книга packt-project-finance.xlsx открыта.",
+                    },
+                    {"role": "user", "content": "какие лейблы"},
+                ],
+            },
+        )
+    assert response.status_code == 200
+    spoken = " ".join(message["content"] for message in model.seen[0]["messages"])
+    assert "открой packt" in spoken
+    assert "Книга packt-project-finance.xlsx открыта." in spoken

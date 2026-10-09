@@ -4,11 +4,11 @@ from langgraph.checkpoint.memory import InMemorySaver
 from finance_context_agent.graph import build_graph
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
-from tests.fakes import FakeParser, ScriptedModel, observation
+from tests.fakes import FakeParser, FakeTopic, ScriptedModel, observation
 
 
-def _graph(parser: FakeParser, model: ScriptedModel) -> object:
-    return build_graph(parser, model, InMemorySaver(), Settings(_env_file=None))
+def _graph(parser: FakeParser, model: ScriptedModel, topic: FakeTopic | None = None) -> object:
+    return build_graph(parser, model, InMemorySaver(), Settings(_env_file=None), topic=topic)
 
 
 async def _turn(graph, question: str, thread: str = "thread-1", job: str | None = "job-1"):
@@ -178,3 +178,93 @@ async def test_a_follow_up_reads_the_row_again() -> None:
     assert parser.observation_calls[-1]["row_key"] == "ebitda"
     assert "EBITDA" in model.seen[-1]["messages"][1]["content"]
     assert second.values["citations"][0]["period_id"] == "Y1"
+
+
+@pytest.mark.asyncio
+async def test_arithmetic_returns_to_the_books() -> None:
+    model = ScriptedModel()
+    topic = FakeTopic([0.1, 0.9])
+    snap = await _turn(_graph(FakeParser(), model, topic), "Расскажи 2+2", job=None)
+    assert model.seen == []
+    text = snap.values["draft"]
+    assert "4" not in text
+    assert "Подтверждённого числа" not in text
+    assert "готовые книги" in text
+
+
+@pytest.mark.asyncio
+async def test_a_summary_paraphrase_reaches_the_model() -> None:
+    model = ScriptedModel().push_text("Кратко: в книге есть долг.")
+    topic = FakeTopic([0.7, 0.2])
+    snap = await _turn(_graph(FakeParser(), model, topic), "кратко перескажи модель", job=None)
+    assert model.seen
+    assert "Кратко" in snap.values["draft"]
+    assert "готовые книги" not in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_a_dead_topic_service_still_calls_the_model() -> None:
+    from finance_context_agent.clients.llm import ModelError
+
+    model = ScriptedModel().push_text("Сначала прочитаю EBITDA.")
+    topic = FakeTopic(error=ModelError("404", status=404))
+    snap = await _turn(_graph(FakeParser(), model, topic), "Какой EBITDA?", job=None)
+    assert model.seen
+    assert snap.values["draft"] == "Сначала прочитаю EBITDA."
+
+
+@pytest.mark.asyncio
+async def test_a_summary_calls_book_brief() -> None:
+    parser = FakeParser()
+    parser.context = {
+        "blocks": [
+            {
+                "rows": [
+                    {
+                        "label": "Debt",
+                        "kind": "fact",
+                        "disposition": "mapped",
+                        "numeric_summary": {"first": "2", "last": "2", "n": 1},
+                    }
+                ]
+            }
+        ]
+    }
+    model = (
+        ScriptedModel()
+        .push_text("Сделаю саммари по книге.")
+        .push_tools([{"name": "book_brief", "arguments": {}}])
+        .push_text("Долг начинается с 2.")
+    )
+    snap = await _turn(_graph(parser, model), "Сделай саммари")
+    assert "Сделаю" not in snap.values["draft"]
+    assert "2" in snap.values["draft"]
+    assert any(step["name"] == "book_brief" for step in snap.values["steps"])
+
+
+@pytest.mark.asyncio
+async def test_the_next_turn_sees_the_open_book() -> None:
+    parser = FakeParser()
+    parser.jobs = [
+        {"job_id": "job-1", "source_filename": "packt-project-finance.xlsx"},
+    ]
+    model = (
+        ScriptedModel()
+        .push_tools(
+            [{"name": "open_book", "arguments": {"filename": "packt-project-finance.xlsx"}}]
+        )
+        .push_text("Книга packt-project-finance.xlsx открыта.")
+        .push_tools([{"name": "search_rows", "arguments": {"query": "лейбл"}}])
+        .push_text("Подписи нашлись в открытой книге.")
+    )
+    topic = FakeTopic()
+    graph = _graph(parser, model, topic)
+    first = await _turn(graph, "открой packt-project-finance.xlsx", job=None)
+    assert first.values["book_name"] == "packt-project-finance.xlsx"
+    second = await _turn(graph, "какие лейблы", job=None)
+    system = model.seen[-1]["messages"][0]["content"]
+    assert "packt-project-finance.xlsx" in system
+    assert "Книга packt-project-finance.xlsx открыта." in system
+    assert "какую книгу" not in second.values["draft"].casefold()
+    assert "packt-project-finance.xlsx" in topic.queries[-1]
+    assert any(step["name"] == "search_rows" for step in second.values["steps"])

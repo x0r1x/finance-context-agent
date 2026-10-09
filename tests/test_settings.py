@@ -42,6 +42,10 @@ _KEYS = (
     "MAX_DEPENDENT_ROWS",
     "DEPENDENT_OBSERVATION_LIMIT",
     "LANGGRAPH_STRICT_MSGPACK",
+    "TOPIC_BASE_URL",
+    "TOPIC_API_KEY",
+    "TOPIC_MODEL",
+    "TOPIC_MARGIN",
 )
 
 
@@ -75,6 +79,11 @@ def test_defaults_match_today(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.max_dependent_rows == 4
     assert settings.dependent_observation_limit == 8
     assert settings.langgraph_strict_msgpack is True
+    assert settings.topic_base_url == "http://127.0.0.1:1234/v1"
+    assert settings.topic_api_key == ""
+    assert settings.topic_model == "qwen3-reranker-0.6b"
+    assert settings.topic_margin == 0.15
+    assert settings.topic_bearer() == ""
     assert settings.saver_ttl() == {"default_ttl": 1440, "refresh_on_read": True}
     assert os.environ["LANGGRAPH_STRICT_MSGPACK"] == "true"
     assert field_default("parser_timeout_sec") == 15

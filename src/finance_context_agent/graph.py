@@ -9,14 +9,19 @@ from langgraph.graph import END, START, StateGraph
 
 from finance_context_agent.citations import ground_reply
 from finance_context_agent.clients.parser import ParserClient
-from finance_context_agent.prompts import system_prompt
+from finance_context_agent.prompts import dialogue_state, system_prompt, tool_reminder
+from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
 from finance_context_agent.settings import Settings
+from finance_context_agent.text_numbers import NUMBER
 from finance_context_agent.tools import run_tool, tool_schemas
+
+_NUMBER_TOOLS = frozenset({"read_cells", "book_brief", "calculate"})
 
 
 class AgentState(TypedDict, total=False):
     question: str
     job_id: str
+    book_name: str
     messages: list[dict[str, Any]]
     turn_messages: list[dict[str, Any]]
     pending_tools: list[dict[str, Any]]
@@ -28,6 +33,9 @@ class AgentState(TypedDict, total=False):
     gaps: list[str]
     satisfactory: bool
     steps: list[dict[str, Any]]
+    nudged: bool
+    nudge_now: bool
+    outside: bool
 
 
 def build_graph(
@@ -35,6 +43,8 @@ def build_graph(
     model: Any,
     checkpointer: Any,
     settings: Settings | None = None,
+    *,
+    topic: Any = None,
 ) -> Any:
     settings = settings or Settings()
 
@@ -46,9 +56,36 @@ def build_graph(
             last = messages[-1] if messages else {}
             if last.get("role") != "user" or last.get("content") != question:
                 messages = [*messages, {"role": "user", "content": question}]
+        prior_user, prior_answer = _previous_exchange(messages, question)
+        if not turn and not state.get("nudged") and await outside(
+            topic,
+            question,
+            str(state.get("book_name") or ""),
+            prior_answer,
+            margin=settings.topic_margin,
+        ):
+            messages = [*messages, {"role": "assistant", "content": SCOPE_REPLY}]
+            return {
+                "messages": messages,
+                "turn_messages": [],
+                "pending_tools": [],
+                "draft": SCOPE_REPLY,
+                "nudge_now": False,
+                "outside": True,
+            }
         result = await model.complete(
             messages=[
-                {"role": "system", "content": system_prompt()},
+                {
+                    "role": "system",
+                    "content": system_prompt()
+                    + " "
+                    + dialogue_state(
+                        book_name=str(state.get("book_name") or ""),
+                        job_id=str(state.get("job_id") or ""),
+                        prior_user=prior_user,
+                        prior_answer=prior_answer,
+                    ),
+                },
                 *messages,
                 *turn,
             ],
@@ -74,14 +111,33 @@ def build_graph(
                     ],
                 }
             )
-            return {"messages": messages, "turn_messages": turn, "pending_tools": calls}
+            return {
+                "messages": messages,
+                "turn_messages": turn,
+                "pending_tools": calls,
+                "nudge_now": False,
+            }
         text = str(result.get("content") or "")
+        if (
+            not turn
+            and not state.get("nudged")
+            and not state.get("steps")
+            and needs_tool_reminder(text, book_name=str(state.get("book_name") or ""))
+        ):
+            return {
+                "messages": messages,
+                "turn_messages": [{"role": "user", "content": tool_reminder()}],
+                "pending_tools": [],
+                "nudged": True,
+                "nudge_now": True,
+            }
         messages = [*messages, {"role": "assistant", "content": text}]
         return {
             "messages": messages,
             "turn_messages": [],
             "pending_tools": [],
             "draft": text,
+            "nudge_now": False,
         }
 
     async def tools_node(state: dict[str, Any]) -> dict[str, Any]:
@@ -92,10 +148,11 @@ def build_graph(
         steps = list(state.get("steps") or [])
         gaps = list(state.get("gaps") or [])
         job_id = str(state.get("job_id") or "")
+        book_name = str(state.get("book_name") or "")
         for call in state.get("pending_tools") or []:
             name = str(call.get("name") or "")
             if call.get("error"):
-                result = {"error": call["error"]}
+                result: Any = {"error": call["error"]}
             else:
                 outcome = await run_tool(
                     name,
@@ -108,6 +165,10 @@ def build_graph(
                 result = outcome.get("result")
                 if outcome.get("job_id"):
                     job_id = str(outcome["job_id"])
+                if isinstance(result, dict) and outcome.get("job_id"):
+                    filename = str(result.get("source_filename") or "")
+                    if filename:
+                        book_name = filename
                 evidence.extend(outcome.get("observations") or [])
                 if outcome.get("calculation"):
                     calculations.append(outcome["calculation"])
@@ -127,6 +188,7 @@ def build_graph(
             )
         return {
             "job_id": job_id,
+            "book_name": book_name,
             "turn_messages": turn,
             "pending_tools": [],
             "evidence": evidence,
@@ -134,33 +196,48 @@ def build_graph(
             "brief_values": brief_values,
             "steps": steps,
             "gaps": gaps,
+            "nudge_now": False,
         }
 
     async def check(state: dict[str, Any]) -> dict[str, Any]:
+        question = str(state.get("question") or "")
         grounded = ground_reply(
-            question=str(state.get("question") or ""),
+            question=question,
             text=str(state.get("draft") or ""),
             observations=list(state.get("evidence") or []),
             calculations=list(state.get("calculations") or []),
             brief_values=list(state.get("brief_values") or []),
         )
         steps = list(state.get("steps") or [])
+        saw_numbers = any(step.get("name") in _NUMBER_TOOLS for step in steps)
+        draft = str(grounded["draft"])
+        citations = list(grounded["citations"])
         gaps = [*list(state.get("gaps") or []), *list(grounded["gaps"])]
         satisfactory = bool(grounded["satisfactory"]) and not state.get("gaps")
+        if state.get("outside") and not saw_numbers and NUMBER.findall(draft):
+            draft = SCOPE_REPLY
+            citations = []
+            gaps = [gap for gap in gaps if not str(gap).startswith("number:")]
+            satisfactory = not state.get("gaps")
         steps.append({"kind": "verdict", "satisfactory": satisfactory, "gaps": gaps})
+        messages = _publish(list(state.get("messages") or []), draft)
         return {
-            "draft": grounded["draft"],
-            "citations": grounded["citations"],
+            "draft": draft,
+            "citations": citations,
             "gaps": gaps,
             "satisfactory": satisfactory,
             "steps": steps,
+            "messages": messages,
             "turn_messages": [],
             "pending_tools": [],
+            "nudge_now": False,
         }
 
     def route_model(state: dict[str, Any]) -> str:
         if state.get("pending_tools"):
             return "tools"
+        if state.get("nudge_now"):
+            return "model"
         return "check"
 
     builder = StateGraph(AgentState)
@@ -168,7 +245,33 @@ def build_graph(
     builder.add_node("tools", tools_node)
     builder.add_node("check", check)
     builder.add_edge(START, "model")
-    builder.add_conditional_edges("model", route_model, {"tools": "tools", "check": "check"})
+    builder.add_conditional_edges(
+        "model",
+        route_model,
+        {"tools": "tools", "model": "model", "check": "check"},
+    )
     builder.add_edge("tools", "model")
     builder.add_edge("check", END)
     return builder.compile(checkpointer=checkpointer)
+
+
+def _previous_exchange(messages: list[dict[str, Any]], question: str) -> tuple[str, str]:
+    history = list(messages)
+    if history and history[-1].get("role") == "user" and history[-1].get("content") == question:
+        history = history[:-1]
+    prior_user = ""
+    prior_answer = ""
+    for message in reversed(history):
+        role = message.get("role")
+        if role == "assistant" and not prior_answer:
+            prior_answer = str(message.get("content") or "")
+        elif role == "user" and prior_answer and not prior_user:
+            prior_user = str(message.get("content") or "")
+            break
+    return prior_user, prior_answer
+
+
+def _publish(messages: list[dict[str, Any]], draft: str) -> list[dict[str, Any]]:
+    if messages and messages[-1].get("role") == "assistant":
+        messages[-1] = {**messages[-1], "content": draft}
+    return messages
