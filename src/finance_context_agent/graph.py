@@ -3,19 +3,33 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
 from finance_context_agent.citations import ground_reply
 from finance_context_agent.clients.parser import ParserClient
-from finance_context_agent.prompts import dialogue_state, system_prompt, tool_reminder
+from finance_context_agent.prompts import (
+    dialogue_state,
+    summary_reminder,
+    system_prompt,
+    tool_reminder,
+)
 from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
 from finance_context_agent.settings import Settings
 from finance_context_agent.text_numbers import NUMBER
 from finance_context_agent.tools import run_tool, tool_schemas
 
 _NUMBER_TOOLS = frozenset({"read_cells", "book_brief", "calculate"})
+_TOOL_NAMES = frozenset(
+    item["function"]["name"] for item in tool_schemas() if item.get("function")
+)
+_BARE_CALL = re.compile(
+    r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\)|\{\s*\})$"
+)
+_OFFER = re.compile(r"\s*чем могу помочь[.!?…]*", re.IGNORECASE)
+_SUMMARY_WORDS = ("саммари", "обзор", "пересказ")
 
 
 class AgentState(TypedDict, total=False):
@@ -35,6 +49,7 @@ class AgentState(TypedDict, total=False):
     steps: list[dict[str, Any]]
     nudged: bool
     nudge_now: bool
+    summary_nudged: bool
     outside: bool
 
 
@@ -92,6 +107,20 @@ def build_graph(
             tools=tool_schemas(),
         )
         calls = list(result.get("tool_calls") or [])
+        spoken = str(result.get("content") or "")
+        if not calls:
+            bare = _bare_tool(spoken, state.get("steps") or [])
+            if bare == "":
+                spoken = ""
+            elif bare:
+                calls = [
+                    {
+                        "id": "bare-0",
+                        "name": bare,
+                        "arguments": {},
+                        "raw": "{}",
+                    }
+                ]
         if calls:
             turn.append(
                 {
@@ -117,7 +146,7 @@ def build_graph(
                 "pending_tools": calls,
                 "nudge_now": False,
             }
-        text = str(result.get("content") or "").strip()
+        text = _drop_offer(spoken.strip())
         files = _listed_files(turn)
         if not text and files is not None:
             text = _file_line(files)
@@ -148,6 +177,14 @@ def build_graph(
                 "turn_messages": [{"role": "user", "content": tool_reminder()}],
                 "pending_tools": [],
                 "nudged": True,
+                "nudge_now": True,
+            }
+        if _needs_summary(question, state):
+            return {
+                "messages": messages,
+                "turn_messages": [*turn, {"role": "user", "content": summary_reminder()}],
+                "pending_tools": [],
+                "summary_nudged": True,
                 "nudge_now": True,
             }
         messages = [*messages, {"role": "assistant", "content": text}]
@@ -220,7 +257,7 @@ def build_graph(
 
     async def check(state: dict[str, Any]) -> dict[str, Any]:
         question = str(state.get("question") or "")
-        raw = str(state.get("draft") or "")
+        raw = _drop_offer(str(state.get("draft") or "").strip()) or "Не удалось получить ответ."
         steps = list(state.get("steps") or [])
         saw_numbers = any(step.get("name") in _NUMBER_TOOLS for step in steps)
         listed = any(step.get("name") == "list_books" for step in steps)
@@ -276,6 +313,32 @@ def build_graph(
     builder.add_edge("tools", "model")
     builder.add_edge("check", END)
     return builder.compile(checkpointer=checkpointer)
+
+
+def _bare_tool(text: str, steps: list[dict[str, Any]]) -> str | None:
+    """A registered name with empty braces, ``\"\"`` if that tool already ran, else None."""
+    match = _BARE_CALL.fullmatch(text.strip())
+    if not match:
+        return None
+    name = match.group("name")
+    if name not in _TOOL_NAMES:
+        return None
+    if any(step.get("name") == name for step in steps):
+        return ""
+    return name
+
+
+def _needs_summary(question: str, state: dict[str, Any]) -> bool:
+    if state.get("summary_nudged"):
+        return False
+    folded = question.casefold()
+    if not any(word in folded for word in _SUMMARY_WORDS):
+        return False
+    return not any(step.get("name") == "book_brief" for step in state.get("steps") or [])
+
+
+def _drop_offer(text: str) -> str:
+    return _OFFER.sub("", text).strip()
 
 
 def _listed_files(turn: list[dict[str, Any]]) -> list[str] | None:

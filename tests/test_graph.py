@@ -296,7 +296,6 @@ async def test_a_promise_to_list_books_names_the_files() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
 async def test_blank_lines_after_list_books_name_the_files() -> None:
     parser = FakeParser()
     parser.jobs = [
@@ -322,3 +321,90 @@ async def test_a_bare_count_is_not_published_as_the_refusal() -> None:
     snap = await _turn(_graph(FakeParser(), model), "какие документы у тебя есть?", job=None)
     assert snap.values["draft"] == "Список ещё не прочитан."
     assert len(model.seen) == 2
+
+
+def _brief_parser() -> FakeParser:
+    parser = FakeParser()
+    parser.context = {
+        "blocks": [
+            {
+                "rows": [
+                    {
+                        "label": "Debt",
+                        "kind": "fact",
+                        "disposition": "mapped",
+                        "numeric_summary": {"first": "2", "last": "2", "n": 1},
+                    }
+                ]
+            }
+        ]
+    }
+    return parser
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spoken", ["book_brief{}", "book_brief()", "book_brief { }"])
+async def test_a_bare_book_brief_is_executed(spoken: str) -> None:
+    model = ScriptedModel().push_text(spoken).push_text("Долг начинается с 2.")
+    snap = await _turn(_graph(_brief_parser(), model), "что в книге")
+    assert any(step["name"] == "book_brief" for step in snap.values["steps"])
+    assert "2" in snap.values["draft"]
+    assert "book_brief" not in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spoken", ["not_a_tool{}", "смотрю book_brief{}"])
+async def test_prose_around_a_name_is_not_a_call(spoken: str) -> None:
+    model = ScriptedModel().push_text(spoken)
+    snap = await _turn(_graph(FakeParser(), model), "какой цвет")
+    assert snap.values["draft"] == spoken
+    assert len(model.seen) == 1
+    assert not any(step.get("kind") == "tool" for step in snap.values["steps"])
+
+
+@pytest.mark.asyncio
+async def test_opening_a_book_still_asks_for_the_brief() -> None:
+    parser = _brief_parser()
+    parser.jobs = [{"job_id": "job-1", "source_filename": "packt-project-finance.xlsx"}]
+    model = (
+        ScriptedModel()
+        .push_tools(
+            [{"name": "open_book", "arguments": {"filename": "packt-project-finance.xlsx"}}]
+        )
+        .push_text("Я открываю packt-project-finance.xlsx.")
+        .push_tools([{"name": "book_brief", "arguments": {}}])
+        .push_text("Долг начинается с 2.")
+    )
+    snap = await _turn(_graph(parser, model), "дай краткое саммари packt-project-finance.xlsx")
+    assert any(step["name"] == "book_brief" for step in snap.values["steps"])
+    assert "открываю" not in snap.values["draft"].casefold()
+    reminded = model.seen[-2]["messages"]
+    assert any("book_brief" in str(item.get("content")) for item in reminded)
+
+
+@pytest.mark.asyncio
+async def test_a_second_opening_line_does_not_loop() -> None:
+    parser = _brief_parser()
+    parser.jobs = [{"job_id": "job-1", "source_filename": "packt-project-finance.xlsx"}]
+    model = (
+        ScriptedModel()
+        .push_tools(
+            [{"name": "open_book", "arguments": {"filename": "packt-project-finance.xlsx"}}]
+        )
+        .push_text("Я открываю packt-project-finance.xlsx.")
+        .push_text("Я открываю packt-project-finance.xlsx.")
+    )
+    snap = await _turn(_graph(parser, model), "дай краткое саммари packt-project-finance.xlsx")
+    assert len(model.seen) == 3
+    assert not any(step.get("name") == "book_brief" for step in snap.values["steps"])
+    assert "открываю" in snap.values["draft"].casefold()
+
+
+@pytest.mark.asyncio
+async def test_the_offer_is_removed_from_a_greeting() -> None:
+    model = ScriptedModel().push_text(
+        "Привет! Я работаю с готовыми книгами. Чем могу помочь?"
+    )
+    snap = await _turn(_graph(FakeParser(), model), "привет", job=None)
+    assert snap.values["draft"] == "Привет! Я работаю с готовыми книгами."
+    assert not any(step.get("kind") == "tool" for step in snap.values["steps"])

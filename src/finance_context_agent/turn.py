@@ -23,6 +23,7 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
         "satisfactory": False,
         "nudged": False,
         "nudge_now": False,
+        "summary_nudged": False,
         "outside": False,
     }
     if job_id:
