@@ -194,7 +194,7 @@ class GateModel(ScriptedModel):
 async def test_thread_busy_while_the_lock_is_held() -> None:
     parser = FakeParser()
     _ready(parser)
-    model = GateModel().push_text("DSCR в 2030 равен 1.25.")
+    model = GateModel().push_text("Смотрю строку DSCR.")
     app, _graph = _app(parser, model)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
         first = asyncio.create_task(

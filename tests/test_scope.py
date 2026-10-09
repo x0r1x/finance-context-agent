@@ -37,6 +37,11 @@ def test_a_promise_asks_for_the_tool() -> None:
 
     assert needs_tool_reminder("Сделаю саммари по книге.", book_name="") is True
     assert needs_tool_reminder("Открываю книгу.", book_name="") is True
+    assert needs_tool_reminder(
+        "Я могу показать тебе список. Сейчас вызову инструмент.",
+        book_name="",
+    ) is True
     assert needs_tool_reminder("Здравствуйте.", book_name="packt.xlsx") is False
-    assert needs_tool_reminder("К каким данным вы обращаетесь?", book_name="packt.xlsx") is True
+    asked = needs_tool_reminder("К каким данным вы обращаетесь?", book_name="packt.xlsx")
+    assert asked is True
     assert needs_tool_reminder("К каким данным вы обращаетесь?", book_name="") is False

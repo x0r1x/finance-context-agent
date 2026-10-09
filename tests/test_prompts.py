@@ -10,4 +10,6 @@ def test_the_instruction_is_one_russian_prompt() -> None:
     assert "не «такой строки нет»" in text
     assert "Масштаб" in text
     assert "book_brief" in text
+    assert "list_books" in text
+    assert "чем могу помочь" in text
     assert "Вне рамок не считай" in text

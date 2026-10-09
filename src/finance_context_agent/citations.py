@@ -68,6 +68,7 @@ def ground_reply(
     observations: list[dict[str, Any]],
     calculations: list[dict[str, Any]],
     brief_values: list[str],
+    enforce_numbers: bool = True,
 ) -> dict[str, Any]:
     """Keep numbers that this turn proved. A foreign number replaces the sentence."""
     allowed: set[str] = set()
@@ -86,7 +87,7 @@ def ground_reply(
         for token in NUMBER.findall(text)
         if fold_decimal(token) not in allowed and token.strip() not in allowed
     ]
-    if stray:
+    if stray and enforce_numbers:
         return {
             "draft": _REFUSAL,
             "gaps": [f"number:{token}" for token in stray],

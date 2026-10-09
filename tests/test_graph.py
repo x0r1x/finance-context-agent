@@ -18,10 +18,10 @@ async def _turn(graph, question: str, thread: str = "thread-1", job: str | None 
 
 @pytest.mark.asyncio
 async def test_a_greeting_is_a_sentence() -> None:
-    model = ScriptedModel().push_text("Здравствуйте. Книга открыта, могу показать строку.")
+    model = ScriptedModel().push_text("Здравствуйте. Я разбираю готовые книги.")
     snap = await _turn(_graph(FakeParser(), model), "Здравствуйте")
     text = snap.values["draft"]
-    assert "Здравствуйте" in text
+    assert "готовые книги" in text
     assert "1. Обзор" not in text
     assert snap.values["satisfactory"] is True
     assert snap.next == ()
@@ -131,10 +131,11 @@ async def test_calculate_without_a_cell_publishes_no_number() -> None:
 
 @pytest.mark.asyncio
 async def test_a_foreign_number_is_replaced() -> None:
-    model = ScriptedModel().push_text("EBITDA равен 7.")
+    model = ScriptedModel().push_text("EBITDA равен 7.").push_text("EBITDA равен 7.")
     snap = await _turn(_graph(FakeParser(), model), "Какой EBITDA?")
     assert snap.values["draft"] == "Подтверждённого числа в срезе нет."
     assert snap.values["satisfactory"] is False
+    assert len(model.seen) == 2
 
 
 @pytest.mark.asyncio
@@ -268,3 +269,33 @@ async def test_the_next_turn_sees_the_open_book() -> None:
     assert "какую книгу" not in second.values["draft"].casefold()
     assert "packt-project-finance.xlsx" in topic.queries[-1]
     assert any(step["name"] == "search_rows" for step in second.values["steps"])
+
+
+@pytest.mark.asyncio
+async def test_a_promise_to_list_books_names_the_files() -> None:
+    parser = FakeParser()
+    parser.jobs = [
+        {"job_id": "a", "source_filename": "packt-project-finance.xlsx"},
+        {"job_id": "b", "source_filename": "rvi-project-finance.xlsx"},
+    ]
+    model = (
+        ScriptedModel()
+        .push_text(
+            "Я могу показать тебе список доступных книг. Сейчас вызову инструмент для этого."
+        )
+        .push_tools([{"name": "list_books", "arguments": {}}])
+        .push_text("Есть packt-project-finance.xlsx и rvi-project-finance.xlsx.")
+    )
+    snap = await _turn(_graph(parser, model), "какие эксели есть?", job=None)
+    text = snap.values["draft"]
+    assert "packt-project-finance.xlsx" in text
+    assert "rvi-project-finance.xlsx" in text
+    assert "вызову" not in text.casefold()
+
+
+@pytest.mark.asyncio
+async def test_a_bare_count_is_not_published_as_the_refusal() -> None:
+    model = ScriptedModel().push_text("Книг 2.").push_text("Список ещё не прочитан.")
+    snap = await _turn(_graph(FakeParser(), model), "какие документы у тебя есть?", job=None)
+    assert snap.values["draft"] == "Список ещё не прочитан."
+    assert len(model.seen) == 2

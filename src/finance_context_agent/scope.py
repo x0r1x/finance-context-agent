@@ -67,13 +67,21 @@ async def outside(
     return (scores[1] - scores[0]) >= margin
 
 
+_PROMISES = (
+    "сделаю",
+    "открываю",
+    "могу просмотреть",
+    "вызову",
+    "вызываю",
+    "могу показать",
+    "сейчас посмотрю",
+    "воспользуюсь инструментом",
+)
+
+
 def needs_tool_reminder(text: str, *, book_name: str) -> bool:
     """True when the model promised work or asked for a book that is already open."""
     folded = text.casefold().strip()
-    if (
-        folded.startswith("сделаю")
-        or folded.startswith("открываю")
-        or "могу просмотреть" in folded
-    ):
+    if any(phrase in folded for phrase in _PROMISES):
         return True
     return bool(book_name) and any(phrase in folded for phrase in _BOOK_ASKS)

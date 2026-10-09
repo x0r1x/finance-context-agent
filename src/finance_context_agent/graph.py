@@ -118,11 +118,17 @@ def build_graph(
                 "nudge_now": False,
             }
         text = str(result.get("content") or "")
+        cell_tools = any(
+            step.get("name") in _NUMBER_TOOLS for step in (state.get("steps") or [])
+        )
         if (
             not turn
             and not state.get("nudged")
             and not state.get("steps")
-            and needs_tool_reminder(text, book_name=str(state.get("book_name") or ""))
+            and (
+                needs_tool_reminder(text, book_name=str(state.get("book_name") or ""))
+                or (bool(NUMBER.findall(text)) and not cell_tools)
+            )
         ):
             return {
                 "messages": messages,
@@ -201,15 +207,19 @@ def build_graph(
 
     async def check(state: dict[str, Any]) -> dict[str, Any]:
         question = str(state.get("question") or "")
+        raw = str(state.get("draft") or "")
+        steps = list(state.get("steps") or [])
+        saw_numbers = any(step.get("name") in _NUMBER_TOOLS for step in steps)
+        listed = any(step.get("name") == "list_books" for step in steps)
+        bare_number = bool(NUMBER.findall(raw)) and not saw_numbers and not listed
         grounded = ground_reply(
             question=question,
-            text=str(state.get("draft") or ""),
+            text=raw,
             observations=list(state.get("evidence") or []),
             calculations=list(state.get("calculations") or []),
             brief_values=list(state.get("brief_values") or []),
+            enforce_numbers=saw_numbers or (bool(state.get("nudged")) and bare_number),
         )
-        steps = list(state.get("steps") or [])
-        saw_numbers = any(step.get("name") in _NUMBER_TOOLS for step in steps)
         draft = str(grounded["draft"])
         citations = list(grounded["citations"])
         gaps = [*list(state.get("gaps") or []), *list(grounded["gaps"])]
