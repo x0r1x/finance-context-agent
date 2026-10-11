@@ -10,8 +10,13 @@ from langgraph.graph import END, START, StateGraph
 
 from finance_context_agent.citations import ground_reply
 from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.clients.parser import ParserClient
+from finance_context_agent.clients.parser import ParserClient, ParserError
 from finance_context_agent.clients.ranker import decide_margin
+from finance_context_agent.periods import (
+    calendar_years_in_question,
+    periods_named_in_question,
+    resolve_periods,
+)
 from finance_context_agent.prompts import (
     dialogue_state,
     summary_reminder,
@@ -20,18 +25,18 @@ from finance_context_agent.prompts import (
 )
 from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
 from finance_context_agent.select import (
-    RERANK_CAP,
     first_xlsx,
-    is_row_question,
+    is_book_list,
+    is_greeting,
     is_summary,
+    labels_named,
     markdown_table,
-    row_labels,
     summary_text,
     which_row,
 )
 from finance_context_agent.settings import Settings
 from finance_context_agent.text_numbers import NUMBER
-from finance_context_agent.tools import run_tool, tool_schemas
+from finance_context_agent.tools import _periods, run_tool, tool_schemas
 
 _NUMBER_TOOLS = frozenset({"read_cells", "book_brief", "calculate"})
 _TOOL_NAMES = frozenset(
@@ -301,21 +306,6 @@ def build_graph(
                 tools=[],
             )
 
-    async def _lexical(
-        job_id: str, question: str, evidence: list[dict[str, Any]]
-    ) -> list[dict[str, Any]]:
-        found = await run_tool(
-            "search_rows",
-            {"query": question},
-            parser=parser,
-            job_id=job_id,
-            evidence=evidence,
-            settings=settings,
-        )
-        result = found.get("result") if isinstance(found.get("result"), dict) else {}
-        rows = result.get("rows")
-        return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
-
     async def _ask_row(
         labels: list[str],
         messages: list[dict[str, Any]],
@@ -349,55 +339,71 @@ def build_graph(
         )
 
     async def _read_row(
-        row: dict[str, Any],
+        rows: list[dict[str, Any]],
         messages: list[dict[str, Any]],
         *,
+        question: str,
         steps: list[dict[str, Any]],
         job_id: str,
         book_name: str,
         evidence: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        row_key = str(row.get("row_key") or "")
+        keys, missed = await _period_keys(question, rows, job_id)
+        if missed or not keys:
+            return _spoken(
+                messages,
+                "не нашёл",
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+            )
+        row_keys = [str(row.get("row_key") or "") for row in rows if str(row.get("row_key") or "")]
         outcome = await run_tool(
             "read_cells",
-            {"row_keys": [row_key], "periods": []},
+            {"row_keys": row_keys, "periods": keys},
             parser=parser,
             job_id=job_id,
             evidence=evidence,
             settings=settings,
         )
-        result = outcome.get("result")
-        evidence = [*evidence, *list(outcome.get("observations") or [])]
+        result = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+        found = [item for item in (result.get("observations") or []) if isinstance(item, dict)]
+        evidence = [*evidence, *found]
         steps = [*steps, {"kind": "tool", "name": "read_cells"}]
-        raw = json.dumps({"row_keys": [row_key], "periods": []}, ensure_ascii=False)
-        turn = [
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "row-0",
-                        "type": "function",
-                        "function": {"name": "read_cells", "arguments": raw},
-                    }
-                ],
-            },
-            {
-                "role": "tool",
-                "tool_call_id": "row-0",
-                "content": json.dumps(result, ensure_ascii=False),
-            },
-        ]
-        return {
-            "messages": messages,
-            "turn_messages": turn,
-            "pending_tools": [],
-            "evidence": evidence,
-            "steps": steps,
-            "job_id": job_id,
-            "book_name": book_name,
-            "nudge_now": True,
-        }
+        return _spoken(
+            messages,
+            _series_text(found),
+            steps=steps,
+            job_id=job_id,
+            book_name=book_name,
+            evidence=evidence,
+        )
+
+    async def _period_keys(
+        question: str, rows: list[dict[str, Any]], job_id: str
+    ) -> tuple[list[str], bool]:
+        catalog, _etag = await parser.get_axes(job_id)
+        axes = [axis for axis in (catalog.get("axes") or []) if isinstance(axis, dict)]
+        named = periods_named_in_question(question, axes)
+        years = calendar_years_in_question(question)
+        axis_ids = _axis_ids(rows, axes)
+        if named or years:
+            resolved, error = resolve_periods(named or years, axes, axis_ids)
+            return (resolved, True) if error or not resolved else (resolved, False)
+        allowed = set(axis_ids)
+        pool = [axis for axis in axes if not allowed or str(axis.get("id") or "") in allowed]
+        keys: list[str] = []
+        seen: set[str] = set()
+        for period in _periods(pool):
+            key = str(period.get("period_key") or "").strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            keys.append(key)
+        if not keys:
+            return [], True
+        return keys[: settings.observation_cap], False
 
     async def _row_turn(
         state: dict[str, Any],
@@ -409,7 +415,7 @@ def build_graph(
         prior_user: str,
         prior_answer: str,
     ) -> dict[str, Any] | None:
-        if not is_row_question(question):
+        if is_greeting(question) or is_summary(question) or is_book_list(question):
             return None
         filename = first_xlsx(question)
         if not job_id and not filename:
@@ -438,83 +444,52 @@ def build_graph(
             job_id = str(opened["job_id"])
             book_name = str(opened["book_name"])
             steps = list(opened.get("steps") or steps)
-        lexical = (await _lexical(job_id, question, evidence))[:RERANK_CAP]
-        labels = row_labels(lexical)
-        if not labels:
-            return None
-        if len(labels) == 1:
-            row = next(
-                item for item in lexical if str(item.get("label") or "").strip() == labels[0]
-            )
-            return await _read_row(
-                row,
+        try:
+            loaded = await parser.list_rows(job_id)
+        except ParserError as exc:
+            code = exc.code
+            text = "Книга ещё собирается." if code == "report_not_ready" else "Книга не найдена."
+            gaps = [code] if code in ("report_not_ready", "not_found") else []
+            return _spoken(
                 messages,
+                text,
                 steps=steps,
                 job_id=job_id,
                 book_name=book_name,
                 evidence=evidence,
+                gaps=gaps,
             )
-        return await _choose_row(
-            lexical,
+        matched = labels_named(question, loaded if isinstance(loaded, list) else [])
+        if not matched:
+            return None
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in matched:
+            label = " ".join(str(row.get("label") or "").split())
+            grouped.setdefault(label.casefold(), []).append(row)
+        ambiguous = [
+            str(group[0].get("label") or "")
+            for group in grouped.values()
+            if len({str(item.get("row_key") or "") for item in group}) > 1
+        ]
+        if ambiguous:
+            return await _ask_row(
+                ambiguous,
+                messages,
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                prior_user=prior_user,
+                prior_answer=prior_answer,
+                evidence=evidence,
+            )
+        chosen = [group[0] for group in grouped.values()]
+        return await _read_row(
+            chosen,
             messages,
             question=question,
             steps=steps,
             job_id=job_id,
             book_name=book_name,
-            prior_user=prior_user,
-            prior_answer=prior_answer,
-            evidence=evidence,
-        )
-
-    async def _choose_row(
-        rows: list[dict[str, Any]],
-        messages: list[dict[str, Any]],
-        *,
-        question: str,
-        steps: list[dict[str, Any]],
-        job_id: str,
-        book_name: str,
-        prior_user: str,
-        prior_answer: str,
-        evidence: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        labels = row_labels(rows)
-        by_label: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            label = str(row.get("label") or "").strip()
-            if label and label not in by_label:
-                by_label[label] = row
-        chosen: dict[str, Any] | None = None
-        menu: list[str] | None = None
-        if ranker is not None and labels:
-            criteria = {label: label for label in labels}
-            try:
-                choice = await ranker.choose(question, criteria)
-            except ModelError:
-                choice = None
-            if choice is not None:
-                decision = decide_margin(choice.probabilities, set(criteria), menu_open=False)
-                if decision.get("act") == "take":
-                    chosen = by_label.get(str(decision.get("key") or ""))
-                elif decision.get("act") == "menu":
-                    menu = [str(key) for key in decision.get("keys") or [] if str(key) in by_label]
-        if chosen is not None:
-            return await _read_row(
-                chosen,
-                messages,
-                steps=steps,
-                job_id=job_id,
-                book_name=book_name,
-                evidence=evidence,
-            )
-        return await _ask_row(
-            menu or labels,
-            messages,
-            steps=steps,
-            job_id=job_id,
-            book_name=book_name,
-            prior_user=prior_user,
-            prior_answer=prior_answer,
             evidence=evidence,
         )
 
@@ -795,6 +770,48 @@ def build_graph(
     builder.add_edge("tools", "model")
     builder.add_edge("check", END)
     return builder.compile(checkpointer=checkpointer)
+
+
+def _axis_ids(rows: list[dict[str, Any]], axes: list[dict[str, Any]]) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        for item in row.get("axis_ids") or []:
+            name = str(item)
+            if name and name not in seen:
+                seen.add(name)
+                found.append(name)
+    if found:
+        return found
+    return [str(axis.get("id")) for axis in axes if axis.get("id")]
+
+
+def _series_text(observations: list[dict[str, Any]]) -> str:
+    if len(observations) == 1:
+        item = observations[0]
+        value = "" if item.get("value") is None else str(item.get("value"))
+        period = str(item.get("period_id") or "")
+        return f"{value} {period}".strip()
+    if len(observations) < 2:
+        return "не нашёл"
+    records = [_series_record(item) for item in observations]
+    records = [record for record in records if record]
+    return markdown_table(records) or "не нашёл"
+
+
+def _series_record(item: dict[str, Any]) -> dict[str, Any]:
+    record: dict[str, Any] = {}
+    for key in ("period_id", "value", "normalized_value"):
+        raw = item.get(key)
+        if raw is None or str(raw).strip() == "":
+            continue
+        record[key] = raw
+    for key in ("value_status", "label"):
+        raw = item.get(key)
+        if raw is None or str(raw).strip() == "" or NUMBER.findall(str(raw)):
+            continue
+        record[key] = raw
+    return record
 
 
 def _bare_tool(text: str, steps: list[dict[str, Any]]) -> str | None:

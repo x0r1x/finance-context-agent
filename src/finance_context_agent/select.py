@@ -1,4 +1,4 @@
-"""Question shape, row fusion, and a grounded book summary."""
+"""Question shape and a grounded book summary."""
 
 from __future__ import annotations
 
@@ -20,28 +20,7 @@ _GREETINGS = (
 )
 _LIST_WORDS = ("книг", "файл", "эксел", "документ")
 _LIST_ASKS = ("какие", "список", "покажи", "перечисл", "есть")
-_ROW_HINTS = (
-    "какой",
-    "какая",
-    "какое",
-    "какие",
-    "сколько",
-    "посчита",
-    "рассчита",
-    "вычисл",
-    "значен",
-    "ячейк",
-    "строк",
-    "подпис",
-    "лейбл",
-    "показател",
-    "метрик",
-    "формул",
-    "отношен",
-)
 _SUMMARY_KEYS = ("first", "last", "minimum", "maximum", "n")
-_RRF_K = 60
-RERANK_CAP = 8
 
 
 def is_summary(question: str) -> bool:
@@ -73,41 +52,77 @@ def is_book_list(question: str) -> bool:
     return any(word in folded for word in _LIST_ASKS)
 
 
-def is_row_question(question: str) -> bool:
-    if is_summary(question) or is_greeting(question) or is_book_list(question):
+_LIVE = frozenset({"mapped", "abstained"})
+_QUESTION_MARK = "?!."
+
+
+def labels_named(question: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Catalog rows whose full label is written in the question. No phrase list."""
+    folded = " ".join(question.casefold().split())
+    body = _question_body(question)
+    hits: list[tuple[dict[str, Any], str]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        label = " ".join(str(row.get("label") or "").casefold().split())
+        if not label:
+            continue
+        if len(label) < 3:
+            if body == label:
+                hits.append((row, label))
+            continue
+        if _bounded_phrase(folded, label):
+            hits.append((row, label))
+    return _prefer_live(_without_shorter(hits))
+
+
+def _question_body(question: str) -> str:
+    text = " ".join(question.casefold().split())
+    if text.endswith("…"):
+        text = text[:-1].strip()
+    elif text and text[-1] in _QUESTION_MARK:
+        text = text[:-1].strip()
+    return text
+
+
+def _bounded_phrase(haystack: str, needle: str) -> bool:
+    if not needle:
         return False
-    folded = question.casefold()
-    return any(hint in folded for hint in _ROW_HINTS)
+    start = 0
+    while True:
+        found = haystack.find(needle, start)
+        if found < 0:
+            return False
+        end = found + len(needle)
+        before = found == 0 or not haystack[found - 1].isalnum()
+        after = end == len(haystack) or not haystack[end].isalnum()
+        if before and after:
+            return True
+        start = found + 1
 
 
-def fuse_rows(
-    lexical: list[dict[str, Any]],
-    embedded: list[dict[str, Any]],
-    *,
-    limit: int = RERANK_CAP,
-) -> list[dict[str, Any]]:
-    """Reciprocal-rank fusion. Rank 0 is the best hit in that list."""
-    scores: dict[str, float] = {}
-    rows: dict[str, dict[str, Any]] = {}
-    _accumulate(lexical, scores, rows)
-    _accumulate(embedded, scores, rows)
-    ordered = sorted(scores, key=lambda key: scores[key], reverse=True)
-    return [rows[key] for key in ordered[:limit]]
+def _without_shorter(
+    hits: list[tuple[dict[str, Any], str]],
+) -> list[tuple[dict[str, Any], str]]:
+    kept: list[tuple[dict[str, Any], str]] = []
+    for row, label in hits:
+        covered = any(
+            len(other) > len(label) and _bounded_phrase(other, label) for _row, other in hits
+        )
+        if not covered:
+            kept.append((row, label))
+    return kept
 
 
-def by_score(
-    rows: list[dict[str, Any]], scores: list[float]
-) -> tuple[list[dict[str, Any]], list[float]]:
-    order = sorted(range(len(rows)), key=lambda index: scores[index], reverse=True)
-    return [rows[index] for index in order], [scores[index] for index in order]
-
-
-def topic_leader(scores: list[float] | None, margin: float) -> bool:
-    """True when the first score leads the next by ``margin``. One score leads zero."""
-    if not scores:
-        return False
-    second = scores[1] if len(scores) > 1 else 0.0
-    return scores[0] - second >= margin
+def _prefer_live(hits: list[tuple[dict[str, Any], str]]) -> list[dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row, label in hits:
+        grouped.setdefault(label, []).append(row)
+    chosen: list[dict[str, Any]] = []
+    for group in grouped.values():
+        live = [row for row in group if row.get("disposition") in _LIVE]
+        chosen.extend(live or group)
+    return chosen
 
 
 _LEAD_KEYS = ("label", "source_filename")
@@ -199,28 +214,3 @@ def which_row(labels: list[str]) -> str:
     if len(names) == 1:
         return f"Уточните строку: {names[0]}."
     return "Какая строка: " + ", ".join(names) + "?"
-
-
-def row_labels(rows: list[dict[str, Any]]) -> list[str]:
-    labels: list[str] = []
-    seen: set[str] = set()
-    for row in rows:
-        label = str(row.get("label") or "").strip()
-        if not label or label in seen:
-            continue
-        seen.add(label)
-        labels.append(label)
-    return labels
-
-
-def _accumulate(
-    found: list[dict[str, Any]],
-    scores: dict[str, float],
-    rows: dict[str, dict[str, Any]],
-) -> None:
-    for rank, row in enumerate(found):
-        key = str(row.get("row_key") or "").strip()
-        if not key:
-            continue
-        rows.setdefault(key, row)
-        scores[key] = scores.get(key, 0.0) + 1.0 / (_RRF_K + rank + 1)
