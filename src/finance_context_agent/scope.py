@@ -1,10 +1,11 @@
-"""Topic gate. One reranker score of the in-scope passage; word lists do not."""
+"""Topic gate. CLM chooses books or other; word lists do not."""
 
 from __future__ import annotations
 
 from typing import Any
 
 from finance_context_agent.clients.llm import ModelError
+from finance_context_agent.clients.ranker import decide_margin
 
 SCOPE_REPLY = (
     "Я разбираю только готовые книги: открыть файл, саммари, подписи строк, "
@@ -43,29 +44,24 @@ def topic_query(question: str, book_name: str, prior: str) -> str:
     return f"{question.strip()}\n{book}{previous}"
 
 
-def score_is_outside(score: float, margin: float) -> bool:
-    """Yes is 1 and stays inside. No is 0. The cut is ``(1 - margin) / 2``."""
-    return score <= (1.0 - margin) / 2.0
+_BOOKS = (
+    "Открыть файл, список файлов, саммари, подпись строки, ячейка, "
+    "расчёт по кэшу, продолжение этой работы или короткое приветствие."
+)
+_OTHER = "Арифметика, погода и посторонний разговор."
 
 
-async def outside(
-    topic: Any,
-    question: str,
-    book_name: str,
-    prior: str,
-    *,
-    margin: float,
-) -> bool:
-    """True when the single score is at or below the cut. A failure stays inside."""
-    if topic is None:
+async def outside(ranker: Any, question: str, book_name: str, prior: str) -> bool:
+    """True only when CLM takes ``other``. A miss or a failure stays inside."""
+    if ranker is None:
         return False
+    criteria = {"books": _BOOKS, "other": _OTHER}
     try:
-        scores = await topic.score(topic_query(question, book_name, prior), [IN_SCOPE])
+        choice = await ranker.choose(topic_query(question, book_name, prior), criteria)
     except ModelError:
         return False
-    if not scores:
-        return False
-    return score_is_outside(float(scores[0]), margin)
+    decision = decide_margin(choice.probabilities, set(criteria), menu_open=False)
+    return decision.get("act") == "take" and decision.get("key") == "other"
 
 
 _PROMISES = (

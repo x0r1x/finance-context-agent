@@ -10,7 +10,7 @@ from langgraph.graph import END, START, StateGraph
 
 from finance_context_agent.citations import ground_reply
 from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.clients.parser import ParserClient, ParserError
+from finance_context_agent.clients.parser import ParserClient
 from finance_context_agent.clients.ranker import decide_margin
 from finance_context_agent.prompts import (
     dialogue_state,
@@ -18,22 +18,19 @@ from finance_context_agent.prompts import (
     system_prompt,
     tool_reminder,
 )
-from finance_context_agent.scope import ROW_INSTRUCTION, SCOPE_REPLY, needs_tool_reminder, outside
+from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
 from finance_context_agent.select import (
     RERANK_CAP,
-    by_score,
     first_xlsx,
-    fuse_rows,
     is_row_question,
     is_summary,
     row_labels,
     summary_text,
-    topic_leader,
     which_row,
 )
 from finance_context_agent.settings import Settings
 from finance_context_agent.text_numbers import NUMBER
-from finance_context_agent.tools import _public_rows, run_tool, tool_schemas
+from finance_context_agent.tools import run_tool, tool_schemas
 
 _NUMBER_TOOLS = frozenset({"read_cells", "book_brief", "calculate"})
 _TOOL_NAMES = frozenset(
@@ -240,6 +237,7 @@ def build_graph(
                 gaps=gaps,
             )
         brief_values.extend(brief_outcome.get("brief_values") or [])
+        steps[-1]["rendered"] = True
         await _speak_brief(
             messages,
             brief,
@@ -316,13 +314,6 @@ def build_graph(
         result = found.get("result") if isinstance(found.get("result"), dict) else {}
         rows = result.get("rows")
         return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
-
-    async def _catalog(job_id: str) -> list[dict[str, Any]]:
-        try:
-            loaded = await parser.list_rows(job_id)
-        except ParserError:
-            return []
-        return [row for row in _public_rows(loaded) if isinstance(row, dict)]
 
     async def _ask_row(
         labels: list[str],
@@ -419,8 +410,6 @@ def build_graph(
     ) -> dict[str, Any] | None:
         if not is_row_question(question):
             return None
-        if topic is None and embedder is None:
-            return None
         filename = first_xlsx(question)
         if not job_id and not filename:
             return None
@@ -448,62 +437,16 @@ def build_graph(
             job_id = str(opened["job_id"])
             book_name = str(opened["book_name"])
             steps = list(opened.get("steps") or steps)
-        lexical = await _lexical(job_id, question, evidence)
-        catalog = await _catalog(job_id)
-        embedded: list[dict[str, Any]] = []
-        embed_failed = False
-        if embedder is not None and catalog:
-            try:
-                keys = await embedder.shortlist(job_id, question, catalog)
-            except ModelError:
-                embed_failed = True
-            else:
-                by_key = {str(row.get("row_key") or ""): row for row in catalog}
-                embedded = [by_key[key] for key in keys if key in by_key]
-        if embed_failed:
-            return await _unscored_rows(
-                lexical,
-                messages,
-                steps=steps,
-                job_id=job_id,
-                book_name=book_name,
-                prior_user=prior_user,
-                prior_answer=prior_answer,
-                evidence=evidence,
-            )
-        fused = fuse_rows(lexical, embedded)
-        if not fused:
+        lexical = (await _lexical(job_id, question, evidence))[:RERANK_CAP]
+        labels = row_labels(lexical)
+        if not labels:
             return None
-        paired: list[dict[str, Any]] = []
-        seen_labels: set[str] = set()
-        for row in fused:
-            label = str(row.get("label") or "").strip()
-            if not label or label in seen_labels:
-                continue
-            seen_labels.add(label)
-            paired.append(row)
-        labels = [str(row.get("label") or "").strip() for row in paired]
-        scores: list[float] | None = None
-        if topic is not None and labels:
-            try:
-                scores = await topic.score(question, labels, instruction=ROW_INSTRUCTION)
-            except ModelError:
-                scores = None
-        if not scores or len(scores) != len(paired):
-            return await _unscored_rows(
-                lexical,
-                messages,
-                steps=steps,
-                job_id=job_id,
-                book_name=book_name,
-                prior_user=prior_user,
-                prior_answer=prior_answer,
-                evidence=evidence,
+        if len(labels) == 1:
+            row = next(
+                item for item in lexical if str(item.get("label") or "").strip() == labels[0]
             )
-        ranked, scores = by_score(paired, scores)
-        if topic_leader(scores, settings.topic_margin):
             return await _read_row(
-                ranked[0],
+                row,
                 messages,
                 steps=steps,
                 job_id=job_id,
@@ -511,34 +454,9 @@ def build_graph(
                 evidence=evidence,
             )
         return await _choose_row(
-            ranked,
+            lexical,
             messages,
             question=question,
-            steps=steps,
-            job_id=job_id,
-            book_name=book_name,
-            prior_user=prior_user,
-            prior_answer=prior_answer,
-            evidence=evidence,
-        )
-
-    async def _unscored_rows(
-        lexical: list[dict[str, Any]],
-        messages: list[dict[str, Any]],
-        *,
-        steps: list[dict[str, Any]],
-        job_id: str,
-        book_name: str,
-        prior_user: str,
-        prior_answer: str,
-        evidence: list[dict[str, Any]],
-    ) -> dict[str, Any] | None:
-        labels = row_labels(lexical[:RERANK_CAP])
-        if not labels:
-            return None
-        return await _ask_row(
-            labels,
-            messages,
             steps=steps,
             job_id=job_id,
             book_name=book_name,
@@ -611,13 +529,7 @@ def build_graph(
         book_name = str(state.get("book_name") or "")
         job_id = str(state.get("job_id") or "")
         if not turn and not state.get("nudged"):
-            if await outside(
-                topic,
-                question,
-                book_name,
-                prior_answer,
-                margin=settings.topic_margin,
-            ):
+            if await outside(ranker, question, book_name, prior_answer):
                 messages = [*messages, {"role": "assistant", "content": SCOPE_REPLY}]
                 return {
                     "messages": messages,
@@ -811,15 +723,30 @@ def build_graph(
         raw = _drop_offer(str(state.get("draft") or "").strip()) or "Не удалось получить ответ."
         steps = list(state.get("steps") or [])
         saw_numbers = any(step.get("name") in _NUMBER_TOOLS for step in steps)
+        rendered_brief = any(
+            step.get("name") == "book_brief" and step.get("rendered") for step in steps
+        )
+        saw_cells = any(step.get("name") in {"read_cells", "calculate"} for step in steps)
+        model_brief = (
+            any(step.get("name") == "book_brief" for step in steps) and not rendered_brief
+        )
         listed = any(step.get("name") == "list_books" for step in steps)
-        bare_number = bool(NUMBER.findall(raw)) and not saw_numbers and not listed
+        bare_number = (
+            bool(NUMBER.findall(raw))
+            and not saw_cells
+            and not model_brief
+            and not rendered_brief
+            and not listed
+        )
         grounded = ground_reply(
             question=question,
             text=raw,
             observations=list(state.get("evidence") or []),
             calculations=list(state.get("calculations") or []),
             brief_values=list(state.get("brief_values") or []),
-            enforce_numbers=saw_numbers or (bool(state.get("nudged")) and bare_number),
+            enforce_numbers=saw_cells
+            or model_brief
+            or (bool(state.get("nudged")) and bare_number),
         )
         draft = str(grounded["draft"])
         citations = list(grounded["citations"])

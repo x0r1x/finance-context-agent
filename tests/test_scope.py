@@ -1,40 +1,39 @@
 import pytest
 
-from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.scope import IN_SCOPE, outside
-from tests.fakes import FakeTopic
+from finance_context_agent.scope import outside, topic_query
+from tests.fakes import FakeRanker
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("score", "is_outside"),
-    [(0.2, True), (0.5, False), (0, True), (1, False)],
+    ("key", "probabilities", "is_outside"),
+    [
+        ("other", {"other": 0.90, "books": 0.05}, True),
+        ("books", {"books": 0.90, "other": 0.05}, False),
+        ("books", {"books": 0.60, "other": 0.50}, False),
+        ("books", {"books": 0.10, "other": 0.10}, False),
+    ],
 )
-async def test_one_score_uses_the_margin(score: float, is_outside: bool) -> None:
-    topic = FakeTopic([score])
-    assert await outside(topic, "Расскажи 2+2", "", "", margin=0.15) is is_outside
-    assert topic.documents == [[IN_SCOPE]]
+async def test_only_a_clear_other_is_outside(
+    key: str, probabilities: dict[str, float], is_outside: bool
+) -> None:
+    ranker = FakeRanker().push(key, probabilities)
+    assert await outside(ranker, "Расскажи 2+2", "", "") is is_outside
+    assert ranker.calls[0]["state"] == topic_query("Расскажи 2+2", "", "")
+    assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
+    assert ranker.calls[0]["ask_act"] is False
+    assert ranker.calls[0]["ask_hold"] is False
 
 
 @pytest.mark.asyncio
-async def test_a_dead_reranker_stays_inside() -> None:
-    topic = FakeTopic(error=ModelError("404", status=404))
-    assert (
-        await outside(topic, "Какой EBITDA?", "packt.xlsx", "Книга открыта.", margin=0.15)
-        is False
-    )
+async def test_a_dead_ranker_stays_inside() -> None:
+    ranker = FakeRanker().fail()
+    assert await outside(ranker, "Какой EBITDA?", "packt.xlsx", "Книга открыта.") is False
 
 
 @pytest.mark.asyncio
-async def test_a_short_score_list_stays_inside() -> None:
-    topic = FakeTopic([])
-    assert await outside(topic, "привет", "", "", margin=0.15) is False
-
-
-@pytest.mark.asyncio
-async def test_an_unparsed_score_stays_inside() -> None:
-    topic = FakeTopic(none=True)
-    assert await outside(topic, "привет", "", "", margin=0.15) is False
+async def test_a_missing_ranker_stays_inside() -> None:
+    assert await outside(None, "привет", "", "") is False
 
 
 def test_a_promise_asks_for_the_tool() -> None:
