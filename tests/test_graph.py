@@ -4,6 +4,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.graph import build_graph
 from finance_context_agent.prompts import system_prompt
+from finance_context_agent.select import markdown_table, summary_text
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
 from tests.fakes import (
@@ -16,6 +17,48 @@ from tests.fakes import (
     observation,
     page,
 )
+
+
+def test_a_table_follows_the_shape_of_the_records() -> None:
+    table = markdown_table([{"last": "2", "first": "1"}, {"first": "3", "extra": "9"}])
+    assert table == (
+        "| last | first | extra |\n"
+        "| --- | --- | --- |\n"
+        "| 2 | 1 |  |\n"
+        "|  | 3 | 9 |"
+    )
+    assert markdown_table([{"source_filename": "one.xlsx"}]) is None
+    escaped = markdown_table([{"label": "A|B", "first": "1"}])
+    assert escaped is not None
+    assert "A\\|B" in escaped
+
+
+def test_a_summary_section_is_a_table() -> None:
+    text = summary_text(
+        {
+            "sections": [
+                {
+                    "heading": "TIME ASSUMPTIONS",
+                    "rows": [
+                        {
+                            "label": "Concession Duration",
+                            "first": "40",
+                            "last": "35.5",
+                            "minimum": "35.5",
+                            "maximum": "40",
+                            "n": "5",
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    assert text.startswith("## TIME ASSUMPTIONS\n\n| ")
+    assert "| --- |" in text
+    assert "first" in text
+    assert "last" in text
+    assert "40" in text
+    assert "35.5" in text
 
 
 def _graph(
@@ -47,6 +90,7 @@ async def test_a_greeting_is_a_sentence() -> None:
     snap = await _turn(_graph(FakeParser(), model), "Здравствуйте")
     text = snap.values["draft"]
     assert text == "Здравствуйте. Работаю с готовыми книгами."
+    assert "| --- |" not in text
     assert "можешь перечислить файлы" not in system_prompt()
     assert "1. Обзор" not in text
     assert snap.values["satisfactory"] is True
@@ -314,12 +358,15 @@ async def test_a_promise_to_list_books_names_the_files() -> None:
             "Я могу показать тебе список доступных книг. Сейчас вызову инструмент для этого."
         )
         .push_tools([{"name": "list_books", "arguments": {}}])
-        .push_text("Есть packt-project-finance.xlsx и rvi-project-finance.xlsx.")
+        .push_text("Я имею доступ к файлам packt-project-finance.xlsx и rvi-project-finance.xlsx.")
     )
     snap = await _turn(_graph(parser, model), "какие эксели есть?", job=None)
     text = snap.values["draft"]
     assert "packt-project-finance.xlsx" in text
     assert "rvi-project-finance.xlsx" in text
+    assert "source_filename" in text
+    assert "| --- |" in text
+    assert "имею доступ" not in text.casefold()
     assert "вызову" not in text.casefold()
 
 
@@ -338,7 +385,12 @@ async def test_blank_lines_after_list_books_name_the_files() -> None:
     )
     snap = await _turn(_graph(parser, model), "какие книги", job=None)
     text = snap.values["draft"]
-    assert text == "packt-project-finance.xlsx, rvi-project-finance.xlsx"
+    assert text == (
+        "| source_filename |\n"
+        "| --- |\n"
+        "| packt-project-finance.xlsx |\n"
+        "| rvi-project-finance.xlsx |"
+    )
     assert not text.startswith("\n")
     assert not text.endswith("\n")
 

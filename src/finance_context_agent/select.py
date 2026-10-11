@@ -110,31 +110,86 @@ def topic_leader(scores: list[float] | None, margin: float) -> bool:
     return scores[0] - second >= margin
 
 
+_LEAD_KEYS = ("label", "source_filename")
+
+
+def markdown_table(records: list[dict[str, Any]]) -> str | None:
+    """A GFM table when the records are tabular. ``None`` leaves the reply a sentence."""
+    rows = [row for row in records if isinstance(row, dict) and row]
+    columns = _columns(rows)
+    if not rows or not columns:
+        return None
+    if len(rows) < 2 and len(columns) < 2:
+        return None
+    header = "| " + " | ".join(_cell(name) for name in columns) + " |"
+    rule = "| " + " | ".join("---" for _ in columns) + " |"
+    body = [
+        "| " + " | ".join(_cell(row.get(name)) for name in columns) + " |" for row in rows
+    ]
+    return "\n".join([header, rule, *body])
+
+
+def _columns(rows: list[dict[str, Any]]) -> list[str]:
+    seen: list[str] = []
+    for row in rows:
+        for key in row:
+            name = str(key)
+            if name not in seen:
+                seen.append(name)
+    lead = [key for key in _LEAD_KEYS if key in seen]
+    return lead + [key for key in seen if key not in lead]
+
+
+def _cell(raw: Any) -> str:
+    if raw is None:
+        return ""
+    text = str(raw).strip().replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
 def summary_text(brief: dict[str, Any]) -> str:
-    """Section headings and the raw brief endpoints. No derived figures."""
-    lines: list[str] = []
+    """Section headings and a table when the rows are tabular. No derived figures."""
+    blocks: list[str] = []
+    saw_row = False
     for section in brief.get("sections") or []:
         if not isinstance(section, dict):
             continue
-        heading = str(section.get("heading") or "").strip()
-        if heading:
-            lines.append(heading)
-        for row in section.get("rows") or []:
-            if not isinstance(row, dict):
-                continue
-            label = str(row.get("label") or "").strip()
-            bits = [
-                f"{key} {row.get(key)}"
-                for key in _SUMMARY_KEYS
-                if row.get(key) is not None and str(row.get(key)).strip() != ""
-            ]
-            if label and bits:
-                lines.append(f"{label}: {', '.join(bits)}")
-            elif label:
-                lines.append(label)
-    if not lines:
+        rows = [row for row in (section.get("rows") or []) if isinstance(row, dict)]
+        if rows:
+            saw_row = True
+        block = _section_block(str(section.get("heading") or ""), rows)
+        if block:
+            blocks.append(block)
+    if not saw_row:
         return "В срезе нет строк."
-    return "\n".join(lines)
+    return "\n\n".join(blocks)
+
+
+def _section_block(heading: str, rows: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    title = " ".join(heading.split())
+    if title:
+        parts.append(f"## {title}")
+    table = markdown_table(rows)
+    if table:
+        if parts:
+            parts.append("")
+        parts.append(table)
+    else:
+        parts.extend(_summary_line(row) for row in rows if _summary_line(row))
+    return "\n".join(parts)
+
+
+def _summary_line(row: dict[str, Any]) -> str:
+    label = str(row.get("label") or "").strip()
+    bits = [
+        f"{key} {row.get(key)}"
+        for key in _SUMMARY_KEYS
+        if row.get(key) is not None and str(row.get(key)).strip() != ""
+    ]
+    if label and bits:
+        return f"{label}: {', '.join(bits)}"
+    return label
 
 
 def which_row(labels: list[str]) -> str:

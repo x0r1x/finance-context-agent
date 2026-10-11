@@ -24,6 +24,7 @@ from finance_context_agent.select import (
     first_xlsx,
     is_row_question,
     is_summary,
+    markdown_table,
     row_labels,
     summary_text,
     which_row,
@@ -611,7 +612,10 @@ def build_graph(
             }
         text = _drop_offer(spoken.strip())
         files = _listed_files(turn)
-        if not text and files is not None:
+        listed = _listed_reply(text, files, state.get("steps") or [])
+        if listed is not None:
+            text = listed
+        elif not text and files is not None:
             text = _file_line(files)
         elif not text and not turn and not state.get("nudged") and not state.get("steps"):
             return {
@@ -841,6 +845,21 @@ def _listed_files(turn: list[dict[str, Any]]) -> list[str] | None:
             if name:
                 found.append(name)
     return found
+
+
+def _listed_reply(text: str, files: list[str] | None, steps: list[dict[str, Any]]) -> str | None:
+    """A table when this turn only listed books and the names are tabular."""
+    names = [step.get("name") for step in steps if step.get("kind") == "tool"]
+    if files is None or not names or any(name != "list_books" for name in names):
+        return None
+    table = markdown_table([{"source_filename": name} for name in files])
+    if table:
+        return table
+    if not files:
+        return "Готовых книг нет."
+    if not text:
+        return files[0]
+    return None
 
 
 def _file_line(names: list[str]) -> str:
