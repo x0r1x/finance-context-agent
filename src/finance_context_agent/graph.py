@@ -929,22 +929,43 @@ def _section_name(row: dict[str, Any]) -> str:
 
 
 def _values_table(observations: list[dict[str, Any]]) -> str:
-    columns = _input_columns(observations)
-    records = []
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    order: list[tuple[str, str, str]] = []
     for item in observations:
+        identity = (_place(item, "sheet"), _place(item, "section"), _place(item, "label"))
+        if identity not in grouped:
+            grouped[identity] = []
+            order.append(identity)
+        grouped[identity].append(item)
+    blocks = [_value_block(identity, grouped[identity]) for identity in order]
+    blocks = [block for block in blocks if block]
+    return "\n\n".join(blocks) or "не нашёл"
+
+
+def _value_block(identity: tuple[str, str, str], items: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    title = " / ".join(part for part in identity if part)
+    if title:
+        parts.append(title)
+    texts = [_formula_of(item) for item in items]
+    unique = set(texts)
+    shared = next(iter(unique)) if len(unique) == 1 and next(iter(unique)) else ""
+    if shared:
+        parts.append(f"Формула: {shared}")
+    columns = ["period_id", "value"] if len(unique) <= 1 else ["period_id", "value", "formula"]
+    records = []
+    for item in items:
         record: dict[str, Any] = {
-            "sheet": item.get("sheet") or "",
-            "section": item.get("section") or "",
-            "label": item.get("label") or "",
             "period_id": item.get("period_id") or "",
             "value": _shown_value(item),
-            "formula": _formula_of(item),
         }
-        for name in columns:
-            record[name] = _input_cell(item, name)
+        if "formula" in columns:
+            record["formula"] = _formula_of(item)
         records.append(record)
-    order = ["sheet", "section", "label", "period_id", "value", "formula", *columns]
-    return markdown_table(records, order=order) or "не нашёл"
+    table = markdown_table(records, order=columns)
+    if table:
+        parts.append(table)
+    return "\n\n".join(parts)
 
 
 def _formula_table(observations: list[dict[str, Any]]) -> str:
@@ -1087,45 +1108,6 @@ _CELL_REF = re.compile(
 
 def _literal_in_formula(text: str) -> bool:
     return bool(NUMBER.findall(_CELL_REF.sub(" ", text)))
-
-
-def _input_columns(observations: list[dict[str, Any]]) -> list[str]:
-    cells: dict[str, set[str]] = {}
-    order: list[str] = []
-    for item in observations:
-        for precedent in _directs(item):
-            label = str(precedent.get("label") or "").strip()
-            if not label:
-                continue
-            cell = str(precedent.get("cell") or "").strip()
-            if label not in cells:
-                cells[label] = set()
-                order.append(label)
-            if cell:
-                cells[label].add(cell)
-    names: list[str] = []
-    for label in order:
-        found = cells[label]
-        if len(found) <= 1:
-            names.append(label)
-            continue
-        names.extend(f"{label} {cell}" for cell in sorted(found))
-    return names
-
-
-def _input_cell(item: dict[str, Any], column: str) -> Any:
-    period = str(item.get("period_id") or "")
-    for precedent in _directs(item):
-        label = str(precedent.get("label") or "").strip()
-        cell = str(precedent.get("cell") or "").strip()
-        names = {label, f"{label} {cell}".strip()}
-        if column not in names:
-            continue
-        own = str(precedent.get("period_id") or "")
-        if own and own != period:
-            continue
-        return _shown_value(precedent)
-    return ""
 
 
 def _directs(item: dict[str, Any]) -> list[dict[str, Any]]:
