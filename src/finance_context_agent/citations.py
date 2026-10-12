@@ -321,6 +321,10 @@ def _allow_observation(allowed: set[str], observation: dict[str, Any]) -> None:
         _allow(allowed, precedent.get("value"))
         _allow(allowed, precedent.get("normalized_value"))
         _allow_period(allowed, precedent.get("period_id"))
+        label = precedent.get("label")
+        if isinstance(label, str):
+            for token in NUMBER.findall(label):
+                _allow(allowed, token)
 
 
 def _named(text: str, observation: dict[str, Any]) -> bool:

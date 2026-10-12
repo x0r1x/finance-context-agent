@@ -8,7 +8,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from finance_context_agent.citations import ground_reply
+from finance_context_agent.citations import direct_precedents, ground_reply
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserClient, ParserError
 from finance_context_agent.clients.ranker import decide_margin
@@ -319,7 +319,7 @@ def build_graph(
             job_id,
             row_key=row_key,
             period_ids=None,
-            precedent_depth=0,
+            precedent_depth=1,
             limit=limit,
         )
         raw = [item for item in (document.get("observations") or []) if isinstance(item, dict)]
@@ -330,6 +330,29 @@ def build_graph(
         ]
         return kept, cut
 
+    async def _reading_note(
+        messages: list[dict[str, Any]], text: str, *, job_id: str, book_name: str
+    ) -> str:
+        result = await model.complete(
+            messages=[
+                _system(book_name, job_id, "", ""),
+                *messages,
+                {
+                    "role": "user",
+                    "content": (
+                        "Короткое заключение только словами вокруг сумм таблицы. "
+                        "Не считай новый показатель и не добавляй число, которого нет в таблице.\n"
+                        + text
+                    ),
+                },
+            ],
+            tools=[],
+        )
+        note = str(result.get("content") or "").strip()
+        if not note:
+            return text
+        return f"{text}\n\n{note}"
+
     async def _read_row(
         rows: list[dict[str, Any]],
         messages: list[dict[str, Any]],
@@ -339,6 +362,7 @@ def build_graph(
         job_id: str,
         book_name: str,
         evidence: list[dict[str, Any]],
+        aspect: str,
     ) -> dict[str, Any]:
         share = max(1, settings.observation_cap // max(len(rows), 1))
         asks_period = await _asks_period(question, job_id)
@@ -375,25 +399,51 @@ def build_graph(
             steps = [*steps, {"kind": "tool", "name": "read_cells"}]
             found.extend(_stamp(item, row) for item in items)
         kept = [item for item in found if not _observation_blank(item)]
-        if not kept:
+        if aspect == "formula":
+            text = _formula_table(found)
+        elif aspect == "inputs":
+            text = _inputs_table(found)
+        elif aspect == "adjustments":
+            text = _adjustments_table(found)
+        else:
+            if not kept:
+                return _spoken(
+                    messages,
+                    "не нашёл",
+                    steps=steps,
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=evidence,
+                )
+            text = _values_table(kept)
+            if partial:
+                text = f"{text}\n\nПоказана только часть интервала."
+            if aspect == "reading":
+                text = await _reading_note(messages, text, job_id=job_id, book_name=book_name)
             return _spoken(
                 messages,
-                "не нашёл",
+                text,
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=[*evidence, *kept],
+            )
+        if text == "не нашёл":
+            return _spoken(
+                messages,
+                text,
                 steps=steps,
                 job_id=job_id,
                 book_name=book_name,
                 evidence=evidence,
             )
-        text = _attribute_text(kept)
-        if partial:
-            text = f"{text}\n\nПоказана только часть интервала."
         return _spoken(
             messages,
             text,
             steps=steps,
             job_id=job_id,
             book_name=book_name,
-            evidence=[*evidence, *kept],
+            evidence=[*evidence, *found],
         )
 
     async def _period_keys(
@@ -490,6 +540,7 @@ def build_graph(
                     evidence=evidence,
                 )
             return None
+        aspect = await _aspect(question)
         return await _read_row(
             matched,
             messages,
@@ -498,7 +549,63 @@ def build_graph(
             job_id=job_id,
             book_name=book_name,
             evidence=evidence,
+            aspect=aspect,
         )
+
+    async def _aspect(question: str) -> str:
+        if ranker is None:
+            return "values"
+        coarse = await _narrow(
+            question,
+            {
+                "values": "Лицевые значения строки по её периодам.",
+                "structure": (
+                    "Как строка устроена: формула, входы или место, где формула обрывается."
+                ),
+                "reading": (
+                    "Заключение по уже прочитанным лицевым суммам этой строки, без нового расчёта."
+                ),
+            },
+        )
+        if coarse != "structure":
+            return coarse if coarse in {"values", "reading"} else "values"
+        fine = await _narrow(
+            question,
+            {
+                "formula": "Текст формулы этой строки.",
+                "inputs": "Подписи строк, из которых формула берёт вход, не их значения.",
+                "adjustments": (
+                    "Периоды, где формулы нет, она другая, чем у остального ряда, "
+                    "или внутри неё записано число."
+                ),
+            },
+        )
+        if fine in {"formula", "inputs", "adjustments"}:
+            return fine
+        return "values"
+
+    async def _narrow(question: str, criteria: dict[str, str]) -> str:
+        menu = dict(criteria)
+        shrunk = False
+        while True:
+            if len(menu) < 2 or ranker is None:
+                return "values"
+            try:
+                choice = await ranker.choose(question, menu)
+            except ModelError:
+                return "values"
+            decision = decide_margin(choice.probabilities, set(menu), menu_open=False)
+            taken = str(decision.get("key") or "")
+            if decision.get("act") == "take" and taken in menu:
+                return taken
+            if shrunk:
+                return "values"
+            weakest = min(menu, key=lambda name: float(choice.probabilities.get(name, 0.0)))
+            smaller = {key: text for key, text in menu.items() if key != weakest}
+            if len(smaller) < 2:
+                return "values"
+            menu = smaller
+            shrunk = True
 
     async def model_node(state: dict[str, Any]) -> dict[str, Any]:
         messages = list(state.get("messages") or [])
@@ -821,21 +928,218 @@ def _section_name(row: dict[str, Any]) -> str:
     return parts[-1]
 
 
-def _attribute_text(observations: list[dict[str, Any]]) -> str:
-    records = [
-        {
+def _values_table(observations: list[dict[str, Any]]) -> str:
+    columns = _input_columns(observations)
+    records = []
+    for item in observations:
+        record: dict[str, Any] = {
             "sheet": item.get("sheet") or "",
             "section": item.get("section") or "",
             "label": item.get("label") or "",
             "period_id": item.get("period_id") or "",
             "value": _shown_value(item),
+            "formula": _formula_of(item),
         }
-        for item in observations
-    ]
-    table = markdown_table(
-        records, order=["sheet", "section", "label", "period_id", "value"]
+        for name in columns:
+            record[name] = _input_cell(item, name)
+        records.append(record)
+    order = ["sheet", "section", "label", "period_id", "value", "formula", *columns]
+    return markdown_table(records, order=order) or "не нашёл"
+
+
+def _formula_table(observations: list[dict[str, Any]]) -> str:
+    records: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    varied: set[tuple[str, str, str]] = set()
+    grouped: dict[tuple[str, str, str], set[str]] = {}
+    for item in observations:
+        text = _formula_of(item)
+        if not text:
+            continue
+        identity = (_place(item, "sheet"), _place(item, "section"), _place(item, "label"))
+        grouped.setdefault(identity, set()).add(text)
+    for identity, texts in grouped.items():
+        if len(texts) > 1:
+            varied.add(identity)
+    for item in observations:
+        text = _formula_of(item)
+        if not text:
+            continue
+        identity = (_place(item, "sheet"), _place(item, "section"), _place(item, "label"))
+        period = str(item.get("period_id") or "") if identity in varied else ""
+        key = (*identity, text if not period else f"{text}|{period}")
+        if key in seen:
+            continue
+        seen.add(key)
+        record = {
+            "sheet": identity[0],
+            "section": identity[1],
+            "label": identity[2],
+            "formula": text,
+        }
+        if identity in varied:
+            record["period_id"] = period
+        records.append(record)
+    if not records:
+        return "не нашёл"
+    order = ["sheet", "section", "label", "formula"]
+    if any("period_id" in record for record in records):
+        order = ["sheet", "section", "label", "period_id", "formula"]
+    return markdown_table(records, order=order) or "не нашёл"
+
+
+def _inputs_table(observations: list[dict[str, Any]]) -> str:
+    records: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str, str]] = set()
+    for item in observations:
+        for precedent in _directs(item):
+            label = str(precedent.get("label") or "").strip()
+            cell = str(precedent.get("cell") or "").strip()
+            if not label and not cell:
+                continue
+            key = (
+                _place(item, "sheet"),
+                _place(item, "section"),
+                _place(item, "label"),
+                label,
+                cell,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            records.append(
+                {
+                    "sheet": key[0],
+                    "section": key[1],
+                    "label": key[2],
+                    "input": label,
+                    "cell": cell,
+                }
+            )
+    if not records:
+        return "не нашёл"
+    return (
+        markdown_table(records, order=["sheet", "section", "label", "input", "cell"])
+        or "не нашёл"
     )
-    return table or "не нашёл"
+
+
+def _adjustments_table(observations: list[dict[str, Any]]) -> str:
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for item in observations:
+        if _observation_blank(item):
+            continue
+        identity = (_place(item, "sheet"), _place(item, "section"), _place(item, "label"))
+        grouped.setdefault(identity, []).append(item)
+    records: list[dict[str, Any]] = []
+    for identity, items in grouped.items():
+        texts = [_formula_of(item) for item in items]
+        if not any(texts):
+            records.append(
+                {"sheet": identity[0], "section": identity[1], "label": identity[2], "formula": ""}
+            )
+            continue
+        modal = _modal_formula(texts)
+        for item, text in zip(items, texts, strict=True):
+            if not _is_adjustment(text, modal):
+                continue
+            records.append(
+                {
+                    "sheet": identity[0],
+                    "section": identity[1],
+                    "label": identity[2],
+                    "period_id": item.get("period_id") or "",
+                    "formula": text,
+                }
+            )
+    if not records:
+        return "не нашёл"
+    order = ["sheet", "section", "label", "period_id", "formula"]
+    if all(not record.get("period_id") for record in records):
+        order = ["sheet", "section", "label", "formula"]
+    return markdown_table(records, order=order) or "не нашёл"
+
+
+def _is_adjustment(text: str, modal: str) -> bool:
+    if not text:
+        return True
+    if text != modal:
+        return True
+    return _literal_in_formula(text)
+
+
+def _modal_formula(texts: list[str]) -> str:
+    counts: dict[str, int] = {}
+    for text in texts:
+        if text:
+            counts[text] = counts.get(text, 0) + 1
+    if not counts:
+        return ""
+    return max(counts, key=lambda text: counts[text])
+
+
+_CELL_REF = re.compile(
+    r"(?:'[^']+'!|[A-Za-z_][\w.]*!)?"
+    r"\$?[A-Za-z]{1,3}\$?\d+"
+    r"(?::\$?[A-Za-z]{1,3}\$?\d+)?"
+)
+
+
+def _literal_in_formula(text: str) -> bool:
+    return bool(NUMBER.findall(_CELL_REF.sub(" ", text)))
+
+
+def _input_columns(observations: list[dict[str, Any]]) -> list[str]:
+    cells: dict[str, set[str]] = {}
+    order: list[str] = []
+    for item in observations:
+        for precedent in _directs(item):
+            label = str(precedent.get("label") or "").strip()
+            if not label:
+                continue
+            cell = str(precedent.get("cell") or "").strip()
+            if label not in cells:
+                cells[label] = set()
+                order.append(label)
+            if cell:
+                cells[label].add(cell)
+    names: list[str] = []
+    for label in order:
+        found = cells[label]
+        if len(found) <= 1:
+            names.append(label)
+            continue
+        names.extend(f"{label} {cell}" for cell in sorted(found))
+    return names
+
+
+def _input_cell(item: dict[str, Any], column: str) -> Any:
+    period = str(item.get("period_id") or "")
+    for precedent in _directs(item):
+        label = str(precedent.get("label") or "").strip()
+        cell = str(precedent.get("cell") or "").strip()
+        names = {label, f"{label} {cell}".strip()}
+        if column not in names:
+            continue
+        own = str(precedent.get("period_id") or "")
+        if own and own != period:
+            continue
+        return _shown_value(precedent)
+    return ""
+
+
+def _directs(item: dict[str, Any]) -> list[dict[str, Any]]:
+    formula = item.get("formula") if isinstance(item.get("formula"), dict) else {}
+    return direct_precedents(list(formula.get("precedents") or []))
+
+
+def _formula_of(item: dict[str, Any]) -> str:
+    formula = item.get("formula") if isinstance(item.get("formula"), dict) else {}
+    return str(formula.get("text") or "").strip()
+
+
+def _place(item: dict[str, Any], key: str) -> str:
+    return str(item.get(key) or "")
 
 
 _BLANK_STATUS = frozenset({"not_applicable", "empty"})

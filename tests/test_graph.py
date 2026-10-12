@@ -709,7 +709,7 @@ async def test_a_leading_row_is_read_without_the_ranker() -> None:
     assert embedder.calls == []
     assert topic.documents == []
     assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
-    assert len(ranker.calls) == 1
+    assert len(ranker.calls) == 3
 
 
 @pytest.mark.asyncio
@@ -931,7 +931,7 @@ async def test_capex_on_every_sheet_is_one_long_table() -> None:
     assert model.seen == []
     assert embedder.calls == []
     assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
-    assert len(ranker.calls) == 1
+    assert len(ranker.calls) == 3
     assert "Подтверждённого числа" not in draft
 
 
@@ -1168,4 +1168,137 @@ async def test_a_row_without_an_axis_keeps_its_own_periods() -> None:
     assert all(call["period_ids"] == [] for call in native)
     assert all(len(call["period_ids"]) == 24 for call in yearly)
     assert all("Y25" not in call["period_ids"] for call in yearly)
+
+
+def _ranker(*choices: tuple[str, dict[str, float]]) -> FakeRanker:
+    ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
+    for key, scores in choices:
+        ranker.push(key, scores)
+    return ranker
+
+
+def _investment_parser() -> FakeParser:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        catalog_row(
+            "invest",
+            "Total Investment",
+            sheet="Ratios",
+            label_path=["Project IRR"],
+            axis=["Ratios!r3"],
+        ),
+        _heading("irr-h", "Project IRR"),
+    ]
+    parser.axes = [
+        {
+            "id": "Ratios!r3",
+            "periods": [{"period_key": "Y1"}, {"period_key": "Y5"}, {"period_key": "Y6"}],
+        }
+    ]
+    inputs = [
+        {"cell": "F12", "label": "Revenue", "value": "15", "period_id": "Y1", "depth": 1},
+        {"cell": "F13", "label": "CAPEX", "value": "20", "period_id": "Y1", "depth": 1},
+    ]
+    first = observation("invest", "Y1", "-82610", "C1", label="Total Investment")
+    first["formula"] = {"text": "=F12+F13", "precedents": inputs}
+    fifth = observation(
+        "invest", "Y5", "0", "C5", status="zero_explicit", label="Total Investment"
+    )
+    fifth["formula"] = {"text": "", "precedents": []}
+    sixth = observation("invest", "Y6", "1", "C6", label="Total Investment")
+    sixth["formula"] = {"text": "=F12+F13+1", "precedents": inputs}
+    parser.observations[("job-1", "invest")] = [first, fifth, sixth]
+    return parser
+
+
+@pytest.mark.asyncio
+async def test_a_formula_question_does_not_print_the_series() -> None:
+    ranker = _ranker(
+        ("values", {"values": 0.40, "structure": 0.35, "reading": 0.05}),
+        ("structure", {"structure": 0.80, "values": 0.10}),
+        ("formula", {"formula": 0.90, "inputs": 0.05, "adjustments": 0.02}),
+    )
+    snap = await _turn(
+        _graph(_investment_parser(), ScriptedModel(), FakeTopic(), ranker),
+        "Какая формула расчета Total Investment?",
+        thread="formula",
+    )
+    draft = snap.values["draft"]
+    assert "=F12+F13" in draft
+    assert "Ratios" in draft
+    assert "Project IRR" in draft
+    assert "-82610" not in draft
+
+
+@pytest.mark.asyncio
+async def test_an_inputs_question_lists_labels_without_values() -> None:
+    ranker = _ranker(
+        ("structure", {"structure": 0.90, "values": 0.05, "reading": 0.02}),
+        ("inputs", {"inputs": 0.90, "formula": 0.05, "adjustments": 0.02}),
+    )
+    snap = await _turn(
+        _graph(_investment_parser(), ScriptedModel(), FakeTopic(), ranker),
+        "Какие атрибуты участвуют в расчете Total Investment?",
+        thread="inputs",
+    )
+    draft = snap.values["draft"]
+    assert "Revenue" in draft
+    assert "CAPEX" in draft
+    assert "F12" in draft
+    assert "F13" in draft
+    assert "-82610" not in draft
+    assert "15" not in draft
+
+
+@pytest.mark.asyncio
+async def test_adjustments_are_the_broken_periods_only() -> None:
+    ranker = _ranker(
+        ("structure", {"structure": 0.90, "values": 0.05, "reading": 0.02}),
+        ("adjustments", {"adjustments": 0.90, "formula": 0.05, "inputs": 0.02}),
+    )
+    snap = await _turn(
+        _graph(_investment_parser(), ScriptedModel(), FakeTopic(), ranker),
+        "Где ручная правка Total Investment?",
+        thread="adjust",
+    )
+    draft = snap.values["draft"]
+    assert "Y5" in draft
+    assert "Y6" in draft
+    assert "=F12+F13+1" in draft
+    assert "-82610" not in draft
+    assert "| Y1 |" not in draft
+
+
+@pytest.mark.asyncio
+async def test_values_keep_the_series_and_add_formula_and_inputs() -> None:
+    snap = await _turn(
+        _graph(_investment_parser(), ScriptedModel(), FakeTopic(), FakeRanker()),
+        "Выведи мне Total Investment",
+        thread="values",
+    )
+    draft = snap.values["draft"]
+    assert "-82610" in draft
+    assert "=F12+F13" in draft
+    assert "Revenue" in draft
+    assert "CAPEX" in draft
+    assert "15" in draft
+    assert "20" in draft
+    assert "value_status" not in draft
+    assert "normalized_value" not in draft
+
+
+@pytest.mark.asyncio
+async def test_a_reading_adds_no_new_number() -> None:
+    ranker = _ranker(("reading", {"reading": 0.90, "values": 0.05, "structure": 0.02}))
+    model = ScriptedModel().push_text("Сумма отрицательная в первом периоде и нулевая позже.")
+    snap = await _turn(
+        _graph(_investment_parser(), model, FakeTopic(), ranker),
+        "Какое заключение по Total Investment?",
+        thread="reading",
+    )
+    draft = snap.values["draft"]
+    assert "-82610" in draft
+    assert "отрицательная" in draft
+    assert "Подтверждённого числа" not in draft
+    assert model.seen
 
