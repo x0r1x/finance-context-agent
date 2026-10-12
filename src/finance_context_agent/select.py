@@ -125,6 +125,32 @@ def _prefer_live(hits: list[tuple[dict[str, Any], str]]) -> list[dict[str, Any]]
     return chosen
 
 
+def children_of(heading: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Live rows directly under a section heading. The heading itself is not a child."""
+    target = " ".join(heading.casefold().split())
+    if not target:
+        return []
+    found: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("hidden") is True:
+            continue
+        if row.get("disposition") == "excluded" or row.get("article_role") == "check":
+            continue
+        if _is_heading(row) or row.get("disposition") not in _LIVE:
+            continue
+        path = row.get("label_path") or []
+        if not isinstance(path, list) or not path:
+            continue
+        last = " ".join(str(path[-1] or "").casefold().split())
+        if last == target:
+            found.append(row)
+    return found
+
+
+def _is_heading(row: dict[str, Any]) -> bool:
+    return row.get("kind") == "abstract" or row.get("disposition") == "header"
+
+
 _LEAD_KEYS = ("label", "source_filename")
 
 

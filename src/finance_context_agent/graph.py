@@ -25,6 +25,7 @@ from finance_context_agent.prompts import (
 )
 from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
 from finance_context_agent.select import (
+    children_of,
     first_xlsx,
     is_book_list,
     is_greeting,
@@ -338,6 +339,50 @@ def build_graph(
             evidence=evidence,
         )
 
+    async def _offer_children(
+        rows: list[dict[str, Any]],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        steps: list[dict[str, Any]],
+        job_id: str,
+        book_name: str,
+        evidence: list[dict[str, Any]],
+        catalog: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        read_keys = {str(row.get("row_key") or "") for row in rows}
+        kids: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in rows:
+            for kid in children_of(str(row.get("label") or ""), catalog):
+                key = str(kid.get("row_key") or "")
+                if not key or key in read_keys or key in seen:
+                    continue
+                seen.add(key)
+                kids.append(kid)
+        if not kids:
+            return None
+        if len(seen) == 1:
+            return await _read_row(
+                kids[:1],
+                messages,
+                question=question,
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+                catalog=catalog,
+                follow=False,
+            )
+        return _spoken(
+            messages,
+            which_row(_menu_labels(kids)),
+            steps=steps,
+            job_id=job_id,
+            book_name=book_name,
+            evidence=evidence,
+        )
+
     async def _read_row(
         rows: list[dict[str, Any]],
         messages: list[dict[str, Any]],
@@ -347,6 +392,8 @@ def build_graph(
         job_id: str,
         book_name: str,
         evidence: list[dict[str, Any]],
+        catalog: list[dict[str, Any]],
+        follow: bool = True,
     ) -> dict[str, Any]:
         keys, missed = await _period_keys(question, rows, job_id)
         if missed or not keys:
@@ -369,15 +416,36 @@ def build_graph(
         )
         result = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
         found = [item for item in (result.get("observations") or []) if isinstance(item, dict)]
-        evidence = [*evidence, *found]
         steps = [*steps, {"kind": "tool", "name": "read_cells"}]
+        if _series_blank(found):
+            if follow:
+                offered = await _offer_children(
+                    rows,
+                    messages,
+                    question=question,
+                    steps=steps,
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=evidence,
+                    catalog=catalog,
+                )
+                if offered is not None:
+                    return offered
+            return _spoken(
+                messages,
+                "не нашёл",
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+            )
         return _spoken(
             messages,
             _series_text(found),
             steps=steps,
             job_id=job_id,
             book_name=book_name,
-            evidence=evidence,
+            evidence=[*evidence, *found],
         )
 
     async def _period_keys(
@@ -459,7 +527,10 @@ def build_graph(
                 evidence=evidence,
                 gaps=gaps,
             )
-        matched = labels_named(question, loaded if isinstance(loaded, list) else [])
+        catalog = (
+            [row for row in loaded if isinstance(row, dict)] if isinstance(loaded, list) else []
+        )
+        matched = labels_named(question, catalog)
         if not matched:
             return None
         grouped: dict[str, list[dict[str, Any]]] = {}
@@ -483,14 +554,34 @@ def build_graph(
                 evidence=evidence,
             )
         chosen = [group[0] for group in grouped.values()]
+        opened = _rows_under(chosen, catalog)
+        if not opened:
+            return _spoken(
+                messages,
+                "не нашёл",
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+            )
+        if len({str(row.get("row_key") or "") for row in opened}) > 1:
+            return _spoken(
+                messages,
+                which_row(_menu_labels(opened)),
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+            )
         return await _read_row(
-            chosen,
+            opened,
             messages,
             question=question,
             steps=steps,
             job_id=job_id,
             book_name=book_name,
             evidence=evidence,
+            catalog=catalog,
         )
 
     async def model_node(state: dict[str, Any]) -> dict[str, Any]:
@@ -784,6 +875,54 @@ def _axis_ids(rows: list[dict[str, Any]], axes: list[dict[str, Any]]) -> list[st
     if found:
         return found
     return [str(axis.get("id")) for axis in axes if axis.get("id")]
+
+
+def _is_heading(row: dict[str, Any]) -> bool:
+    return row.get("kind") == "abstract" or row.get("disposition") == "header"
+
+
+def _rows_under(
+    chosen: list[dict[str, Any]], catalog: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    opened: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in chosen:
+        rows = children_of(str(row.get("label") or ""), catalog) if _is_heading(row) else [row]
+        for item in rows:
+            key = str(item.get("row_key") or "")
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            opened.append(item)
+    return opened
+
+
+def _menu_labels(rows: list[dict[str, Any]]) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        label = " ".join(str(row.get("label") or "").split())
+        folded = label.casefold()
+        if not label or folded in seen:
+            continue
+        seen.add(folded)
+        names.append(label)
+    return names
+
+
+_BLANK_STATUS = frozenset({"not_applicable", "empty"})
+
+
+def _observation_blank(item: dict[str, Any]) -> bool:
+    if str(item.get("value_status") or "") in _BLANK_STATUS:
+        return True
+    value = item.get("value")
+    return value is None or str(value).strip() == ""
+
+
+def _series_blank(observations: list[dict[str, Any]]) -> bool:
+    return all(_observation_blank(item) for item in observations)
 
 
 def _series_text(observations: list[dict[str, Any]]) -> str:
