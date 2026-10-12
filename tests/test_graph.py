@@ -4,7 +4,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.graph import build_graph
 from finance_context_agent.prompts import system_prompt
-from finance_context_agent.select import children_of, labels_named, markdown_table, summary_text
+from finance_context_agent.select import heading_named, labels_named, markdown_table, summary_text
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
 from tests.fakes import (
@@ -45,52 +45,45 @@ def test_a_label_matches_only_as_its_own_span() -> None:
     assert labels_named("GP?", [short]) == [short]
 
 
-def test_children_of_a_heading_are_the_live_rows_under_it() -> None:
-    header = {
-        "label": "CAPEX",
-        "row_key": "h",
-        "disposition": "header",
-        "kind": "abstract",
-        "label_path": ["CAPEX"],
-    }
-    maintenance = {
-        "label": "Maintenance Capex",
-        "row_key": "m",
+def test_a_parenthetical_qualifier_keeps_the_same_attribute() -> None:
+    header = {"label": "CAPEX", "row_key": "h", "disposition": "header", "kind": "abstract"}
+    construction = {
+        "label": "CAPEX (including SPV costs)",
+        "row_key": "build",
         "disposition": "mapped",
-        "label_path": ["CAPEX"],
+        "sheet": "Costs",
     }
-    growth = {
-        "label": "Growth Capex",
-        "row_key": "g",
+    irr = {
+        "label": "CAPEX (incl. SPV costs)",
+        "row_key": "irr",
         "disposition": "mapped",
-        "label_path": ["  capex "],
+        "sheet": "Returns",
     }
-    twin = {
-        "label": "Growth Capex",
-        "row_key": "g2",
-        "disposition": "abstained",
-        "label_path": ["CAPEX"],
-    }
-    skipped = [
-        {"label": "Old", "row_key": "x", "disposition": "excluded", "label_path": ["CAPEX"]},
+    rows = [
+        header,
+        construction,
+        irr,
+        {"label": "Construction Cost (k£)", "row_key": "cost", "disposition": "mapped"},
+        {"label": "Total Costs (k£)", "row_key": "total", "disposition": "mapped"},
+        {"label": "EBITDA Margin", "row_key": "margin", "disposition": "mapped"},
+        {"label": "Maintenance Capex", "row_key": "maint", "disposition": "mapped"},
+        {"label": "Total CAPEX", "row_key": "plain", "disposition": "mapped"},
+        {"label": "Old", "row_key": "x", "disposition": "excluded"},
+        {"label": "CAPEX (hidden)", "row_key": "s", "disposition": "mapped", "hidden": True},
         {
-            "label": "Secret",
-            "row_key": "s",
-            "disposition": "mapped",
-            "hidden": True,
-            "label_path": ["CAPEX"],
-        },
-        {
-            "label": "Check",
+            "label": "CAPEX (check)",
             "row_key": "c",
             "disposition": "mapped",
             "article_role": "check",
-            "label_path": ["CAPEX"],
         },
-        {"label": "Revenue", "row_key": "r", "disposition": "mapped", "label_path": ["P&L"]},
     ]
-    found = children_of("CAPEX", [header, maintenance, growth, twin, *skipped])
-    assert [row["row_key"] for row in found] == ["m", "g", "g2"]
+    named = labels_named("выведи мне значения CAPEX по всему интервалу", rows)
+    assert [row["row_key"] for row in named] == ["build", "irr"]
+    assert heading_named("Выведи мне Capex", [header]) is True
+    assert heading_named("Какой показатель?", [header]) is False
+    twin = {"label": "CAPEX (incl. SPV costs)", "row_key": "irr-b", "disposition": "mapped"}
+    both = labels_named("CAPEX", [irr, twin])
+    assert {row["row_key"] for row in both} == {"irr", "irr-b"}
 
 
 def test_a_summary_section_is_a_table() -> None:
@@ -858,7 +851,7 @@ def _forecast(*keys: str) -> list[dict]:
 
 
 @pytest.mark.asyncio
-async def test_a_capex_heading_offers_the_labels_under_it() -> None:
+async def test_a_heading_does_not_offer_unrelated_children() -> None:
     parser = FakeParser()
     parser.rows["job-1"] = [
         _heading("capex", "CAPEX"),
@@ -866,42 +859,99 @@ async def test_a_capex_heading_offers_the_labels_under_it() -> None:
         catalog_row("growth", "Growth Capex", label_path=["CAPEX"]),
     ]
     parser.axes = _forecast("Y1", "Y2", "Y3")
-    parser.observations[("job-1", "capex")] = [
-        observation("capex", "Y1", "", "C1", status="not_applicable", label="CAPEX"),
-        observation("capex", "Y2", "", "C2", status="not_applicable", label="CAPEX"),
-        observation("capex", "Y3", "", "C3", status="not_applicable", label="CAPEX"),
-    ]
     model = ScriptedModel()
     snap = await _turn(
         _graph(parser, model, FakeTopic(), FakeRanker()),
         "Выведи мне Capex",
     )
-    draft = snap.values["draft"]
     assert parser.observation_calls == []
-    assert "Maintenance Capex" in draft
-    assert "Growth Capex" in draft
-    assert "not_applicable" not in draft
+    assert snap.values["draft"] == "не нашёл"
     assert model.seen == []
 
 
 @pytest.mark.asyncio
-async def test_one_child_under_a_heading_is_read() -> None:
+async def test_capex_on_every_sheet_is_one_long_table() -> None:
     parser = FakeParser()
     parser.rows["job-1"] = [
         _heading("capex", "CAPEX"),
-        catalog_row("maint", "Maintenance Capex", label_path=["CAPEX"]),
+        catalog_row("cost", "Construction Cost (k£)", label_path=["CAPEX"]),
+        catalog_row("total", "Total Costs (k£)", label_path=["CAPEX"]),
+        catalog_row(
+            "build",
+            "CAPEX (including SPV costs)",
+            sheet="Costs",
+            label_path=["COSTS DURING CONSTRUCTION"],
+        ),
+        catalog_row(
+            "irr",
+            "CAPEX (incl. SPV costs)",
+            sheet="Returns",
+            label_path=["Project IRR"],
+        ),
     ]
-    parser.axes = _forecast("Y1")
-    parser.observations[("job-1", "maint")] = [
-        observation("maint", "Y1", "7", "C1", label="Maintenance Capex")
+    parser.axes = _forecast("Y1", "Y2")
+    parser.observations[("job-1", "build")] = [
+        observation("build", "Y1", "10", "C1", label="CAPEX (including SPV costs)"),
+        observation("build", "Y2", "12", "C2", label="CAPEX (including SPV costs)"),
+    ]
+    parser.observations[("job-1", "irr")] = [
+        observation("irr", "Y1", "3", "C3", label="CAPEX (incl. SPV costs)"),
+        observation("irr", "Y2", "4", "C4", label="CAPEX (incl. SPV costs)"),
+    ]
+    model = ScriptedModel()
+    ranker = FakeRanker()
+    embedder = FakeEmbed()
+    snap = await _turn(
+        _graph(parser, model, FakeTopic(), ranker, embedder),
+        "выведи мне значения CAPEX по всему интервалу",
+    )
+    draft = snap.values["draft"]
+    assert [call["row_key"] for call in parser.observation_calls] == ["build", "irr"]
+    assert [call["period_ids"] for call in parser.observation_calls] == [["Y1", "Y2"], ["Y1", "Y2"]]
+    assert "| sheet | section | label | period_id | value |" in draft
+    assert "| --- |" in draft
+    assert "Costs" in draft
+    assert "Returns" in draft
+    assert "COSTS DURING CONSTRUCTION" in draft
+    assert "Project IRR" in draft
+    assert "CAPEX (including SPV costs)" in draft
+    assert "CAPEX (incl. SPV costs)" in draft
+    assert "10" in draft
+    assert "12" in draft
+    assert "3" in draft
+    assert "4" in draft
+    assert "Какая строка" not in draft
+    assert "Construction Cost" not in draft
+    assert model.seen == []
+    assert embedder.calls == []
+    assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
+    assert len(ranker.calls) == 1
+    assert "Подтверждённого числа" not in draft
+
+
+@pytest.mark.asyncio
+async def test_an_empty_series_does_not_read_unrelated_children() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        catalog_row("capex", "CAPEX"),
+        catalog_row("maint", "Maintenance Capex", label_path=["CAPEX"]),
+        catalog_row("growth", "Growth Capex", label_path=["CAPEX"]),
+    ]
+    parser.axes = _forecast("Y1", "Y2")
+    parser.observations[("job-1", "capex")] = [
+        observation("capex", "Y1", "", "C1", status="not_applicable", label="CAPEX"),
+        observation("capex", "Y2", "", "C2", status="empty", label="CAPEX"),
     ]
     snap = await _turn(
         _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
         "Выведи мне Capex",
     )
-    assert parser.observation_calls[-1]["row_key"] == "maint"
-    assert "capex" not in {call["row_key"] for call in parser.observation_calls}
-    assert "7" in snap.values["draft"]
+    draft = snap.values["draft"]
+    assert [call["row_key"] for call in parser.observation_calls] == ["capex"]
+    assert draft == "не нашёл"
+    assert "Maintenance Capex" not in draft
+    assert "not_applicable" not in draft
+    assert "| --- |" not in draft
 
 
 @pytest.mark.asyncio
@@ -926,31 +976,6 @@ async def test_a_live_capex_row_is_read_ahead_of_its_heading() -> None:
     assert "12" in snap.values["draft"]
     assert "| --- |" in snap.values["draft"]
     assert "Maintenance Capex" not in snap.values["draft"]
-
-
-@pytest.mark.asyncio
-async def test_an_empty_series_offers_children_instead_of_statuses() -> None:
-    parser = FakeParser()
-    parser.rows["job-1"] = [
-        catalog_row("capex", "CAPEX"),
-        catalog_row("maint", "Maintenance Capex", label_path=["CAPEX"]),
-        catalog_row("growth", "Growth Capex", label_path=["CAPEX"]),
-    ]
-    parser.axes = _forecast("Y1", "Y2")
-    parser.observations[("job-1", "capex")] = [
-        observation("capex", "Y1", "", "C1", status="not_applicable", label="CAPEX"),
-        observation("capex", "Y2", "", "C2", status="empty", label="CAPEX"),
-    ]
-    snap = await _turn(
-        _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
-        "Выведи мне Capex",
-    )
-    draft = snap.values["draft"]
-    assert [call["row_key"] for call in parser.observation_calls] == ["capex"]
-    assert "Maintenance Capex" in draft
-    assert "Growth Capex" in draft
-    assert "not_applicable" not in draft
-    assert "| --- |" not in draft
 
 
 @pytest.mark.asyncio
@@ -988,7 +1013,7 @@ async def test_an_empty_child_is_not_read_again() -> None:
         _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
         "Выведи мне Capex",
     )
-    assert [call["row_key"] for call in parser.observation_calls] == ["capex", "maint"]
+    assert [call["row_key"] for call in parser.observation_calls] == ["capex"]
     assert snap.values["draft"] == "не нашёл"
 
 
@@ -1003,4 +1028,54 @@ async def test_a_heading_without_children_is_not_read() -> None:
     )
     assert parser.observation_calls == []
     assert snap.values["draft"] == "не нашёл"
+
+
+@pytest.mark.asyncio
+async def test_a_long_axis_is_cut_per_row_and_says_so() -> None:
+    parser = FakeParser()
+    keys = [f"Y{index}" for index in range(1, 31)]
+    parser.rows["job-1"] = [
+        catalog_row("build", "CAPEX (including SPV costs)", sheet="Costs"),
+        catalog_row("irr", "CAPEX (incl. SPV costs)", sheet="Returns"),
+    ]
+    parser.axes = _forecast(*keys)
+    parser.observations[("job-1", "build")] = [
+        observation("build", "Y1", "10", "C1"),
+        observation("build", "Y25", "99", "C25"),
+    ]
+    parser.observations[("job-1", "irr")] = [observation("irr", "Y1", "3", "C3")]
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
+        "выведи мне значения CAPEX по всему интервалу",
+    )
+    draft = snap.values["draft"]
+    lengths = [len(call["period_ids"]) for call in parser.observation_calls]
+    asked = {period for call in parser.observation_calls for period in call["period_ids"]}
+    assert lengths == [24, 24]
+    assert "Y25" not in asked
+    assert "99" not in draft
+    assert "10" in draft
+    assert "Показана только часть интервала." in draft
+    assert "Подтверждённого числа" not in draft
+
+
+@pytest.mark.asyncio
+async def test_a_year_inside_the_label_stays_in_the_table() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        catalog_row("dated", "CAPEX (2024)", sheet="Costs", label_path=["Build"]),
+        catalog_row("irr", "CAPEX (incl. SPV costs)", sheet="Returns", label_path=["IRR"]),
+    ]
+    parser.axes = _forecast("Y1")
+    parser.observations[("job-1", "dated")] = [observation("dated", "Y1", "10", "C1")]
+    parser.observations[("job-1", "irr")] = [observation("irr", "Y1", "12", "C2")]
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
+        "Выведи мне Capex",
+    )
+    draft = snap.values["draft"]
+    assert "2024" in draft
+    assert "10" in draft
+    assert "12" in draft
+    assert "Подтверждённого числа" not in draft
 

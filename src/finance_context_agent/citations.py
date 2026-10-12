@@ -309,6 +309,11 @@ def _allow_observation(allowed: set[str], observation: dict[str, Any]) -> None:
     _allow(allowed, observation.get("value"))
     _allow(allowed, observation.get("normalized_value"))
     _allow_period(allowed, observation.get("period_id"))
+    for key in ("label", "sheet", "section"):
+        raw = observation.get(key)
+        if isinstance(raw, str):
+            for token in NUMBER.findall(raw):
+                _allow(allowed, token)
     formula_text, precedents = _formula_parts(observation)
     for token in NUMBER.findall(formula_text):
         _allow(allowed, token)

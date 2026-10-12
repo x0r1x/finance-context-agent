@@ -54,26 +54,59 @@ def is_book_list(question: str) -> bool:
 
 _LIVE = frozenset({"mapped", "abstained"})
 _QUESTION_MARK = "?!."
+_PARENS = re.compile(r"\([^()]*\)")
 
 
 def labels_named(question: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Catalog rows whose full label is written in the question. No phrase list."""
+    """Live rows whose label core is a bounded phrase in the question. No phrase list."""
+    return _prefer_live(_without_shorter(_core_hits(question, rows, value_only=True)))
+
+
+def heading_named(question: str, rows: list[dict[str, Any]]) -> bool:
+    """True when a section heading's core is written in the question."""
+    return bool(_core_hits(question, rows, value_only=False))
+
+
+def _core_hits(
+    question: str, rows: list[dict[str, Any]], *, value_only: bool
+) -> list[tuple[dict[str, Any], str]]:
     folded = " ".join(question.casefold().split())
     body = _question_body(question)
     hits: list[tuple[dict[str, Any], str]] = []
     for row in rows:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or row.get("hidden") is True:
             continue
-        label = " ".join(str(row.get("label") or "").casefold().split())
-        if not label:
+        if value_only and not _value_row(row):
             continue
-        if len(label) < 3:
-            if body == label:
-                hits.append((row, label))
+        if not value_only and not _is_heading(row):
             continue
-        if _bounded_phrase(folded, label):
-            hits.append((row, label))
-    return _prefer_live(_without_shorter(hits))
+        core = _label_core(str(row.get("label") or ""))
+        if not core:
+            continue
+        if len(core) < 3:
+            if body == core:
+                hits.append((row, core))
+            continue
+        if _bounded_phrase(folded, core):
+            hits.append((row, core))
+    return hits
+
+
+def _value_row(row: dict[str, Any]) -> bool:
+    if row.get("disposition") == "excluded" or row.get("article_role") == "check":
+        return False
+    if _is_heading(row) or row.get("disposition") not in _LIVE:
+        return False
+    return True
+
+
+def _label_core(label: str) -> str:
+    text = " ".join(label.casefold().split())
+    previous = ""
+    while previous != text:
+        previous = text
+        text = " ".join(_PARENS.sub(" ", text).split())
+    return text
 
 
 def _question_body(question: str) -> str:
@@ -125,28 +158,6 @@ def _prefer_live(hits: list[tuple[dict[str, Any], str]]) -> list[dict[str, Any]]
     return chosen
 
 
-def children_of(heading: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Live rows directly under a section heading. The heading itself is not a child."""
-    target = " ".join(heading.casefold().split())
-    if not target:
-        return []
-    found: list[dict[str, Any]] = []
-    for row in rows:
-        if not isinstance(row, dict) or row.get("hidden") is True:
-            continue
-        if row.get("disposition") == "excluded" or row.get("article_role") == "check":
-            continue
-        if _is_heading(row) or row.get("disposition") not in _LIVE:
-            continue
-        path = row.get("label_path") or []
-        if not isinstance(path, list) or not path:
-            continue
-        last = " ".join(str(path[-1] or "").casefold().split())
-        if last == target:
-            found.append(row)
-    return found
-
-
 def _is_heading(row: dict[str, Any]) -> bool:
     return row.get("kind") == "abstract" or row.get("disposition") == "header"
 
@@ -154,10 +165,12 @@ def _is_heading(row: dict[str, Any]) -> bool:
 _LEAD_KEYS = ("label", "source_filename")
 
 
-def markdown_table(records: list[dict[str, Any]]) -> str | None:
+def markdown_table(
+    records: list[dict[str, Any]], *, order: list[str] | None = None
+) -> str | None:
     """A GFM table when the records are tabular. ``None`` leaves the reply a sentence."""
     rows = [row for row in records if isinstance(row, dict) and row]
-    columns = _columns(rows)
+    columns = [name for name in order if name] if order is not None else _columns(rows)
     if not rows or not columns:
         return None
     if len(rows) < 2 and len(columns) < 2:
@@ -231,12 +244,3 @@ def _summary_line(row: dict[str, Any]) -> str:
     if label and bits:
         return f"{label}: {', '.join(bits)}"
     return label
-
-
-def which_row(labels: list[str]) -> str:
-    names = [label.strip() for label in labels if label.strip()]
-    if not names:
-        return "Какая строка нужна?"
-    if len(names) == 1:
-        return f"Уточните строку: {names[0]}."
-    return "Какая строка: " + ", ".join(names) + "?"

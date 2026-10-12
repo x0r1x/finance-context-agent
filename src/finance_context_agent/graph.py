@@ -25,15 +25,14 @@ from finance_context_agent.prompts import (
 )
 from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
 from finance_context_agent.select import (
-    children_of,
     first_xlsx,
+    heading_named,
     is_book_list,
     is_greeting,
     is_summary,
     labels_named,
     markdown_table,
     summary_text,
-    which_row,
 )
 from finance_context_agent.settings import Settings
 from finance_context_agent.text_numbers import NUMBER
@@ -307,82 +306,6 @@ def build_graph(
                 tools=[],
             )
 
-    async def _ask_row(
-        labels: list[str],
-        messages: list[dict[str, Any]],
-        *,
-        steps: list[dict[str, Any]],
-        job_id: str,
-        book_name: str,
-        prior_user: str,
-        prior_answer: str,
-        evidence: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        prompt = "Спроси, какая строка нужна, и не называй число. Строки: " + ", ".join(labels)
-        result = await model.complete(
-            messages=[
-                _system(book_name, job_id, prior_user, prior_answer),
-                *messages,
-                {"role": "user", "content": prompt},
-            ],
-            tools=[],
-        )
-        text = _drop_offer(str(result.get("content") or "").strip())
-        if not text or NUMBER.findall(text):
-            text = which_row(labels)
-        return _spoken(
-            messages,
-            text,
-            steps=steps,
-            job_id=job_id,
-            book_name=book_name,
-            evidence=evidence,
-        )
-
-    async def _offer_children(
-        rows: list[dict[str, Any]],
-        messages: list[dict[str, Any]],
-        *,
-        question: str,
-        steps: list[dict[str, Any]],
-        job_id: str,
-        book_name: str,
-        evidence: list[dict[str, Any]],
-        catalog: list[dict[str, Any]],
-    ) -> dict[str, Any] | None:
-        read_keys = {str(row.get("row_key") or "") for row in rows}
-        kids: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for row in rows:
-            for kid in children_of(str(row.get("label") or ""), catalog):
-                key = str(kid.get("row_key") or "")
-                if not key or key in read_keys or key in seen:
-                    continue
-                seen.add(key)
-                kids.append(kid)
-        if not kids:
-            return None
-        if len(seen) == 1:
-            return await _read_row(
-                kids[:1],
-                messages,
-                question=question,
-                steps=steps,
-                job_id=job_id,
-                book_name=book_name,
-                evidence=evidence,
-                catalog=catalog,
-                follow=False,
-            )
-        return _spoken(
-            messages,
-            which_row(_menu_labels(kids)),
-            steps=steps,
-            job_id=job_id,
-            book_name=book_name,
-            evidence=evidence,
-        )
-
     async def _read_row(
         rows: list[dict[str, Any]],
         messages: list[dict[str, Any]],
@@ -392,11 +315,35 @@ def build_graph(
         job_id: str,
         book_name: str,
         evidence: list[dict[str, Any]],
-        catalog: list[dict[str, Any]],
-        follow: bool = True,
     ) -> dict[str, Any]:
-        keys, missed = await _period_keys(question, rows, job_id)
-        if missed or not keys:
+        share = max(1, settings.observation_cap // max(len(rows), 1))
+        found: list[dict[str, Any]] = []
+        partial = False
+        for row in rows:
+            keys, missed = await _period_keys(question, [row], job_id)
+            if missed or not keys:
+                continue
+            if len(keys) > share:
+                partial = True
+                keys = keys[:share]
+            row_key = str(row.get("row_key") or "")
+            if not row_key:
+                continue
+            outcome = await run_tool(
+                "read_cells",
+                {"row_keys": [row_key], "periods": keys},
+                parser=parser,
+                job_id=job_id,
+                evidence=evidence,
+                settings=settings,
+            )
+            result = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+            steps = [*steps, {"kind": "tool", "name": "read_cells"}]
+            for item in result.get("observations") or []:
+                if isinstance(item, dict):
+                    found.append(_stamp(item, row))
+        kept = [item for item in found if not _observation_blank(item)]
+        if not kept:
             return _spoken(
                 messages,
                 "не нашёл",
@@ -405,47 +352,16 @@ def build_graph(
                 book_name=book_name,
                 evidence=evidence,
             )
-        row_keys = [str(row.get("row_key") or "") for row in rows if str(row.get("row_key") or "")]
-        outcome = await run_tool(
-            "read_cells",
-            {"row_keys": row_keys, "periods": keys},
-            parser=parser,
-            job_id=job_id,
-            evidence=evidence,
-            settings=settings,
-        )
-        result = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
-        found = [item for item in (result.get("observations") or []) if isinstance(item, dict)]
-        steps = [*steps, {"kind": "tool", "name": "read_cells"}]
-        if _series_blank(found):
-            if follow:
-                offered = await _offer_children(
-                    rows,
-                    messages,
-                    question=question,
-                    steps=steps,
-                    job_id=job_id,
-                    book_name=book_name,
-                    evidence=evidence,
-                    catalog=catalog,
-                )
-                if offered is not None:
-                    return offered
-            return _spoken(
-                messages,
-                "не нашёл",
-                steps=steps,
-                job_id=job_id,
-                book_name=book_name,
-                evidence=evidence,
-            )
+        text = _attribute_text(rows, kept)
+        if partial:
+            text = f"{text}\n\nПоказана только часть интервала."
         return _spoken(
             messages,
-            _series_text(found),
+            text,
             steps=steps,
             job_id=job_id,
             book_name=book_name,
-            evidence=[*evidence, *found],
+            evidence=[*evidence, *kept],
         )
 
     async def _period_keys(
@@ -471,7 +387,7 @@ def build_graph(
             keys.append(key)
         if not keys:
             return [], True
-        return keys[: settings.observation_cap], False
+        return keys, False
 
     async def _row_turn(
         state: dict[str, Any],
@@ -480,8 +396,6 @@ def build_graph(
         question: str,
         job_id: str,
         book_name: str,
-        prior_user: str,
-        prior_answer: str,
     ) -> dict[str, Any] | None:
         if is_greeting(question) or is_summary(question) or is_book_list(question):
             return None
@@ -532,56 +446,24 @@ def build_graph(
         )
         matched = labels_named(question, catalog)
         if not matched:
+            if heading_named(question, catalog):
+                return _spoken(
+                    messages,
+                    "не нашёл",
+                    steps=steps,
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=evidence,
+                )
             return None
-        grouped: dict[str, list[dict[str, Any]]] = {}
-        for row in matched:
-            label = " ".join(str(row.get("label") or "").split())
-            grouped.setdefault(label.casefold(), []).append(row)
-        ambiguous = [
-            str(group[0].get("label") or "")
-            for group in grouped.values()
-            if len({str(item.get("row_key") or "") for item in group}) > 1
-        ]
-        if ambiguous:
-            return await _ask_row(
-                ambiguous,
-                messages,
-                steps=steps,
-                job_id=job_id,
-                book_name=book_name,
-                prior_user=prior_user,
-                prior_answer=prior_answer,
-                evidence=evidence,
-            )
-        chosen = [group[0] for group in grouped.values()]
-        opened = _rows_under(chosen, catalog)
-        if not opened:
-            return _spoken(
-                messages,
-                "не нашёл",
-                steps=steps,
-                job_id=job_id,
-                book_name=book_name,
-                evidence=evidence,
-            )
-        if len({str(row.get("row_key") or "") for row in opened}) > 1:
-            return _spoken(
-                messages,
-                which_row(_menu_labels(opened)),
-                steps=steps,
-                job_id=job_id,
-                book_name=book_name,
-                evidence=evidence,
-            )
         return await _read_row(
-            opened,
+            matched,
             messages,
             question=question,
             steps=steps,
             job_id=job_id,
             book_name=book_name,
             evidence=evidence,
-            catalog=catalog,
         )
 
     async def model_node(state: dict[str, Any]) -> dict[str, Any]:
@@ -623,8 +505,6 @@ def build_graph(
                 question=question,
                 job_id=job_id,
                 book_name=book_name,
-                prior_user=prior_user,
-                prior_answer=prior_answer,
             )
             if picked is not None:
                 return picked
@@ -877,38 +757,51 @@ def _axis_ids(rows: list[dict[str, Any]], axes: list[dict[str, Any]]) -> list[st
     return [str(axis.get("id")) for axis in axes if axis.get("id")]
 
 
-def _is_heading(row: dict[str, Any]) -> bool:
-    return row.get("kind") == "abstract" or row.get("disposition") == "header"
+def _stamp(item: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    stamped = dict(item)
+    stamped["sheet"] = str(row.get("sheet") or "")
+    stamped["section"] = _section_name(row)
+    label = " ".join(str(row.get("label") or "").split())
+    if label:
+        stamped["label"] = label
+    return stamped
 
 
-def _rows_under(
-    chosen: list[dict[str, Any]], catalog: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    opened: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for row in chosen:
-        rows = children_of(str(row.get("label") or ""), catalog) if _is_heading(row) else [row]
-        for item in rows:
-            key = str(item.get("row_key") or "")
-            if key and key in seen:
-                continue
-            if key:
-                seen.add(key)
-            opened.append(item)
-    return opened
+def _section_name(row: dict[str, Any]) -> str:
+    path = row.get("label_path") or []
+    if not isinstance(path, list):
+        return ""
+    label = " ".join(str(row.get("label") or "").split()).casefold()
+    parts = [" ".join(str(item or "").split()) for item in path]
+    parts = [part for part in parts if part]
+    if not parts:
+        return ""
+    if parts[-1].casefold() == label:
+        return parts[-2] if len(parts) > 1 else ""
+    return parts[-1]
 
 
-def _menu_labels(rows: list[dict[str, Any]]) -> list[str]:
-    names: list[str] = []
-    seen: set[str] = set()
-    for row in rows:
-        label = " ".join(str(row.get("label") or "").split())
-        folded = label.casefold()
-        if not label or folded in seen:
-            continue
-        seen.add(folded)
-        names.append(label)
-    return names
+def _attribute_text(rows: list[dict[str, Any]], observations: list[dict[str, Any]]) -> str:
+    by_key: dict[str, list[dict[str, Any]]] = {}
+    for item in observations:
+        by_key.setdefault(str(item.get("row_key") or ""), []).append(item)
+    present = [row for row in rows if by_key.get(str(row.get("row_key") or ""))]
+    if len(present) < 2:
+        return _series_text(observations)
+    records = [
+        {
+            "sheet": item.get("sheet") or "",
+            "section": item.get("section") or "",
+            "label": item.get("label") or "",
+            "period_id": item.get("period_id") or "",
+            "value": "" if item.get("value") is None else item.get("value"),
+        }
+        for item in observations
+    ]
+    table = markdown_table(
+        records, order=["sheet", "section", "label", "period_id", "value"]
+    )
+    return table or "не нашёл"
 
 
 _BLANK_STATUS = frozenset({"not_applicable", "empty"})
@@ -919,10 +812,6 @@ def _observation_blank(item: dict[str, Any]) -> bool:
         return True
     value = item.get("value")
     return value is None or str(value).strip() == ""
-
-
-def _series_blank(observations: list[dict[str, Any]]) -> bool:
-    return all(_observation_blank(item) for item in observations)
 
 
 def _series_text(observations: list[dict[str, Any]]) -> str:
