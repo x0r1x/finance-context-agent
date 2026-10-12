@@ -219,7 +219,7 @@ endpoints:
 
 A number the turn does not confirm is replaced with `Подтверждённого числа в срезе нет.` When the question asks how a row is calculated (`почему`, `из чего`, `как считается`, `какая формула`, `why`) and the observation has a formula text or a direct precedent, the answer quotes that formula text or a precedent cell.
 
-A greeting is one CLM choice of `books` or `other`, then one Gemma chat. A named summary is that choice, then `open_book` and `book_brief` in code, then Gemma without tools. A row question uses lexical search and, when several labels match, one more CLM choice. `OBSERVATION_CAP` still limits a `read_cells` slice. A truncated series is marked on the tool result.
+A greeting is one CLM choice of `books` or `other`, then one Gemma chat. A named summary is that choice, then `open_book` and `book_brief` in code, then Gemma without tools. A row question uses lexical search and, when several labels match, one more CLM choice. A named row with no named period is read across its whole axis. `OBSERVATION_CAP` limits only a model `read_cells` call. A truncated series is marked on the tool result.
 
 ## Sessions
 

@@ -272,7 +272,8 @@ class FakeParser:
         if precedent_depth:
             for item in rows:
                 formula = dict(item.get("formula") or {})
-                if not formula.get("precedents"):
+                fingerprint = "class" in formula and not formula.get("class")
+                if not formula.get("precedents") and not fingerprint:
                     formula["precedents"] = [{"cell": "A1", "row_key": "prec"}]
                 item["formula"] = formula
         truncated = self.force_truncated or len(rows) > limit

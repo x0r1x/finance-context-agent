@@ -699,7 +699,9 @@ async def test_a_leading_row_is_read_without_the_ranker() -> None:
     assert parser.observation_calls[-1]["row_key"] == "ebitda"
     assert parser.observation_calls[-1]["period_ids"] == ["Y1"]
     draft = snap.values["draft"]
-    assert "| period_id | value |" in draft.splitlines()
+    assert "| sheet | section | label | period_id | value | formula | sources |" in (
+        draft.splitlines()
+    )
     assert "10" in draft
     assert "1000" not in draft
     assert "normalized_value" not in draft
@@ -914,7 +916,9 @@ async def test_capex_on_every_sheet_is_one_long_table() -> None:
     draft = snap.values["draft"]
     assert [call["row_key"] for call in parser.observation_calls] == ["build", "irr"]
     assert [call["period_ids"] for call in parser.observation_calls] == [["Y1", "Y2"], ["Y1", "Y2"]]
-    assert "| period_id | value |" in draft.splitlines()
+    assert "| sheet | section | label | period_id | value | formula | sources |" in (
+        draft.splitlines()
+    )
     assert "| --- |" in draft
     assert "Costs" in draft
     assert "Returns" in draft
@@ -1041,8 +1045,8 @@ async def test_a_long_axis_is_cut_per_row_and_says_so() -> None:
     parser = FakeParser()
     keys = [f"Y{index}" for index in range(1, 31)]
     parser.rows["job-1"] = [
-        catalog_row("build", "CAPEX (including SPV costs)", sheet="Costs"),
-        catalog_row("irr", "CAPEX (incl. SPV costs)", sheet="Returns"),
+        catalog_row("build", "CAPEX (including SPV costs)", sheet="Costs", label_path=["Build"]),
+        catalog_row("irr", "CAPEX (incl. SPV costs)", sheet="Returns", label_path=["IRR"]),
     ]
     parser.axes = _forecast(*keys)
     parser.observations[("job-1", "build")] = [
@@ -1056,13 +1060,46 @@ async def test_a_long_axis_is_cut_per_row_and_says_so() -> None:
     )
     draft = snap.values["draft"]
     lengths = [len(call["period_ids"]) for call in parser.observation_calls]
+    limits = [call["limit"] for call in parser.observation_calls]
     asked = {period for call in parser.observation_calls for period in call["period_ids"]}
-    assert lengths == [24, 24]
-    assert "Y25" not in asked
-    assert "99" not in draft
+    header = "| sheet | section | label | period_id | value | formula | sources |"
+    assert lengths == [30, 30]
+    assert limits == [30, 30]
+    assert "Y25" in asked
+    assert "99" in draft
     assert "10" in draft
-    assert "Показана только часть интервала." in draft
+    assert "Показана только часть интервала." not in draft
+    assert draft.splitlines().count(header) == 2
+    assert "Costs" in draft.splitlines()
+    assert "Build / CAPEX (including SPV costs)" in draft.splitlines()
+    assert "Returns" in draft.splitlines()
+    assert "IRR / CAPEX (incl. SPV costs)" in draft.splitlines()
     assert "Подтверждённого числа" not in draft
+
+
+@pytest.mark.asyncio
+async def test_an_axis_longer_than_the_tool_cap_is_read_whole() -> None:
+    parser = FakeParser()
+    keys = [f"Y{index}" for index in range(1, 61)]
+    parser.rows["job-1"] = [
+        catalog_row("capex", "CAPEX", sheet="Ratios", label_path=["Project IRR"])
+    ]
+    parser.axes = _forecast(*keys)
+    parser.observations[("job-1", "capex")] = [observation("capex", "Y60", "77", "C60")]
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
+        "выведи мне capex",
+    )
+    draft = snap.values["draft"]
+    call = parser.observation_calls
+    assert [item["period_ids"] for item in call] == [keys[:48], keys[48:]]
+    assert [item["limit"] for item in call] == [48, 12]
+    assert "Y60" in draft
+    assert "77" in draft
+    assert "Показана только часть интервала." not in draft
+    assert "| sheet | section | label | period_id | value | formula | sources |" in (
+        draft.splitlines()
+    )
 
 
 @pytest.mark.asyncio
@@ -1140,7 +1177,16 @@ async def test_a_row_without_an_axis_keeps_its_own_periods() -> None:
     ):
         snap = await _turn(graph, question, thread=thread)
         draft = snap.values["draft"]
-        assert "| period_id | value |" in draft.splitlines()
+        assert "| sheet | section | label | period_id | value | formula | sources |" in (
+            draft.splitlines()
+        )
+        assert draft.splitlines().count(
+            "| sheet | section | label | period_id | value | formula | sources |"
+        ) == 2
+        assert "Input Assumptions" in draft.splitlines()
+        assert "COSTS DURING CONSTRUCTION / CAPEX (including SPV costs)" in draft.splitlines()
+        assert "Ratios" in draft.splitlines()
+        assert "Project IRR / CAPEX (incl. SPV costs)" in draft.splitlines()
         assert "Input Assumptions" in draft
         assert "COSTS DURING CONSTRUCTION" in draft
         assert "CAPEX (including SPV costs)" in draft
@@ -1166,8 +1212,10 @@ async def test_a_row_without_an_axis_keeps_its_own_periods() -> None:
     native = [call for call in parser.observation_calls if call["row_key"] == "build"]
     yearly = [call for call in parser.observation_calls if call["row_key"] == "irr"]
     assert all(call["period_ids"] == [] for call in native)
-    assert all(len(call["period_ids"]) == 24 for call in yearly)
-    assert all("Y25" not in call["period_ids"] for call in yearly)
+    assert all(call["limit"] == 48 for call in native)
+    assert all(len(call["period_ids"]) == 40 for call in yearly)
+    assert all(call["limit"] == 40 for call in yearly)
+    assert all("Y25" in call["period_ids"] and "Y40" in call["period_ids"] for call in yearly)
 
 
 def _ranker(*choices: tuple[str, dict[str, float]]) -> FakeRanker:
@@ -1278,10 +1326,9 @@ async def test_values_keep_the_series_and_add_formula_and_inputs() -> None:
     )
     draft = snap.values["draft"]
     assert "-82610" in draft
-    assert "Формула: =F12+F13" in draft or "=F12+F13" in draft
-    assert "Revenue" not in draft
-    assert "15" not in draft
-    assert "20" not in draft
+    assert "=F12+F13" in draft
+    assert "Revenue F12 = 15" in draft
+    assert "CAPEX F13 = 20" in draft
     assert "value_status" not in draft
     assert "normalized_value" not in draft
 
@@ -1316,8 +1363,9 @@ async def test_an_index_formula_does_not_become_columns() -> None:
     precedents = [
         {"cell": "F25", "label": "CAPEX (including SPV costs)", "value": "1", "depth": 1},
         {"cell": "G25", "label": "CAPEX (including SPV costs)", "value": "1", "depth": 1},
-        {"cell": "AA12", "label": "Construction Cost (k£)", "value": "2", "depth": 1},
-        {"cell": "AB12", "label": "Construction Cost (k£)", "value": "3", "depth": 1},
+        {"cell": "E12", "label": "Construction Cost (k£)", "value": "2", "depth": 1},
+        {"cell": "F12", "label": "Construction Cost (k£)", "value": "3", "depth": 1},
+        {"cell": "G12", "label": "Construction Cost (k£)", "value": "4", "depth": 1},
         {"cell": "D3", "label": "Scenario Chosen", "value": "1", "depth": 1},
     ]
     item = observation("build", "value", "300000000", "A1")
@@ -1329,20 +1377,160 @@ async def test_an_index_formula_does_not_become_columns() -> None:
         thread="index",
     )
     draft = snap.values["draft"]
-    assert (
-        "Input Assumptions / COSTS DURING CONSTRUCTION / CAPEX (including SPV costs)"
-        in draft
+    assert "| sheet | section | label | period_id | value | formula | sources |" in (
+        draft.splitlines()
     )
-    assert "Формула: INDEX(F25:O25,$D$3)" in draft
-    assert "| period_id | value |" in draft.splitlines()
+    assert "INDEX(F25:O25,$D$3)" in draft
     assert "300000000" in draft
-    headers = [
-        cell.strip()
-        for line in draft.splitlines()
-        if line.startswith("| ") and "---" not in line
-        for cell in line.split("|")
+    assert "Construction Cost (k£) E12:G12" in draft
+    assert "Scenario Chosen D3 = 1" in draft
+    header = next(line for line in draft.splitlines() if line.startswith("| sheet"))
+    assert "F25" not in header
+    assert "Construction Cost" not in header
+    assert "Scenario Chosen" not in header
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_without_a_label_rereads_the_previous_row() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        catalog_row(
+            "capex",
+            "CAPEX (incl. SPV costs)",
+            sheet="Ratios",
+            label_path=["Project IRR"],
+        )
     ]
-    assert "F25" not in headers
-    assert "Construction Cost (k£) AA12" not in headers
-    assert "Scenario Chosen" not in headers
+    parser.axes = [{"id": "forecast", "periods": [{"period_key": "Y1"}]}]
+    item = observation("capex", "Y1", "-75000", "C1", label="CAPEX (incl. SPV costs)")
+    item["formula"] = {
+        "text": "-Construction!E12",
+        "precedents": [
+            {
+                "cell": "E12",
+                "label": "Construction Cost (k£)",
+                "value": "-75000",
+                "depth": 1,
+            }
+        ],
+    }
+    parser.observations[("job-1", "capex")] = [item]
+    graph = _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker())
+    await _turn(graph, "выведи мне capex", thread="follow-formula")
+    snap = await _turn(graph, "выведи значений формул", thread="follow-formula")
+    draft = snap.values["draft"]
+    assert "Не удалось получить ответ." not in draft
+    assert "Construction Cost (k£) E12 = -75000" in draft
+    assert "-Construction!E12" in draft
+
+
+@pytest.mark.asyncio
+async def test_a_row_fingerprint_is_not_the_cell_formula() -> None:
+    parser = FakeParser()
+    row = catalog_row(
+        "build",
+        "CAPEX (including SPV costs)",
+        sheet="Input Assumptions",
+        label_path=["COSTS DURING CONSTRUCTION"],
+    )
+    row["axis_ids"] = []
+    parser.rows["job-1"] = [row]
+    chosen = observation("build", "value", "300000000", "D25")
+    chosen["formula"] = {
+        "text": "INDEX(F25:O25,$D$3)",
+        "class": "cross_period",
+        "precedents": [
+            {
+                "cell": "F25",
+                "label": "CAPEX (including SPV costs)",
+                "value": "300000000",
+                "depth": 1,
+            },
+            {
+                "cell": "G25",
+                "label": "CAPEX (including SPV costs)",
+                "value": "300000000",
+                "depth": 1,
+            },
+            {
+                "cell": "H25",
+                "label": "CAPEX (including SPV costs)",
+                "value": "300000000",
+                "depth": 1,
+            },
+            {
+                "cell": "I25",
+                "label": "CAPEX (including SPV costs)",
+                "value": "300000000",
+                "depth": 1,
+            },
+            {"cell": "D3", "label": "Scenario Chosen", "value": "1", "depth": 1},
+        ],
+    }
+    fingerprint = "=INDEX(R[0]C[2]:R[0]C[11],R3C4)"
+    periods = [
+        chosen,
+        *[
+            _input_period("build", period, fingerprint)
+            for period in ("base-case", "scenario-2", "gearing", "scenario-4")
+        ],
+    ]
+    parser.observations[("job-1", "build")] = periods
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
+        "выведи мне capex",
+        thread="fingerprint",
+    )
+    draft = snap.values["draft"]
+    assert "300000000" in draft
+    assert "INDEX(F25:O25,$D$3)" in draft
+    assert fingerprint not in draft
+    assert "F25:O25" not in draft.replace("INDEX(F25:O25,$D$3)", "")
+    assert "CAPEX (including SPV costs) F25:I25" in draft
+    assert "Scenario Chosen D3 = 1" in draft
+    assert "base-case" in draft
+    assert "scenario-4" in draft
+
+
+def _input_period(row_key: str, period: str, fingerprint: str) -> dict:
+    item = observation(row_key, period, "300000000", "F25")
+    item["formula"] = {"text": fingerprint, "class": None, "precedents": []}
+    return item
+
+
+@pytest.mark.asyncio
+async def test_a_minus_stays_on_the_formula_not_the_source() -> None:
+    parser = FakeParser()
+    row = catalog_row(
+        "capex",
+        "CAPEX (incl. SPV costs)",
+        sheet="Ratios",
+        label_path=["Project IRR"],
+    )
+    row["axis_ids"] = []
+    parser.rows["job-1"] = [row]
+    item = observation("capex", "Y1", "-75000", "F8", label="CAPEX (incl. SPV costs)")
+    item["formula"] = {
+        "text": "-Construction!E12",
+        "class": "same_period",
+        "precedents": [
+            {
+                "cell": "E12",
+                "label": "Construction Cost (k£)",
+                "value": "75000",
+                "depth": 1,
+            }
+        ],
+    }
+    parser.observations[("job-1", "capex")] = [item]
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
+        "выведи мне capex",
+        thread="signed-source",
+    )
+    draft = snap.values["draft"]
+    assert "-75000" in draft
+    assert "-Construction!E12" in draft
+    assert "Construction Cost (k£) E12 = 75000" in draft
+    assert "E12 = -75000" not in draft
 

@@ -35,7 +35,7 @@ from finance_context_agent.select import (
     summary_text,
 )
 from finance_context_agent.settings import Settings
-from finance_context_agent.text_numbers import NUMBER
+from finance_context_agent.text_numbers import NUMBER, fold_decimal
 from finance_context_agent.tools import _periods, run_tool, tool_schemas
 
 _NUMBER_TOOLS = frozenset({"read_cells", "book_brief", "calculate"})
@@ -313,22 +313,35 @@ def build_graph(
         return bool(named or calendar_years_in_question(question))
 
     async def _stored_periods(
-        job_id: str, row_key: str, limit: int
+        job_id: str, row_key: str
     ) -> tuple[list[dict[str, Any]], bool]:
         document = await parser.get_observations(
             job_id,
             row_key=row_key,
             period_ids=None,
             precedent_depth=1,
-            limit=limit,
+            limit=_OBSERVATION_PAGE,
         )
-        raw = [item for item in (document.get("observations") or []) if isinstance(item, dict)]
-        cut = bool(document.get("truncated")) or len(raw) > limit
-        kept = [
-            {key: value for key, value in item.items() if key != "concept_id"}
-            for item in raw[:limit]
-        ]
-        return kept, cut
+        return _kept_observations(document, _OBSERVATION_PAGE)
+
+    async def _axis_periods(
+        job_id: str, row_key: str, keys: list[str]
+    ) -> tuple[list[dict[str, Any]], bool]:
+        found: list[dict[str, Any]] = []
+        cut = False
+        for start in range(0, len(keys), _OBSERVATION_PAGE):
+            chunk = keys[start : start + _OBSERVATION_PAGE]
+            document = await parser.get_observations(
+                job_id,
+                row_key=row_key,
+                period_ids=chunk,
+                precedent_depth=1,
+                limit=len(chunk),
+            )
+            kept, piece_cut = _kept_observations(document, len(chunk))
+            found.extend(_in_period_order(kept, chunk))
+            cut = cut or piece_cut
+        return found, cut
 
     async def _reading_note(
         messages: list[dict[str, Any]], text: str, *, job_id: str, book_name: str
@@ -364,7 +377,6 @@ def build_graph(
         evidence: list[dict[str, Any]],
         aspect: str,
     ) -> dict[str, Any]:
-        share = max(1, settings.observation_cap // max(len(rows), 1))
         asks_period = await _asks_period(question, job_id)
         found: list[dict[str, Any]] = []
         partial = False
@@ -376,25 +388,12 @@ def build_graph(
                 keys, missed = await _period_keys(question, [row], job_id)
                 if missed or not keys:
                     continue
-                if len(keys) > share:
-                    partial = True
-                    keys = keys[:share]
-                outcome = await run_tool(
-                    "read_cells",
-                    {"row_keys": [row_key], "periods": keys},
-                    parser=parser,
-                    job_id=job_id,
-                    evidence=evidence,
-                    settings=settings,
-                )
-                result = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
-                items = [
-                    item for item in (result.get("observations") or []) if isinstance(item, dict)
-                ]
+                items, cut = await _axis_periods(job_id, row_key, keys)
+                partial = partial or cut
             else:
                 if asks_period:
                     continue
-                items, cut = await _stored_periods(job_id, row_key, share)
+                items, cut = await _stored_periods(job_id, row_key)
                 partial = partial or cut
             steps = [*steps, {"kind": "tool", "name": "read_cells"}]
             found.extend(_stamp(item, row) for item in items)
@@ -529,6 +528,10 @@ def build_graph(
             [row for row in loaded if isinstance(row, dict)] if isinstance(loaded, list) else []
         )
         matched = labels_named(question, catalog)
+        if not matched:
+            _prior_user, prior_answer = _previous_exchange(messages, question)
+            if prior_answer:
+                matched = labels_named(prior_answer, catalog)
         if not matched:
             if heading_named(question, catalog):
                 return _spoken(
@@ -884,6 +887,9 @@ def build_graph(
     return builder.compile(checkpointer=checkpointer)
 
 
+_OBSERVATION_PAGE = 48
+
+
 def _own_axis(row: dict[str, Any]) -> bool:
     return any(str(item) for item in (row.get("axis_ids") or []))
 
@@ -898,6 +904,28 @@ def _axis_ids(rows: list[dict[str, Any]], _axes: list[dict[str, Any]]) -> list[s
                 seen.add(name)
                 found.append(name)
     return found
+
+
+def _kept_observations(
+    document: dict[str, Any], limit: int
+) -> tuple[list[dict[str, Any]], bool]:
+    raw = [item for item in (document.get("observations") or []) if isinstance(item, dict)]
+    cut = bool(document.get("truncated")) or len(raw) > limit
+    kept = [
+        {key: value for key, value in item.items() if key != "concept_id"}
+        for item in raw[:limit]
+    ]
+    return kept, cut
+
+
+def _in_period_order(items: list[dict[str, Any]], keys: list[str]) -> list[dict[str, Any]]:
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        buckets.setdefault(str(item.get("period_id") or ""), []).append(item)
+    ordered: list[dict[str, Any]] = []
+    for key in keys:
+        ordered.extend(buckets.get(key, []))
+    return ordered
 
 
 def _stamp(item: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
@@ -929,43 +957,135 @@ def _section_name(row: dict[str, Any]) -> str:
 
 
 def _values_table(observations: list[dict[str, Any]]) -> str:
-    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-    order: list[tuple[str, str, str]] = []
+    grouped: dict[str, dict[tuple[str, str], list[dict[str, Any]]]] = {}
+    sheet_order: list[str] = []
+    label_order: dict[str, list[tuple[str, str]]] = {}
     for item in observations:
-        identity = (_place(item, "sheet"), _place(item, "section"), _place(item, "label"))
-        if identity not in grouped:
-            grouped[identity] = []
-            order.append(identity)
-        grouped[identity].append(item)
-    blocks = [_value_block(identity, grouped[identity]) for identity in order]
+        sheet = str(item.get("sheet") or "")
+        section = str(item.get("section") or "")
+        label = str(item.get("label") or "")
+        if sheet not in grouped:
+            grouped[sheet] = {}
+            sheet_order.append(sheet)
+            label_order[sheet] = []
+        identity = (section, label)
+        if identity not in grouped[sheet]:
+            grouped[sheet][identity] = []
+            label_order[sheet].append(identity)
+        grouped[sheet][identity].append(item)
+    blocks = [_sheet_block(sheet, label_order[sheet], grouped[sheet]) for sheet in sheet_order]
     blocks = [block for block in blocks if block]
     return "\n\n".join(blocks) or "не нашёл"
 
 
-def _value_block(identity: tuple[str, str, str], items: list[dict[str, Any]]) -> str:
-    parts: list[str] = []
-    title = " / ".join(part for part in identity if part)
-    if title:
-        parts.append(title)
-    texts = [_formula_of(item) for item in items]
-    unique = set(texts)
-    shared = next(iter(unique)) if len(unique) == 1 and next(iter(unique)) else ""
-    if shared:
-        parts.append(f"Формула: {shared}")
-    columns = ["period_id", "value"] if len(unique) <= 1 else ["period_id", "value", "formula"]
-    records = []
-    for item in items:
-        record: dict[str, Any] = {
+def _sheet_block(
+    sheet: str,
+    order: list[tuple[str, str]],
+    groups: dict[tuple[str, str], list[dict[str, Any]]],
+) -> str:
+    parts = [sheet] if sheet else []
+    for section, label in order:
+        title = " / ".join(part for part in (section, label) if part)
+        table = markdown_table(
+            _value_records(groups[(section, label)]),
+            order=["sheet", "section", "label", "period_id", "value", "formula", "sources"],
+        )
+        if title:
+            parts.append(title)
+        if table:
+            parts.append(table)
+    return "\n\n".join(parts)
+
+
+def _value_records(observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "sheet": item.get("sheet") or "",
+            "section": item.get("section") or "",
+            "label": item.get("label") or "",
             "period_id": item.get("period_id") or "",
             "value": _shown_value(item),
+            "formula": _linked_formula(item),
+            "sources": _sources(item),
         }
-        if "formula" in columns:
-            record["formula"] = _formula_of(item)
-        records.append(record)
-    table = markdown_table(records, order=columns)
-    if table:
-        parts.append(table)
-    return "\n\n".join(parts)
+        for item in observations
+    ]
+
+
+def _sources(item: dict[str, Any]) -> str:
+    face = _shown_value(item)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for precedent in _directs(item):
+        label = str(precedent.get("label") or "").strip()
+        if not label:
+            continue
+        if label not in grouped:
+            grouped[label] = []
+            order.append(label)
+        grouped[label].append(precedent)
+    return ", ".join(
+        piece for label in order if (piece := _source_piece(label, grouped[label], face))
+    )
+
+
+def _source_piece(label: str, precedents: list[dict[str, Any]], face: Any) -> str:
+    if len(precedents) >= 3:
+        matched = [
+            precedent
+            for precedent in precedents
+            if _same_amount(_shown_value(precedent), face)
+        ]
+        if len(matched) == 1:
+            return _one_source(label, matched[0])
+        cells = sorted(
+            {_cell_body(precedent) for precedent in precedents if _cell_body(precedent)},
+            key=_cell_sort,
+        )
+        if len(cells) >= 3:
+            return f"{label} {cells[0]}:{cells[-1]}"
+    return ", ".join(_one_source(label, precedent) for precedent in precedents)
+
+
+def _one_source(label: str, precedent: dict[str, Any]) -> str:
+    cell = _cell_body(precedent)
+    shown = str(_shown_value(precedent)).strip()
+    if cell and shown:
+        return f"{label} {cell} = {shown}"
+    if cell:
+        return f"{label} {cell}"
+    if shown:
+        return f"{label} = {shown}"
+    return label
+
+
+def _cell_body(precedent: dict[str, Any]) -> str:
+    text = str(precedent.get("cell") or "").strip()
+    if "!" in text:
+        text = text.rsplit("!", 1)[-1]
+    return text.replace("$", "")
+
+
+def _cell_sort(cell: str) -> tuple[int, int, str]:
+    match = re.fullmatch(r"([A-Za-z]+)(\d+)", cell)
+    if not match:
+        return (10**9, 10**9, cell)
+    column = 0
+    for char in match.group(1).upper():
+        column = column * 26 + (ord(char) - 64)
+    return (int(match.group(2)), column, cell)
+
+
+def _same_amount(left: Any, right: Any) -> bool:
+    first = "" if left is None else str(left).strip()
+    second = "" if right is None else str(right).strip()
+    if not first or not second:
+        return False
+    if first == second:
+        return True
+    folded_first = fold_decimal(first)
+    folded_second = fold_decimal(second)
+    return folded_first is not None and folded_first == folded_second
 
 
 def _formula_table(observations: list[dict[str, Any]]) -> str:
@@ -974,7 +1094,7 @@ def _formula_table(observations: list[dict[str, Any]]) -> str:
     varied: set[tuple[str, str, str]] = set()
     grouped: dict[tuple[str, str, str], set[str]] = {}
     for item in observations:
-        text = _formula_of(item)
+        text = _linked_formula(item)
         if not text:
             continue
         identity = (_place(item, "sheet"), _place(item, "section"), _place(item, "label"))
@@ -983,7 +1103,7 @@ def _formula_table(observations: list[dict[str, Any]]) -> str:
         if len(texts) > 1:
             varied.add(identity)
     for item in observations:
-        text = _formula_of(item)
+        text = _linked_formula(item)
         if not text:
             continue
         identity = (_place(item, "sheet"), _place(item, "section"), _place(item, "label"))
@@ -1118,6 +1238,17 @@ def _directs(item: dict[str, Any]) -> list[dict[str, Any]]:
 def _formula_of(item: dict[str, Any]) -> str:
     formula = item.get("formula") if isinstance(item.get("formula"), dict) else {}
     return str(formula.get("text") or "").strip()
+
+
+def _linked_formula(item: dict[str, Any]) -> str:
+    """Formula of this cell. A blank class with no inputs is the row fingerprint."""
+    formula = item.get("formula") if isinstance(item.get("formula"), dict) else {}
+    text = str(formula.get("text") or "").strip()
+    if not text:
+        return ""
+    if "class" in formula and not formula.get("class") and not _directs(item):
+        return ""
+    return text
 
 
 def _place(item: dict[str, Any], key: str) -> str:
