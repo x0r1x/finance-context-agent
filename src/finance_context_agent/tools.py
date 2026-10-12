@@ -321,9 +321,18 @@ async def _read(
     periods: list[str],
     settings: Settings,
 ) -> dict[str, Any]:
-    catalog, _etag = await parser.get_axes(job_id)
-    axes = list(catalog.get("axes") or [])
-    period_ids, unresolved = _period_ids(periods, axes)
+    # An empty id list must not call the parser: omitting period_id returns every year.
+    period_ids: list[str] = []
+    unresolved: list[str] = []
+    if periods:
+        catalog, _etag = await parser.get_axes(job_id)
+        axes = list(catalog.get("axes") or [])
+        period_ids, unresolved = _period_ids(periods, axes)
+    if not period_ids:
+        missed: dict[str, Any] = {"observations": []}
+        if unresolved:
+            missed["unresolved_periods"] = unresolved
+        return missed
     cap = settings.observation_cap
     per_call = max(1, cap // max(len(row_keys), 1))
     observations: list[dict[str, Any]] = []
@@ -375,10 +384,14 @@ def _period_ids(periods: list[str], axes: list[dict[str, Any]]) -> tuple[list[st
             continue
         requested = periods_from_question(text, axes)
         resolved, error = resolve_periods(requested, axes, axis_ids)
-        if error or not resolved:
+        if resolved and not error:
+            chosen.extend(resolved)
+            continue
+        # A named token is that period id. An unresolved phrase is not every year.
+        if requested and any(char.isspace() for char in text):
             missed.append(text)
             continue
-        chosen.extend(resolved)
+        chosen.append(text)
     return chosen, missed
 
 

@@ -685,7 +685,7 @@ async def test_a_leading_row_is_read_without_the_ranker() -> None:
     parser.rows["job-1"] = [catalog_row("ebitda", "EBITDA")]
     parser.axes = [{"id": "forecast", "periods": [{"period_key": "Y1"}]}]
     parser.observations[("job-1", "ebitda")] = [
-        observation("ebitda", "Y1", "10", "C1", label="EBITDA")
+        observation("ebitda", "Y1", "10", "C1", label="EBITDA", normalized="1000")
     ]
     model = ScriptedModel()
     topic = FakeTopic([1])
@@ -698,7 +698,13 @@ async def test_a_leading_row_is_read_without_the_ranker() -> None:
     assert any(step["name"] == "read_cells" for step in snap.values["steps"])
     assert parser.observation_calls[-1]["row_key"] == "ebitda"
     assert parser.observation_calls[-1]["period_ids"] == ["Y1"]
-    assert "10" in snap.values["draft"]
+    draft = snap.values["draft"]
+    assert "| sheet | section | label | period_id | value |" in draft
+    assert "10" in draft
+    assert "1000" not in draft
+    assert "normalized_value" not in draft
+    assert "value_status" not in draft
+    assert "cached" not in draft
     assert model.seen == []
     assert embedder.calls == []
     assert topic.documents == []
@@ -1078,4 +1084,88 @@ async def test_a_year_inside_the_label_stays_in_the_table() -> None:
     assert "10" in draft
     assert "12" in draft
     assert "Подтверждённого числа" not in draft
+
+
+@pytest.mark.asyncio
+async def test_a_row_without_an_axis_keeps_its_own_periods() -> None:
+    parser = FakeParser()
+    assumptions = catalog_row(
+        "build",
+        "CAPEX (including SPV costs)",
+        sheet="Input Assumptions",
+        label_path=["COSTS DURING CONSTRUCTION"],
+    )
+    assumptions["axis_ids"] = []
+    ratios = catalog_row(
+        "irr",
+        "CAPEX (incl. SPV costs)",
+        sheet="Ratios",
+        label_path=["Project IRR"],
+        axis=["Ratios!r3"],
+    )
+    parser.rows["job-1"] = [
+        _heading("capex-h", "CAPEX"),
+        _heading("irr-h", "Project IRR"),
+        assumptions,
+        ratios,
+    ]
+    parser.axes = [
+        {
+            "id": "Ratios!r3",
+            "periods": [{"period_key": f"Y{index}"} for index in range(1, 41)],
+        }
+    ]
+    parser.observations[("job-1", "build")] = [
+        observation("build", "value", "300000000", "A1"),
+        observation("build", "base-case", "300000000", "A2"),
+        observation("build", "scenario-2", "11", "A3"),
+        observation("build", "gearing", "22", "A4"),
+        observation("build", "scenario-4", "44", "A5"),
+    ]
+    parser.observations[("job-1", "irr")] = [
+        observation(
+            "irr",
+            "Y1",
+            "-75000",
+            "B1",
+            normalized="-75000000",
+            scale_factor=1000,
+        ),
+        observation("irr", "Y3", "", "B3", status="zero_explicit"),
+    ]
+    graph = _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker())
+    for question, thread in (
+        ("выведи мне capex", "show-capex"),
+        ("какой CAPEX есть?", "which-capex"),
+    ):
+        snap = await _turn(graph, question, thread=thread)
+        draft = snap.values["draft"]
+        assert "| sheet | section | label | period_id | value |" in draft
+        assert "Input Assumptions" in draft
+        assert "COSTS DURING CONSTRUCTION" in draft
+        assert "CAPEX (including SPV costs)" in draft
+        assert "base-case" in draft
+        assert "scenario-2" in draft
+        assert "gearing" in draft
+        assert "scenario-4" in draft
+        assert "| value | 300000000 |" in draft
+        assert "| 11 |" in draft
+        assert "| 22 |" in draft
+        assert "| 44 |" in draft
+        assert "Ratios" in draft
+        assert "Project IRR" in draft
+        assert "CAPEX (incl. SPV costs)" in draft
+        assert "-75000" in draft
+        assert "| Y3 | 0 |" in draft
+        assert "-75000000" not in draft
+        assert "cached" not in draft
+        assert "zero_explicit" not in draft
+        assert "Подтверждённого числа" not in draft
+    keys = {call["row_key"] for call in parser.observation_calls}
+    assert keys == {"build", "irr"}
+    native = [call for call in parser.observation_calls if call["row_key"] == "build"]
+    yearly = [call for call in parser.observation_calls if call["row_key"] == "irr"]
+    assert all(call["period_ids"] == [] for call in native)
+    assert all(len(call["period_ids"]) == 24 for call in yearly)
+    assert all("Y25" not in call["period_ids"] for call in yearly)
 

@@ -81,6 +81,66 @@ async def test_read_cells_resolves_the_first_operating_year() -> None:
 
 
 @pytest.mark.asyncio
+async def test_empty_periods_do_not_read_every_year() -> None:
+    parser = FakeParser()
+    parser.axes = [
+        {"id": "forecast", "periods": [{"period_key": "Y1"}, {"period_key": "Y2"}]}
+    ]
+    parser.observations[("job-1", "row")] = [
+        observation("row", "Y1", "10", "C1"),
+        observation("row", "Y2", "12", "C2"),
+        observation("row", "value", "99", "C0"),
+    ]
+    settings = Settings(_env_file=None)
+    empty = await run_tool(
+        "read_cells",
+        {"row_keys": ["row"], "periods": []},
+        parser=parser,
+        job_id="job-1",
+        evidence=[],
+        settings=settings,
+    )
+    assert empty["observations"] == []
+    assert parser.observation_calls == []
+    named = await run_tool(
+        "read_cells",
+        {"row_keys": ["row"], "periods": ["Y2"]},
+        parser=parser,
+        job_id="job-1",
+        evidence=[],
+        settings=settings,
+    )
+    assert [row["period_id"] for row in named["observations"]] == ["Y2"]
+    assert parser.observation_calls[-1]["period_ids"] == ["Y2"]
+    bare = FakeParser()
+    bare.observations[("job-1", "row")] = [
+        observation("row", "Y5", "10", "C5"),
+        observation("row", "Y10", "20", "C10"),
+    ]
+    one = await run_tool(
+        "read_cells",
+        {"row_keys": ["row"], "periods": ["Y5"]},
+        parser=bare,
+        job_id="job-1",
+        evidence=[],
+        settings=settings,
+    )
+    assert [row["period_id"] for row in one["observations"]] == ["Y5"]
+    assert bare.observation_calls[-1]["period_ids"] == ["Y5"]
+    phrase = await run_tool(
+        "read_cells",
+        {"row_keys": ["row"], "periods": ["первый операционный год"]},
+        parser=parser,
+        job_id="job-1",
+        evidence=[],
+        settings=settings,
+    )
+    assert phrase["result"]["observations"] == []
+    assert phrase["result"]["unresolved_periods"] == ["первый операционный год"]
+    assert len(parser.observation_calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_calculate_refuses_a_cell_that_was_not_read() -> None:
     found = await run_tool(
         "calculate",

@@ -306,6 +306,30 @@ def build_graph(
                 tools=[],
             )
 
+    async def _asks_period(question: str, job_id: str) -> bool:
+        catalog, _etag = await parser.get_axes(job_id)
+        axes = [axis for axis in (catalog.get("axes") or []) if isinstance(axis, dict)]
+        named = periods_named_in_question(question, axes)
+        return bool(named or calendar_years_in_question(question))
+
+    async def _stored_periods(
+        job_id: str, row_key: str, limit: int
+    ) -> tuple[list[dict[str, Any]], bool]:
+        document = await parser.get_observations(
+            job_id,
+            row_key=row_key,
+            period_ids=None,
+            precedent_depth=0,
+            limit=limit,
+        )
+        raw = [item for item in (document.get("observations") or []) if isinstance(item, dict)]
+        cut = bool(document.get("truncated")) or len(raw) > limit
+        kept = [
+            {key: value for key, value in item.items() if key != "concept_id"}
+            for item in raw[:limit]
+        ]
+        return kept, cut
+
     async def _read_row(
         rows: list[dict[str, Any]],
         messages: list[dict[str, Any]],
@@ -317,31 +341,39 @@ def build_graph(
         evidence: list[dict[str, Any]],
     ) -> dict[str, Any]:
         share = max(1, settings.observation_cap // max(len(rows), 1))
+        asks_period = await _asks_period(question, job_id)
         found: list[dict[str, Any]] = []
         partial = False
         for row in rows:
-            keys, missed = await _period_keys(question, [row], job_id)
-            if missed or not keys:
-                continue
-            if len(keys) > share:
-                partial = True
-                keys = keys[:share]
             row_key = str(row.get("row_key") or "")
             if not row_key:
                 continue
-            outcome = await run_tool(
-                "read_cells",
-                {"row_keys": [row_key], "periods": keys},
-                parser=parser,
-                job_id=job_id,
-                evidence=evidence,
-                settings=settings,
-            )
-            result = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+            if _own_axis(row):
+                keys, missed = await _period_keys(question, [row], job_id)
+                if missed or not keys:
+                    continue
+                if len(keys) > share:
+                    partial = True
+                    keys = keys[:share]
+                outcome = await run_tool(
+                    "read_cells",
+                    {"row_keys": [row_key], "periods": keys},
+                    parser=parser,
+                    job_id=job_id,
+                    evidence=evidence,
+                    settings=settings,
+                )
+                result = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+                items = [
+                    item for item in (result.get("observations") or []) if isinstance(item, dict)
+                ]
+            else:
+                if asks_period:
+                    continue
+                items, cut = await _stored_periods(job_id, row_key, share)
+                partial = partial or cut
             steps = [*steps, {"kind": "tool", "name": "read_cells"}]
-            for item in result.get("observations") or []:
-                if isinstance(item, dict):
-                    found.append(_stamp(item, row))
+            found.extend(_stamp(item, row) for item in items)
         kept = [item for item in found if not _observation_blank(item)]
         if not kept:
             return _spoken(
@@ -352,7 +384,7 @@ def build_graph(
                 book_name=book_name,
                 evidence=evidence,
             )
-        text = _attribute_text(rows, kept)
+        text = _attribute_text(kept)
         if partial:
             text = f"{text}\n\nПоказана только часть интервала."
         return _spoken(
@@ -375,8 +407,10 @@ def build_graph(
         if named or years:
             resolved, error = resolve_periods(named or years, axes, axis_ids)
             return (resolved, True) if error or not resolved else (resolved, False)
+        if not axis_ids:
+            return [], True
         allowed = set(axis_ids)
-        pool = [axis for axis in axes if not allowed or str(axis.get("id") or "") in allowed]
+        pool = [axis for axis in axes if str(axis.get("id") or "") in allowed]
         keys: list[str] = []
         seen: set[str] = set()
         for period in _periods(pool):
@@ -743,7 +777,11 @@ def build_graph(
     return builder.compile(checkpointer=checkpointer)
 
 
-def _axis_ids(rows: list[dict[str, Any]], axes: list[dict[str, Any]]) -> list[str]:
+def _own_axis(row: dict[str, Any]) -> bool:
+    return any(str(item) for item in (row.get("axis_ids") or []))
+
+
+def _axis_ids(rows: list[dict[str, Any]], _axes: list[dict[str, Any]]) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
     for row in rows:
@@ -752,9 +790,7 @@ def _axis_ids(rows: list[dict[str, Any]], axes: list[dict[str, Any]]) -> list[st
             if name and name not in seen:
                 seen.add(name)
                 found.append(name)
-    if found:
-        return found
-    return [str(axis.get("id")) for axis in axes if axis.get("id")]
+    return found
 
 
 def _stamp(item: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
@@ -764,6 +800,10 @@ def _stamp(item: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
     label = " ".join(str(row.get("label") or "").split())
     if label:
         stamped["label"] = label
+    if str(stamped.get("value_status") or "") == "zero_explicit":
+        raw = stamped.get("value")
+        if raw is None or str(raw).strip() == "":
+            stamped["value"] = "0"
     return stamped
 
 
@@ -781,20 +821,14 @@ def _section_name(row: dict[str, Any]) -> str:
     return parts[-1]
 
 
-def _attribute_text(rows: list[dict[str, Any]], observations: list[dict[str, Any]]) -> str:
-    by_key: dict[str, list[dict[str, Any]]] = {}
-    for item in observations:
-        by_key.setdefault(str(item.get("row_key") or ""), []).append(item)
-    present = [row for row in rows if by_key.get(str(row.get("row_key") or ""))]
-    if len(present) < 2:
-        return _series_text(observations)
+def _attribute_text(observations: list[dict[str, Any]]) -> str:
     records = [
         {
             "sheet": item.get("sheet") or "",
             "section": item.get("section") or "",
             "label": item.get("label") or "",
             "period_id": item.get("period_id") or "",
-            "value": "" if item.get("value") is None else item.get("value"),
+            "value": _shown_value(item),
         }
         for item in observations
     ]
@@ -808,38 +842,21 @@ _BLANK_STATUS = frozenset({"not_applicable", "empty"})
 
 
 def _observation_blank(item: dict[str, Any]) -> bool:
-    if str(item.get("value_status") or "") in _BLANK_STATUS:
+    status = str(item.get("value_status") or "")
+    if status in _BLANK_STATUS:
         return True
+    if status == "zero_explicit":
+        return False
     value = item.get("value")
     return value is None or str(value).strip() == ""
 
 
-def _series_text(observations: list[dict[str, Any]]) -> str:
-    if len(observations) == 1:
-        item = observations[0]
-        value = "" if item.get("value") is None else str(item.get("value"))
-        period = str(item.get("period_id") or "")
-        return f"{value} {period}".strip()
-    if len(observations) < 2:
-        return "не нашёл"
-    records = [_series_record(item) for item in observations]
-    records = [record for record in records if record]
-    return markdown_table(records) or "не нашёл"
-
-
-def _series_record(item: dict[str, Any]) -> dict[str, Any]:
-    record: dict[str, Any] = {}
-    for key in ("period_id", "value", "normalized_value"):
-        raw = item.get(key)
-        if raw is None or str(raw).strip() == "":
-            continue
-        record[key] = raw
-    for key in ("value_status", "label"):
-        raw = item.get(key)
-        if raw is None or str(raw).strip() == "" or NUMBER.findall(str(raw)):
-            continue
-        record[key] = raw
-    return record
+def _shown_value(item: dict[str, Any]) -> Any:
+    status = str(item.get("value_status") or "")
+    raw = item.get("value")
+    if status == "zero_explicit" and (raw is None or str(raw).strip() == ""):
+        return "0"
+    return "" if raw is None else raw
 
 
 def _bare_tool(text: str, steps: list[dict[str, Any]]) -> str | None:
