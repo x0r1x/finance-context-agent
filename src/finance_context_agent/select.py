@@ -58,8 +58,27 @@ _PARENS = re.compile(r"\([^()]*\)")
 
 
 def labels_named(question: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Live rows whose label core is a bounded phrase in the question. No phrase list."""
-    return _prefer_live(_without_shorter(_core_hits(question, rows, value_only=True)))
+    """Live rows named in the question, plus live rows under a named heading."""
+    kept = _without_shorter(
+        [
+            *_core_hits(question, rows, value_only=True),
+            *_core_hits(question, rows, value_only=False),
+        ]
+    )
+    named = {id(row) for row, _core in kept if _value_row(row)}
+    headings = {core for row, core in kept if _is_heading(row)}
+    chosen: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("hidden") is True or not _value_row(row):
+            continue
+        key = str(row.get("row_key") or "")
+        if key in seen:
+            continue
+        if id(row) in named or _path_has_core(row, headings):
+            seen.add(key)
+            chosen.append(row)
+    return chosen
 
 
 def heading_named(question: str, rows: list[dict[str, Any]]) -> bool:
@@ -147,15 +166,11 @@ def _without_shorter(
     return kept
 
 
-def _prefer_live(hits: list[tuple[dict[str, Any], str]]) -> list[dict[str, Any]]:
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for row, label in hits:
-        grouped.setdefault(label, []).append(row)
-    chosen: list[dict[str, Any]] = []
-    for group in grouped.values():
-        live = [row for row in group if row.get("disposition") in _LIVE]
-        chosen.extend(live or group)
-    return chosen
+def _path_has_core(row: dict[str, Any], cores: set[str]) -> bool:
+    path = row.get("label_path") or []
+    if not isinstance(path, list) or not cores:
+        return False
+    return any(_label_core(str(item or "")) in cores for item in path)
 
 
 def _is_heading(row: dict[str, Any]) -> bool:
