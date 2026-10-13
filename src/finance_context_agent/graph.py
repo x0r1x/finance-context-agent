@@ -25,6 +25,7 @@ from finance_context_agent.prompts import (
 )
 from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
 from finance_context_agent.select import (
+    ambiguous_phrases,
     first_xlsx,
     heading_named,
     is_book_list,
@@ -353,7 +354,7 @@ def build_graph(
                 {
                     "role": "user",
                     "content": (
-                        "Короткое заключение только словами вокруг сумм таблицы. "
+                        "Финансовый анализ строк из таблицы ниже. "
                         "Не считай новый показатель и не добавляй число, которого нет в таблице.\n"
                         + text
                     ),
@@ -527,11 +528,13 @@ def build_graph(
         catalog = (
             [row for row in loaded if isinstance(row, dict)] if isinstance(loaded, list) else []
         )
-        matched = labels_named(question, catalog)
+        roles = await _phrase_choices(question, catalog)
+        matched = labels_named(question, catalog, roles)
         if not matched:
             _prior_user, prior_answer = _previous_exchange(messages, question)
             if prior_answer:
-                matched = labels_named(prior_answer, catalog)
+                roles = await _phrase_choices(prior_answer, catalog)
+                matched = labels_named(prior_answer, catalog, roles)
         if not matched:
             if heading_named(question, catalog):
                 return _spoken(
@@ -555,6 +558,26 @@ def build_graph(
             aspect=aspect,
         )
 
+    async def _phrase_choices(
+        text: str, catalog: list[dict[str, Any]]
+    ) -> dict[str, str]:
+        if ranker is None:
+            return {}
+        decided: dict[str, str] = {}
+        for phrase, options in ambiguous_phrases(text, catalog).items():
+            criteria = {role: _ROLE_TEXT[role] for role in sorted(options) if role in _ROLE_TEXT}
+            if len(criteria) < 2:
+                continue
+            try:
+                choice = await ranker.choose(f"{text}\nФраза: {phrase}", criteria)
+            except ModelError:
+                continue
+            decision = decide_margin(choice.probabilities, set(criteria), menu_open=False)
+            taken = str(decision.get("key") or "")
+            if decision.get("act") == "take" and taken in criteria:
+                decided[phrase] = taken
+        return decided
+
     async def _aspect(question: str) -> str:
         if ranker is None:
             return "values"
@@ -565,9 +588,7 @@ def build_graph(
                 "structure": (
                     "Как строка устроена: формула, входы или место, где формула обрывается."
                 ),
-                "reading": (
-                    "Заключение по уже прочитанным лицевым суммам этой строки, без нового расчёта."
-                ),
+                "reading": "Финансовый анализ этих строк.",
             },
         )
         if coarse != "structure":
@@ -888,6 +909,13 @@ def build_graph(
 
 
 _OBSERVATION_PAGE = 48
+
+
+_ROLE_TEXT = {
+    "header": "Это заголовок секции. Спуститься к строкам под ним.",
+    "sheet": "Это имя листа. Оставить строки только на этом листе.",
+    "label": "Это подпись строки. Секцию под ней не открывать.",
+}
 
 
 def _own_axis(row: dict[str, Any]) -> bool:

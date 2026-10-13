@@ -98,7 +98,93 @@ def test_a_parenthetical_qualifier_keeps_the_same_attribute() -> None:
         },
     ]
     named = labels_named("выведи мне значения CAPEX по всему интервалу", rows)
-    assert [row["row_key"] for row in named] == ["section", "build", "irr"]
+    assert [row["row_key"] for row in named] == ["build", "irr"]
+    descended = labels_named(
+        "выведи мне значения CAPEX по всему интервалу",
+        rows,
+        {"capex": "header"},
+    )
+    assert [row["row_key"] for row in descended] == ["section"]
+    project = [
+        {"label": "Project IRR", "row_key": "irr-h", "disposition": "header", "kind": "abstract"},
+        {
+            "label": "CAPEX (incl. SPV costs)",
+            "row_key": "irr",
+            "disposition": "mapped",
+            "sheet": "Ratios",
+            "label_path": ["Project IRR"],
+        },
+        {
+            "label": "DSCR",
+            "row_key": "dscr",
+            "disposition": "mapped",
+            "sheet": "Ratios",
+            "label_path": ["Project IRR"],
+        },
+        {
+            "label": "CAPEX (including SPV costs)",
+            "row_key": "build",
+            "disposition": "mapped",
+            "sheet": "Input Assumptions",
+            "label_path": ["COSTS DURING CONSTRUCTION"],
+        },
+        header,
+        {
+            "label": "Construction Cost (k£)",
+            "row_key": "section",
+            "disposition": "mapped",
+            "sheet": "Construction",
+            "label_path": ["CAPEX"],
+        },
+    ]
+    one = labels_named("Проведи анализ Project IRR CAPEX (incl. SPV costs)", project)
+    assert [row["row_key"] for row in one] == ["irr"]
+    pair = labels_named("Project IRR CAPEX (incl. SPV costs) и DSCR", project)
+    assert [row["row_key"] for row in pair] == ["irr", "dscr"]
+    sheets = [
+        {
+            "label": "EBITDA",
+            "row_key": "ebitda-ratios",
+            "disposition": "mapped",
+            "sheet": "Ratios",
+        },
+        {
+            "label": "EBITDA",
+            "row_key": "ebitda-build",
+            "disposition": "mapped",
+            "sheet": "Construction",
+        },
+        {
+            "label": "CAPEX",
+            "row_key": "capex-ratios",
+            "disposition": "mapped",
+            "sheet": "Ratios",
+        },
+        {
+            "label": "CAPEX",
+            "row_key": "capex-build",
+            "disposition": "mapped",
+            "sheet": "Construction",
+        },
+    ]
+    across = labels_named("EBITDA с Ratios и CAPEX с Construction", sheets)
+    assert [row["row_key"] for row in across] == ["ebitda-ratios", "capex-build"]
+    section_on_sheet = [
+        *sheets,
+        {
+            "label": "Construction Cost (k£)",
+            "row_key": "under-capex",
+            "disposition": "mapped",
+            "sheet": "Construction",
+            "label_path": ["CAPEX"],
+        },
+    ]
+    descended_across = labels_named(
+        "EBITDA с Ratios и CAPEX с Construction",
+        section_on_sheet,
+        {"capex": "header"},
+    )
+    assert [row["row_key"] for row in descended_across] == ["ebitda-ratios", "under-capex"]
     margin_only = labels_named(
         "EBITDA Margin",
         [
@@ -934,22 +1020,19 @@ async def test_capex_on_every_sheet_is_one_long_table() -> None:
         observation("irr", "Y2", "4", "C4", label="CAPEX (incl. SPV costs)"),
     ]
     model = ScriptedModel()
-    ranker = FakeRanker()
+    ranker = (
+        FakeRanker()
+        .push("books", {"books": 0.9, "other": 0.05})
+        .push("header", {"header": 0.9, "label": 0.05})
+    )
     embedder = FakeEmbed()
     snap = await _turn(
         _graph(parser, model, FakeTopic(), ranker, embedder),
         "выведи мне значения CAPEX по всему интервалу",
     )
     draft = snap.values["draft"]
-    assert [call["row_key"] for call in parser.observation_calls] == [
-        "cost",
-        "total",
-        "build",
-        "irr",
-    ]
+    assert [call["row_key"] for call in parser.observation_calls] == ["cost", "total"]
     assert [call["period_ids"] for call in parser.observation_calls] == [
-        ["Y1", "Y2"],
-        ["Y1", "Y2"],
         ["Y1", "Y2"],
         ["Y1", "Y2"],
     ]
@@ -957,26 +1040,18 @@ async def test_capex_on_every_sheet_is_one_long_table() -> None:
         draft.splitlines()
     )
     assert "| --- |" in draft
-    assert "Costs" in draft
-    assert "Returns" in draft
-    assert "COSTS DURING CONSTRUCTION" in draft
-    assert "Project IRR" in draft
-    assert "CAPEX (including SPV costs)" in draft
-    assert "CAPEX (incl. SPV costs)" in draft
-    assert "10" in draft
-    assert "12" in draft
-    assert "3" in draft
-    assert "4" in draft
     assert "Construction" in draft.splitlines()
     assert "CAPEX / Construction Cost (k£)" in draft.splitlines()
     assert "CAPEX / Total Costs (k£)" in draft.splitlines()
     assert "75000" in draft
+    assert "CAPEX (including SPV costs)" not in draft
     assert "Какая строка" not in draft
     assert "Uses" not in draft
     assert model.seen == []
     assert embedder.calls == []
     assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
-    assert len(ranker.calls) == 3
+    assert set(ranker.calls[1]["criteria"]) == {"header", "label"}
+    assert len(ranker.calls) == 4
     assert "Подтверждённого числа" not in draft
 
 
@@ -1313,18 +1388,33 @@ async def test_values_keep_the_series_and_add_formula_and_inputs() -> None:
 
 @pytest.mark.asyncio
 async def test_a_reading_adds_no_new_number() -> None:
+    question = "Проведи финансовый анализ Total Investment относительно финансовой отчетности"
     ranker = _ranker(("reading", {"reading": 0.90, "values": 0.05, "structure": 0.02}))
     model = ScriptedModel().push_text("Сумма отрицательная в первом периоде и нулевая позже.")
     snap = await _turn(
         _graph(_investment_parser(), model, FakeTopic(), ranker),
-        "Какое заключение по Total Investment?",
+        question,
         thread="reading",
     )
     draft = snap.values["draft"]
     assert "-82610" in draft
-    assert "отрицательная" in draft
+    assert draft.index("| sheet |") < draft.index("отрицательная")
     assert "Подтверждённого числа" not in draft
-    assert model.seen
+    sent = model.seen[-1]["messages"][-1]["content"]
+    assert "Финансовый анализ строк из таблицы ниже" in sent
+    assert "-82610" in sent
+    assert "| sheet |" in sent
+    asked = next(call for call in ranker.calls if "reading" in call["criteria"])
+    assert "финансовый анализ" in asked["criteria"]["reading"].casefold()
+    missed_model = ScriptedModel()
+    missed = await _turn(
+        _graph(_investment_parser(), missed_model, FakeTopic(), _ranker()),
+        question,
+        thread="reading-miss",
+    )
+    assert "-82610" in missed.values["draft"]
+    assert "отрицательная" not in missed.values["draft"]
+    assert missed_model.seen == []
 
 
 @pytest.mark.asyncio
