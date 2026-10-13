@@ -1091,6 +1091,8 @@ async def test_a_header_and_label_do_not_read_other_capex() -> None:
     draft = snap.values["draft"]
     assert "CAPEX (incl. SPV costs)" in draft
     assert "-75000" in draft
+    header = "| sheet | section | label | period_id | value | formula | sources |"
+    assert draft.splitlines().count(header) == 1
     assert "готовыми книгами" not in draft
     assert "divided" not in draft
     assert "CAPEX (including SPV costs)" not in draft
@@ -1520,27 +1522,20 @@ async def test_values_keep_the_series_and_add_formula_and_inputs() -> None:
 async def test_a_reading_adds_no_new_number() -> None:
     question = "Проведи финансовый анализ Total Investment относительно финансовой отчетности"
     ranker = _ranker(("reading", {"reading": 0.90, "values": 0.05, "structure": 0.02}))
-    model = ScriptedModel().push_text("Сумма отрицательная в первом периоде и нулевая позже.")
+    model = ScriptedModel()
     snap = await _turn(
         _graph(_investment_parser(), model, FakeTopic(), ranker),
         question,
         thread="reading",
     )
     draft = snap.values["draft"]
+    header = "| sheet | section | label | period_id | value | formula | sources |"
     assert "-82610" in draft
-    assert draft.index("| sheet |") < draft.index("отрицательная")
+    assert draft.splitlines().count(header) == 1
+    assert "отрицательная" not in draft
+    assert "готовыми книгами" not in draft
     assert "Подтверждённого числа" not in draft
-    sent = model.seen[-1]["messages"][-1]["content"]
-    system = model.seen[-1]["messages"][0]["content"]
-    assert "Заключение по суммам таблицы ниже" in sent
-    assert "Не переписывай строки таблицы" in sent
-    assert "-82610" in sent
-    assert "| sheet |" in sent
-    assert "отчётност" not in sent
-    assert "На приветствие" not in system
-    assert "готовыми книгами" not in system
-    assert "Косая черта" in system
-    assert "Не здоровайся" in system
+    assert model.seen == []
     asked = next(call for call in ranker.calls if "reading" in call["criteria"])
     assert "отчётност" not in asked["criteria"]["reading"]
     assert "таблиц" not in asked["criteria"]["reading"]
@@ -1552,6 +1547,7 @@ async def test_a_reading_adds_no_new_number() -> None:
         thread="reading-miss",
     )
     assert "-82610" in missed.values["draft"]
+    assert missed.values["draft"].splitlines().count(header) == 1
     assert "Заключение по суммам" not in missed.values["draft"]
     assert missed_model.seen == []
 

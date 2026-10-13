@@ -344,37 +344,6 @@ def build_graph(
             cut = cut or piece_cut
         return found, cut
 
-    async def _reading_note(messages: list[dict[str, Any]], text: str) -> str:
-        result = await model.complete(
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Заключение по-русски по суммам из сообщения ниже. "
-                        "Не здоровайся и не пиши, что работаешь с книгами. "
-                        "Косая черта между секцией и подписью — заголовок блока, "
-                        "не деление и не другая операция. "
-                        "Не переписывай строки таблицы. "
-                        "Не добавляй число, которого нет в таблице."
-                    ),
-                },
-                *messages,
-                {
-                    "role": "user",
-                    "content": (
-                        "Заключение по суммам таблицы ниже. Не переписывай строки таблицы заново. "
-                        "Не считай новый показатель и не добавляй число, которого нет в таблице.\n"
-                        + text
-                    ),
-                },
-            ],
-            tools=[],
-        )
-        note = str(result.get("content") or "").strip()
-        if not note:
-            return text
-        return f"{text}\n\n{note}"
-
     async def _read_row(
         rows: list[dict[str, Any]],
         messages: list[dict[str, Any]],
@@ -426,8 +395,6 @@ def build_graph(
             text = _values_table(kept)
             if partial:
                 text = f"{text}\n\nПоказана только часть интервала."
-            if aspect == "reading":
-                text = await _reading_note(messages, text)
             return _spoken(
                 messages,
                 text,
