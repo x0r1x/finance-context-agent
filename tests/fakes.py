@@ -349,55 +349,6 @@ class FakeRanker:
         )
 
 
-class FakeTopic:
-    def __init__(
-        self,
-        scores: list[float] | None = None,
-        *,
-        error: Exception | None = None,
-        none: bool = False,
-    ) -> None:
-        self.scores = [1.0] if scores is None else [float(item) for item in scores]
-        self.error = error
-        self.none = none
-        self.queries: list[str] = []
-        self.documents: list[list[str]] = []
-        self.instructions: list[str | None] = []
-        self._queue: list[Any] = []
-
-    def push(self, scores: list[float] | None) -> FakeTopic:
-        self._queue.append(scores)
-        return self
-
-    async def score(
-        self,
-        query: str,
-        documents: list[str],
-        *,
-        instruction: str | None = None,
-    ) -> list[float] | None:
-        self.queries.append(query)
-        self.documents.append(list(documents))
-        self.instructions.append(instruction)
-        if self._queue:
-            item = self._queue.pop(0)
-            if item is None:
-                return None
-            return [float(value) for value in item]
-        if self.error is not None:
-            raise self.error
-        if self.none:
-            return None
-        return self._fit(documents)
-
-    def _fit(self, documents: list[str]) -> list[float]:
-        if not documents or not self.scores:
-            return []
-        if len(self.scores) == 1:
-            return [self.scores[0]] * len(documents)
-        return list(self.scores)
-
-
 class ScriptedModel:
     def __init__(self) -> None:
         self.queue: list[Any] = []

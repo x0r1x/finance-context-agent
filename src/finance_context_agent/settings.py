@@ -29,7 +29,6 @@ _BLANK_FLOATS = (
     "llm_timeout_sec",
     "llm_temperature",
     "ranker_timeout_sec",
-    "topic_margin",
 )
 _BLANK_BOOLS = ("checkpoint_refresh_on_read", "langgraph_strict_msgpack")
 _BLANK_STRINGS = (
@@ -41,9 +40,6 @@ _BLANK_STRINGS = (
     "ranker_base_url",
     "ranker_api_key",
     "ranker_model",
-    "topic_base_url",
-    "topic_api_key",
-    "topic_model",
 )
 
 
@@ -127,10 +123,6 @@ class Settings(BaseSettings):
     ranker_api_key: str = ""
     ranker_model: str = "clm-latest"
     ranker_timeout_sec: float = Field(default=60, gt=0)
-    topic_base_url: str = "http://127.0.0.1:1234/v1"
-    topic_api_key: str = ""
-    topic_model: str = "qwen3-reranker-0.6b"
-    topic_margin: float = Field(default=0.15, ge=0, le=1)
 
     @field_validator(*_BLANK_STRINGS, mode="before")
     @classmethod
@@ -160,13 +152,6 @@ class Settings(BaseSettings):
     def resolved_parser_base_url(self) -> str:
         rewrite = "host.docker.internal" if Path("/.dockerenv").exists() else None
         return rewrite_loopback_host(self.parser_base_url, rewrite_loopback_to=rewrite)
-
-    def topic_bearer(self) -> str:
-        return self.topic_api_key or self.llm_api_key
-
-    def resolved_topic_base_url(self) -> str:
-        rewrite = "host.docker.internal" if Path("/.dockerenv").exists() else None
-        return normalize_base_url(self.topic_base_url, rewrite_loopback_to=rewrite)
 
     def resolved_ranker_base_url(self) -> str:
         rewrite = "host.docker.internal" if Path("/.dockerenv").exists() else None

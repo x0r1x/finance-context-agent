@@ -1,7 +1,6 @@
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
-from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.graph import build_graph
 from finance_context_agent.prompts import system_prompt
 from finance_context_agent.select import heading_named, labels_named, markdown_table, summary_text
@@ -10,7 +9,6 @@ from finance_context_agent.turn import new_turn_input, run_config
 from tests.fakes import (
     FakeParser,
     FakeRanker,
-    FakeTopic,
     ScriptedModel,
     catalog_row,
     observation,
@@ -293,7 +291,6 @@ def test_a_summary_section_is_a_table() -> None:
 def _graph(
     parser: FakeParser,
     model: ScriptedModel,
-    topic: FakeTopic | None = None,
     ranker: FakeRanker | None = None,
 ) -> object:
     return build_graph(
@@ -301,7 +298,6 @@ def _graph(
         model,
         InMemorySaver(),
         Settings(_env_file=None),
-        topic=topic,
         ranker=ranker,
     )
 
@@ -481,13 +477,11 @@ async def test_a_follow_up_reads_the_row_again() -> None:
 @pytest.mark.asyncio
 async def test_arithmetic_returns_to_the_books() -> None:
     model = ScriptedModel()
-    topic = FakeTopic()
     ranker = FakeRanker().push("other", {"other": 0.90, "books": 0.05})
     snap = await _turn(
-        _graph(FakeParser(), model, topic, ranker), "Расскажи 2+2", job=None
+        _graph(FakeParser(), model, ranker), "Расскажи 2+2", job=None
     )
     assert model.seen == []
-    assert topic.documents == []
     text = snap.values["draft"]
     assert "4" not in text
     assert "Подтверждённого числа" not in text
@@ -497,20 +491,10 @@ async def test_arithmetic_returns_to_the_books() -> None:
 @pytest.mark.asyncio
 async def test_a_summary_paraphrase_reaches_the_model() -> None:
     model = ScriptedModel().push_text("Кратко: в книге есть долг.")
-    topic = FakeTopic([1])
-    snap = await _turn(_graph(FakeParser(), model, topic), "кратко перескажи модель", job=None)
+    snap = await _turn(_graph(FakeParser(), model), "кратко перескажи модель", job=None)
     assert model.seen
     assert "Кратко" in snap.values["draft"]
     assert "готовые книги" not in snap.values["draft"]
-
-
-@pytest.mark.asyncio
-async def test_a_dead_topic_service_still_calls_the_model() -> None:
-    model = ScriptedModel().push_text("Сначала прочитаю EBITDA.")
-    topic = FakeTopic(error=ModelError("404", status=404))
-    snap = await _turn(_graph(FakeParser(), model, topic), "Какой EBITDA?", job=None)
-    assert model.seen
-    assert snap.values["draft"] == "Сначала прочитаю EBITDA."
 
 
 @pytest.mark.asyncio
@@ -557,9 +541,8 @@ async def test_the_next_turn_sees_the_open_book() -> None:
         .push_tools([{"name": "search_rows", "arguments": {"query": "лейбл"}}])
         .push_text("Подписи нашлись в открытой книге.")
     )
-    topic = FakeTopic()
     ranker = FakeRanker()
-    graph = _graph(parser, model, topic, ranker)
+    graph = _graph(parser, model, ranker)
     first = await _turn(graph, "открой packt-project-finance.xlsx", job=None)
     assert first.values["book_name"] == "packt-project-finance.xlsx"
     second = await _turn(graph, "какие лейблы", job=None)
@@ -568,7 +551,6 @@ async def test_the_next_turn_sees_the_open_book() -> None:
     assert "Книга packt-project-finance.xlsx открыта." in system
     assert "какую книгу" not in second.values["draft"].casefold()
     assert "packt-project-finance.xlsx" in ranker.calls[-1]["state"]
-    assert topic.documents == []
     assert any(step["name"] == "search_rows" for step in second.values["steps"])
 
 
@@ -720,16 +702,14 @@ async def test_the_offer_is_removed_from_a_greeting() -> None:
 @pytest.mark.asyncio
 async def test_a_yes_greeting_reaches_the_model() -> None:
     model = ScriptedModel().push_text("Привет! Я работаю с готовыми книгами.")
-    topic = FakeTopic([1])
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(FakeParser(), model, topic, ranker),
+        _graph(FakeParser(), model, ranker),
         "привет",
         job=None,
     )
     assert model.seen
     assert "Привет" in snap.values["draft"]
-    assert topic.documents == []
     assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
 
 
@@ -738,10 +718,9 @@ async def test_a_named_summary_follows_the_score() -> None:
     parser = _brief_parser()
     parser.jobs = [{"job_id": "job-1", "source_filename": "packt-project-finance.xlsx"}]
     model = ScriptedModel().push_text("В книге есть долг.")
-    topic = FakeTopic([1])
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, topic, ranker),
+        _graph(parser, model, ranker),
         "дай саммари по packt-project-finance.xlsx",
         job=None,
     )
@@ -785,7 +764,7 @@ async def test_a_book_list_does_not_rank_before_the_tool() -> None:
     )
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, FakeTopic([1]), ranker),
+        _graph(parser, model, ranker),
         "Какие книги есть?",
         job=None,
     )
@@ -803,7 +782,7 @@ async def test_several_summary_files_are_named_when_the_ranker_misses() -> None:
     model = ScriptedModel().push_text("Вот саммари.")
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, FakeTopic([1]), ranker),
+        _graph(parser, model, ranker),
         "саммари project-finance.xlsx",
         job=None,
     )
@@ -826,7 +805,7 @@ async def test_a_ranker_error_on_several_files_names_them() -> None:
     model = ScriptedModel()
     ranker = FakeRanker().fail()
     snap = await _turn(
-        _graph(parser, model, FakeTopic([1]), ranker),
+        _graph(parser, model, ranker),
         "саммари project-finance.xlsx",
         job=None,
     )
@@ -856,10 +835,9 @@ async def test_a_leading_row_is_read_without_the_ranker() -> None:
         observation("ebitda", "Y1", "10", "C1", label="EBITDA", normalized="1000")
     ]
     model = ScriptedModel()
-    topic = FakeTopic([1])
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, topic, ranker),
+        _graph(parser, model, ranker),
         "Какой EBITDA?",
     )
     assert any(step["name"] == "read_cells" for step in snap.values["steps"])
@@ -875,7 +853,6 @@ async def test_a_leading_row_is_read_without_the_ranker() -> None:
     assert "value_status" not in draft
     assert "cached" not in draft
     assert model.seen == []
-    assert topic.documents == []
     assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
     assert len(ranker.calls) == 3
 
@@ -884,10 +861,9 @@ async def test_a_leading_row_is_read_without_the_ranker() -> None:
 async def test_a_question_without_a_catalog_label_stays_with_the_model() -> None:
     parser = _two_rows()
     model = ScriptedModel().push_text("Смотрю открытую книгу.")
-    topic = FakeTopic()
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, topic, ranker),
+        _graph(parser, model, ranker),
         "Какой показатель?",
     )
     assert parser.observation_calls == []
@@ -901,10 +877,9 @@ async def test_a_question_without_a_catalog_label_stays_with_the_model() -> None
 async def test_a_missed_row_is_asked_without_a_number() -> None:
     parser = _two_rows()
     model = ScriptedModel().push_text("Смотрю открытую книгу.")
-    topic = FakeTopic()
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, topic, ranker),
+        _graph(parser, model, ranker),
         "Какой показатель?",
     )
     assert parser.observation_calls == []
@@ -916,13 +891,11 @@ async def test_a_missed_row_is_asked_without_a_number() -> None:
 async def test_a_ranker_error_on_a_row_asks_which_label() -> None:
     parser = _two_rows()
     model = ScriptedModel().push_text("Смотрю открытую книгу.")
-    topic = FakeTopic()
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, topic, ranker),
+        _graph(parser, model, ranker),
         "Какой показатель?",
     )
-    assert topic.documents == []
     assert parser.observation_calls == []
     assert snap.values["draft"] == _UNCLEAR
 
@@ -940,7 +913,7 @@ async def test_calculate_follows_the_read_row() -> None:
     ]
     model = ScriptedModel()
     snap = await _turn(
-        _graph(parser, model, FakeTopic([1]), FakeRanker()),
+        _graph(parser, model, FakeRanker()),
         "Посчитай EBITDA.",
     )
     assert [step["name"] for step in snap.values["steps"] if step["kind"] == "tool"] == [
@@ -968,7 +941,7 @@ async def test_a_named_label_reads_every_period_without_the_model() -> None:
     model = ScriptedModel().push_text("Не удалось получить ответ.")
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, FakeTopic(), ranker),
+        _graph(parser, model, ranker),
         "выведи по годам мне EBITDA",
     )
     assert parser.observation_calls[-1]["row_key"] == "ebitda"
@@ -988,7 +961,7 @@ async def test_a_question_without_the_label_does_not_read_cells() -> None:
     parser.rows["job-1"] = [catalog_row("traffic", "Traffic Evolution")]
     model = ScriptedModel().push_text("Уточните строку.")
     snap = await _turn(
-        _graph(parser, model, FakeTopic(), FakeRanker()),
+        _graph(parser, model, FakeRanker()),
         "значения за все года",
     )
     assert parser.observation_calls == []
@@ -1058,7 +1031,7 @@ async def test_a_header_and_label_do_not_read_other_capex() -> None:
     ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
     model = ScriptedModel()
     snap = await _turn(
-        _graph(parser, model, FakeTopic(), ranker),
+        _graph(parser, model, ranker),
         "Выведи Project IRR CAPEX (incl. SPV costs)",
     )
     assert [call["row_key"] for call in parser.observation_calls] == ["irr"]
@@ -1119,7 +1092,7 @@ async def test_capex_on_every_sheet_is_one_long_table() -> None:
     model = ScriptedModel()
     ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
     snap = await _turn(
-        _graph(parser, model, FakeTopic(), ranker),
+        _graph(parser, model, ranker),
         "выведи мне значения CAPEX по всему интервалу",
     )
     draft = snap.values["draft"]
@@ -1170,7 +1143,7 @@ async def test_an_empty_series_does_not_read_unrelated_children() -> None:
         observation("capex", "Y2", "", "C2", status="empty", label="CAPEX"),
     ]
     snap = await _turn(
-        _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
+        _graph(parser, ScriptedModel(), FakeRanker()),
         "Выведи мне Capex",
     )
     draft = snap.values["draft"]
@@ -1192,7 +1165,7 @@ async def test_a_heading_without_children_is_not_read() -> None:
     parser.axes = _forecast("Y1", "Y2", "Y3")
     model = ScriptedModel().push_text("Show me Capex")
     snap = await _turn(
-        _graph(parser, model, FakeTopic(), FakeRanker()),
+        _graph(parser, model, FakeRanker()),
         "Выведи мне Capex",
     )
     assert parser.observation_calls == []
@@ -1215,7 +1188,7 @@ async def test_a_long_axis_is_cut_per_row_and_says_so() -> None:
     ]
     parser.observations[("job-1", "irr")] = [observation("irr", "Y1", "3", "C3")]
     snap = await _turn(
-        _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
+        _graph(parser, ScriptedModel(), FakeRanker()),
         "выведи мне значения CAPEX по всему интервалу",
     )
     draft = snap.values["draft"]
@@ -1247,7 +1220,7 @@ async def test_an_axis_longer_than_the_tool_cap_is_read_whole() -> None:
     parser.axes = _forecast(*keys)
     parser.observations[("job-1", "capex")] = [observation("capex", "Y60", "77", "C60")]
     snap = await _turn(
-        _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
+        _graph(parser, ScriptedModel(), FakeRanker()),
         "выведи мне capex",
     )
     draft = snap.values["draft"]
@@ -1273,7 +1246,7 @@ async def test_a_year_inside_the_label_stays_in_the_table() -> None:
     parser.observations[("job-1", "dated")] = [observation("dated", "Y1", "10", "C1")]
     parser.observations[("job-1", "irr")] = [observation("irr", "Y1", "12", "C2")]
     snap = await _turn(
-        _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
+        _graph(parser, ScriptedModel(), FakeRanker()),
         "Выведи мне Capex",
     )
     draft = snap.values["draft"]
@@ -1330,7 +1303,7 @@ async def test_a_row_without_an_axis_keeps_its_own_periods() -> None:
         ),
         observation("irr", "Y3", "", "B3", status="zero_explicit"),
     ]
-    graph = _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker())
+    graph = _graph(parser, ScriptedModel(), FakeRanker())
     for question, thread in (
         ("выведи мне capex", "show-capex"),
         ("какой CAPEX есть?", "which-capex"),
@@ -1427,7 +1400,7 @@ async def test_a_formula_question_does_not_print_the_series() -> None:
         ("formula", {"formula": 0.90, "inputs": 0.05, "adjustments": 0.02}),
     )
     snap = await _turn(
-        _graph(_investment_parser(), ScriptedModel(), FakeTopic(), ranker),
+        _graph(_investment_parser(), ScriptedModel(), ranker),
         "Какая формула расчета Total Investment?",
         thread="formula",
     )
@@ -1445,7 +1418,7 @@ async def test_an_inputs_question_lists_labels_without_values() -> None:
         ("inputs", {"inputs": 0.90, "formula": 0.05, "adjustments": 0.02}),
     )
     snap = await _turn(
-        _graph(_investment_parser(), ScriptedModel(), FakeTopic(), ranker),
+        _graph(_investment_parser(), ScriptedModel(), ranker),
         "Какие атрибуты участвуют в расчете Total Investment?",
         thread="inputs",
     )
@@ -1465,7 +1438,7 @@ async def test_adjustments_are_the_broken_periods_only() -> None:
         ("adjustments", {"adjustments": 0.90, "formula": 0.05, "inputs": 0.02}),
     )
     snap = await _turn(
-        _graph(_investment_parser(), ScriptedModel(), FakeTopic(), ranker),
+        _graph(_investment_parser(), ScriptedModel(), ranker),
         "Где ручная правка Total Investment?",
         thread="adjust",
     )
@@ -1480,7 +1453,7 @@ async def test_adjustments_are_the_broken_periods_only() -> None:
 @pytest.mark.asyncio
 async def test_values_keep_the_series_and_add_formula_and_inputs() -> None:
     snap = await _turn(
-        _graph(_investment_parser(), ScriptedModel(), FakeTopic(), FakeRanker()),
+        _graph(_investment_parser(), ScriptedModel(), FakeRanker()),
         "Выведи мне Total Investment",
         thread="values",
     )
@@ -1499,7 +1472,7 @@ async def test_a_reading_adds_no_new_number() -> None:
     ranker = _ranker(("reading", {"reading": 0.90, "values": 0.05, "structure": 0.02}))
     model = ScriptedModel()
     snap = await _turn(
-        _graph(_investment_parser(), model, FakeTopic(), ranker),
+        _graph(_investment_parser(), model, ranker),
         question,
         thread="reading",
     )
@@ -1517,7 +1490,7 @@ async def test_a_reading_adds_no_new_number() -> None:
     assert "уже показан" not in asked["criteria"]["reading"]
     missed_model = ScriptedModel()
     missed = await _turn(
-        _graph(_investment_parser(), missed_model, FakeTopic(), _ranker()),
+        _graph(_investment_parser(), missed_model, _ranker()),
         "выведи мне Total Investment",
         thread="reading-miss",
     )
@@ -1550,7 +1523,7 @@ async def test_an_index_formula_does_not_become_columns() -> None:
     item["formula"] = {"text": "INDEX(F25:O25,$D$3)", "precedents": precedents}
     parser.observations[("job-1", "build")] = [item]
     snap = await _turn(
-        _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
+        _graph(parser, ScriptedModel(), FakeRanker()),
         "выведи мне capex",
         thread="index",
     )
@@ -1594,7 +1567,7 @@ async def test_a_follow_up_without_a_label_rereads_the_previous_row() -> None:
     }
     parser.observations[("job-1", "capex")] = [item]
     model = ScriptedModel().push_text("Show formula values")
-    graph = _graph(parser, model, FakeTopic(), FakeRanker())
+    graph = _graph(parser, model, FakeRanker())
     await _turn(graph, "выведи мне capex", thread="follow-formula")
     snap = await _turn(graph, "выведи значений формул", thread="follow-formula")
     draft = snap.values["draft"]
@@ -1655,7 +1628,7 @@ async def test_a_row_fingerprint_is_not_the_cell_formula() -> None:
     ]
     parser.observations[("job-1", "build")] = periods
     snap = await _turn(
-        _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
+        _graph(parser, ScriptedModel(), FakeRanker()),
         "выведи мне capex",
         thread="fingerprint",
     )
@@ -1702,7 +1675,7 @@ async def test_a_minus_stays_on_the_formula_not_the_source() -> None:
     }
     parser.observations[("job-1", "capex")] = [item]
     snap = await _turn(
-        _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
+        _graph(parser, ScriptedModel(), FakeRanker()),
         "выведи мне capex",
         thread="signed-source",
     )
@@ -1745,7 +1718,7 @@ async def _translated(parser: FakeParser, english: str, question: str, thread: s
     model = ScriptedModel().push_text(english)
     ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
     snap = await _turn(
-        _graph(parser, model, FakeTopic(), ranker),
+        _graph(parser, model, ranker),
         question,
         thread=thread,
     )

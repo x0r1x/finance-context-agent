@@ -16,7 +16,6 @@ from finance_context_agent.clients.llm import OpenAIChat
 from finance_context_agent.clients.lock import RedisThreadLock
 from finance_context_agent.clients.parser import ParserClient
 from finance_context_agent.clients.ranker import RankerClient
-from finance_context_agent.clients.topic import TopicClient
 from finance_context_agent.graph import build_graph
 from finance_context_agent.settings import Settings
 
@@ -38,12 +37,6 @@ async def lifespan(app: FastAPI):
         settings.ranker_model,
         timeout=settings.ranker_timeout_sec,
     )
-    topic = TopicClient(
-        settings.resolved_topic_base_url(),
-        settings.topic_bearer(),
-        settings.topic_model,
-        timeout=settings.llm_timeout_sec,
-    )
     redis = aioredis.from_url(settings.redis_url, decode_responses=True)
     async with AsyncRedisSaver.from_conn_string(
         settings.redis_url, ttl=settings.saver_ttl()
@@ -54,7 +47,6 @@ async def lifespan(app: FastAPI):
             model,
             checkpointer,
             settings,
-            topic=topic,
             ranker=ranker,
         )
         app.state.ranker = ranker
@@ -68,7 +60,6 @@ async def lifespan(app: FastAPI):
             await parser.aclose()
             await model.aclose()
             await ranker.aclose()
-            await topic.aclose()
             await redis.aclose()
 
 
@@ -104,9 +95,8 @@ def main() -> None:
         ranker_log.addHandler(handler)
     ranker_log.propagate = False
     llm_log = logging.getLogger("finance_context_agent.clients.llm")
-    topic_log = logging.getLogger("finance_context_agent.clients.topic")
     graph_log = logging.getLogger("finance_context_agent.graph")
-    for item in (llm_log, topic_log, graph_log):
+    for item in (llm_log, graph_log):
         item.setLevel(logging.INFO)
         if not item.handlers:
             handler = logging.StreamHandler()

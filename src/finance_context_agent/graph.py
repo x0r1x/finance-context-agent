@@ -75,7 +75,6 @@ def build_graph(
     checkpointer: Any,
     settings: Settings | None = None,
     *,
-    topic: Any = None,
     ranker: Any = None,
 ) -> Any:
     settings = settings or Settings()

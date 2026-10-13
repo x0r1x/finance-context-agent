@@ -12,22 +12,6 @@ SCOPE_REPLY = (
     "значение ячейки и расчёт по кэшу. Напишите книгу или что в ней посмотреть."
 )
 
-TOPIC_INSTRUCTION = (
-    "Yes if the message is about opening a file, listing files, a summary, "
-    "a row label, a cell, a cache calculation, a follow-up, or a short greeting. "
-    "No for arithmetic, weather, and unrelated chat."
-)
-
-ROW_INSTRUCTION = (
-    "Yes if this row label of a finished finance workbook answers the question. "
-    "No if it is a different row."
-)
-
-IN_SCOPE = (
-    "A finished finance workbook: opening a file, listing files, a summary, "
-    "a row label, a cell, a cache calculation, a follow-up, or a short greeting."
-)
-
 _BOOK_ASKS = (
     "какую книгу",
     "к какой книге",
