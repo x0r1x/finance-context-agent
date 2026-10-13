@@ -66,11 +66,11 @@ def labels_named(
     folded = " ".join(question.casefold().split())
     options = _phrase_roles(folded, rows)
     chosen_role = _chosen_roles(options, roles)
-    label_hits = _drop_covered(folded, _label_hits(folded, rows, chosen_role))
+    label_hits = _drop_covered(folded, _label_hits(folded, rows))
     descend = {
         phrase
-        for phrase, role in chosen_role.items()
-        if role == "header" and "label" in options.get(phrase, ())
+        for phrase, choices in options.items()
+        if "header" in choices and "label" in choices
     }
     headers = _uncovered(
         folded,
@@ -84,7 +84,11 @@ def labels_named(
         ),
         [needle for _row, needle, _start in label_hits],
     )
-    sections = _placed(folded, descend)
+    sections = _uncovered(
+        folded,
+        _placed(folded, descend),
+        [needle for _row, needle, _start in label_hits],
+    )
     sheets = _placed(folded, (phrase for phrase, role in chosen_role.items() if role == "sheet"))
     picked: list[dict[str, Any]] = []
     if label_hits:
@@ -147,14 +151,14 @@ def _chosen_roles(
 
 
 def _label_hits(
-    folded: str, rows: list[dict[str, Any]], roles: dict[str, str]
+    folded: str, rows: list[dict[str, Any]]
 ) -> list[tuple[dict[str, Any], str, int]]:
     hits: list[tuple[dict[str, Any], str, int]] = []
     for row in rows:
         if not isinstance(row, dict) or row.get("hidden") is True or not _value_row(row):
             continue
         needle = _needle(folded, str(row.get("label") or ""))
-        if not needle or roles.get(needle) == "header":
+        if not needle:
             continue
         start = _at(folded, needle)
         if start is None:

@@ -354,7 +354,7 @@ def build_graph(
                 {
                     "role": "user",
                     "content": (
-                        "Финансовый анализ строк из таблицы ниже. "
+                        "Заключение по суммам таблицы ниже. Не переписывай строки таблицы заново. "
                         "Не считай новый показатель и не добавляй число, которого нет в таблице.\n"
                         + text
                     ),
@@ -565,6 +565,8 @@ def build_graph(
             return {}
         decided: dict[str, str] = {}
         for phrase, options in ambiguous_phrases(text, catalog).items():
+            if options <= {"header", "label"}:
+                continue
             criteria = {role: _ROLE_TEXT[role] for role in sorted(options) if role in _ROLE_TEXT}
             if len(criteria) < 2:
                 continue
@@ -588,7 +590,10 @@ def build_graph(
                 "structure": (
                     "Как строка устроена: формула, входы или место, где формула обрывается."
                 ),
-                "reading": "Финансовый анализ этих строк.",
+                "reading": (
+                    "Заключение по уже показанным суммам этих строк, "
+                    "без нового расчёта и без переписывания таблицы."
+                ),
             },
         )
         if coarse != "structure":
