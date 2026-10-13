@@ -67,41 +67,85 @@ def labels_named(
     options = _phrase_roles(folded, rows)
     chosen_role = _chosen_roles(options, roles)
     label_hits = _drop_covered(folded, _label_hits(folded, rows))
-    descend = {
+    needles = [needle for _row, needle, _start in label_hits]
+    header_phrases = [phrase for phrase, choices in options.items() if "header" in choices]
+    header_places = _uncovered(
+        folded,
+        _placed(folded, header_phrases),
+        [*needles, *header_phrases],
+    )
+    foreign = _foreign_headers(options, header_places, label_hits)
+    dual = (
         phrase
         for phrase, choices in options.items()
         if "header" in choices and "label" in choices
-    }
-    headers = _uncovered(
-        folded,
-        _placed(
-            folded,
-            (
-                phrase
-                for phrase, role in chosen_role.items()
-                if role == "header" and phrase not in descend
-            ),
-        ),
-        [needle for _row, needle, _start in label_hits],
     )
-    sections = _uncovered(
+    sections = [] if foreign else _uncovered(folded, _placed(folded, dual), needles)
+    sheet_phrases = [
+        phrase
+        for phrase, choices in options.items()
+        if "sheet" in choices and chosen_role.get(phrase) != "header"
+    ]
+    sheets = _uncovered(
         folded,
-        _placed(folded, descend),
-        [needle for _row, needle, _start in label_hits],
+        _placed(folded, sheet_phrases),
+        [*needles, *sheet_phrases],
     )
-    sheets = _placed(folded, (phrase for phrase, role in chosen_role.items() if role == "sheet"))
     picked: list[dict[str, Any]] = []
     if label_hits:
         picked.extend(
             row
-            for row, _needle, start in label_hits
-            if _near(row, start, headers, "path") and _near(row, start, sheets, "sheet")
+            for row, needle, start in label_hits
+            if _near(row, start, foreign, "path")
+            and _near(row, start, sheets, "sheet")
+            and not _locator_hit(needle, foreign, label_hits)
         )
-    elif headers:
-        picked.extend(_section_rows(rows, headers, sheets))
+    elif header_places:
+        picked.extend(_section_rows(rows, header_places, sheets))
     if sections:
         picked.extend(_section_rows(rows, sections, sheets))
     return _unique(rows, picked)
+
+
+def _foreign_headers(
+    options: dict[str, set[str]],
+    places: list[tuple[str, int]],
+    hits: list[tuple[dict[str, Any], str, int]],
+) -> list[tuple[str, int]]:
+    needles = [needle for _row, needle, _start in hits]
+    foreign: list[tuple[str, int]] = []
+    for phrase, start in places:
+        if "header" not in options.get(phrase, ()):
+            continue
+        covered = any(
+            len(needle) > len(phrase) and _bounded_phrase(needle, phrase) for needle in needles
+        )
+        if covered:
+            continue
+        others = [
+            row
+            for row, needle, _start in hits
+            if needle != phrase and not _bounded_phrase(needle, phrase)
+        ]
+        if not others:
+            continue
+        named_as_label = phrase in needles
+        under = any(_path_has_core(row, {phrase}) for row in others)
+        if not named_as_label or under:
+            foreign.append((phrase, start))
+    return foreign
+
+
+def _locator_hit(
+    needle: str,
+    foreign: list[tuple[str, int]],
+    hits: list[tuple[dict[str, Any], str, int]],
+) -> bool:
+    if needle not in {phrase for phrase, _start in foreign}:
+        return False
+    return any(
+        other != needle and _path_has_core(row, {needle}) for row, other, _start in hits
+    )
 
 
 def ambiguous_phrases(question: str, rows: list[dict[str, Any]]) -> dict[str, set[str]]:

@@ -133,6 +133,61 @@ def test_a_parenthetical_qualifier_keeps_the_same_attribute() -> None:
     ]
     one = labels_named("Проведи анализ Project IRR CAPEX (incl. SPV costs)", project)
     assert [row["row_key"] for row in one] == ["irr"]
+    without_parens = labels_named("Проведи анализ Project IRR CAPEX", project)
+    assert [row["row_key"] for row in without_parens] == ["irr"]
+    valued = [
+        *project,
+        {
+            "label": "Project IRR",
+            "row_key": "irr-value",
+            "disposition": "mapped",
+            "sheet": "Ratios",
+            "label_path": ["Returns"],
+        },
+    ]
+    exact = (
+        "Проведи анализ Project IRR CAPEX (incl. SPV costs) "
+        "с относительно финансовой отчетности"
+    )
+    assert [row["row_key"] for row in labels_named(exact, valued)] == ["irr"]
+    nested = [
+        *project,
+        {"label": "IRR", "row_key": "irr-short", "disposition": "header", "kind": "abstract"},
+        {
+            "label": "Other",
+            "row_key": "other",
+            "disposition": "mapped",
+            "sheet": "Ratios",
+            "label_path": ["IRR"],
+        },
+        {
+            "label": "Ratios",
+            "row_key": "ratios-row",
+            "disposition": "mapped",
+            "sheet": "Cover",
+        },
+    ]
+    assert [row["row_key"] for row in labels_named(exact, nested)] == ["irr"]
+    on_sheet = labels_named("CAPEX (incl. SPV costs) на листе Ratios", nested)
+    assert [row["row_key"] for row in on_sheet] == ["irr"]
+    both_costs = labels_named(
+        "Construction Cost",
+        [
+            {
+                "label": "Construction Cost (k£)",
+                "row_key": "on-sheet",
+                "disposition": "mapped",
+                "sheet": "Construction",
+            },
+            {
+                "label": "Construction Cost (k£)",
+                "row_key": "other-sheet",
+                "disposition": "mapped",
+                "sheet": "Uses",
+            },
+        ],
+    )
+    assert [row["row_key"] for row in both_costs] == ["on-sheet", "other-sheet"]
     pair = labels_named("Project IRR CAPEX (incl. SPV costs) и DSCR", project)
     assert [row["row_key"] for row in pair] == ["irr", "dscr"]
     sheets = [
@@ -974,6 +1029,72 @@ def _heading(key: str, label: str) -> dict:
 
 def _forecast(*keys: str) -> list[dict]:
     return [{"id": "forecast", "periods": [{"period_key": key} for key in keys]}]
+
+
+@pytest.mark.asyncio
+async def test_a_header_and_label_do_not_read_other_capex() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        _heading("capex-h", "CAPEX"),
+        _heading("irr-h", "Project IRR"),
+        catalog_row(
+            "build",
+            "CAPEX (including SPV costs)",
+            sheet="Input Assumptions",
+            label_path=["COSTS DURING CONSTRUCTION"],
+        ),
+        catalog_row(
+            "irr",
+            "CAPEX (incl. SPV costs)",
+            sheet="Ratios",
+            label_path=["Project IRR"],
+            axis=["Ratios!r3"],
+        ),
+        catalog_row(
+            "cost",
+            "Construction Cost (k£)",
+            sheet="Construction",
+            label_path=["CAPEX"],
+        ),
+        catalog_row(
+            "total",
+            "Total Costs (k£)",
+            sheet="Construction",
+            label_path=["CAPEX"],
+        ),
+        catalog_row(
+            "dscr",
+            "DSCR",
+            sheet="Ratios",
+            label_path=["Project IRR"],
+        ),
+        catalog_row(
+            "irr-value",
+            "Project IRR",
+            sheet="Ratios",
+            label_path=["Returns"],
+        ),
+        catalog_row("other", "Other", sheet="Ratios", label_path=["IRR"]),
+    ]
+    parser.axes = [{"id": "Ratios!r3", "periods": [{"period_key": "Y1"}, {"period_key": "Y2"}]}]
+    parser.observations[("job-1", "irr")] = [
+        observation("irr", "Y1", "-75000", "B1", label="CAPEX (incl. SPV costs)")
+    ]
+    ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
+    model = ScriptedModel()
+    snap = await _turn(
+        _graph(parser, model, FakeTopic(), ranker),
+        "Проведи анализ Project IRR CAPEX (incl. SPV costs) "
+        "с относительно финансовой отчетности",
+    )
+    assert [call["row_key"] for call in parser.observation_calls] == ["irr"]
+    assert model.seen == []
+    draft = snap.values["draft"]
+    assert "CAPEX (incl. SPV costs)" in draft
+    assert "-75000" in draft
+    assert "CAPEX (including SPV costs)" not in draft
+    assert "Construction Cost" not in draft
+    assert "DSCR" not in draft
 
 
 @pytest.mark.asyncio
