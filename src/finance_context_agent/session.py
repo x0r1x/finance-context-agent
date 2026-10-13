@@ -45,11 +45,17 @@ def ensure_same_job(snapshot: Any, job_id: str | None) -> None:
         raise JobMismatchError(existing)
 
 
-def decide_input(snapshot: Any, text: str, job_id: str | None) -> Any:
+def decide_input(
+    snapshot: Any,
+    text: str,
+    job_id: str | None,
+    history: list[dict[str, str]] | None = None,
+) -> Any:
     """Resume a pause, continue a crashed run, or start a turn.
 
     A pause on ``ask_user`` resumes with the reply even when the interrupt
     list is empty. Any other pending node is continued with ``None``.
+    An empty checkpoint takes the client's earlier replies. A stored journal stays.
     """
     ensure_same_job(snapshot, job_id)
     nodes = next_nodes(snapshot)
@@ -57,7 +63,11 @@ def decide_input(snapshot: Any, text: str, job_id: str | None) -> Any:
         return Command(resume=text)
     if nodes:
         return None
-    return new_turn_input(text, job_id)
+    payload = new_turn_input(text, job_id)
+    values = getattr(snapshot, "values", None) or {}
+    if history and not values.get("messages"):
+        payload["messages"] = list(history)
+    return payload
 
 
 def public_citations(citations: list[dict[str, Any]]) -> list[dict[str, Any]]:

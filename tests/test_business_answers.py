@@ -117,14 +117,23 @@ def test_dscr_pause_without_a_citation_is_green() -> None:
         "question": "Какой DSCR?",
         "expect": {"outcome": "ask"},
     }
-    completion = _completion(
-        "Такой строки нет. Назовите подпись иначе или выберите другую метрику.",
-        [],
-        awaiting=True,
+    denied = check_answers.score_case(
+        case,
+        _completion(
+            "Такой строки нет. Назовите подпись иначе или выберите другую метрику.",
+            [],
+            awaiting=True,
+        ),
+        lambda _row, _period: None,
     )
-    result = check_answers.score_case(case, completion, lambda _row, _period: None)
-    assert result["passed"] is True
-    assert result["citations"] == []
+    assert denied["passed"] is False
+    asked = check_answers.score_case(
+        case,
+        _completion("В книге две строки DSCR. Какую показать?", []),
+        lambda _row, _period: None,
+    )
+    assert asked["passed"] is True
+    assert asked["awaiting"] is False
 
 
 def test_menu_count_is_not_an_invented_number() -> None:

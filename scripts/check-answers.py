@@ -164,13 +164,15 @@ def _score_ask(
         piece for piece in expect.get("menu_contains") or [] if str(piece).casefold() not in folded
     ]
     notes: list[str] = []
-    if not awaiting:
-        notes.append("нет паузы")
+    denied = "такой строки нет" in folded
     if citations:
-        notes.append("на паузе есть цитата")
+        notes.append("в уточнении есть цитата")
     if missing:
-        notes.append("в меню нет: " + "; ".join(missing))
-    attribute_ok = awaiting and not citations and not missing
+        notes.append("в ответе нет: " + "; ".join(missing))
+    if denied:
+        notes.append("отказ вместо уточнения")
+    del awaiting
+    attribute_ok = not citations and not missing and not denied
     value_ok = not citations and not strays
     return attribute_ok, value_ok, notes
 

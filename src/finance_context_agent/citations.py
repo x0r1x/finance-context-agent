@@ -5,13 +5,32 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from finance_context_agent.questions import asks_how
 from finance_context_agent.text_numbers import (
     NUMBER,
     SCALE_WORDS,
     fold_decimal,
+    scale_display,
     scale_factor_is_unit,
 )
+
+_HOW_PHRASES = (
+    "по какой формуле",
+    "какая формула",
+    "как считается",
+    "как считаются",
+    "как посчитаны",
+    "как посчитана",
+    "как посчитано",
+    "как посчитан",
+    "как рассчитаны",
+    "как рассчитана",
+    "как рассчитано",
+    "как рассчитан",
+    "из чего",
+    "почему",
+    "why",
+)
+_REFUSAL = "Подтверждённого числа в срезе нет."
 
 _INFLUENCE = ("на что влия", "what does it affect")
 
@@ -34,6 +53,75 @@ def verify_answer(
     if _wants_precedent(question, question_type, trace) and _explanation_missing(text, matched):
         gaps.append("precedent")
     return gaps
+
+
+def asks_how(question: str) -> bool:
+    """True when the sentence asks how a row is calculated."""
+    folded = question.casefold()
+    return any(phrase in folded for phrase in _HOW_PHRASES)
+
+
+def ground_reply(
+    *,
+    question: str,
+    text: str,
+    observations: list[dict[str, Any]],
+    calculations: list[dict[str, Any]],
+    brief_values: list[str],
+    enforce_numbers: bool = True,
+) -> dict[str, Any]:
+    """Keep numbers that this turn proved. A foreign number replaces the sentence."""
+    allowed: set[str] = set()
+    for observation in observations:
+        _allow_observation(allowed, observation)
+    for calculation in calculations:
+        if not calculation.get("ok"):
+            continue
+        _allow(allowed, calculation.get("result"))
+        for literal in calculation.get("literals") or []:
+            _allow(allowed, literal)
+    for value in brief_values:
+        _allow(allowed, value)
+    stray = [
+        token.strip()
+        for token in NUMBER.findall(text)
+        if fold_decimal(token) not in allowed and token.strip() not in allowed
+    ]
+    if stray and enforce_numbers:
+        return {
+            "draft": _REFUSAL,
+            "gaps": [f"number:{token}" for token in stray],
+            "citations": [],
+            "satisfactory": False,
+        }
+    cited = [
+        (observation, _citation_from(observation))
+        for observation in observations
+        if _named(text, observation)
+    ]
+    draft = text
+    for observation, citation in cited:
+        if not scale_is_required(citation, observation):
+            continue
+        words = scale_words(observation)
+        if words and not text_has_scale(draft, words):
+            shown = scale_display(str((observation.get("unit") or {}).get("scale") or ""))
+            word = shown or words[0]
+            if word:
+                draft = f"{draft.rstrip()} {word}"
+    gaps: list[str] = []
+    explained = [(citation, observation) for observation, citation in cited]
+    if asks_how(question) and _explanation_missing(draft, explained):
+        gaps.append("precedent")
+    citations = [citation for _observation, citation in cited]
+    has_number = bool(NUMBER.findall(draft))
+    satisfactory = not gaps and not (has_number and not citations)
+    return {
+        "draft": draft,
+        "gaps": gaps,
+        "citations": citations,
+        "satisfactory": satisfactory,
+    }
 
 
 def wants_influence(question: str, trace: str) -> bool:
@@ -215,6 +303,60 @@ def _mentions(text: str, token: str) -> bool:
         re.search(rf"(?<![\w]){re.escape(token.casefold())}(?!\w)", text, flags=re.IGNORECASE)
         is not None
     )
+
+
+def _allow_observation(allowed: set[str], observation: dict[str, Any]) -> None:
+    _allow(allowed, observation.get("value"))
+    _allow(allowed, observation.get("normalized_value"))
+    _allow_period(allowed, observation.get("period_id"))
+    for key in ("label", "sheet", "section"):
+        raw = observation.get(key)
+        if isinstance(raw, str):
+            for token in NUMBER.findall(raw):
+                _allow(allowed, token)
+    formula_text, precedents = _formula_parts(observation)
+    for token in NUMBER.findall(formula_text):
+        _allow(allowed, token)
+    for precedent in precedents:
+        _allow(allowed, precedent.get("value"))
+        _allow(allowed, precedent.get("normalized_value"))
+        _allow_period(allowed, precedent.get("period_id"))
+        label = precedent.get("label")
+        if isinstance(label, str):
+            for token in NUMBER.findall(label):
+                _allow(allowed, token)
+
+
+def _named(text: str, observation: dict[str, Any]) -> bool:
+    status = str(observation.get("value_status") or "")
+    if status in ("empty", "not_applicable"):
+        return status.casefold() in text.casefold()
+    allowed: set[str] = set()
+    _allow(allowed, observation.get("value"))
+    _allow(allowed, observation.get("normalized_value"))
+    for token in NUMBER.findall(text):
+        if fold_decimal(token) in allowed or token.strip() in allowed:
+            return True
+    return False
+
+
+def _citation_from(observation: dict[str, Any]) -> dict[str, Any]:
+    status = str(observation.get("value_status") or "")
+    citation: dict[str, Any] = {
+        "row_key": observation.get("row_key"),
+        "period_id": observation.get("period_id") or "",
+        "cell": (observation.get("source") or {}).get("cell") or "",
+        "value_status": status,
+    }
+    if status in ("empty", "not_applicable"):
+        citation["value"] = ""
+    else:
+        raw = observation.get("value")
+        citation["value"] = "" if raw is None else str(raw)
+    normalized = observation.get("normalized_value")
+    if normalized not in (None, ""):
+        citation["normalized_value"] = normalized
+    return citation
 
 
 def _allow(allowed: set[str], raw: Any) -> None:

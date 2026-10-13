@@ -8,21 +8,12 @@ import time
 
 import pytest
 import redis.asyncio as aioredis
-from langgraph.types import Command
 
 from finance_context_agent.clients.lock import RedisThreadLock
 from finance_context_agent.graph import build_graph
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
-from tests.fakes import (
-    FakeParser,
-    FakeRanker,
-    ScriptedModel,
-    catalog_row,
-    observation,
-    page,
-    year_axes,
-)
+from tests.fakes import FakeParser, ScriptedModel, observation
 
 pytestmark = pytest.mark.asyncio
 
@@ -86,42 +77,45 @@ async def _asleep() -> None:
     await asyncio.sleep(0.2)
 
 
-async def test_live_redis_pauses_and_the_lock_is_owned(redis_url: str) -> None:
+async def test_live_redis_keeps_the_book_and_the_lock(redis_url: str) -> None:
     from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 
     parser = FakeParser()
-    parser.axes = year_axes()
-    parser.pages[("job-1", "dscr")] = page(
-        [
-            catalog_row("row-obs", "DSCR наблюдённый", concept="dscr.observed"),
-            catalog_row("row-lim", "DSCR лимит", concept="dscr.limit", sheet="Limits"),
-        ]
-    )
     parser.observations[("job-1", "row-obs")] = [
-        observation("row-obs", "2030", "1.25", "C10", label="DSCR наблюдённый")
+        observation("row-obs", "2030", "1.25", "C10", label="DSCR")
     ]
-    model = ScriptedModel()
+    model = (
+        ScriptedModel()
+        .push_tools(
+            [{"name": "read_cells", "arguments": {"row_keys": ["row-obs"], "periods": ["2030"]}}]
+        )
+        .push_text("DSCR в 2030 равен 1.25.")
+        .push_text("Та же книга.")
+    )
     config = run_config("thread-redis")
     ttl = Settings(_env_file=None).saver_ttl()
 
     async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
         await saver.asetup()
-        graph = build_graph(parser, model, saver, ranker=FakeRanker())
+        graph = build_graph(parser, model, saver, Settings(_env_file=None))
         await graph.ainvoke(
             new_turn_input("Какой DSCR в 2030?", "job-1"), config, durability="sync"
         )
-        paused = await graph.aget_state(config)
-        assert paused.next
+        done = await graph.aget_state(config)
+        assert done.next == ()
+        assert done.values["citations"][0]["row_key"] == "row-obs"
 
     async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
         await saver.asetup()
-        ranker = FakeRanker()
-        ranker.push("r0", {"r0": 0.9, "r1": 0.04, "books": 0.02, "book": 0.02, "intro": 0.01})
-        graph = build_graph(parser, model, saver, ranker=ranker)
-        await graph.ainvoke(Command(resume="DSCR наблюдённый"), config, durability="sync")
-        done = await graph.aget_state(config)
-    assert done.values["satisfactory"] is True
-    assert done.values["citations"][0]["row_key"] == "row-obs"
+        graph = build_graph(parser, model, saver, Settings(_env_file=None))
+        await graph.ainvoke(
+            new_turn_input("А это та же книга?", "job-1"),
+            config,
+            durability="sync",
+        )
+        followed = await graph.aget_state(config)
+    assert followed.values["job_id"] == "job-1"
+    assert "Та же книга." in followed.values["draft"]
 
     client = aioredis.from_url(redis_url, decode_responses=True)
     try:

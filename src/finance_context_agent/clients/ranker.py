@@ -8,8 +8,14 @@ from typing import Any
 import httpx
 
 from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.questions import HOLD_FLOOR, LIST_FLOOR, decide_margin
 from finance_context_agent.settings import field_default
+
+HOLD_FLOOR = 0.80
+LIST_FLOOR = 0.75
+PICK_FLOOR = 0.55
+PICK_GAP = 0.15
+MENU_FLOOR = 0.25
+MENU_CAP = 8
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +109,28 @@ class RankerClient:
             logged = "hold"
         logger.info("ranker post %s %s", self._url, logged)
         return choice
+
+
+def decide_margin(
+    probabilities: dict[str, float],
+    keys: set[str],
+    *,
+    menu_open: bool,
+) -> dict[str, Any]:
+    """Take a winner, keep an open menu, or offer the rows that cleared the floor."""
+    if not probabilities:
+        return {"act": "again"} if menu_open else {"act": "miss"}
+    ordered = sorted(probabilities.items(), key=lambda item: item[1], reverse=True)
+    winner, best = ordered[0]
+    second = ordered[1][1] if len(ordered) > 1 else 0.0
+    if best >= PICK_FLOOR and best - second >= PICK_GAP:
+        return {"act": "take", "key": str(winner)}
+    if menu_open:
+        return {"act": "again"}
+    ranked = [str(key) for key, score in ordered if key in keys and score >= MENU_FLOOR]
+    if ranked:
+        return {"act": "menu", "keys": ranked[:MENU_CAP]}
+    return {"act": "miss"}
 
 
 def _prints_hold(ask_hold: bool, choice: Choice) -> bool:

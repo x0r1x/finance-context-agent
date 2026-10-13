@@ -10,21 +10,11 @@ from langgraph.checkpoint.memory import InMemorySaver
 from finance_context_agent.app import create_app
 from finance_context_agent.clients.lock import MemoryThreadLock
 from finance_context_agent.clients.parser import ParserError
-from finance_context_agent.clients.ranker import Choice
 from finance_context_agent.graph import build_graph
-from finance_context_agent.questions import ACTS, goal_question
 from finance_context_agent.session import derived_thread_id
+from finance_context_agent.settings import Settings
 from finance_context_agent.turn import run_config
-from tests.fakes import (
-    FakeEmbed,
-    FakeParser,
-    FakeRanker,
-    ScriptedModel,
-    catalog_row,
-    observation,
-    page,
-    year_axes,
-)
+from tests.fakes import FakeParser, ScriptedModel, catalog_row, observation, page, year_axes
 
 THREAD = "thread-1"
 JOB = "job-1"
@@ -37,16 +27,8 @@ def _ready(parser: FakeParser, needle: str = "DSCR", key: str = "row-dscr") -> N
     parser.observations[(JOB, key)] = [observation(key, "2030", "1.25", "C10", label=needle)]
 
 
-def _act(embed: FakeEmbed, act: str) -> None:
-    scores = {name: 0.20 for name in ACTS}
-    scores[act] = 0.90
-    embed.push(scores)
-
-
-def _app(parser: FakeParser, model, ranker=None, embedder=None):
-    graph = build_graph(
-        parser, model, InMemorySaver(), ranker=ranker or FakeRanker(), embedder=embedder
-    )
+def _app(parser: FakeParser, model: ScriptedModel):
+    graph = build_graph(parser, model, InMemorySaver(), Settings(_env_file=None))
     app = create_app(graph=graph, lock=MemoryThreadLock(), parser=parser, redis=None)
     return app, graph
 
@@ -77,20 +59,18 @@ async def test_healthz_ignores_the_parser_and_readyz_checks_both() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stream_and_non_user_message_are_rejected() -> None:
+async def test_stream_returns_the_model_sentence() -> None:
     parser = FakeParser()
     parser.jobs = [{"job_id": JOB, "source_filename": "model.xlsx"}]
-    model = ScriptedModel()
-    embedder = FakeEmbed()
-    _act(embedder, "figure")
-    app, _graph = _app(parser, model, embedder=embedder)
+    model = ScriptedModel().push_text("Готовые книги: model.xlsx.")
+    app, _graph = _app(parser, model)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
         models = await client.get("/v1/models")
         streamed = await client.post(
             "/v1/chat/completions",
             json={
                 "stream": True,
-                "messages": [{"role": "user", "content": "Какой DSCR?"}],
+                "messages": [{"role": "user", "content": "Какие книги есть?"}],
                 "thread_id": THREAD,
             },
         )
@@ -113,8 +93,8 @@ async def test_stream_and_non_user_message_are_rejected() -> None:
     ]
     assert streamed.text.rstrip().endswith("data: [DONE]")
     content = frames[0]["choices"][0]["delta"]["content"]
-    assert "Какую книгу открыть?" in content
     assert "model.xlsx" in content
+    assert "1. Обзор" not in content
     assert "\n" not in streamed.text.split("data: ")[1].split("\n", 1)[0]
     assert frames[1]["choices"][0]["finish_reason"] == "stop"
     assert assistant.status_code == 400
@@ -125,15 +105,18 @@ async def test_stream_and_non_user_message_are_rejected() -> None:
 async def test_missing_thread_id_is_minted() -> None:
     parser = FakeParser()
     _ready(parser)
-    model = ScriptedModel()
-    ranker = FakeRanker()
-    embedder = FakeEmbed()
     question = "Какой DSCR в 2030?"
-    ranker.push("r0", {"r0": 0.9, "books": 0.02, "book": 0.02, "intro": 0.02})
-    _act(embedder, "greet")
-    _act(embedder, "figure")
-    _act(embedder, "greet")
-    app, _graph = _app(parser, model, ranker, embedder)
+    model = (
+        ScriptedModel()
+        .push_tools(
+            [{"name": "read_cells", "arguments": {"row_keys": ["row-dscr"], "periods": ["2030"]}}]
+        )
+        .push_text("DSCR в 2030 равен 1.25.")
+        .push_text("Здравствуйте.")
+        .push_text("Здравствуйте.")
+        .push_text("Здравствуйте.")
+    )
+    app, _graph = _app(parser, model)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
         response = await client.post(
             "/v1/chat/completions",
@@ -156,27 +139,11 @@ async def test_missing_thread_id_is_minted() -> None:
             "/v1/chat/completions",
             json={"messages": [{"role": "user", "content": hello}]},
         )
-        hello_text = opened_hello.json()["choices"][0]["message"]["content"]
-        paused_hello = await client.post(
-            "/v1/chat/completions",
-            json={
-                "job_id": JOB,
-                "messages": [
-                    {"role": "user", "content": hello},
-                    {"role": "assistant", "content": hello_text},
-                    {"role": "user", "content": "Какой ZZZ?"},
-                ],
-            },
-        )
-        fresh_hello = await client.post(
-            "/v1/chat/completions",
-            json={"messages": [{"role": "user", "content": hello}]},
-        )
     body = response.json()
     assert response.status_code == 200
     assert _DERIVED.fullmatch(body["thread_id"])
     assert body["thread_id"] == derived_thread_id(question)
-    assert again.json()["thread_id"] == body["thread_id"]
+    assert again.status_code == 200
     assert other.json()["thread_id"] == derived_thread_id(question, "alice")
     assert other.json()["thread_id"] != body["thread_id"]
     assert body["object"] == "chat.completion"
@@ -184,166 +151,87 @@ async def test_missing_thread_id_is_minted() -> None:
     assert body["satisfactory"] is True
     assert body["awaiting_user"] is False
     assert body["citations"][0]["cell"] == "C10"
+    hello_body = opened_hello.json()
+    hello_text = hello_body["choices"][0]["message"]["content"]
     assert opened_hello.status_code == 200
-    assert opened_hello.json()["thread_id"] == derived_thread_id(hello)
-    assert opened_hello.json()["awaiting_user"] is False
-    assert "finance-context-agent" in hello_text
-    assert paused_hello.json()["thread_id"] == derived_thread_id(hello)
-    assert paused_hello.json()["awaiting_user"] is True
-    assert "Такой строки нет" in paused_hello.json()["choices"][0]["message"]["content"]
-    fresh_body = fresh_hello.json()
-    fresh_text = fresh_body["choices"][0]["message"]["content"]
-    assert fresh_hello.status_code == 200
-    assert fresh_body["thread_id"] == derived_thread_id(hello)
-    assert fresh_body["awaiting_user"] is True
-    assert fresh_text == goal_question("")
-    assert "Такой строки нет" not in fresh_text
-    assert "finance-context-agent" not in fresh_text
+    assert hello_body["thread_id"] == derived_thread_id(hello)
+    assert hello_body["awaiting_user"] is False
+    assert "finance-context-agent" not in hello_text
+    assert "1. Обзор" not in hello_text
 
 
 @pytest.mark.asyncio
-async def test_missing_job_asks_and_a_different_job_conflicts() -> None:
+async def test_a_different_job_conflicts() -> None:
     parser = FakeParser()
-    parser.jobs = [{"job_id": JOB, "source_filename": "model.xlsx"}]
     _ready(parser)
-    model = ScriptedModel()
-    ranker = FakeRanker()
-    embedder = FakeEmbed()
-    _act(embedder, "figure")
-    _act(embedder, "figure")
-    app, graph = _app(parser, model, ranker, embedder)
+    model = ScriptedModel().push_text("Книга открыта.").push_text("Ещё раз.")
+    app, graph = _app(parser, model)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
-        asked = await client.post(
-            "/v1/chat/completions",
-            json={"messages": [{"role": "user", "content": "Какой DSCR?"}], "thread_id": THREAD},
-        )
-        assert asked.status_code == 200
-        assert asked.json()["awaiting_user"] is True
-        assert "model.xlsx" in asked.json()["choices"][0]["message"]["content"]
-        assert parser.observation_calls == []
-
-        ranker.push("r0", {"r0": 0.9, "books": 0.02, "book": 0.02, "intro": 0.02})
-        chosen = await client.post(
-            "/v1/chat/completions",
-            json=_payload("model.xlsx", job_id=JOB),
-        )
-        assert chosen.status_code == 200
-        assert chosen.json()["satisfactory"] is True
-
+        chosen = await client.post("/v1/chat/completions", json=_payload("открой книгу"))
         mismatch = await client.post(
-            "/v1/chat/completions",
-            json=_payload("ещё вопрос", job_id="job-2"),
+            "/v1/chat/completions", json=_payload("ещё вопрос", job_id="job-2")
         )
-        opened = await client.post(
-            "/v1/chat/completions",
-            json={"messages": [{"role": "user", "content": "Какой DSCR?"}]},
-        )
-        pause = opened.json()["choices"][0]["message"]["content"]
-        seen = len(model.seen)
-        repeated = await client.post(
-            "/v1/chat/completions",
-            json={"messages": [{"role": "user", "content": "Какой DSCR?"}]},
-        )
-        assert len(model.seen) == seen
-        ranker.push("r0", {"r0": 0.9, "books": 0.02, "book": 0.02, "intro": 0.02})
-        followed = await client.post(
-            "/v1/chat/completions",
-            json={
-                "messages": [
-                    {"role": "user", "content": "Какой DSCR?"},
-                    {"role": "assistant", "content": pause},
-                    {"role": "user", "content": "model.xlsx"},
-                ]
-            },
-        )
+    assert chosen.status_code == 200
     assert mismatch.status_code == 409
     assert mismatch.json()["error"] == "job_mismatch"
     snap = await graph.aget_state(run_config(THREAD))
     assert snap.values["job_id"] == JOB
-    assert opened.status_code == 200
-    derived = opened.json()["thread_id"]
-    assert opened.json()["awaiting_user"] is True
-    assert "model.xlsx" in pause
-    assert repeated.json()["thread_id"] == derived
-    assert repeated.json()["choices"][0]["message"]["content"] == pause
-    assert followed.status_code == 200
-    assert followed.json()["thread_id"] == derived
-    assert followed.json()["satisfactory"] is True
-    derived_state = await graph.aget_state(run_config(derived))
-    assert derived_state.values["job_id"] == JOB
 
 
-class GateRanker:
+class GateModel(ScriptedModel):
     def __init__(self) -> None:
+        super().__init__()
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def choose(
-        self,
-        state: str,
-        criteria: dict[str, str],
-        *,
-        ask_act: bool = False,
-        ask_hold: bool = False,
-    ) -> Choice:
-        del state, criteria, ask_act, ask_hold
+    async def complete(self, *, messages, tools=None):
         self.entered.set()
         await self.release.wait()
-        return Choice("r0", {"r0": 0.9})
+        return await super().complete(messages=messages, tools=tools)
 
 
 @pytest.mark.asyncio
 async def test_thread_busy_while_the_lock_is_held() -> None:
     parser = FakeParser()
     _ready(parser)
-    ranker = GateRanker()
-    app, _graph = _app(parser, ScriptedModel(), ranker)
+    model = GateModel().push_text("Смотрю строку DSCR.")
+    app, _graph = _app(parser, model)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
         first = asyncio.create_task(
             client.post("/v1/chat/completions", json=_payload("Какой DSCR?"))
         )
-        await ranker.entered.wait()
+        await model.entered.wait()
         second = await client.post("/v1/chat/completions", json=_payload("ещё"))
         assert second.status_code == 409
         assert second.json()["error"] == "thread_busy"
-        ranker.release.set()
+        model.release.set()
         finished = await first
     assert finished.status_code == 200
-    assert finished.json()["satisfactory"] is True
 
 
 @pytest.mark.asyncio
-async def test_crashed_run_is_continued_instead_of_replacing_the_question() -> None:
+async def test_a_failed_model_call_is_continued() -> None:
     parser = FakeParser()
     _ready(parser)
-    model = ScriptedModel()
-    embedder = FakeEmbed()
-    embedder.fail()
-    model.push("talk", "boom")
-    _act(embedder, "greet")
-    app, graph = _app(parser, model, embedder=embedder)
+    model = ScriptedModel().fail().push_text("Продолжаю.")
+    app, graph = _app(parser, model)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
-        failed = await client.post("/v1/chat/completions", json=_payload("Какой?"))
+        failed = await client.post("/v1/chat/completions", json=_payload("Какой EBITDA?"))
         assert failed.status_code == 503
         assert failed.json()["error"] == "upstream_unavailable"
         continued = await client.post("/v1/chat/completions", json=_payload("другой вопрос"))
     assert continued.status_code == 200
-    continued_body = continued.json()
-    assert continued_body["awaiting_user"] is True
-    assert continued_body["satisfactory"] is False
-    assert continued_body["choices"][0]["message"]["content"] == goal_question("")
+    assert continued.json()["choices"][0]["message"]["content"] == "Продолжаю."
     snap = await graph.aget_state(run_config(THREAD))
-    assert snap.values["question"] == "Какой?"
+    assert snap.values["question"] == "Какой EBITDA?"
 
 
 @pytest.mark.asyncio
 async def test_model_error_is_logged_and_hidden(caplog: pytest.LogCaptureFixture) -> None:
     parser = FakeParser()
     _ready(parser)
-    model = ScriptedModel()
-    ranker = FakeRanker()
-    ranker.fail()
-    app, _graph = _app(parser, model, ranker)
+    model = ScriptedModel().fail()
+    app, _graph = _app(parser, model)
     with caplog.at_level(logging.WARNING, logger="finance_context_agent.api"):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
             failed = await client.post("/v1/chat/completions", json=_payload("Какой DSCR?"))
@@ -354,21 +242,32 @@ async def test_model_error_is_logged_and_hidden(caplog: pytest.LogCaptureFixture
 
 
 @pytest.mark.asyncio
-async def test_parser_outage_is_unavailable_and_not_ready_is_an_answer() -> None:
+async def test_parser_failure_is_a_tool_result() -> None:
     parser = FakeParser()
     parser.error = ParserError(502, "down")
-    app, _graph = _app(parser, ScriptedModel())
+    model = (
+        ScriptedModel()
+        .push_tools([{"name": "list_books", "arguments": {}}])
+        .push_text("Парсер не ответил.")
+    )
+    app, _graph = _app(parser, model)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
-        down = await client.post("/v1/chat/completions", json=_payload("Какой DSCR?"))
-    assert down.status_code == 503
+        down = await client.post("/v1/chat/completions", json=_payload("Какие книги?"))
+    assert down.status_code == 200
+    assert down.json()["choices"][0]["message"]["content"] == "Парсер не ответил."
 
     parser = FakeParser()
     parser.error = ParserError(409, "report_not_ready")
-    app, _graph = _app(parser, ScriptedModel())
+    model = (
+        ScriptedModel()
+        .push_tools([{"name": "book_brief", "arguments": {}}])
+        .push_text("Книга ещё собирается.")
+    )
+    app, _graph = _app(parser, model)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
-        compiling = await client.post("/v1/chat/completions", json=_payload("Какой DSCR?"))
-    assert compiling.status_code == 200
+        compiling = await client.post("/v1/chat/completions", json=_payload("Обзор"))
     body = compiling.json()
+    assert compiling.status_code == 200
     assert body["satisfactory"] is False
     assert body["awaiting_user"] is False
     assert "собирается" in body["choices"][0]["message"]["content"]
@@ -378,10 +277,14 @@ async def test_parser_outage_is_unavailable_and_not_ready_is_an_answer() -> None
 async def test_job_and_thread_headers_are_accepted() -> None:
     parser = FakeParser()
     _ready(parser)
-    model = ScriptedModel()
-    ranker = FakeRanker()
-    ranker.push("r0", {"r0": 0.9, "books": 0.02, "book": 0.02, "intro": 0.02})
-    app, _graph = _app(parser, model, ranker)
+    model = (
+        ScriptedModel()
+        .push_tools(
+            [{"name": "read_cells", "arguments": {"row_keys": ["row-dscr"], "periods": ["2030"]}}]
+        )
+        .push_text("DSCR в 2030 равен 1.25.")
+    )
+    app, _graph = _app(parser, model)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
         response = await client.post(
             "/v1/chat/completions",
@@ -391,3 +294,28 @@ async def test_job_and_thread_headers_are_accepted() -> None:
     assert response.status_code == 200
     assert response.json()["thread_id"] == THREAD
     assert response.json()["satisfactory"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_empty_thread_keeps_the_request_history() -> None:
+    model = ScriptedModel().push_text("Продолжаю по открытой книге.")
+    app, _graph = _app(FakeParser(), model)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "thread_id": "fresh-history",
+                "messages": [
+                    {"role": "user", "content": "открой packt"},
+                    {
+                        "role": "assistant",
+                        "content": "Книга packt-project-finance.xlsx открыта.",
+                    },
+                    {"role": "user", "content": "какие лейблы"},
+                ],
+            },
+        )
+    assert response.status_code == 200
+    spoken = " ".join(message["content"] for message in model.seen[0]["messages"])
+    assert "открой packt" in spoken
+    assert "Книга packt-project-finance.xlsx открыта." in spoken

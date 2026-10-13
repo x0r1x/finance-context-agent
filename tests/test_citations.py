@@ -1,6 +1,6 @@
 import pytest
 
-from finance_context_agent.citations import verify_answer
+from finance_context_agent.citations import ground_reply, verify_answer
 from finance_context_agent.text_numbers import scale_display
 from tests.fakes import observation
 
@@ -361,6 +361,58 @@ def test_precedent_gap_follows_formula_or_direct_input(
     assert ("precedent" in gaps) is gap
     if exact is not None:
         assert gaps == exact
+
+
+def test_a_calculator_result_is_allowed() -> None:
+    obs = observation("row", "Y5", "10", "C5")
+    other = observation("row", "Y10", "20", "C10")
+    grounded = ground_reply(
+        question="Посчитай отношение.",
+        text="В Y5 значение 10, в Y10 значение 20, отношение 2.",
+        observations=[obs, other],
+        calculations=[{"ok": True, "result": "2", "literals": []}],
+        brief_values=[],
+    )
+    assert grounded["satisfactory"] is True
+    assert {item["period_id"] for item in grounded["citations"]} == {"Y5", "Y10"}
+
+
+def test_a_foreign_number_replaces_the_sentence() -> None:
+    grounded = ground_reply(
+        question="Какой EBITDA?",
+        text="EBITDA равен 7.",
+        observations=[],
+        calculations=[],
+        brief_values=[],
+    )
+    assert grounded["draft"] == "Подтверждённого числа в срезе нет."
+    assert grounded["satisfactory"] is False
+
+
+def test_a_missing_scale_word_is_appended() -> None:
+    obs = observation("row", "Y5", "10", "C5", scale="k", scale_factor=1000)
+    grounded = ground_reply(
+        question="Какой EBITDA в Y5?",
+        text="EBITDA равен 10.",
+        observations=[obs],
+        calculations=[],
+        brief_values=[],
+    )
+    assert "тыс." in grounded["draft"]
+    assert grounded["satisfactory"] is True
+
+
+def test_a_brief_number_without_a_citation_is_not_satisfactory() -> None:
+    grounded = ground_reply(
+        question="Обзор",
+        text="Долг 2.",
+        observations=[],
+        calculations=[],
+        brief_values=["2"],
+    )
+    assert grounded["draft"] == "Долг 2."
+    assert grounded["citations"] == []
+    assert grounded["satisfactory"] is False
 
 
 def test_thousands_separator_matches() -> None:

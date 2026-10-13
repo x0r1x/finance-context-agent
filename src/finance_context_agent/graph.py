@@ -1,2051 +1,1393 @@
-"""Fixed LangGraph. Code names needles from the question and fetches slices."""
+"""One turn: the model talks and calls tools. Numbers are checked after."""
 
 from __future__ import annotations
 
-import logging
+import json
 import re
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
 
-from finance_context_agent.catalog import (
-    MENU_INSTRUCTION,
-    _heading,
-    compact_row,
-    matching_rows,
-    narrow_page,
-    offered_labels,
-    render_menu,
-)
-from finance_context_agent.citations import verify_answer, wants_influence
-from finance_context_agent.clients.llm import JsonModel, ModelError, SchemaError
+from finance_context_agent.citations import direct_precedents, ground_reply
+from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserClient, ParserError
-from finance_context_agent.draft import (
-    cache_answer,
-    frame_summary,
-    legal_views,
-    render_frame,
-    scalar_observation,
+from finance_context_agent.clients.ranker import decide_margin
+from finance_context_agent.periods import (
+    calendar_years_in_question,
+    periods_named_in_question,
+    resolve_periods,
 )
-from finance_context_agent.periods import periods_from_question, resolve_periods
 from finance_context_agent.prompts import (
-    about_messages,
-    answer_messages,
-    talk_messages,
-    view_messages,
-    without_account_code,
+    dialogue_state,
+    summary_reminder,
+    system_prompt,
+    tool_reminder,
 )
-from finance_context_agent.questions import (
-    ACTS,
-    GOAL_CHOICES,
-    HOLD_FLOOR,
-    LIST_FLOOR,
-    act_text,
-    asks_how,
-    book_overview,
-    books_reply,
-    catalog_reply,
-    chitchat_reply,
-    choice_rows,
-    decide_margin,
-    file_segments,
-    goal_question,
-    inventory_rows,
-    match_goal,
-    name_tokens,
-    named_label_rows,
-    prototype_decision,
-    ranker_state,
-    sole_period_key,
+from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
+from finance_context_agent.select import (
+    ambiguous_phrases,
+    first_xlsx,
+    is_book_list,
+    is_greeting,
+    is_summary,
+    labels_named,
+    markdown_table,
+    summary_text,
 )
 from finance_context_agent.settings import Settings
+from finance_context_agent.text_numbers import NUMBER, fold_decimal
+from finance_context_agent.tools import _periods, run_tool, tool_schemas
 
-_TOKEN_EDGE = "?.!,;:«»\"'[]"
-_MISSING_ROW = "Такой строки нет. Назовите подпись иначе или выберите другую метрику."
-_MENU_LEAD = "Какую строку взять?"
-_MENU_NEEDLE = re.compile(r"«([^»]+)»\s*:")
-_ASK_BOOKS = "Спросить, какие книги есть."
-_ASK_BOOK = "Попросить обзор открытой книги."
-_ASK_INTRO = "Реплика про самого агента."
-_ASK_NONE = "Подходящей строки нет."
-_CLARIFY = "Уточните: файлы, обзор книги, перечень атрибутов или одну метрику."
-_EXPLAIN_ASK = "Назовите подпись, формулу которой объяснить."
-
-logger = logging.getLogger(__name__)
+_NUMBER_TOOLS = frozenset({"read_cells", "book_brief", "calculate"})
+_TOOL_NAMES = frozenset(
+    item["function"]["name"] for item in tool_schemas() if item.get("function")
+)
+_BARE_CALL = re.compile(
+    r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\)|\{\s*\})$"
+)
+_OFFER = re.compile(r"\s*чем могу помочь[.!?…]*", re.IGNORECASE)
 
 
 class AgentState(TypedDict, total=False):
     question: str
     job_id: str
-    jobs: list[dict[str, Any]]
-    pending: str
-    awaiting: str
-    user_question: str
-    reload: bool
-    just_bound_job: bool
-    just_bound_row: bool
-    offers: list[dict[str, Any]]
-    terminal: str
-    summary: dict[str, Any]
-    summary_etag: str
-    axes: list[dict[str, Any]]
-    book_etag: str
-    citations: list[dict[str, Any]]
+    book_name: str
+    messages: list[dict[str, Any]]
+    turn_messages: list[dict[str, Any]]
+    pending_tools: list[dict[str, Any]]
+    evidence: list[dict[str, Any]]
+    calculations: list[dict[str, Any]]
+    brief_values: list[str]
     draft: str
-    selected: list[dict[str, Any]]
-    content_steps: int
-    plan: dict[str, Any]
-    human_reply: str
-    search_again: bool
+    citations: list[dict[str, Any]]
     gaps: list[str]
-    gap_keys: list[str]
-    same_gap: bool
     satisfactory: bool
-    proposed_citations: list[dict[str, Any]]
-    observations: list[dict[str, Any]]
     steps: list[dict[str, Any]]
-    period_ids: list[str]
-    search_misses: int
-    search_note: str
-    last_user_question: str
-    menu_question: str
-    label_reply: bool
-    clarify_rounds: int
-    schema_error: bool
-    draft_from_cache: bool
-    cache_missing: bool
-    last_act: str
+    nudged: bool
+    nudge_now: bool
+    summary_nudged: bool
+    outside: bool
 
 
 def build_graph(
     parser: ParserClient,
-    model: JsonModel,
+    model: Any,
     checkpointer: Any,
     settings: Settings | None = None,
+    *,
     ranker: Any = None,
-    embedder: Any = None,
 ) -> Any:
     settings = settings or Settings()
-    label_rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
-    async def load(state: dict[str, Any]) -> dict[str, Any]:
-        if not state.get("job_id"):
-            return {
-                "reload": False,
-                "just_bound_job": False,
-                "awaiting": "",
-                "terminal": "",
-            }
-        try:
-            summary, summary_etag = await parser.get_summary(state["job_id"])
-            catalog, book_etag = await parser.get_axes(state["job_id"])
-        except ParserError as exc:
-            return _terminal_or_raise(exc)
-        patch: dict[str, Any] = {
-            "summary": summary,
-            "summary_etag": summary_etag,
-            "axes": catalog.get("axes") or [],
-            "book_etag": book_etag,
-            "reload": False,
-            "just_bound_job": False,
-            "awaiting": "",
-            "terminal": "",
+    def _system(book_name: str, job_id: str, prior_user: str, prior_answer: str) -> dict[str, str]:
+        return {
+            "role": "system",
+            "content": system_prompt()
+            + " "
+            + dialogue_state(
+                book_name=book_name,
+                job_id=job_id,
+                prior_user=prior_user,
+                prior_answer=prior_answer,
+            ),
         }
-        if state.get("book_etag") and state.get("book_etag") != book_etag:
-            patch["citations"] = []
-            patch["draft"] = ""
-            patch["selected"] = []
-        return patch
 
-    async def plan(state: dict[str, Any]) -> dict[str, Any]:
-        if state.get("content_steps", 0) >= settings.content_budget:
-            return _done(state.get("draft") or "", list(state.get("gaps") or ["budget"]))
-        if not state.get("job_id"):
-            return await _book_or_agent(state, model, parser, embedder, settings)
-        question = str(state.get("question") or "")
-        axes = list(state.get("axes") or [])
-        reply = str(state.get("human_reply") or "").strip()
-        text = reply or question
-        # Empty text is the hand-off after «Другой файл». The old sentence must not replay.
-        if not text.strip():
-            return _goal_pause(state)
-        if ".xlsx" in text.casefold() or ".xlsm" in text.casefold():
-            loaded = await _succeeded_jobs(parser)
-            if isinstance(loaded, dict):
-                return loaded
-            named_jobs = _named_jobs(text, loaded)
-            if len(named_jobs) > 1:
-                return _job_pause(loaded)
-            if len(named_jobs) == 1:
-                bound = await _bind_named_file(state, text, named_jobs[0], axes, parser)
-                if bound is not None:
-                    return bound
-        found = await _label_rows_for(state, parser, label_rows)
-        if isinstance(found, dict):
-            return found
-        filename = str((state.get("summary") or {}).get("source_filename") or "").strip()
-        filenames = [filename] if filename else []
-        pool = choice_rows(text, found, filenames)
-        if not pool:
-            return await _move(
-                state, text, found, filenames, parser, model, embedder, settings
+    async def _pick_filename(question: str, names: list[str]) -> str | None:
+        if ranker is None or len(names) < 2:
+            return None
+        criteria = {name: name for name in names}
+        try:
+            choice = await ranker.choose(question, criteria)
+        except ModelError:
+            return None
+        decision = decide_margin(choice.probabilities, set(names), menu_open=False)
+        if decision.get("act") == "take":
+            return str(decision.get("key") or "") or None
+        return None
+
+    async def _open_named(
+        filename: str,
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+        evidence: list[dict[str, Any]],
+        steps: list[dict[str, Any]],
+        choose_file: bool,
+    ) -> dict[str, Any]:
+        outcome = await run_tool(
+            "open_book",
+            {"filename": filename},
+            parser=parser,
+            job_id=job_id,
+            evidence=evidence,
+            settings=settings,
+        )
+        result = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+        if outcome.get("job_id"):
+            steps.append({"kind": "tool", "name": "open_book"})
+            return {
+                "job_id": str(outcome["job_id"]),
+                "book_name": str(result.get("source_filename") or book_name or filename),
+                "steps": steps,
+            }
+        names = [str(item).strip() for item in (result.get("matches") or []) if str(item).strip()]
+        if len(names) > 1 and choose_file:
+            chosen = await _pick_filename(question, names)
+            if chosen:
+                return await _open_named(
+                    chosen,
+                    question=question,
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=evidence,
+                    steps=steps,
+                    choose_file=False,
+                )
+        reply = ", ".join(names) if names else "Книга не найдена."
+        return {"reply": reply, "steps": steps, "job_id": job_id, "book_name": book_name}
+
+    def _spoken(
+        messages: list[dict[str, Any]],
+        text: str,
+        *,
+        steps: list[dict[str, Any]],
+        job_id: str,
+        book_name: str,
+        brief_values: list[str] | None = None,
+        evidence: list[dict[str, Any]] | None = None,
+        gaps: list[str] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "messages": [*messages, {"role": "assistant", "content": text}],
+            "turn_messages": [],
+            "pending_tools": [],
+            "draft": text,
+            "steps": steps,
+            "job_id": job_id,
+            "book_name": book_name,
+            "brief_values": list(brief_values or []),
+            "evidence": list(evidence or []),
+            "nudge_now": False,
+            "outside": False,
+            "summary_nudged": True,
+        }
+        if gaps:
+            payload["gaps"] = gaps
+        return payload
+
+    async def _summary_turn(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+        prior_user: str,
+        prior_answer: str,
+    ) -> dict[str, Any] | None:
+        if not is_summary(question):
+            return None
+        if any(step.get("name") == "book_brief" for step in state.get("steps") or []):
+            return None
+        steps = list(state.get("steps") or [])
+        evidence = list(state.get("evidence") or [])
+        brief_values = list(state.get("brief_values") or [])
+        filename = first_xlsx(question)
+        if filename:
+            opened = await _open_named(
+                filename,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+                steps=steps,
+                choose_file=True,
             )
-        return await _rank_labels(
-            state, text, pool, found, filenames, ranker, parser, settings
+            if opened.get("reply"):
+                return _spoken(
+                    messages,
+                    str(opened["reply"]),
+                    steps=list(opened.get("steps") or steps),
+                    job_id=str(opened.get("job_id") or job_id),
+                    book_name=str(opened.get("book_name") or book_name),
+                )
+            job_id = str(opened["job_id"])
+            book_name = str(opened["book_name"])
+            steps = list(opened.get("steps") or steps)
+        elif not job_id:
+            return None
+        brief_outcome = await run_tool(
+            "book_brief",
+            {},
+            parser=parser,
+            job_id=job_id,
+            evidence=evidence,
+            settings=settings,
+        )
+        steps.append({"kind": "tool", "name": "book_brief"})
+        brief = brief_outcome.get("result") if isinstance(brief_outcome.get("result"), dict) else {}
+        if brief.get("error"):
+            code = str(brief.get("error") or "")
+            text = "Книга ещё собирается." if code == "report_not_ready" else "Книга не найдена."
+            gaps = [code] if code in ("report_not_ready", "not_found") else []
+            return _spoken(
+                messages,
+                text,
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+                gaps=gaps,
+            )
+        brief_values.extend(brief_outcome.get("brief_values") or [])
+        steps[-1]["rendered"] = True
+        await _speak_brief(
+            messages,
+            brief,
+            book_name=book_name,
+            job_id=job_id,
+            prior_user=prior_user,
+            prior_answer=prior_answer,
+        )
+        return _spoken(
+            messages,
+            summary_text(brief),
+            steps=steps,
+            job_id=job_id,
+            book_name=book_name,
+            brief_values=brief_values,
+            evidence=evidence,
         )
 
-    async def search(state: dict[str, Any]) -> dict[str, Any]:
-        job_id = state["job_id"]
-        try:
-            etag = await parser.head_catalog_etag(job_id)
-        except ParserError as exc:
-            return _terminal_or_raise(exc)
-        if state.get("book_etag") and etag and etag != state["book_etag"]:
-            return {
-                "reload": True,
-                "citations": [],
-                "selected": [],
-                "search_again": False,
-                "terminal": "",
-            }
-        plan_body = state.get("plan") or {}
-        if (
-            plan_body.get("source") == "question"
-            and not list(plan_body.get("needles") or [])
-            and state.get("selected")
-        ):
-            return {"awaiting": "", "terminal": "", "search_again": False}
-        period_keys = {
-            str(period.get("period_key")).casefold()
-            for axis in state.get("axes") or []
-            for period in axis.get("periods") or []
-            if period.get("period_key")
-        }
-        try:
-            pages = await _catalog_pages(
-                parser,
-                job_id,
-                list(plan_body.get("needles") or []),
-                period_keys,
-                settings.catalog_search_limit,
-            )
-        except ParserError as exc:
-            return _terminal_or_raise(exc)
-        pages = [narrow_page(needle, page) for needle, page in pages]
-        if plan_body.get("source") == "question" and _pages_empty(pages):
-            return await _code_miss(state, model, settings, parser, ranker)
-        if not pages:
-            return _miss(state, "Пустой поиск.", settings)
-        if (plan_body.get("question_type") or "lookup") == "compose":
-            return _compose(state, pages, settings)
-        return _single(state, pages, settings)
-
-    async def bind(state: dict[str, Any]) -> dict[str, Any]:
-        if state.get("pending") == "goal":
-            return await _bind_goal(state, parser, settings, label_rows)
-        # A row pause with no menu is a period or a miss; that reply still goes to plan.
-        if state.get("pending") == "row":
-            offers = list(state.get("offers") or [])
-            if not offers:
-                try:
-                    offers = await _offers_from_pause(state, parser, settings)
-                except ParserError as exc:
-                    return _terminal_or_raise(exc)
-            if offers:
-                return await _choose_offer({**state, "offers": offers}, settings)
-        if state.get("pending") != "job":
-            return {"pending": "", "terminal": "", "just_bound_row": False}
-        offered = list(state.get("jobs") or [])
-        reply = state.get("human_reply") or ""
-        named = _named_jobs(reply, offered)
-        if len(named) == 1:
-            found = named[0]
-        elif len(named) > 1:
-            found = None
-        else:
-            found = _match_job(reply, offered)
-        if found is None:
-            if state.get("clarify_rounds", 0) >= settings.clarify_budget:
-                return _done("Книга не выбрана.", ["job"])
-            return _job_pause(list(state.get("jobs") or []), again=True)
-        return {
-            "job_id": found["job_id"],
-            "pending": "",
-            "awaiting": "",
-            "human_reply": "",
-            "user_question": "",
-            "offers": [],
-            "just_bound_job": True,
-            "just_bound_row": False,
-            "clarify_rounds": 0,
-            "last_user_question": "",
-            "terminal": "",
-        }
-
-    async def ask_user(state: dict[str, Any]) -> dict[str, Any]:
-        # interrupt() is first: LangGraph replays the node from the start on resume.
-        reply = interrupt(state.get("user_question") or "")
-        return {
-            "human_reply": reply,
-            "awaiting": "",
-            "clarify_rounds": state.get("clarify_rounds", 0) + 1,
-            "terminal": "",
-        }
-
-    async def retrieve(state: dict[str, Any]) -> dict[str, Any]:
-        plan_body = state.get("plan") or {}
-        selected = list(state.get("selected") or [])
-        period_ids = list(state.get("period_ids") or [])
-        depth = _depth(plan_body, settings)
-        cap = settings.observation_cap
-        per_call = max(1, cap // max(len(selected), 1))
-        observations: list[dict[str, Any]] = []
-        steps = list(state.get("steps") or [])
-        try:
-            for row in selected:
-                document = await parser.get_observations(
-                    state["job_id"],
-                    row_key=row["row_key"],
-                    period_ids=period_ids,
-                    precedent_depth=depth,
-                    limit=per_call,
-                )
-                batch = [
-                    without_account_code(scalar_observation(item))
-                    for item in (document.get("observations") or [])
-                ]
-                steps.append(
+    async def _speak_brief(
+        messages: list[dict[str, Any]],
+        brief: dict[str, Any],
+        *,
+        book_name: str,
+        job_id: str,
+        prior_user: str,
+        prior_answer: str,
+    ) -> None:
+        turn = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
                     {
-                        "kind": "observations",
-                        "row_key": row["row_key"],
-                        "period_ids": period_ids,
-                        "precedent_depth": depth,
-                        "ids": [f"{item.get('row_key')}:{item.get('period_id')}" for item in batch],
+                        "id": "brief-0",
+                        "type": "function",
+                        "function": {"name": "book_brief", "arguments": "{}"},
                     }
-                )
-                if document.get("truncated") and not period_ids:
-                    return _ask(
-                        state,
-                        f"Ряд обрезан лимитом {cap}. Назовите период, "
-                        "среднее по обрезанному ряду не считается.",
-                        steps=steps,
-                        settings=settings,
-                    )
-                observations.extend(batch)
-            if wants_influence(state.get("question") or "", plan_body.get("trace") or ""):
-                room = cap - len(observations)
-                if room > 0:
-                    observations.extend(
-                        await _dependents(
-                            parser, state, selected, period_ids, steps, room, settings
-                        )
-                    )
-        except ParserError as exc:
-            return _terminal_or_raise(exc)
-        return {
-            "observations": observations[:cap],
-            "steps": steps,
-            "awaiting": "",
-            "terminal": "",
-        }
-
-    async def answer(state: dict[str, Any]) -> dict[str, Any]:
-        if (state.get("plan") or {}).get("source") == "question":
-            built = cache_answer(state)
-            draft = built["draft"]
-            if not built["missing"]:
-                draft = await _laid_out(state, list(built["observations"]))
-            return {
-                "draft": draft,
-                "proposed_citations": built["citations"],
-                "draft_from_cache": True,
-                "cache_missing": built["missing"],
-                "schema_error": False,
-                "terminal": "",
-            }
-        system, user = answer_messages(state)
-        try:
-            parsed = await model.complete_json(role="answer", system=system, user=user)
-        except SchemaError:
-            return {
-                "schema_error": True,
-                "gaps": ["schema"],
-                "satisfactory": False,
-                "draft": "Модель не вернула ответ.",
-                "draft_from_cache": False,
-                "cache_missing": False,
-                "terminal": "",
-            }
-        return {
-            "draft": str(parsed.get("text") or ""),
-            "proposed_citations": list(parsed.get("citations") or []),
-            "draft_from_cache": False,
-            "cache_missing": False,
-            "schema_error": False,
-            "terminal": "",
-        }
-
-    async def _laid_out(state: dict[str, Any], observations: list[dict[str, Any]]) -> str:
-        summary = frame_summary(state, observations)
-        options = legal_views(summary, observations)
-        system, user = view_messages(summary)
-        try:
-            parsed = await model.complete_json(
-                role="view", system=system, user=user, options=options
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "brief-0",
+                "content": json.dumps(brief, ensure_ascii=False),
+            },
+        ]
+        packet = [
+            _system(book_name, job_id, prior_user, prior_answer),
+            *messages,
+            *turn,
+        ]
+        result = await model.complete(messages=packet, tools=[])
+        text = str(result.get("content") or "")
+        if needs_tool_reminder(text, book_name=book_name):
+            await model.complete(
+                messages=[
+                    *packet,
+                    {"role": "assistant", "content": text},
+                    {"role": "user", "content": summary_reminder()},
+                ],
+                tools=[],
             )
-        except (SchemaError, ModelError):
-            # The numbers are already retrieved. A failed view still prints the cache.
-            logger.info("view fallback")
-            chosen = "table-period" if "table-period" in options else "sentence"
+
+    async def _asks_period(question: str, job_id: str) -> bool:
+        catalog, _etag = await parser.get_axes(job_id)
+        axes = [axis for axis in (catalog.get("axes") or []) if isinstance(axis, dict)]
+        named = periods_named_in_question(question, axes)
+        return bool(named or calendar_years_in_question(question))
+
+    async def _stored_periods(
+        job_id: str, row_key: str
+    ) -> tuple[list[dict[str, Any]], bool]:
+        document = await parser.get_observations(
+            job_id,
+            row_key=row_key,
+            period_ids=None,
+            precedent_depth=1,
+            limit=_OBSERVATION_PAGE,
+        )
+        return _kept_observations(document, _OBSERVATION_PAGE)
+
+    async def _axis_periods(
+        job_id: str, row_key: str, keys: list[str]
+    ) -> tuple[list[dict[str, Any]], bool]:
+        found: list[dict[str, Any]] = []
+        cut = False
+        for start in range(0, len(keys), _OBSERVATION_PAGE):
+            chunk = keys[start : start + _OBSERVATION_PAGE]
+            document = await parser.get_observations(
+                job_id,
+                row_key=row_key,
+                period_ids=chunk,
+                precedent_depth=1,
+                limit=len(chunk),
+            )
+            kept, piece_cut = _kept_observations(document, len(chunk))
+            found.extend(_in_period_order(kept, chunk))
+            cut = cut or piece_cut
+        return found, cut
+
+    async def _read_row(
+        rows: list[dict[str, Any]],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        steps: list[dict[str, Any]],
+        job_id: str,
+        book_name: str,
+        evidence: list[dict[str, Any]],
+        aspect: str,
+    ) -> dict[str, Any]:
+        asks_period = await _asks_period(question, job_id)
+        found: list[dict[str, Any]] = []
+        partial = False
+        for row in rows:
+            row_key = str(row.get("row_key") or "")
+            if not row_key:
+                continue
+            if _own_axis(row):
+                keys, missed = await _period_keys(question, [row], job_id)
+                if missed or not keys:
+                    continue
+                items, cut = await _axis_periods(job_id, row_key, keys)
+                partial = partial or cut
+            else:
+                if asks_period:
+                    continue
+                items, cut = await _stored_periods(job_id, row_key)
+                partial = partial or cut
+            steps = [*steps, {"kind": "tool", "name": "read_cells"}]
+            found.extend(_stamp(item, row) for item in items)
+        kept = [item for item in found if not _observation_blank(item)]
+        if aspect == "formula":
+            text = _formula_table(found)
+        elif aspect == "inputs":
+            text = _inputs_table(found)
+        elif aspect == "adjustments":
+            text = _adjustments_table(found)
         else:
-            chosen = str(parsed["view"])
-            logger.info("view %s", chosen)
-        return render_frame(observations, chosen, explain=bool(summary["explain"]))
+            if not kept:
+                return _spoken(
+                    messages,
+                    "не нашёл",
+                    steps=steps,
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=evidence,
+                )
+            text = _values_table(kept)
+            if partial:
+                text = f"{text}\n\nПоказана только часть интервала."
+            return _spoken(
+                messages,
+                text,
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=[*evidence, *kept],
+            )
+        if text == "не нашёл":
+            return _spoken(
+                messages,
+                text,
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+            )
+        return _spoken(
+            messages,
+            text,
+            steps=steps,
+            job_id=job_id,
+            book_name=book_name,
+            evidence=[*evidence, *found],
+        )
+
+    async def _period_keys(
+        question: str, rows: list[dict[str, Any]], job_id: str
+    ) -> tuple[list[str], bool]:
+        catalog, _etag = await parser.get_axes(job_id)
+        axes = [axis for axis in (catalog.get("axes") or []) if isinstance(axis, dict)]
+        named = periods_named_in_question(question, axes)
+        years = calendar_years_in_question(question)
+        axis_ids = _axis_ids(rows, axes)
+        if named or years:
+            resolved, error = resolve_periods(named or years, axes, axis_ids)
+            return (resolved, True) if error or not resolved else (resolved, False)
+        if not axis_ids:
+            return [], True
+        allowed = set(axis_ids)
+        pool = [axis for axis in axes if str(axis.get("id") or "") in allowed]
+        keys: list[str] = []
+        seen: set[str] = set()
+        for period in _periods(pool):
+            key = str(period.get("period_key") or "").strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            keys.append(key)
+        if not keys:
+            return [], True
+        return keys, False
+
+    async def _translate(question: str) -> str:
+        try:
+            result = await model.complete(
+                messages=[
+                    {"role": "system", "content": _TRANSLATE},
+                    {"role": "user", "content": question},
+                ],
+                tools=[],
+            )
+        except ModelError:
+            return ""
+        return str(result.get("content") or "").strip()
+
+    async def _row_turn(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+    ) -> dict[str, Any] | None:
+        if is_greeting(question) or is_summary(question) or is_book_list(question):
+            return None
+        filename = first_xlsx(question)
+        if not job_id and not filename:
+            return None
+        steps = list(state.get("steps") or [])
+        evidence = list(state.get("evidence") or [])
+        if filename and not job_id:
+            opened = await _open_named(
+                filename,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+                steps=steps,
+                choose_file=False,
+            )
+            if opened.get("reply"):
+                return _spoken(
+                    messages,
+                    str(opened["reply"]),
+                    steps=list(opened.get("steps") or steps),
+                    job_id=str(opened.get("job_id") or job_id),
+                    book_name=str(opened.get("book_name") or book_name),
+                    evidence=evidence,
+                )
+            job_id = str(opened["job_id"])
+            book_name = str(opened["book_name"])
+            steps = list(opened.get("steps") or steps)
+        try:
+            loaded = await parser.list_rows(job_id)
+        except ParserError as exc:
+            code = exc.code
+            text = "Книга ещё собирается." if code == "report_not_ready" else "Книга не найдена."
+            gaps = [code] if code in ("report_not_ready", "not_found") else []
+            return _spoken(
+                messages,
+                text,
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+                gaps=gaps,
+            )
+        catalog = (
+            [row for row in loaded if isinstance(row, dict)] if isinstance(loaded, list) else []
+        )
+        roles = await _phrase_choices(question, catalog)
+        matched = labels_named(question, catalog, roles)
+        if not matched and catalog:
+            translated = await _translate(question)
+            if translated:
+                roles = await _phrase_choices(translated, catalog)
+                matched = labels_named(translated, catalog, roles)
+            if not matched:
+                return _spoken(
+                    messages,
+                    _UNCLEAR,
+                    steps=steps,
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=evidence,
+                )
+        if not matched:
+            return None
+        aspect = await _aspect(question)
+        return await _read_row(
+            matched,
+            messages,
+            question=question,
+            steps=steps,
+            job_id=job_id,
+            book_name=book_name,
+            evidence=evidence,
+            aspect=aspect,
+        )
+
+    async def _phrase_choices(
+        text: str, catalog: list[dict[str, Any]]
+    ) -> dict[str, str]:
+        if ranker is None:
+            return {}
+        decided: dict[str, str] = {}
+        for phrase, options in ambiguous_phrases(text, catalog).items():
+            if options <= {"header", "label"}:
+                continue
+            criteria = {role: _ROLE_TEXT[role] for role in sorted(options) if role in _ROLE_TEXT}
+            if len(criteria) < 2:
+                continue
+            try:
+                choice = await ranker.choose(f"{text}\nФраза: {phrase}", criteria)
+            except ModelError:
+                continue
+            decision = decide_margin(choice.probabilities, set(criteria), menu_open=False)
+            taken = str(decision.get("key") or "")
+            if decision.get("act") == "take" and taken in criteria:
+                decided[phrase] = taken
+        return decided
+
+    async def _aspect(question: str) -> str:
+        if ranker is None:
+            return "values"
+        coarse = await _narrow(
+            question,
+            {
+                "values": "Лицевые значения строки по её периодам.",
+                "structure": (
+                    "Как строка устроена: формула, входы или место, где формула обрывается."
+                ),
+                "reading": "Письменное заключение по названным строкам.",
+            },
+        )
+        if coarse != "structure":
+            return coarse if coarse in {"values", "reading"} else "values"
+        fine = await _narrow(
+            question,
+            {
+                "formula": "Текст формулы этой строки.",
+                "inputs": "Подписи строк, из которых формула берёт вход, не их значения.",
+                "adjustments": (
+                    "Периоды, где формулы нет, она другая, чем у остального ряда, "
+                    "или внутри неё записано число."
+                ),
+            },
+        )
+        if fine in {"formula", "inputs", "adjustments"}:
+            return fine
+        return "values"
+
+    async def _narrow(question: str, criteria: dict[str, str]) -> str:
+        menu = dict(criteria)
+        shrunk = False
+        while True:
+            if len(menu) < 2 or ranker is None:
+                return "values"
+            try:
+                choice = await ranker.choose(question, menu)
+            except ModelError:
+                return "values"
+            decision = decide_margin(choice.probabilities, set(menu), menu_open=False)
+            taken = str(decision.get("key") or "")
+            if decision.get("act") == "take" and taken in menu:
+                return taken
+            if shrunk:
+                return "values"
+            weakest = min(menu, key=lambda name: float(choice.probabilities.get(name, 0.0)))
+            smaller = {key: text for key, text in menu.items() if key != weakest}
+            if len(smaller) < 2:
+                return "values"
+            menu = smaller
+            shrunk = True
+
+    async def model_node(state: dict[str, Any]) -> dict[str, Any]:
+        messages = list(state.get("messages") or [])
+        question = str(state.get("question") or "")
+        turn = list(state.get("turn_messages") or [])
+        if not turn:
+            last = messages[-1] if messages else {}
+            if last.get("role") != "user" or last.get("content") != question:
+                messages = [*messages, {"role": "user", "content": question}]
+        prior_user, prior_answer = _previous_exchange(messages, question)
+        book_name = str(state.get("book_name") or "")
+        job_id = str(state.get("job_id") or "")
+        if not turn and not state.get("nudged"):
+            if await outside(ranker, question, book_name, prior_answer):
+                messages = [*messages, {"role": "assistant", "content": SCOPE_REPLY}]
+                return {
+                    "messages": messages,
+                    "turn_messages": [],
+                    "pending_tools": [],
+                    "draft": SCOPE_REPLY,
+                    "nudge_now": False,
+                    "outside": True,
+                }
+            summary = await _summary_turn(
+                state,
+                messages,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                prior_user=prior_user,
+                prior_answer=prior_answer,
+            )
+            if summary is not None:
+                return summary
+            picked = await _row_turn(
+                state,
+                messages,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+            )
+            if picked is not None:
+                return picked
+        result = await model.complete(
+            messages=[
+                _system(book_name, job_id, prior_user, prior_answer),
+                *messages,
+                *turn,
+            ],
+            tools=tool_schemas(),
+        )
+        calls = list(result.get("tool_calls") or [])
+        spoken = str(result.get("content") or "")
+        if not calls:
+            bare = _bare_tool(spoken, state.get("steps") or [])
+            if bare == "":
+                spoken = ""
+            elif bare:
+                calls = [
+                    {
+                        "id": "bare-0",
+                        "name": bare,
+                        "arguments": {},
+                        "raw": "{}",
+                    }
+                ]
+        if calls:
+            turn.append(
+                {
+                    "role": "assistant",
+                    "content": result.get("content") or "",
+                    "tool_calls": [
+                        {
+                            "id": call["id"],
+                            "type": "function",
+                            "function": {
+                                "name": call["name"],
+                                "arguments": call.get("raw")
+                                or json.dumps(call.get("arguments") or {}, ensure_ascii=False),
+                            },
+                        }
+                        for call in calls
+                    ],
+                }
+            )
+            return {
+                "messages": messages,
+                "turn_messages": turn,
+                "pending_tools": calls,
+                "nudge_now": False,
+            }
+        text = _drop_offer(spoken.strip())
+        files = _listed_files(turn)
+        listed = _listed_reply(text, files, state.get("steps") or [])
+        if listed is not None:
+            text = listed
+        elif not text and files is not None:
+            text = _file_line(files)
+        elif not text and not turn and not state.get("nudged") and not state.get("steps"):
+            return {
+                "messages": messages,
+                "turn_messages": [{"role": "user", "content": tool_reminder()}],
+                "pending_tools": [],
+                "nudged": True,
+                "nudge_now": True,
+            }
+        elif not text:
+            text = "Не удалось получить ответ."
+        cell_tools = any(
+            step.get("name") in _NUMBER_TOOLS for step in (state.get("steps") or [])
+        )
+        if (
+            not turn
+            and not state.get("nudged")
+            and not state.get("steps")
+            and (
+                needs_tool_reminder(text, book_name=str(state.get("book_name") or ""))
+                or (bool(NUMBER.findall(text)) and not cell_tools)
+            )
+        ):
+            return {
+                "messages": messages,
+                "turn_messages": [{"role": "user", "content": tool_reminder()}],
+                "pending_tools": [],
+                "nudged": True,
+                "nudge_now": True,
+            }
+        if _needs_summary(question, state):
+            return {
+                "messages": messages,
+                "turn_messages": [*turn, {"role": "user", "content": summary_reminder()}],
+                "pending_tools": [],
+                "summary_nudged": True,
+                "nudge_now": True,
+            }
+        messages = [*messages, {"role": "assistant", "content": text}]
+        return {
+            "messages": messages,
+            "turn_messages": [],
+            "pending_tools": [],
+            "draft": text,
+            "nudge_now": False,
+        }
+
+    async def tools_node(state: dict[str, Any]) -> dict[str, Any]:
+        turn = list(state.get("turn_messages") or [])
+        evidence = list(state.get("evidence") or [])
+        calculations = list(state.get("calculations") or [])
+        brief_values = list(state.get("brief_values") or [])
+        steps = list(state.get("steps") or [])
+        gaps = list(state.get("gaps") or [])
+        job_id = str(state.get("job_id") or "")
+        book_name = str(state.get("book_name") or "")
+        for call in state.get("pending_tools") or []:
+            name = str(call.get("name") or "")
+            if call.get("error"):
+                result: Any = {"error": call["error"]}
+            else:
+                outcome = await run_tool(
+                    name,
+                    call.get("arguments"),
+                    parser=parser,
+                    job_id=job_id,
+                    evidence=evidence,
+                    settings=settings,
+                )
+                result = outcome.get("result")
+                if outcome.get("job_id"):
+                    job_id = str(outcome["job_id"])
+                if isinstance(result, dict) and outcome.get("job_id"):
+                    filename = str(result.get("source_filename") or "")
+                    if filename:
+                        book_name = filename
+                evidence.extend(outcome.get("observations") or [])
+                if outcome.get("calculation"):
+                    calculations.append(outcome["calculation"])
+                brief_values.extend(outcome.get("brief_values") or [])
+            steps.append({"kind": "tool", "name": name})
+            if isinstance(result, dict) and result.get("error") in (
+                "report_not_ready",
+                "not_found",
+            ):
+                gaps.append(str(result["error"]))
+            turn.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.get("id") or "",
+                    "content": json.dumps(result, ensure_ascii=False),
+                }
+            )
+        return {
+            "job_id": job_id,
+            "book_name": book_name,
+            "turn_messages": turn,
+            "pending_tools": [],
+            "evidence": evidence,
+            "calculations": calculations,
+            "brief_values": brief_values,
+            "steps": steps,
+            "gaps": gaps,
+            "nudge_now": False,
+        }
 
     async def check(state: dict[str, Any]) -> dict[str, Any]:
-        if state.get("schema_error"):
-            return {
-                "gaps": ["schema"],
-                "gap_keys": ["schema"],
-                "same_gap": True,
-                "satisfactory": False,
-                "schema_error": False,
-                "terminal": "",
-            }
-        plan_body = state.get("plan") or {}
-        if state.get("cache_missing"):
-            gaps = ["number:missing"]
-            return {
-                "gaps": gaps,
-                "gap_keys": gaps,
-                "same_gap": True,
-                "satisfactory": False,
-                "citations": [],
-                "terminal": "",
-            }
-        proposed = list(state.get("proposed_citations") or [])
-        observed = list(state.get("observations") or [])
-        if state.get("draft_from_cache"):
-            return {
-                "gaps": [],
-                "gap_keys": [],
-                "same_gap": False,
-                "satisfactory": True,
-                "citations": _accepted_citations(proposed, observed),
-                "terminal": "",
-            }
-        code_gaps = verify_answer(
-            question=state.get("question") or "",
-            question_type=plan_body.get("question_type") or "lookup",
-            trace=plan_body.get("trace") or "none",
-            text=state.get("draft") or "",
-            citations=proposed,
-            observations=observed,
-        )
-        scale_only = bool(code_gaps) and all(str(item).startswith("scale:") for item in code_gaps)
-        if scale_only or not code_gaps:
-            return {
-                "gaps": [],
-                "gap_keys": [],
-                "same_gap": False,
-                "satisfactory": True,
-                "citations": _accepted_citations(proposed, observed),
-                "terminal": "",
-            }
-        return {
-            "gaps": code_gaps,
-            "gap_keys": code_gaps,
-            "same_gap": code_gaps == (state.get("gap_keys") or []),
-            "satisfactory": False,
-            "terminal": "",
-        }
-
-    async def close(state: dict[str, Any]) -> dict[str, Any]:
-        if state.get("draft_from_cache") and not state.get("cache_missing"):
-            steps = list(state.get("steps") or [])
-            steps.append({"kind": "verdict", "satisfactory": True, "gaps": []})
-            return {
-                "draft": state.get("draft") or "",
-                "gaps": [],
-                "satisfactory": True,
-                "steps": steps,
-                "terminal": "done",
-                "awaiting": "",
-            }
-        if state.get("cache_missing"):
-            steps = list(state.get("steps") or [])
-            steps.append({"kind": "verdict", "satisfactory": False, "gaps": []})
-            return {
-                "draft": state.get("draft") or "Подтверждённого числа в срезе нет.",
-                "gaps": [],
-                "satisfactory": False,
-                "steps": steps,
-                "terminal": "done",
-                "awaiting": "",
-            }
-        gaps = [str(item) for item in (state.get("gaps") or [])]
-        satisfactory = bool(state.get("satisfactory")) and not gaps
-        draft = state.get("draft") or ""
-        if not satisfactory:
-            if any(item.startswith("number:") for item in gaps):
-                draft = "Подтверждённого числа в срезе нет."
-            visible = gaps
-            if state.get("citations"):
-                visible = [item for item in gaps if not item.startswith("scale:")]
-            if visible:
-                draft = f"{draft}\nНе хватает: {'; '.join(visible)}".strip()
-            elif not draft:
-                draft = "Ответ не собран."
+        question = str(state.get("question") or "")
+        raw = _drop_offer(str(state.get("draft") or "").strip()) or "Не удалось получить ответ."
         steps = list(state.get("steps") or [])
+        saw_numbers = any(step.get("name") in _NUMBER_TOOLS for step in steps)
+        rendered_brief = any(
+            step.get("name") == "book_brief" and step.get("rendered") for step in steps
+        )
+        saw_cells = any(step.get("name") in {"read_cells", "calculate"} for step in steps)
+        model_brief = (
+            any(step.get("name") == "book_brief" for step in steps) and not rendered_brief
+        )
+        listed = any(step.get("name") == "list_books" for step in steps)
+        bare_number = (
+            bool(NUMBER.findall(raw))
+            and not saw_cells
+            and not model_brief
+            and not rendered_brief
+            and not listed
+        )
+        grounded = ground_reply(
+            question=question,
+            text=raw,
+            observations=list(state.get("evidence") or []),
+            calculations=list(state.get("calculations") or []),
+            brief_values=list(state.get("brief_values") or []),
+            enforce_numbers=saw_cells
+            or model_brief
+            or (bool(state.get("nudged")) and bare_number),
+        )
+        draft = str(grounded["draft"])
+        citations = list(grounded["citations"])
+        gaps = [*list(state.get("gaps") or []), *list(grounded["gaps"])]
+        satisfactory = bool(grounded["satisfactory"]) and not state.get("gaps")
+        if state.get("outside") and not saw_numbers and NUMBER.findall(draft):
+            draft = SCOPE_REPLY
+            citations = []
+            gaps = [gap for gap in gaps if not str(gap).startswith("number:")]
+            satisfactory = not state.get("gaps")
         steps.append({"kind": "verdict", "satisfactory": satisfactory, "gaps": gaps})
+        messages = _publish(list(state.get("messages") or []), draft)
         return {
             "draft": draft,
+            "citations": citations,
+            "gaps": gaps,
             "satisfactory": satisfactory,
             "steps": steps,
-            "terminal": "done",
-            "awaiting": "",
+            "messages": messages,
+            "turn_messages": [],
+            "pending_tools": [],
+            "nudge_now": False,
         }
 
+    def route_model(state: dict[str, Any]) -> str:
+        if state.get("pending_tools"):
+            return "tools"
+        if state.get("nudge_now"):
+            return "model"
+        return "check"
+
     builder = StateGraph(AgentState)
-    builder.add_node("load", load)
-    builder.add_node("plan", plan)
-    builder.add_node("search", search)
-    builder.add_node("bind", bind)
-    builder.add_node("ask_user", ask_user)
-    builder.add_node("retrieve", retrieve)
-    builder.add_node("answer", answer)
+    builder.add_node("model", model_node)
+    builder.add_node("tools", tools_node)
     builder.add_node("check", check)
-    builder.add_node("close", close)
-    builder.add_edge(START, "load")
+    builder.add_edge(START, "model")
     builder.add_conditional_edges(
-        "load",
-        _route_load,
-        {"ask_user": "ask_user", "plan": "plan", "close": "close"},
+        "model",
+        route_model,
+        {"tools": "tools", "model": "model", "check": "check"},
     )
-    builder.add_conditional_edges(
-        "plan",
-        _route_plan,
-        {"search": "search", "ask_user": "ask_user", "close": "close", "load": "load"},
-    )
-    builder.add_conditional_edges(
-        "search",
-        _route_search,
-        {
-            "load": "load",
-            "plan": "plan",
-            "ask_user": "ask_user",
-            "retrieve": "retrieve",
-            "close": "close",
-        },
-    )
-    builder.add_edge("ask_user", "bind")
-    builder.add_conditional_edges(
-        "bind",
-        _route_bind,
-        {
-            "ask_user": "ask_user",
-            "load": "load",
-            "plan": "plan",
-            "retrieve": "retrieve",
-            "close": "close",
-        },
-    )
-    builder.add_conditional_edges(
-        "retrieve",
-        _route_retrieve,
-        {"ask_user": "ask_user", "answer": "answer", "close": "close"},
-    )
-    builder.add_edge("answer", "check")
-
-    def route_check(state: dict[str, Any]) -> str:
-        if state.get("draft_from_cache") and not state.get("cache_missing"):
-            return "close"
-        if state.get("cache_missing"):
-            return "close"
-        gaps = [str(item) for item in (state.get("gaps") or [])]
-        if not gaps or gaps == ["schema"]:
-            return "close"
-        if state.get("same_gap") or state.get("content_steps", 0) >= settings.content_budget:
-            return "close"
-        return "plan"
-
-    builder.add_conditional_edges("check", route_check, {"plan": "plan", "close": "close"})
-    builder.add_edge("close", END)
+    builder.add_edge("tools", "model")
+    builder.add_edge("check", END)
     return builder.compile(checkpointer=checkpointer)
 
 
-def _route_load(state: dict[str, Any]) -> str:
-    if state.get("terminal"):
-        return "close"
-    if state.get("awaiting") == "job":
-        return "ask_user"
-    return "plan"
+_OBSERVATION_PAGE = 48
 
 
-def _route_plan(state: dict[str, Any]) -> str:
-    if state.get("terminal"):
-        return "close"
-    if state.get("awaiting"):
-        return "ask_user"
-    if state.get("just_bound_job"):
-        return "load"
-    return "search"
+_ROLE_TEXT = {
+    "header": "Это заголовок секции. Спуститься к строкам под ним.",
+    "sheet": "Это имя листа. Оставить строки только на этом листе.",
+    "label": "Это подпись строки. Секцию под ней не открывать.",
+}
 
+_TRANSLATE = (
+    "Переведи реплику на английский. Не отвечай. "
+    "Не добавляй лист, заголовок или подпись, которых не было. "
+    "Латинские имена и скобки оставь как есть."
+)
+_UNCLEAR = (
+    "Не понял, какую строку, лист или заголовок вы имеете в виду. Напишите ещё раз."
+)
 
-def _route_search(state: dict[str, Any]) -> str:
-    if state.get("terminal"):
-        return "close"
-    if state.get("reload"):
-        return "load"
-    if state.get("search_again"):
-        return "plan"
-    if state.get("awaiting"):
-        return "ask_user"
-    return "retrieve"
 
+def _own_axis(row: dict[str, Any]) -> bool:
+    return any(str(item) for item in (row.get("axis_ids") or []))
 
-def _route_bind(state: dict[str, Any]) -> str:
-    if state.get("terminal"):
-        return "close"
-    if state.get("awaiting"):
-        return "ask_user"
-    if state.get("just_bound_job"):
-        return "load"
-    if state.get("just_bound_row"):
-        return "retrieve"
-    return "plan"
 
-
-def _route_retrieve(state: dict[str, Any]) -> str:
-    if state.get("terminal"):
-        return "close"
-    if state.get("awaiting"):
-        return "ask_user"
-    return "answer"
-
-
-def _terminal_or_raise(exc: ParserError) -> dict[str, Any]:
-    if exc.status == 409 and exc.code == "report_not_ready":
-        return _done("Книга ещё собирается.", ["report_not_ready"])
-    if exc.status == 404:
-        return _done("Книга не найдена.", ["not_found"])
-    raise exc
-
-
-def _done(draft: str, gaps: list[str]) -> dict[str, Any]:
-    return {
-        "draft": draft,
-        "gaps": gaps,
-        "satisfactory": False,
-        "terminal": "partial",
-        "awaiting": "",
-        "search_again": False,
-        "reload": False,
-    }
-
-
-def _depth(plan_body: dict[str, Any], settings: Settings) -> int:
-    if plan_body.get("question_type") == "explain" or plan_body.get("trace") == "precedents":
-        return settings.precedent_depth
-    return 0
-
-
-def _pages_empty(pages: list[tuple[str, dict[str, Any]]]) -> bool:
-    return all(int(page.get("total") or 0) == 0 for _needle, page in pages)
-
-
-def _agent_reply() -> dict[str, Any]:
-    """A turn about the agent. No passport, no job list, and no cell figures."""
-    return {
-        "draft": chitchat_reply(),
-        "gaps": [],
-        "satisfactory": True,
-        "citations": [],
-        "terminal": "done",
-        "awaiting": "",
-        "search_again": False,
-        "reload": False,
-        "draft_from_cache": False,
-        "cache_missing": False,
-        "user_question": "",
-        "pending": "",
-        "offers": [],
-        "selected": [],
-        "period_ids": [],
-    }
-
-
-def _act_names(parsed: Any) -> list[str]:
-    acts = parsed.get("acts") if isinstance(parsed, dict) else None
-    if not isinstance(acts, list):
-        return []
-    return [str(item) for item in acts]
-
-
-def _goal_pause(state: dict[str, Any]) -> dict[str, Any]:
-    """Ask what to look at. The open book stays, and the draft is not the answer."""
-    filename = str((state.get("summary") or {}).get("source_filename") or "")
-    question = goal_question(filename)
-    return {
-        "user_question": question,
-        "menu_question": question,
-        "offers": [{"act": act, "label": label} for act, label in GOAL_CHOICES],
-        "awaiting": "goal",
-        "pending": "goal",
-        "clarify_rounds": 0,
-        "terminal": "",
-        "just_bound_job": False,
-        "just_bound_row": False,
-        "human_reply": "",
-    }
-
-
-def _goal_closed() -> dict[str, Any]:
-    """Drop the goal menu and keep the reply for plan."""
-    return {
-        "offers": [],
-        "pending": "",
-        "awaiting": "",
-        "user_question": "",
-        "menu_question": "",
-        "just_bound_row": False,
-        "just_bound_job": False,
-        "terminal": "",
-        "clarify_rounds": 0,
-    }
-
-
-async def _bind_goal(
-    state: dict[str, Any],
-    parser: ParserClient,
-    settings: Settings,
-    label_rows: dict[tuple[str, str], list[dict[str, Any]]],
-) -> dict[str, Any]:
-    """A number or a printed line runs that action. Anything else is a new turn."""
-    reply = str(state.get("human_reply") or "")
-    folded = reply.strip().casefold()
-    shown = {
-        str(state.get("menu_question") or "").strip().casefold(),
-        str(state.get("user_question") or "").strip().casefold(),
-    }
-    shown.discard("")
-    if not folded or folded in shown:
-        return _goal_pause(state)
-    choice = match_goal(reply)
-    job_id = str(state.get("job_id") or "")
-    if choice == "overview":
-        opened = await _overview_of(parser, job_id)
-        if not opened.get("satisfactory"):
-            return opened
-        return opened | {
-            "last_act": "overview",
-            "offers": [],
-            "pending": "",
-            "awaiting": "",
-            "menu_question": "",
-            "user_question": "",
-            "human_reply": "",
-            "clarify_rounds": 0,
-        }
-    if choice == "catalog":
-        found = await _label_rows_for(state, parser, label_rows)
-        if isinstance(found, dict):
-            return found
-        draft = catalog_reply(found, "")
-        if not draft:
-            return _missing(state, settings, "catalog")
-        return _finished(draft, "catalog", job_id) | {"clarify_rounds": 0}
-    if choice == "figure":
-        return _ask(state, "Назовите подпись.", settings=settings) | {"clarify_rounds": 0}
-    if choice == "files":
-        loaded = await _succeeded_jobs(parser)
-        if isinstance(loaded, dict):
-            return loaded
-        return _job_pause(loaded) | {
-            "question": "",
-            "last_act": "",
-            "menu_question": "",
-            "offers": [],
-            "clarify_rounds": 0,
-        }
-    return _goal_closed()
-
-
-def _job_pause(jobs: list[dict[str, Any]], *, again: bool = False) -> dict[str, Any]:
-    if again:
-        question = "Не нашёл такую книгу. Назовите файл ещё раз."
-    else:
-        lines = [f"- {job.get('source_filename') or job.get('job_id')}" for job in jobs]
-        question = "Какую книгу открыть?\n" + "\n".join(lines)
-    return {
-        "jobs": jobs,
-        "pending": "job",
-        "awaiting": "job",
-        "user_question": question,
-        "reload": False,
-        "just_bound_job": False,
-        "just_bound_row": False,
-        "terminal": "",
-    }
-
-
-async def _succeeded_jobs(parser: ParserClient) -> list[dict[str, Any]] | dict[str, Any]:
-    try:
-        return await parser.list_jobs(status="succeeded")
-    except ParserError as exc:
-        return _terminal_or_raise(exc)
-
-
-async def _job_menu(parser: ParserClient) -> dict[str, Any]:
-    jobs = await _succeeded_jobs(parser)
-    if isinstance(jobs, dict):
-        return jobs
-    if not jobs:
-        return _done("Готовых книг нет.", ["no_jobs"])
-    return _job_pause(jobs)
-
-
-def _books_done(jobs: list[dict[str, Any]]) -> dict[str, Any]:
-    """The finished file list. The next sentence is classified again."""
-    if not jobs:
-        return _done("Готовых книг нет.", ["no_jobs"])
-    return {
-        "draft": books_reply(jobs),
-        "gaps": [],
-        "satisfactory": True,
-        "citations": [],
-        "terminal": "done",
-        "awaiting": "",
-        "search_again": False,
-        "reload": False,
-        "draft_from_cache": False,
-        "cache_missing": False,
-        "user_question": "",
-        "pending": "",
-        "offers": [],
-        "selected": [],
-        "period_ids": [],
-    }
-
-
-async def _books_answer(
-    parser: ParserClient, jobs: list[dict[str, Any]] | None = None
-) -> dict[str, Any]:
-    if jobs is None:
-        loaded = await _succeeded_jobs(parser)
-        if isinstance(loaded, dict):
-            return loaded
-        jobs = loaded
-    return _books_done(jobs)
-
-
-def _filenames(jobs: list[dict[str, Any]]) -> list[str]:
-    names: list[str] = []
-    for job in jobs:
-        name = str(job.get("source_filename") or job.get("job_id") or "").strip()
-        if name:
-            names.append(name)
-    return names
-
-
-def _is_search_plan(found: dict[str, Any]) -> bool:
-    return bool(found.get("plan")) and not found.get("terminal") and not found.get("awaiting")
-
-
-async def _overview_of(parser: ParserClient, job_id: str) -> dict[str, Any]:
-    """The stored overview of one book. The previous row does not carry over."""
-    try:
-        document = await parser.get_context(job_id)
-    except ParserError as exc:
-        return _terminal_or_raise(exc)
-    return {
-        "draft": book_overview(document),
-        "gaps": [],
-        "satisfactory": True,
-        "citations": [],
-        "terminal": "done",
-        "awaiting": "",
-        "search_again": False,
-        "reload": False,
-        "job_id": job_id,
-        "selected": [],
-        "period_ids": [],
-        "human_reply": "",
-        "user_question": "",
-        "pending": "",
-        "label_reply": False,
-        "draft_from_cache": False,
-        "cache_missing": False,
-    }
-
-
-async def _about_acts(model: JsonModel, text: str, filenames: list[str]) -> list[str]:
-    system, user = about_messages(text, filenames)
-    try:
-        parsed = await model.complete_json(role="about", system=system, user=user)
-    except SchemaError:
-        return []
-    return _act_names(parsed)
-
-
-async def _named_file_turn(
-    text: str,
-    state: dict[str, Any],
-    model: JsonModel,
-    parser: ParserClient,
-    job: dict[str, Any],
-    jobs: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """One real file is named. The choice runs after the book loads."""
-    del state, model, parser, jobs
-    job_id = str(job.get("job_id") or "")
-    return {
-        "job_id": job_id,
-        "just_bound_job": True,
-        "question": text,
-        "human_reply": "",
-        "pending": "",
-        "awaiting": "",
-        "terminal": "",
-        "selected": [],
-        "period_ids": [],
-        "offers": [],
-        "user_question": "",
-        "draft_from_cache": False,
-        "cache_missing": False,
-    }
-
-
-async def _dialog_turn(
-    text: str,
-    state: dict[str, Any],
-    model: JsonModel,
-    parser: ParserClient,
-    *,
-    jobs: list[dict[str, Any]] | None = None,
-    unbound_row: str = "search",
-) -> dict[str, Any] | None:
-    """Ground a workbook, then an act. None means the label search continues."""
-    if jobs is None:
-        loaded = await _succeeded_jobs(parser)
-        if isinstance(loaded, dict):
-            return loaded
-        jobs = loaded
-    named = _named_jobs(text, jobs)
-    if len(named) > 1:
-        return _job_pause(jobs)
-    if len(named) == 1:
-        return await _named_file_turn(text, state, model, parser, named[0], jobs)
-    acts = await _about_acts(model, text, _filenames(jobs))
-    if "books" in acts:
-        return _books_done(jobs)
-    if "book" in acts:
-        current = str(state.get("job_id") or "")
-        if current:
-            return await _overview_of(parser, current)
-        return _job_pause(jobs)
-    if "row" in acts:
-        if unbound_row == "menu":
-            return _job_pause(jobs)
-        return None
-    return _agent_reply()
-
-
-async def _book_or_agent(
-    state: dict[str, Any],
-    model: JsonModel,
-    parser: ParserClient,
-    embedder: Any,
-    settings: Settings,
-) -> dict[str, Any]:
-    """No book is bound. One filename loads that book. Otherwise the act classifier."""
-    question = str(state.get("question") or "")
-    jobs = await _succeeded_jobs(parser)
-    if isinstance(jobs, dict):
-        return jobs
-    named = _named_jobs(question, jobs)
-    if len(named) > 1:
-        return _job_pause(jobs)
-    if len(named) == 1:
-        return await _named_file_turn(question, state, model, parser, named[0], jobs)
-    return await _move(state, question, [], [], parser, model, embedder, settings, jobs)
-
-
-async def _dialog_choice(
-    text: str, jobs: list[dict[str, Any]], ranker: Any
-) -> dict[str, Any]:
-    """books, book, intro, or none. No catalog row is in this choice."""
-    if ranker is None:
-        raise ModelError("ranker")
-    criteria = {
-        "books": _ASK_BOOKS,
-        "book": _ASK_BOOK,
-        "intro": _ASK_INTRO,
-        "none": _ASK_NONE,
-    }
-    choice = await ranker.choose(text, criteria)
-    decision = decide_margin(choice.probabilities, set(), menu_open=False)
-    if decision.get("act") == "take":
-        key = str(decision.get("key") or "")
-        if key == "books":
-            return _books_done(jobs)
-        if key == "intro":
-            return _agent_reply()
-        if key not in {"book", "none"}:
-            raise ModelError("ranker choice")
-    return _job_pause(jobs)
-
-
-async def _code_miss(
-    state: dict[str, Any], model: JsonModel, settings: Settings, parser: Any, ranker: Any
-) -> dict[str, Any]:
-    """A code plan grounded nothing. A weak score does not open a book."""
-    del model
-    text = str(state.get("human_reply") or "").strip() or str(state.get("question") or "")
-    if ranker is None:
-        raise ModelError("ranker")
-    criteria = {
-        "books": _ASK_BOOKS,
-        "book": _ASK_BOOK,
-        "intro": _ASK_INTRO,
-        "none": _ASK_NONE,
-    }
-    choice = await ranker.choose(text, criteria)
-    decision = decide_margin(choice.probabilities, set(), menu_open=False)
-    if decision.get("act") == "take":
-        key = str(decision.get("key") or "")
-        if key == "books":
-            return await _books_answer(parser)
-        if key == "intro":
-            return _agent_reply()
-        if key not in {"book", "none"}:
-            raise ModelError("ranker choice")
-    return _ask(state, _MISSING_ROW, settings=settings) | {
-        "label_reply": True,
-        "draft_from_cache": False,
-        "cache_missing": False,
-    }
-
-
-def _miss(state: dict[str, Any], note: str, settings: Settings) -> dict[str, Any]:
-    misses = state.get("search_misses", 0) + 1
-    if misses >= 2:
-        return _ask(
-            state,
-            _MISSING_ROW,
-            settings=settings,
-        ) | {
-            "search_misses": misses,
-            "search_note": note,
-        }
-    return {
-        "search_misses": misses,
-        "search_again": True,
-        "search_note": note,
-        "awaiting": "",
-        "terminal": "",
-    }
-
-
-def _single(
-    state: dict[str, Any], pages: list[tuple[str, dict[str, Any]]], settings: Settings
-) -> dict[str, Any]:
-    if all(int(page.get("total") or 0) == 0 for _needle, page in pages):
-        note = ", ".join(needle for needle, _page in pages)
-        return _miss(state, f"Нет совпадений: {note}.", settings)
-    useful = [(needle, page) for needle, page in pages if int(page.get("total") or 0) > 0]
-    rows = _distinct_rows(useful)
-    if any(int(page.get("total") or 0) != 1 for _needle, page in useful) or len(rows) != 1:
-        return _menu(useful)
-    return _select(state, rows, settings)
-
-
-def _compose(
-    state: dict[str, Any], pages: list[tuple[str, dict[str, Any]]], settings: Settings
-) -> dict[str, Any]:
-    if all(int(page.get("total") or 0) == 0 for _needle, page in pages):
-        return _miss(state, "Нет совпадений по метрикам.", settings)
-    pending = [(needle, page) for needle, page in pages if int(page.get("total") or 0) != 1]
-    if pending:
-        return _menu(pending)
-    return _select(state, _distinct_rows(pages), settings)
-
-
-def _menu(pages: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
-    question, rows = render_menu(pages)
-    return _show_menu(question, [compact_row(row) for row in rows])
-
-
-def _shown_needles(question: str) -> list[str]:
-    text = question.strip()
-    if not text.startswith(_MENU_LEAD):
-        return []
-    return [item.strip() for item in _MENU_NEEDLE.findall(text) if item.strip()]
-
-
-async def _offers_from_pause(
-    state: dict[str, Any], parser: ParserClient, settings: Settings
-) -> list[dict[str, Any]]:
-    """Rows of a menu saved before offers existed. The reply itself is not the query."""
-    needles = _shown_needles(str(state.get("user_question") or ""))
-    job_id = str(state.get("job_id") or "")
-    if not needles or not job_id:
-        return []
-    period_keys = {
-        str(period.get("period_key")).casefold()
-        for axis in state.get("axes") or []
-        for period in axis.get("periods") or []
-        if period.get("period_key")
-    }
-    pages = await _catalog_pages(
-        parser,
-        job_id,
-        needles,
-        period_keys,
-        settings.catalog_search_limit,
-    )
-    pages = [narrow_page(needle, page) for needle, page in pages]
-    return [compact_row(row) for row in _distinct_rows(pages)]
-
-
-def _same_question(state: dict[str, Any]) -> bool:
-    reply = str(state.get("human_reply") or "").strip().casefold()
-    question = str(state.get("question") or "").strip().casefold()
-    return bool(reply) and reply == question
-
-
-def _show_menu(question: str, offers: list[dict[str, Any]]) -> dict[str, Any]:
-    """A row menu starts its own reply count. The budget check in _ask does not run."""
-    return {
-        "user_question": question,
-        "last_user_question": question,
-        "menu_question": question,
-        "offers": offers,
-        "clarify_rounds": 0,
-        "awaiting": "row",
-        "pending": "row",
-        "just_bound_row": False,
-        "just_bound_job": False,
-        "human_reply": "",
-        "terminal": "",
-        "search_again": False,
-    }
-
-
-def _menu_again(state: dict[str, Any], offers: list[dict[str, Any]]) -> dict[str, Any]:
-    """The user repeated the question. Show the menu without spending the clarify budget."""
-    stored = str(state.get("menu_question") or "").strip()
-    current = str(state.get("user_question") or "").strip()
-    if stored:
-        text = stored
-    elif current.startswith(_MENU_LEAD):
-        text = current
-    else:
-        text = f"{MENU_INSTRUCTION}\n{offered_labels(offers)}"
-    return _show_menu(text, offers)
-
-
-def _label_menu(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    offers = [compact_row(row) for row in rows]
-    labels = offered_labels(offers)
-    question = f"{MENU_INSTRUCTION}\n{labels}" if labels else MENU_INSTRUCTION
-    return _show_menu(question, offers)
-
-
-def _select_ready(
-    state: dict[str, Any],
-    rows: list[dict[str, Any]],
-    named: list[dict[str, str]],
-    settings: Settings,
-) -> dict[str, Any]:
-    labels = [str(row.get("label") or "") for row in rows]
-    planned = _question_plan(state, labels, named)
-    planned["plan"]["needles"] = []
-    planned["draft_from_cache"] = False
-    planned["cache_missing"] = False
-    planned["label_reply"] = False
-    chosen = _select({**state, **planned}, rows, settings)
-    if chosen.get("awaiting") or chosen.get("terminal"):
-        return chosen | {"draft_from_cache": False, "cache_missing": False}
-    return {**planned, **chosen}
-
-
-def _from_hits(
-    state: dict[str, Any],
-    hits: list[dict[str, Any]],
-    named: list[dict[str, str]],
-    settings: Settings,
-) -> dict[str, Any]:
-    groups: dict[str, list[dict[str, Any]]] = {}
-    order: list[str] = []
-    for row in hits:
-        label = str(row.get("label") or "").strip().casefold()
-        if label not in groups:
-            order.append(label)
-            groups[label] = []
-        groups[label].append(row)
-    ambiguous = [row for label in order if len(groups[label]) > 1 for row in groups[label]]
-    if ambiguous:
-        return _label_menu(ambiguous)
-    blocked = _label_cap(state, len(hits), settings)
-    if blocked:
-        return blocked
-    return _select_ready(state, hits, named, settings)
-
-
-async def _label_rows_for(
-    state: dict[str, Any],
-    parser: ParserClient,
-    cache: dict[tuple[str, str], list[dict[str, Any]]],
-) -> list[dict[str, Any]] | dict[str, Any]:
-    job_id = str(state.get("job_id") or "")
-    etag = str(state.get("book_etag") or "")
-    key = (job_id, etag)
-    cached = cache.get(key)
-    if cached is not None:
-        return cached
-    try:
-        rows = await parser.list_rows(job_id)
-    except ParserError as exc:
-        return _terminal_or_raise(exc)
-    for old in [item for item in cache if item[0] == job_id and item != key]:
-        del cache[old]
-    cache[key] = rows
-    return rows
-
-
-async def _bind_named_file(
-    state: dict[str, Any],
-    text: str,
-    job: dict[str, Any],
-    axes: list[dict[str, Any]],
-    parser: ParserClient,
-) -> dict[str, Any] | None:
-    """Switch to another book. The open book stays, and the choice runs next."""
-    del axes, parser
-    job_id = str(job.get("job_id") or "")
-    if job_id and job_id != str(state.get("job_id") or ""):
-        return {
-            "job_id": job_id,
-            "just_bound_job": True,
-            "pending": "",
-            "awaiting": "",
-            "human_reply": "",
-            "user_question": "",
-            "offers": [],
-            "terminal": "",
-            "selected": [],
-            "period_ids": [],
-            "question": text,
-            "draft_from_cache": False,
-            "cache_missing": False,
-        }
-    return None
-
-
-def _choice_criteria(
-    pool: list[dict[str, Any]], state: dict[str, Any]
-) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
-    """One criterion per pooled row, then the dialog actions. Sheet only on a tie."""
-    shared: dict[str, int] = {}
-    for row in pool:
-        label = str(row.get("label") or "").strip().casefold()
-        shared[label] = shared.get(label, 0) + 1
-    criteria: dict[str, str] = {}
-    by_key: dict[str, dict[str, Any]] = {}
-    for index, row in enumerate(pool):
-        key = f"r{index}"
-        label = str(row.get("label") or "").strip()
-        text = label
-        if shared.get(label.casefold(), 0) > 1:
-            sheet = str(row.get("sheet") or "").strip()
-            text = f"{label} Лист {sheet}."
-        criteria[key] = text
-        by_key[key] = row
-    if pool:
-        return criteria, by_key
-    criteria["books"] = _ASK_BOOKS
-    criteria["book"] = _ASK_BOOK
-    criteria["intro"] = _ASK_INTRO
-    criteria["none"] = _ASK_NONE
-    held = [row for row in (state.get("selected") or []) if isinstance(row, dict)]
-    if held:
-        criteria["open"] = f"Открытая строка: {str(held[0].get('label') or '').strip()}"
-    return criteria, by_key
-
-
-def _named_periods(state: dict[str, Any], text: str) -> list[dict[str, str]]:
-    axes = list(state.get("axes") or [])
-    named = periods_from_question(text, axes)
-    if str(state.get("human_reply") or "").strip() and not named:
-        named = periods_from_question(str(state.get("question") or ""), axes)
-    return named
-
-
-def _sheet_list(
-    state: dict[str, Any],
-    text: str,
-    catalog_rows: list[dict[str, Any]],
-    filenames: list[str],
-    settings: Settings,
-) -> dict[str, Any]:
-    """The matching labels and their sheets. The turn ends without a number."""
-    shown, total = inventory_rows(text, catalog_rows, filenames)
-    if not shown:
-        return _ask(state, _MISSING_ROW, settings=settings) | {
-            "label_reply": True,
-            "draft_from_cache": False,
-            "cache_missing": False,
-        }
-    lines: list[str] = []
-    for row in shown:
-        label = str(row.get("label") or "").strip()
-        lines.append(label)
-        sheet = str(row.get("sheet") or "").strip()
-        heading = _heading(row.get("label_path"), label)
-        detail: list[str] = []
-        if sheet:
-            detail.append(f"Лист {sheet}.")
-        if heading:
-            detail.append(f"Раздел {heading}.")
-        if detail:
-            lines.append(" ".join(detail))
-    if total > len(shown):
-        lines.append(f"Показаны первые {len(shown)} из {total}.")
-    return {
-        "draft": "\n".join(lines),
-        "gaps": [],
-        "satisfactory": True,
-        "citations": [],
-        "terminal": "done",
-        "awaiting": "",
-        "offers": [],
-        "pending": "",
-        "user_question": "",
-        "menu_question": "",
-        "selected": [],
-        "period_ids": [],
-        "human_reply": "",
-        "label_reply": False,
-        "draft_from_cache": False,
-        "cache_missing": False,
-        "search_again": False,
-        "just_bound_row": False,
-        "just_bound_job": False,
-        "last_act": "catalog",
-    }
-
-
-async def _rank_labels(
-    state: dict[str, Any],
-    text: str,
-    pool: list[dict[str, Any]],
-    catalog_rows: list[dict[str, Any]],
-    filenames: list[str],
-    ranker: Any,
-    parser: ParserClient,
-    settings: Settings,
-) -> dict[str, Any]:
-    """One choice. The returned key is the row, the overview, or the pause."""
-    named = named_label_rows(text, catalog_rows, filenames)
-    if named:
-        label = str(named[0].get("label") or "").strip()
-        logger.info("named label %s", label)
-        ready = _from_hits(state, named, _named_periods(state, text), settings)
-        if ready.get("selected") and not ready.get("awaiting"):
-            return ready | {"last_act": "figure"}
-        return ready
-    if ranker is None:
-        raise ModelError("ranker")
-    criteria, by_key = _choice_criteria(pool, state)
-    filename = str((state.get("summary") or {}).get("source_filename") or "")
-    choice = await ranker.choose(
-        ranker_state(filename, text, bool(pool)),
-        criteria,
-        ask_act=bool(pool),
-        ask_hold=not pool and bool(filename.strip()),
-    )
-    if pool and choice.sheets is not None and choice.sheets >= LIST_FLOOR:
-        return _sheet_list(state, text, catalog_rows, filenames, settings)
-    decision = decide_margin(choice.probabilities, set(by_key), menu_open=False)
-    if decision.get("act") == "take":
-        key = str(decision.get("key") or "")
-        named = _named_periods(state, text)
-        if key in by_key:
-            return _select_ready(state, [by_key[key]], named, settings) | {"last_act": "figure"}
-        if key == "books":
-            return await _books_answer(parser)
-        if key == "book":
-            return await _overview_of(parser, str(state.get("job_id") or ""))
-        if key == "intro":
-            return _agent_reply()
-        if key == "open":
-            held = [row for row in (state.get("selected") or []) if isinstance(row, dict)]
-            return _continue_selected(state, held, named, text, settings)
-        if key != "none":
-            raise ModelError("ranker choice")
-    if decision.get("act") == "menu":
-        rows = [by_key[key] for key in decision.get("keys") or [] if key in by_key]
-        if rows:
-            return _label_menu(rows)
-    if decision.get("act") == "miss" and choice.hold is not None and choice.hold >= HOLD_FLOOR:
-        return _agent_reply()
-    return _ask(state, _MISSING_ROW, settings=settings) | {
-        "label_reply": True,
-        "draft_from_cache": False,
-        "cache_missing": False,
-    }
-
-
-def _unique_leader(scores: dict[str, float] | None) -> str | None:
-    """The single highest act, even under the floor. A tie has no leader."""
-    if not scores:
-        return None
-    ordered = sorted(scores.items(), key=lambda item: item[1], reverse=True)
-    act, top = ordered[0]
-    if act not in ACTS:
-        return None
-    if len(ordered) > 1 and abs(top - ordered[1][1]) < 1e-9:
-        return None
-    return str(act)
-
-
-def _finished(draft: str, act: str, job_id: str) -> dict[str, Any]:
-    """A printed act. The menu is closed and the next turn is classified again."""
-    body: dict[str, Any] = {
-        "draft": draft,
-        "gaps": [],
-        "satisfactory": True,
-        "citations": [],
-        "terminal": "done",
-        "awaiting": "",
-        "offers": [],
-        "pending": "",
-        "user_question": "",
-        "menu_question": "",
-        "selected": [],
-        "period_ids": [],
-        "human_reply": "",
-        "label_reply": False,
-        "draft_from_cache": False,
-        "cache_missing": False,
-        "search_again": False,
-        "just_bound_row": False,
-        "just_bound_job": False,
-        "last_act": act,
-    }
-    if job_id:
-        body["job_id"] = job_id
-    return body
-
-
-def _missing(state: dict[str, Any], settings: Settings, act: str) -> dict[str, Any]:
-    return _ask(state, _MISSING_ROW, settings=settings) | {
-        "label_reply": True,
-        "draft_from_cache": False,
-        "cache_missing": False,
-        "last_act": act,
-    }
-
-
-def _clarify(
-    state: dict[str, Any], settings: Settings, text: str = _CLARIFY
-) -> dict[str, Any]:
-    return _ask(state, text, settings=settings) | {
-        "label_reply": True,
-        "draft_from_cache": False,
-        "cache_missing": False,
-        "last_act": "unclear",
-    }
-
-
-async def _need_book(
-    parser: ParserClient, jobs: list[dict[str, Any]] | None
-) -> dict[str, Any]:
-    """Ask which file to open. The carried question is classified again inside it."""
-    if jobs is None:
-        loaded = await _succeeded_jobs(parser)
-        if isinstance(loaded, dict):
-            return loaded
-        jobs = loaded
-    if not jobs:
-        return _done("Готовых книг нет.", ["no_jobs"])
-    return _job_pause(jobs) | {"last_act": ""}
-
-
-async def _emit(
-    act: str,
-    state: dict[str, Any],
-    text: str,
-    rows: list[dict[str, Any]],
-    parser: ParserClient,
-    settings: Settings,
-    jobs: list[dict[str, Any]] | None,
-) -> dict[str, Any]:
-    """Print the act the classifier or the chat already chose. No stem can replace it."""
-    job_id = str(state.get("job_id") or "")
-    held = [row for row in (state.get("selected") or []) if isinstance(row, dict)]
-    if act == "files":
-        loaded = jobs
-        if loaded is None:
-            loaded = await _succeeded_jobs(parser)
-            if isinstance(loaded, dict):
-                return loaded
-        named = _named_jobs(text, loaded)
-        same_book = (
-            bool(job_id)
-            and len(named) == 1
-            and str(named[0].get("job_id") or "") == job_id
-        )
-        if same_book:
-            return _goal_pause(state)
-        return await _books_answer(parser, loaded) | {"last_act": "files"}
-    if act == "overview":
-        if job_id:
-            return await _overview_of(parser, job_id) | {"last_act": "overview"}
-        return await _need_book(parser, jobs)
-    if act == "catalog":
-        if not job_id:
-            return await _need_book(parser, jobs)
-        draft = catalog_reply(rows, text)
-        if not draft:
-            return _missing(state, settings, "catalog")
-        return _finished(draft, "catalog", job_id)
-    if act == "figure":
-        if job_id:
-            return _missing(state, settings, "figure")
-        return await _need_book(parser, jobs)
-    if act == "explain":
-        if held and job_id:
-            continued = _continue_selected(state, held, [], text, settings)
-            if "plan" in continued:
-                body = dict(continued["plan"])
-                body["question_type"] = "explain"
-                body["trace"] = "precedents"
-                return continued | {"plan": body, "last_act": "explain"}
-            return continued
-        if job_id:
-            return _ask(state, _EXPLAIN_ASK, settings=settings) | {
-                "label_reply": True,
-                "draft_from_cache": False,
-                "cache_missing": False,
-                "last_act": "explain",
-            }
-        return await _need_book(parser, jobs)
-    if act == "greet":
-        if job_id:
-            return _goal_pause(state) | {"last_act": "greet"}
-        if jobs is None:
-            loaded = await _succeeded_jobs(parser)
-            if isinstance(loaded, dict):
-                return loaded
-            jobs = loaded
-        if jobs:
-            return _job_pause(jobs) | {"last_act": ""}
-        return _agent_reply() | {"last_act": "greet"}
-    return _clarify(state, settings)
-
-
-async def _move(
-    state: dict[str, Any],
-    text: str,
-    catalog_rows: list[dict[str, Any]],
-    filenames: list[str],
-    parser: ParserClient,
-    model: JsonModel,
-    embedder: Any,
-    settings: Settings,
-    jobs: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """No pooled label. A period fills the open row; otherwise the embedding chooses the act."""
-    held = [row for row in (state.get("selected") or []) if isinstance(row, dict)]
-    period = sole_period_key(text, filenames, list(state.get("axes") or []), held)
-    if period:
-        continued = _continue_selected(
-            state, held, [{"period_key": period}], text, settings
-        )
-        if "plan" in continued:
-            return continued | {"last_act": "figure"}
-        return continued
-    book_open = bool(state.get("job_id"))
-    rendered = act_text(
-        "открыта" if book_open else "закрыта",
-        str(state.get("last_act") or "") or "пусто",
-        "открыта" if held else "нет",
-        text,
-    )
-    scores: dict[str, float] | None = None
-    if embedder is not None:
-        try:
-            scores = await embedder.score(rendered)
-        except ModelError:
-            scores = None
-    decided = prototype_decision(scores)
-    if decided is not None:
-        act, top, gap = decided
-        logger.info("embed %s %.3f %.3f", act, top, gap)
-        return await _emit(act, state, text, catalog_rows, parser, settings, jobs)
-    if scores:
-        ordered = sorted(scores.items(), key=lambda item: item[1], reverse=True)
-        top = ordered[0][1]
-        second = ordered[1][1] if len(ordered) > 1 else 0.0
-        logger.info("embed abstain %.3f %.3f", top, top - second)
-    else:
-        logger.info("embed abstain")
-    system, user = talk_messages(
-        "открыта" if book_open else "закрыта",
-        str(state.get("last_act") or ""),
-        bool(held),
-        text,
-    )
-    try:
-        parsed = await model.complete_json(role="talk", system=system, user=user)
-    except SchemaError:
-        return _clarify(state, settings)
-    act = str(parsed.get("act") or "")
-    leader = _unique_leader(scores)
-    if act not in ACTS or (leader is not None and act != leader):
-        return _clarify(state, settings)
-    logger.info("talk %s", act)
-    return await _emit(act, state, text, catalog_rows, parser, settings, jobs)
-
-
-async def _choose_offer(state: dict[str, Any], settings: Settings) -> dict[str, Any]:
-    offers = [row for row in (state.get("offers") or []) if isinstance(row, dict)]
-    if _same_question(state):
-        return _menu_again(state, offers)
-    matched = matching_rows(str(state.get("human_reply") or ""), offers)
-    if len(matched) == 1:
-        # The menu question is answered. The next pause, including a period, starts at zero.
-        fresh = {**state, "clarify_rounds": 0}
-        named = periods_from_question(
-            str(state.get("human_reply") or ""), list(state.get("axes") or [])
-        )
-        if not named:
-            named = periods_from_question(
-                str(state.get("question") or ""), list(state.get("axes") or [])
-            )
-        chosen = _select_ready(fresh, matched, named, settings)
-        if chosen.get("awaiting") or chosen.get("terminal"):
-            return chosen | {
-                "just_bound_row": False,
-                "just_bound_job": False,
-                "clarify_rounds": 0,
-            }
-        return chosen | {
-            "human_reply": "",
-            "offers": [],
-            "pending": "",
-            "awaiting": "",
-            "just_bound_row": True,
-            "just_bound_job": False,
-            "terminal": "",
-            "clarify_rounds": 0,
-        }
-    if len(matched) > 1:
-        question = f"{MENU_INSTRUCTION}\n{offered_labels(matched)}"
-        return _show_menu(question, [compact_row(row) for row in matched])
-    return {
-        "offers": [],
-        "pending": "",
-        "awaiting": "",
-        "user_question": "",
-        "menu_question": "",
-        "just_bound_row": False,
-        "just_bound_job": False,
-        "terminal": "",
-    }
-
-
-def _periods_for_rows(
-    state: dict[str, Any],
-    rows: list[dict[str, Any]],
-    requested: list[Any],
-    settings: Settings,
-) -> dict[str, Any] | list[str]:
-    """One shared period-key list, or the pause when the axis cannot decide."""
-    period_ids: list[str] | None = None
+def _axis_ids(rows: list[dict[str, Any]], _axes: list[dict[str, Any]]) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
     for row in rows:
-        keys, error = resolve_periods(
-            requested,
-            list(state.get("axes") or []),
-            list(row.get("axis_ids") or []),
-        )
-        if error == "many":
-            return _ask(
-                state, "Период подходит нескольким ключам оси. Назовите один.", settings=settings
-            )
-        if error == "none":
-            return _ask(
-                state,
-                "Период не находится на оси строки. Назовите ключ или год.",
-                settings=settings,
-            )
-        if period_ids is None:
-            period_ids = keys
-        elif keys != period_ids:
-            return _ask(
-                state,
-                "Период не один на всех выбранных строках. Назовите ключ.",
-                settings=settings,
-            )
-    period_ids = period_ids or []
-    if not period_ids and periods_from_question(
-        str(state.get("question") or ""), list(state.get("axes") or [])
-    ):
-        return _ask(
-            state,
-            "Период не находится на оси строки. Назовите ключ или год.",
-            settings=settings,
-        )
-    return period_ids
-
-
-def _continue_selected(
-    state: dict[str, Any],
-    held: list[dict[str, Any]],
-    named: list[dict[str, str]],
-    text: str,
-    settings: Settings,
-) -> dict[str, Any]:
-    """A follow-up with no new label keeps the rows and skips the catalog."""
-    why = asks_how(text)
-    if named:
-        resolved = _periods_for_rows(state, held, named, settings)
-        if isinstance(resolved, dict):
-            return resolved
-        period_ids = resolved
-    else:
-        period_ids = [str(item) for item in (state.get("period_ids") or [])]
-    return {
-        "content_steps": state.get("content_steps", 0) + 1,
-        "plan": {
-            "question_type": "explain" if why else "lookup",
-            "needles": [],
-            "periods": named,
-            "trace": "precedents" if why else "none",
-            "source": "question",
-        },
-        "selected": held,
-        "period_ids": period_ids,
-        "human_reply": "",
-        "search_again": False,
-        "draft_from_cache": False,
-        "cache_missing": False,
-        "label_reply": False,
-        "awaiting": "",
-        "terminal": "",
-    }
-
-
-def _select(
-    state: dict[str, Any], rows: list[dict[str, Any]], settings: Settings
-) -> dict[str, Any]:
-    plan_body = state.get("plan") or {}
-    resolved = _periods_for_rows(state, rows, list(plan_body.get("periods") or []), settings)
-    if isinstance(resolved, dict):
-        return resolved
-    period_ids = resolved
-    selected = [compact_row(row) for row in rows]
-    steps = list(state.get("steps") or [])
-    steps.append(
-        {
-            "kind": "search",
-            "row_keys": [row["row_key"] for row in selected],
-            "period_ids": period_ids,
-        }
-    )
-    return {
-        "selected": selected,
-        "period_ids": period_ids,
-        "steps": steps,
-        "awaiting": "",
-        "pending": "",
-        "search_again": False,
-        "search_note": "",
-        "search_misses": 0,
-        "terminal": "",
-    }
-
-
-def _ask(
-    state: dict[str, Any],
-    question: str,
-    steps: list[dict[str, Any]] | None = None,
-    *,
-    settings: Settings,
-) -> dict[str, Any]:
-    if (
-        question == state.get("last_user_question")
-        or state.get("clarify_rounds", 0) >= settings.clarify_budget
-    ):
-        return _done(state.get("draft") or "Не смог выбрать строку.", ["clarify"])
-    patch: dict[str, Any] = {
-        "user_question": question,
-        "last_user_question": question,
-        "awaiting": "row",
-        "pending": "row",
-        "offers": [],
-        "menu_question": "",
-        "just_bound_row": False,
-        "search_again": False,
-        "terminal": "",
-    }
-    if steps is not None:
-        patch["steps"] = steps
-    return patch
-
-
-def _distinct_rows(pages: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for _needle, page in pages:
-        for row in page.get("rows") or []:
-            key = str(row.get("row_key"))
-            if key in seen:
-                continue
-            seen.add(key)
-            rows.append(row)
-    return rows
-
-
-def _label_cap(
-    state: dict[str, Any], count: int, settings: Settings
-) -> dict[str, Any] | None:
-    """One answer holds observation_cap observations, so it cannot open more labels."""
-    if count <= settings.observation_cap:
-        return None
-    return _ask(
-        state,
-        (
-            f"В один ответ входит не больше {settings.observation_cap} наблюдений. "
-            "Назовите меньше подписей."
-        ),
-        settings=settings,
-    ) | {"label_reply": True}
-
-
-def _question_plan(
-    state: dict[str, Any],
-    needles: list[str],
-    periods: list[dict[str, str]],
-) -> dict[str, Any]:
-    question = str(state.get("question") or "")
-    reply = str(state.get("human_reply") or "")
-    folded = f"{question.casefold()} {reply.casefold()}"
-    why = asks_how(folded)
-    if len(needles) > 1:
-        question_type = "compose"
-    elif len(periods) >= 2 or "сравни" in folded:
-        question_type = "compare"
-    elif why:
-        question_type = "explain"
-    else:
-        question_type = "lookup"
-    return {
-        "content_steps": state.get("content_steps", 0) + 1,
-        "plan": {
-            "question_type": question_type,
-            "needles": needles,
-            "periods": periods,
-            "trace": "precedents" if why else "none",
-            "source": "question",
-        },
-        "human_reply": "",
-        "search_again": False,
-        "draft_from_cache": False,
-        "cache_missing": False,
-        "terminal": "",
-    }
-
-
-def _phrase_tokens(needle: str, period_keys: set[str]) -> list[str]:
-    """Words of a catalog phrase. A period key of this book is not a label."""
-    tokens: list[str] = []
-    for raw in needle.split():
-        token = raw.strip(_TOKEN_EDGE)
-        folded = token.casefold()
-        if len(folded) < 2 or folded in period_keys:
-            continue
-        tokens.append(token)
-    return tokens
-
-
-async def _catalog_pages(
-    parser: ParserClient,
-    job_id: str,
-    needles: list[Any],
-    period_keys: set[str],
-    limit: int,
-) -> list[tuple[str, dict[str, Any]]]:
-    """Search each phrase once. A miss stays an empty page."""
-    fetched: dict[str, tuple[str, dict[str, Any]]] = {}
-    pages: list[tuple[str, dict[str, Any]]] = []
-    added: set[str] = set()
-
-    async def fetch(query: str) -> tuple[str, dict[str, Any]]:
-        folded = query.casefold()
-        cached = fetched.get(folded)
-        if cached is not None:
-            return cached
-        page = await parser.search_rows(job_id, query, limit=limit)
-        fetched[folded] = (query, page)
-        return fetched[folded]
-
-    def add(item: tuple[str, dict[str, Any]]) -> None:
-        folded = item[0].casefold()
-        if folded in added:
-            return
-        added.add(folded)
-        pages.append(item)
-
-    for raw in needles:
-        tokens = _phrase_tokens(str(raw), period_keys)
-        if not tokens:
-            continue
-        phrase = " ".join(tokens)
-        add(await fetch(phrase))
-    return pages
-
-
-def _named_jobs(text: str, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Jobs whose filename or id is in the reply. A shared stem matches nobody."""
-    folded = text.casefold()
-    full: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for job in jobs:
-        filename = str(job.get("source_filename") or "").strip()
-        job_id = str(job.get("job_id") or "").strip()
-        hit = bool(filename and filename.casefold() in folded)
-        hit = hit or bool(job_id and job_id.casefold() in folded)
-        if not hit:
-            continue
-        key = job_id or filename.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        full.append(job)
-    if full:
-        return full
-    prepared = [
-        (job, set(file_segments(str(job.get("source_filename") or "")))) for job in jobs
-    ]
-    owners: list[dict[str, Any]] = []
-    for token in name_tokens(folded):
-        if len(token) < 3:
-            continue
-        matched = [job for job, segments in prepared if token in segments]
-        if len(matched) != 1:
-            continue
-        job = matched[0]
-        key = str(job.get("job_id") or "").strip()
-        key = key or str(job.get("source_filename") or "").casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        owners.append(job)
-    return owners
-
-
-def _match_job(reply: str, jobs: list[dict[str, Any]]) -> dict[str, Any] | None:
-    folded = reply.strip().casefold()
-    if not folded:
-        return None
-    exact = [
-        job
-        for job in jobs
-        if folded
-        in {
-            str(job.get("job_id") or "").casefold(),
-            str(job.get("source_filename") or "").casefold(),
-        }
-    ]
-    if len(exact) == 1:
-        return exact[0]
-    partial = [
-        job
-        for job in jobs
-        if folded in str(job.get("source_filename") or "").casefold()
-        or folded in str(job.get("job_id") or "").casefold()
-    ]
-    if len(partial) == 1:
-        return partial[0]
-    return None
-
-
-async def _dependents(
-    parser: ParserClient,
-    state: dict[str, Any],
-    selected: list[dict[str, Any]],
-    period_ids: list[str],
-    steps: list[dict[str, Any]],
-    remaining: int,
-    settings: Settings,
-) -> list[dict[str, Any]]:
-    found: list[dict[str, Any]] = []
-    origin_keys = {row["row_key"] for row in selected}
-    for row in selected:
-        traced = await parser.trace_dependents(
-            state["job_id"], row["row_key"], depth=settings.precedent_depth
-        )
-        keys = []
-        for node in traced.get("nodes") or []:
-            key = node.get("row_key")
-            if key and key not in origin_keys and key not in keys:
-                keys.append(key)
-        for key in keys[: settings.max_dependent_rows]:
-            if remaining <= 0:
-                return found
-            document = await parser.get_observations(
-                state["job_id"],
-                row_key=key,
-                period_ids=period_ids,
-                precedent_depth=0,
-                limit=min(settings.dependent_observation_limit, remaining),
-            )
-            batch = [
-                without_account_code(scalar_observation(item))
-                for item in (document.get("observations") or [])
-            ]
-            steps.append(
-                {
-                    "kind": "dependents",
-                    "row_key": key,
-                    "ids": [f"{item.get('row_key')}:{item.get('period_id')}" for item in batch],
-                }
-            )
-            found.extend(batch)
-            remaining -= len(batch)
+        for item in row.get("axis_ids") or []:
+            name = str(item)
+            if name and name not in seen:
+                seen.add(name)
+                found.append(name)
     return found
 
 
-def _accepted_citations(
-    citations: list[dict[str, Any]],
-    observations: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    accepted = []
-    for citation in citations:
-        observation = next(
-            (
-                item
-                for item in observations
-                if item.get("row_key") == citation.get("row_key")
-                and item.get("period_id") == citation.get("period_id")
-            ),
-            None,
+def _kept_observations(
+    document: dict[str, Any], limit: int
+) -> tuple[list[dict[str, Any]], bool]:
+    raw = [item for item in (document.get("observations") or []) if isinstance(item, dict)]
+    cut = bool(document.get("truncated")) or len(raw) > limit
+    kept = [
+        {key: value for key, value in item.items() if key != "concept_id"}
+        for item in raw[:limit]
+    ]
+    return kept, cut
+
+
+def _in_period_order(items: list[dict[str, Any]], keys: list[str]) -> list[dict[str, Any]]:
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        buckets.setdefault(str(item.get("period_id") or ""), []).append(item)
+    ordered: list[dict[str, Any]] = []
+    for key in keys:
+        ordered.extend(buckets.get(key, []))
+    return ordered
+
+
+def _stamp(item: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    stamped = dict(item)
+    stamped["sheet"] = str(row.get("sheet") or "")
+    stamped["section"] = _section_name(row)
+    label = " ".join(str(row.get("label") or "").split())
+    if label:
+        stamped["label"] = label
+    if str(stamped.get("value_status") or "") == "zero_explicit":
+        raw = stamped.get("value")
+        if raw is None or str(raw).strip() == "":
+            stamped["value"] = "0"
+    return stamped
+
+
+def _section_name(row: dict[str, Any]) -> str:
+    path = row.get("label_path") or []
+    if not isinstance(path, list):
+        return ""
+    label = " ".join(str(row.get("label") or "").split()).casefold()
+    parts = [" ".join(str(item or "").split()) for item in path]
+    parts = [part for part in parts if part]
+    if not parts:
+        return ""
+    if parts[-1].casefold() == label:
+        return parts[-2] if len(parts) > 1 else ""
+    return parts[-1]
+
+
+def _values_table(observations: list[dict[str, Any]]) -> str:
+    grouped: dict[str, dict[tuple[str, str], list[dict[str, Any]]]] = {}
+    sheet_order: list[str] = []
+    label_order: dict[str, list[tuple[str, str]]] = {}
+    for item in observations:
+        sheet = str(item.get("sheet") or "")
+        section = str(item.get("section") or "")
+        label = str(item.get("label") or "")
+        if sheet not in grouped:
+            grouped[sheet] = {}
+            sheet_order.append(sheet)
+            label_order[sheet] = []
+        identity = (section, label)
+        if identity not in grouped[sheet]:
+            grouped[sheet][identity] = []
+            label_order[sheet].append(identity)
+        grouped[sheet][identity].append(item)
+    blocks = [_sheet_block(sheet, label_order[sheet], grouped[sheet]) for sheet in sheet_order]
+    blocks = [block for block in blocks if block]
+    return "\n\n".join(blocks) or "не нашёл"
+
+
+def _sheet_block(
+    sheet: str,
+    order: list[tuple[str, str]],
+    groups: dict[tuple[str, str], list[dict[str, Any]]],
+) -> str:
+    parts = [sheet] if sheet else []
+    for section, label in order:
+        title = " / ".join(part for part in (section, label) if part)
+        table = markdown_table(
+            _value_records(groups[(section, label)]),
+            order=["sheet", "section", "label", "period_id", "value", "formula", "sources"],
         )
-        if observation is None:
+        if title:
+            parts.append(title)
+        if table:
+            parts.append(table)
+    return "\n\n".join(parts)
+
+
+def _value_records(observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "sheet": item.get("sheet") or "",
+            "section": item.get("section") or "",
+            "label": item.get("label") or "",
+            "period_id": item.get("period_id") or "",
+            "value": _shown_value(item),
+            "formula": _linked_formula(item),
+            "sources": _sources(item),
+        }
+        for item in observations
+    ]
+
+
+def _sources(item: dict[str, Any]) -> str:
+    face = _shown_value(item)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for precedent in _directs(item):
+        label = str(precedent.get("label") or "").strip()
+        if not label:
             continue
-        accepted.append(
-            {
-                "row_key": citation.get("row_key"),
-                "label": observation.get("label"),
-                "period_id": citation.get("period_id"),
-                "cell": (observation.get("source") or {}).get("cell"),
-                "value": citation.get("value"),
-                "value_status": citation.get("value_status") or observation.get("value_status"),
-                "normalized_value": citation.get("normalized_value"),
-            }
+        if label not in grouped:
+            grouped[label] = []
+            order.append(label)
+        grouped[label].append(precedent)
+    return ", ".join(
+        piece for label in order if (piece := _source_piece(label, grouped[label], face))
+    )
+
+
+def _source_piece(label: str, precedents: list[dict[str, Any]], face: Any) -> str:
+    if len(precedents) >= 3:
+        matched = [
+            precedent
+            for precedent in precedents
+            if _same_amount(_shown_value(precedent), face)
+        ]
+        if len(matched) == 1:
+            return _one_source(label, matched[0])
+        cells = sorted(
+            {_cell_body(precedent) for precedent in precedents if _cell_body(precedent)},
+            key=_cell_sort,
         )
-    return accepted
+        if len(cells) >= 3:
+            return f"{label} {cells[0]}:{cells[-1]}"
+    return ", ".join(_one_source(label, precedent) for precedent in precedents)
+
+
+def _one_source(label: str, precedent: dict[str, Any]) -> str:
+    cell = _cell_body(precedent)
+    shown = str(_shown_value(precedent)).strip()
+    if cell and shown:
+        return f"{label} {cell} = {shown}"
+    if cell:
+        return f"{label} {cell}"
+    if shown:
+        return f"{label} = {shown}"
+    return label
+
+
+def _cell_body(precedent: dict[str, Any]) -> str:
+    text = str(precedent.get("cell") or "").strip()
+    if "!" in text:
+        text = text.rsplit("!", 1)[-1]
+    return text.replace("$", "")
+
+
+def _cell_sort(cell: str) -> tuple[int, int, str]:
+    match = re.fullmatch(r"([A-Za-z]+)(\d+)", cell)
+    if not match:
+        return (10**9, 10**9, cell)
+    column = 0
+    for char in match.group(1).upper():
+        column = column * 26 + (ord(char) - 64)
+    return (int(match.group(2)), column, cell)
+
+
+def _same_amount(left: Any, right: Any) -> bool:
+    first = "" if left is None else str(left).strip()
+    second = "" if right is None else str(right).strip()
+    if not first or not second:
+        return False
+    if first == second:
+        return True
+    folded_first = fold_decimal(first)
+    folded_second = fold_decimal(second)
+    return folded_first is not None and folded_first == folded_second
+
+
+def _formula_table(observations: list[dict[str, Any]]) -> str:
+    records: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    varied: set[tuple[str, str, str]] = set()
+    grouped: dict[tuple[str, str, str], set[str]] = {}
+    for item in observations:
+        text = _linked_formula(item)
+        if not text:
+            continue
+        identity = (_place(item, "sheet"), _place(item, "section"), _place(item, "label"))
+        grouped.setdefault(identity, set()).add(text)
+    for identity, texts in grouped.items():
+        if len(texts) > 1:
+            varied.add(identity)
+    for item in observations:
+        text = _linked_formula(item)
+        if not text:
+            continue
+        identity = (_place(item, "sheet"), _place(item, "section"), _place(item, "label"))
+        period = str(item.get("period_id") or "") if identity in varied else ""
+        key = (*identity, text if not period else f"{text}|{period}")
+        if key in seen:
+            continue
+        seen.add(key)
+        record = {
+            "sheet": identity[0],
+            "section": identity[1],
+            "label": identity[2],
+            "formula": text,
+        }
+        if identity in varied:
+            record["period_id"] = period
+        records.append(record)
+    if not records:
+        return "не нашёл"
+    order = ["sheet", "section", "label", "formula"]
+    if any("period_id" in record for record in records):
+        order = ["sheet", "section", "label", "period_id", "formula"]
+    return markdown_table(records, order=order) or "не нашёл"
+
+
+def _inputs_table(observations: list[dict[str, Any]]) -> str:
+    records: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str, str]] = set()
+    for item in observations:
+        for precedent in _directs(item):
+            label = str(precedent.get("label") or "").strip()
+            cell = str(precedent.get("cell") or "").strip()
+            if not label and not cell:
+                continue
+            key = (
+                _place(item, "sheet"),
+                _place(item, "section"),
+                _place(item, "label"),
+                label,
+                cell,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            records.append(
+                {
+                    "sheet": key[0],
+                    "section": key[1],
+                    "label": key[2],
+                    "input": label,
+                    "cell": cell,
+                }
+            )
+    if not records:
+        return "не нашёл"
+    return (
+        markdown_table(records, order=["sheet", "section", "label", "input", "cell"])
+        or "не нашёл"
+    )
+
+
+def _adjustments_table(observations: list[dict[str, Any]]) -> str:
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for item in observations:
+        if _observation_blank(item):
+            continue
+        identity = (_place(item, "sheet"), _place(item, "section"), _place(item, "label"))
+        grouped.setdefault(identity, []).append(item)
+    records: list[dict[str, Any]] = []
+    for identity, items in grouped.items():
+        texts = [_formula_of(item) for item in items]
+        if not any(texts):
+            records.append(
+                {"sheet": identity[0], "section": identity[1], "label": identity[2], "formula": ""}
+            )
+            continue
+        modal = _modal_formula(texts)
+        for item, text in zip(items, texts, strict=True):
+            if not _is_adjustment(text, modal):
+                continue
+            records.append(
+                {
+                    "sheet": identity[0],
+                    "section": identity[1],
+                    "label": identity[2],
+                    "period_id": item.get("period_id") or "",
+                    "formula": text,
+                }
+            )
+    if not records:
+        return "не нашёл"
+    order = ["sheet", "section", "label", "period_id", "formula"]
+    if all(not record.get("period_id") for record in records):
+        order = ["sheet", "section", "label", "formula"]
+    return markdown_table(records, order=order) or "не нашёл"
+
+
+def _is_adjustment(text: str, modal: str) -> bool:
+    if not text:
+        return True
+    if text != modal:
+        return True
+    return _literal_in_formula(text)
+
+
+def _modal_formula(texts: list[str]) -> str:
+    counts: dict[str, int] = {}
+    for text in texts:
+        if text:
+            counts[text] = counts.get(text, 0) + 1
+    if not counts:
+        return ""
+    return max(counts, key=lambda text: counts[text])
+
+
+_CELL_REF = re.compile(
+    r"(?:'[^']+'!|[A-Za-z_][\w.]*!)?"
+    r"\$?[A-Za-z]{1,3}\$?\d+"
+    r"(?::\$?[A-Za-z]{1,3}\$?\d+)?"
+)
+
+
+def _literal_in_formula(text: str) -> bool:
+    return bool(NUMBER.findall(_CELL_REF.sub(" ", text)))
+
+
+def _directs(item: dict[str, Any]) -> list[dict[str, Any]]:
+    formula = item.get("formula") if isinstance(item.get("formula"), dict) else {}
+    return direct_precedents(list(formula.get("precedents") or []))
+
+
+def _formula_of(item: dict[str, Any]) -> str:
+    formula = item.get("formula") if isinstance(item.get("formula"), dict) else {}
+    return str(formula.get("text") or "").strip()
+
+
+def _linked_formula(item: dict[str, Any]) -> str:
+    """Formula of this cell. A blank class with no inputs is the row fingerprint."""
+    formula = item.get("formula") if isinstance(item.get("formula"), dict) else {}
+    text = str(formula.get("text") or "").strip()
+    if not text:
+        return ""
+    if "class" in formula and not formula.get("class") and not _directs(item):
+        return ""
+    return text
+
+
+def _place(item: dict[str, Any], key: str) -> str:
+    return str(item.get(key) or "")
+
+
+_BLANK_STATUS = frozenset({"not_applicable", "empty"})
+
+
+def _observation_blank(item: dict[str, Any]) -> bool:
+    status = str(item.get("value_status") or "")
+    if status in _BLANK_STATUS:
+        return True
+    if status == "zero_explicit":
+        return False
+    value = item.get("value")
+    return value is None or str(value).strip() == ""
+
+
+def _shown_value(item: dict[str, Any]) -> Any:
+    status = str(item.get("value_status") or "")
+    raw = item.get("value")
+    if status == "zero_explicit" and (raw is None or str(raw).strip() == ""):
+        return "0"
+    return "" if raw is None else raw
+
+
+def _bare_tool(text: str, steps: list[dict[str, Any]]) -> str | None:
+    """A registered name with empty braces, ``\"\"`` if that tool already ran, else None."""
+    match = _BARE_CALL.fullmatch(text.strip())
+    if not match:
+        return None
+    name = match.group("name")
+    if name not in _TOOL_NAMES:
+        return None
+    if any(step.get("name") == name for step in steps):
+        return ""
+    return name
+
+
+def _needs_summary(question: str, state: dict[str, Any]) -> bool:
+    if state.get("summary_nudged"):
+        return False
+    if not is_summary(question):
+        return False
+    return not any(step.get("name") == "book_brief" for step in state.get("steps") or [])
+
+
+def _drop_offer(text: str) -> str:
+    return _OFFER.sub("", text).strip()
+
+
+def _listed_files(turn: list[dict[str, Any]]) -> list[str] | None:
+    found: list[str] | None = None
+    for message in turn:
+        if message.get("role") != "tool":
+            continue
+        raw = message.get("content")
+        try:
+            body = json.loads(raw) if isinstance(raw, str) else raw
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(body, dict) or "books" not in body:
+            continue
+        books = body.get("books")
+        if not isinstance(books, list):
+            continue
+        found = []
+        for item in books:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("source_filename") or "").strip()
+            if name:
+                found.append(name)
+    return found
+
+
+def _listed_reply(text: str, files: list[str] | None, steps: list[dict[str, Any]]) -> str | None:
+    """A table when this turn only listed books and the names are tabular."""
+    names = [step.get("name") for step in steps if step.get("kind") == "tool"]
+    if files is None or not names or any(name != "list_books" for name in names):
+        return None
+    table = markdown_table([{"source_filename": name} for name in files])
+    if table:
+        return table
+    if not files:
+        return "Готовых книг нет."
+    if not text:
+        return files[0]
+    return None
+
+
+def _file_line(names: list[str]) -> str:
+    if not names:
+        return "Готовых книг нет."
+    return ", ".join(names)
+
+
+def _previous_exchange(messages: list[dict[str, Any]], question: str) -> tuple[str, str]:
+    history = list(messages)
+    if history and history[-1].get("role") == "user" and history[-1].get("content") == question:
+        history = history[:-1]
+    prior_user = ""
+    prior_answer = ""
+    for message in reversed(history):
+        role = message.get("role")
+        if role == "assistant" and not prior_answer:
+            prior_answer = str(message.get("content") or "")
+        elif role == "user" and prior_answer and not prior_user:
+            prior_user = str(message.get("content") or "")
+            break
+    return prior_user, prior_answer
+
+
+def _publish(messages: list[dict[str, Any]], draft: str) -> list[dict[str, Any]]:
+    if messages and messages[-1].get("role") == "assistant":
+        messages[-1] = {**messages[-1], "content": draft}
+    return messages

@@ -1,0 +1,554 @@
+"""Book tools. The model sees slices, never the workbook."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from finance_context_agent.calculate import calculate
+from finance_context_agent.catalog import compact_row
+from finance_context_agent.citations import direct_precedents
+from finance_context_agent.clients.parser import ParserError
+from finance_context_agent.periods import periods_from_question, resolve_periods
+from finance_context_agent.settings import Settings
+from finance_context_agent.text_numbers import fold_decimal
+
+_WORD = re.compile(r"[0-9A-Za-zА-Яа-яЁё]+")
+_LIVE = frozenset({"mapped", "abstained"})
+_QUALITY_CAP = 24
+
+
+def tool_schemas() -> list[dict[str, Any]]:
+    return [
+        _schema(
+            "list_books",
+            "Готовые книги: job_id и имя файла. "
+            "Вызывай, когда спрашивают книги, файлы, эксели или документы.",
+            {},
+            [],
+        ),
+        _schema(
+            "open_book",
+            "Открыть книгу по имени файла. Два совпадения не выбирают книгу.",
+            {"filename": {"type": "string"}},
+            ["filename"],
+        ),
+        _schema(
+            "search_rows",
+            "Найти строки по подписи. Значений ячеек в ответе нет.",
+            {
+                "query": {"type": "string"},
+                "sheet": {"type": "string"},
+                "section": {"type": "string"},
+            },
+            ["query"],
+        ),
+        _schema(
+            "read_cells",
+            "Кэш выбранных row_key и периодов, формула и прямые входы.",
+            {
+                "row_keys": {"type": "array", "items": {"type": "string"}},
+                "periods": {"type": "array", "items": {"type": "string"}},
+            },
+            ["row_keys"],
+        ),
+        _schema(
+            "book_brief",
+            "Саммари открытой книги: разделы и сырые итоги first, last, minimum, maximum, n.",
+            {},
+            [],
+        ),
+        _schema(
+            "data_quality",
+            "Дыры кэша, явный ноль, обрезка, масштаб, строки-проверки, исключения, предупреждения.",
+            {},
+            [],
+        ),
+        _schema(
+            "calculate",
+            "Посчитать выражение. Имена — ячейки, уже прочитанные в этом ходе.",
+            {
+                "expression": {"type": "string"},
+                "bindings": {"type": "object"},
+            },
+            ["expression", "bindings"],
+        ),
+    ]
+
+
+def _schema(
+    name: str, description: str, properties: dict[str, Any], required: list[str]
+) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            },
+        },
+    }
+
+
+async def run_tool(
+    name: str,
+    arguments: dict[str, Any] | None,
+    *,
+    parser: Any,
+    job_id: str,
+    evidence: list[dict[str, Any]],
+    settings: Settings,
+) -> dict[str, Any]:
+    """Run one tool. A parser failure is a result, not the end of the turn."""
+    args = arguments or {}
+    try:
+        if name == "list_books":
+            return {"result": {"books": await _books(parser)}}
+        if name == "open_book":
+            return await _open(parser, str(args.get("filename") or ""))
+        if name == "search_rows":
+            if not job_id:
+                return {"result": {"error": "книга не открыта"}}
+            return {
+                "result": await _search(
+                    parser,
+                    job_id,
+                    str(args.get("query") or ""),
+                    str(args.get("sheet") or ""),
+                    str(args.get("section") or ""),
+                    settings.catalog_search_limit,
+                )
+            }
+        if name == "read_cells":
+            if not job_id:
+                return {"result": {"error": "книга не открыта"}}
+            keys = [str(item) for item in (args.get("row_keys") or []) if str(item).strip()]
+            periods = [str(item) for item in (args.get("periods") or []) if str(item).strip()]
+            found = await _read(parser, job_id, keys, periods, settings)
+            return {"result": found, "observations": list(found.get("observations") or [])}
+        if name == "book_brief":
+            if not job_id:
+                return {"result": {"error": "книга не открыта"}}
+            brief = _brief(await parser.get_context(job_id))
+            return {"result": brief, "brief_values": _brief_numbers(brief)}
+        if name == "data_quality":
+            if not job_id:
+                return {"result": {"error": "книга не открыта"}}
+            return {"result": _quality(await parser.get_context(job_id))}
+        if name == "calculate":
+            done = _calculate(str(args.get("expression") or ""), args.get("bindings"), evidence)
+            patch: dict[str, Any] = {"result": done}
+            if done.get("ok"):
+                patch["calculation"] = done
+            return patch
+    except ParserError as exc:
+        return {"result": _parser_failure(exc)}
+    return {"result": {"error": "неизвестный инструмент"}}
+
+
+def _parser_failure(exc: ParserError) -> dict[str, Any]:
+    if exc.status == 409 and exc.code == "report_not_ready":
+        return {"error": "report_not_ready", "text": "Книга ещё собирается."}
+    if exc.status == 404:
+        return {"error": "not_found", "text": "Книга не найдена."}
+    return {"error": exc.code, "status": exc.status}
+
+
+async def _books(parser: Any) -> list[dict[str, str]]:
+    jobs = await parser.list_jobs(status="succeeded")
+    books: list[dict[str, str]] = []
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        books.append(
+            {
+                "job_id": str(job.get("job_id") or ""),
+                "source_filename": str(job.get("source_filename") or ""),
+            }
+        )
+    return books
+
+
+async def _open(parser: Any, filename: str) -> dict[str, Any]:
+    jobs = await parser.list_jobs(status="succeeded")
+    hits = _match_jobs(filename, jobs)
+    if len(hits) != 1:
+        return {"result": {"matches": [item["source_filename"] for item in hits]}}
+    job = hits[0]
+    job_id = job["job_id"]
+    summary, _etag = await parser.get_summary(job_id)
+    catalog, _book = await parser.get_axes(job_id)
+    return {
+        "result": {
+            "job_id": job_id,
+            "source_filename": job["source_filename"],
+            "sheets": list(summary.get("sheets") or []),
+            "periods": _periods(catalog.get("axes") or []),
+        },
+        "job_id": job_id,
+    }
+
+
+def _match_jobs(filename: str, jobs: list[dict[str, Any]]) -> list[dict[str, str]]:
+    needle = filename.strip().casefold()
+    hits: list[dict[str, str]] = []
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        name = str(job.get("source_filename") or "").strip()
+        folded = name.casefold()
+        if not needle or not folded:
+            continue
+        if needle == folded or needle in folded or folded in needle:
+            hits.append({"job_id": str(job.get("job_id") or ""), "source_filename": name})
+    return hits
+
+
+def _periods(axes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    for axis in axes:
+        if not isinstance(axis, dict):
+            continue
+        for period in axis.get("periods") or []:
+            if not isinstance(period, dict):
+                continue
+            found.append(
+                {
+                    "period_key": period.get("period_key") or "",
+                    "phase": period.get("phase") or "",
+                    "phase_year": period.get("phase_year"),
+                    "start_date": period.get("start_date") or "",
+                }
+            )
+    return found
+
+
+async def _search(
+    parser: Any,
+    job_id: str,
+    query: str,
+    sheet: str,
+    section: str,
+    limit: int,
+) -> dict[str, Any]:
+    page = await parser.search_rows(job_id, query, limit=limit)
+    rows = _public_rows(page.get("rows") if isinstance(page, dict) else None)
+    if not rows:
+        loaded = await parser.list_rows(job_id)
+        rows = _words_in_labels(query, loaded)
+    rows = _narrow(rows, sheet, section)[:limit]
+    if not rows:
+        return {"rows": [], "note": "не нашёл"}
+    return {"rows": rows}
+
+
+def _public_rows(rows: Any) -> list[dict[str, Any]]:
+    public: list[dict[str, Any]] = []
+    if not isinstance(rows, list):
+        return public
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        compact = compact_row(row)
+        compact.pop("concept_id", None)
+        public.append(
+            {
+                "row_key": compact.get("row_key"),
+                "label": compact.get("label"),
+                "sheet": compact.get("sheet"),
+                "section": _section(compact.get("label_path")),
+            }
+        )
+    return public
+
+
+def _section(path: Any) -> str:
+    if not isinstance(path, list) or not path:
+        return ""
+    return str(path[-1] or "")
+
+
+def _words_in_labels(query: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    words = [word.casefold() for word in _WORD.findall(query) if len(word) >= 3]
+    if not words:
+        return []
+    found: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        label = str(row.get("label") or "").casefold()
+        if any(_bounded(label, word) for word in words):
+            found.extend(_public_rows([row]))
+    return found
+
+
+def _bounded(haystack: str, needle: str) -> bool:
+    if not needle:
+        return False
+    start = 0
+    while True:
+        found = haystack.find(needle, start)
+        if found < 0:
+            return False
+        end = found + len(needle)
+        before = found == 0 or not haystack[found - 1].isalnum()
+        after = end == len(haystack) or not haystack[end].isalnum()
+        if before and after:
+            return True
+        start = found + 1
+
+
+def _narrow(rows: list[dict[str, Any]], sheet: str, section: str) -> list[dict[str, Any]]:
+    sheet_fold = sheet.strip().casefold()
+    section_fold = section.strip().casefold()
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        if sheet_fold and sheet_fold not in str(row.get("sheet") or "").casefold():
+            continue
+        if section_fold and section_fold not in str(row.get("section") or "").casefold():
+            continue
+        kept.append(row)
+    return kept
+
+
+async def _read(
+    parser: Any,
+    job_id: str,
+    row_keys: list[str],
+    periods: list[str],
+    settings: Settings,
+) -> dict[str, Any]:
+    # An empty id list must not call the parser: omitting period_id returns every year.
+    period_ids: list[str] = []
+    unresolved: list[str] = []
+    if periods:
+        catalog, _etag = await parser.get_axes(job_id)
+        axes = list(catalog.get("axes") or [])
+        period_ids, unresolved = _period_ids(periods, axes)
+    if not period_ids:
+        missed: dict[str, Any] = {"observations": []}
+        if unresolved:
+            missed["unresolved_periods"] = unresolved
+        return missed
+    cap = settings.observation_cap
+    per_call = max(1, cap // max(len(row_keys), 1))
+    observations: list[dict[str, Any]] = []
+    truncated = False
+    for row_key in row_keys:
+        if len(observations) >= cap:
+            break
+        document = await parser.get_observations(
+            job_id,
+            row_key=row_key,
+            period_ids=period_ids,
+            precedent_depth=1,
+            limit=per_call,
+        )
+        if document.get("truncated"):
+            truncated = True
+        for item in document.get("observations") or []:
+            if not isinstance(item, dict):
+                continue
+            observations.append(_public_observation(item))
+            if len(observations) >= cap:
+                break
+    body: dict[str, Any] = {"observations": observations[:cap]}
+    if truncated:
+        body["truncated"] = True
+    if unresolved:
+        body["unresolved_periods"] = unresolved
+    return body
+
+
+def _period_ids(periods: list[str], axes: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    if not periods:
+        return [], []
+    known = {
+        str(period.get("period_key") or "")
+        for axis in axes
+        if isinstance(axis, dict)
+        for period in (axis.get("periods") or [])
+        if isinstance(period, dict) and period.get("period_key")
+    }
+    axis_ids = [str(axis.get("id")) for axis in axes if isinstance(axis, dict) and axis.get("id")]
+    chosen: list[str] = []
+    missed: list[str] = []
+    for text in periods:
+        folded = text.casefold()
+        exact = next((key for key in known if key.casefold() == folded), "")
+        if exact:
+            chosen.append(exact)
+            continue
+        requested = periods_from_question(text, axes)
+        resolved, error = resolve_periods(requested, axes, axis_ids)
+        if resolved and not error:
+            chosen.extend(resolved)
+            continue
+        # A named token is that period id. An unresolved phrase is not every year.
+        if requested and any(char.isspace() for char in text):
+            missed.append(text)
+            continue
+        chosen.append(text)
+    return chosen, missed
+
+
+def _public_observation(item: dict[str, Any]) -> dict[str, Any]:
+    period = str(item.get("period_id") or "")
+    if period.casefold() == "value":
+        item = {**item, "period_id": ""}
+    formula = item.get("formula") if isinstance(item.get("formula"), dict) else {}
+    cleaned = _without_concept(item)
+    if isinstance(cleaned, dict):
+        cleaned["formula"] = {
+            "text": str(formula.get("text") or ""),
+            "precedents": direct_precedents(list(formula.get("precedents") or [])),
+        }
+        cleaned.pop("concept_id", None)
+    return cleaned if isinstance(cleaned, dict) else {}
+
+
+def _without_concept(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _without_concept(item) for key, item in value.items() if key != "concept_id"}
+    if isinstance(value, list):
+        return [_without_concept(item) for item in value]
+    return value
+
+
+def _brief(document: dict[str, Any]) -> dict[str, Any]:
+    meta = document.get("meta") if isinstance(document.get("meta"), dict) else {}
+    sections: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for block in document.get("blocks") or []:
+        if not isinstance(block, dict):
+            continue
+        for row in block.get("rows") or []:
+            if not isinstance(row, dict) or row.get("hidden") is True:
+                continue
+            if row.get("disposition") == "excluded" or row.get("article_role") == "check":
+                continue
+            if row.get("kind") == "abstract" or row.get("disposition") == "header":
+                label = str(row.get("label") or "").strip()
+                if label:
+                    current = {"heading": label, "rows": []}
+                    sections.append(current)
+                continue
+            rendered = _live_row(row)
+            if rendered is None:
+                continue
+            if current is None:
+                current = {"heading": "", "rows": []}
+                sections.append(current)
+            current["rows"].append(rendered)
+    return {"filename": str(meta.get("source_filename") or ""), "sections": sections}
+
+
+def _live_row(row: dict[str, Any]) -> dict[str, Any] | None:
+    if row.get("disposition") not in _LIVE:
+        return None
+    label = str(row.get("label") or "").strip()
+    if not label or label.casefold() == "none":
+        return None
+    summary = row.get("numeric_summary") if isinstance(row.get("numeric_summary"), dict) else {}
+    hints = row.get("hints") if isinstance(row.get("hints"), dict) else {}
+    return {
+        "label": label,
+        "first": summary.get("first"),
+        "last": summary.get("last"),
+        "minimum": summary.get("minimum"),
+        "maximum": summary.get("maximum"),
+        "n": summary.get("n"),
+        "constant": summary.get("constant"),
+        "scale": str(hints.get("scale") or ""),
+        "unit": _unit(row),
+    }
+
+
+def _unit(row: dict[str, Any]) -> str:
+    for cell in row.get("cells") or []:
+        if isinstance(cell, dict) and cell.get("role") == "unit":
+            return str(cell.get("cached_value") or "")
+    return ""
+
+
+def _brief_numbers(brief: dict[str, Any]) -> list[str]:
+    values: list[str] = []
+    for section in brief.get("sections") or []:
+        if not isinstance(section, dict):
+            continue
+        for row in section.get("rows") or []:
+            if not isinstance(row, dict):
+                continue
+            for key in ("first", "last", "minimum", "maximum", "n"):
+                if fold_decimal(row.get(key)) is not None:
+                    values.append(str(row.get(key)))
+    return values
+
+
+def _quality(document: dict[str, Any]) -> dict[str, Any]:
+    workbook = document.get("workbook") if isinstance(document.get("workbook"), dict) else {}
+    excluded: list[str] = []
+    checks: list[str] = []
+    scales: list[dict[str, str]] = []
+    for block in document.get("blocks") or []:
+        if not isinstance(block, dict):
+            continue
+        for row in block.get("rows") or []:
+            if not isinstance(row, dict):
+                continue
+            label = str(row.get("label") or "").strip()
+            if not label:
+                continue
+            if row.get("disposition") == "excluded" and len(excluded) < _QUALITY_CAP:
+                excluded.append(label)
+            if row.get("article_role") == "check" and len(checks) < _QUALITY_CAP:
+                checks.append(label)
+            hints = row.get("hints") if isinstance(row.get("hints"), dict) else {}
+            scale = str(hints.get("scale") or "")
+            if scale and len(scales) < _QUALITY_CAP:
+                scales.append({"label": label, "scale": scale})
+    warnings = document.get("warnings") if isinstance(document.get("warnings"), list) else []
+    return {
+        "formula_count": workbook.get("formula_count"),
+        "missing_cached_values": workbook.get("missing_cached_values"),
+        "warnings": [str(item) for item in warnings[:_QUALITY_CAP]],
+        "mapping_stats": document.get("mapping_stats")
+        if isinstance(document.get("mapping_stats"), dict)
+        else {},
+        "excluded": excluded,
+        "checks": checks,
+        "scales": scales,
+    }
+
+
+def _calculate(expression: str, bindings: Any, evidence: list[dict[str, Any]]) -> dict[str, Any]:
+    if not isinstance(bindings, dict):
+        return {"ok": False, "reason": "входы не объект"}
+    resolved: dict[str, dict[str, Any]] = {}
+    for name, spec in bindings.items():
+        if not isinstance(spec, dict):
+            return {"ok": False, "reason": "вход не ячейка"}
+        found = _find_cell(
+            evidence,
+            str(spec.get("row_key") or ""),
+            str(spec.get("period_id") or ""),
+        )
+        if found is None:
+            return {"ok": False, "reason": "нет входной ячейки"}
+        resolved[str(name)] = found
+    return calculate(expression, resolved)
+
+
+def _find_cell(
+    evidence: list[dict[str, Any]], row_key: str, period_id: str
+) -> dict[str, Any] | None:
+    for item in evidence:
+        if item.get("row_key") != row_key:
+            continue
+        if str(item.get("period_id") or "") != period_id:
+            continue
+        return item
+    return None

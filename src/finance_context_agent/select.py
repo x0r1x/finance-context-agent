@@ -1,0 +1,510 @@
+"""Question shape and a grounded book summary."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+_SUMMARY_WORDS = ("саммари", "обзор", "пересказ")
+_XLSX = re.compile(r"\S+\.xlsx\b", re.IGNORECASE)
+_GREETINGS = (
+    "привет",
+    "здравствуйте",
+    "здравствуй",
+    "добрый день",
+    "добрый вечер",
+    "доброе утро",
+    "спасибо",
+    "hello",
+    "hi",
+)
+_LIST_WORDS = ("книг", "файл", "эксел", "документ")
+_LIST_ASKS = ("какие", "список", "покажи", "перечисл", "есть")
+_SUMMARY_KEYS = ("first", "last", "minimum", "maximum", "n")
+
+
+def is_summary(question: str) -> bool:
+    folded = question.casefold()
+    return any(word in folded for word in _SUMMARY_WORDS)
+
+
+def first_xlsx(question: str) -> str:
+    found = _XLSX.search(question)
+    return found.group(0) if found else ""
+
+
+def is_greeting(question: str) -> bool:
+    folded = " ".join(question.casefold().split())
+    if is_summary(question) or len(folded) > 40:
+        return False
+    head = folded.strip("!.,?… ")
+    if head in _GREETINGS:
+        return True
+    return any(head.startswith(f"{word} ") for word in _GREETINGS)
+
+
+def is_book_list(question: str) -> bool:
+    folded = question.casefold()
+    if ".xlsx" in folded:
+        return False
+    if not any(word in folded for word in _LIST_WORDS):
+        return False
+    return any(word in folded for word in _LIST_ASKS)
+
+
+_LIVE = frozenset({"mapped", "abstained"})
+_QUESTION_MARK = "?!."
+_PARENS = re.compile(r"\([^()]*\)")
+
+
+def labels_named(
+    question: str,
+    rows: list[dict[str, Any]],
+    roles: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Live rows named in the question. A header or a sheet narrows those rows."""
+    folded = " ".join(question.casefold().split())
+    options = _phrase_roles(folded, rows)
+    chosen_role = _chosen_roles(options, roles)
+    label_hits = _drop_covered(folded, _label_hits(folded, rows))
+    needles = [needle for _row, needle, _start in label_hits]
+    header_phrases = [phrase for phrase, choices in options.items() if "header" in choices]
+    header_places = _uncovered(
+        folded,
+        _placed(folded, header_phrases),
+        [*needles, *header_phrases],
+    )
+    foreign = _foreign_headers(options, header_places, label_hits)
+    dual = (
+        phrase
+        for phrase, choices in options.items()
+        if "header" in choices and "label" in choices
+    )
+    sections = [] if foreign else _uncovered(folded, _placed(folded, dual), needles)
+    sheet_phrases = [
+        phrase
+        for phrase, choices in options.items()
+        if "sheet" in choices and chosen_role.get(phrase) != "header"
+    ]
+    sheets = _uncovered(
+        folded,
+        _placed(folded, sheet_phrases),
+        [*needles, *sheet_phrases],
+    )
+    picked: list[dict[str, Any]] = []
+    if label_hits:
+        picked.extend(
+            row
+            for row, needle, start in label_hits
+            if _near(row, start, foreign, "path")
+            and _near(row, start, sheets, "sheet")
+            and not _locator_hit(needle, foreign, label_hits)
+        )
+    elif header_places:
+        picked.extend(_section_rows(rows, header_places, sheets))
+    if sections:
+        picked.extend(_section_rows(rows, sections, sheets))
+    return _unique(rows, picked)
+
+
+def _foreign_headers(
+    options: dict[str, set[str]],
+    places: list[tuple[str, int]],
+    hits: list[tuple[dict[str, Any], str, int]],
+) -> list[tuple[str, int]]:
+    needles = [needle for _row, needle, _start in hits]
+    foreign: list[tuple[str, int]] = []
+    for phrase, start in places:
+        if "header" not in options.get(phrase, ()):
+            continue
+        covered = any(
+            len(needle) > len(phrase) and _bounded_phrase(needle, phrase) for needle in needles
+        )
+        if covered:
+            continue
+        others = [
+            row
+            for row, needle, _start in hits
+            if needle != phrase and not _bounded_phrase(needle, phrase)
+        ]
+        if not others:
+            continue
+        named_as_label = phrase in needles
+        under = any(_path_has_core(row, {phrase}) for row in others)
+        if not named_as_label or under:
+            foreign.append((phrase, start))
+    return foreign
+
+
+def _locator_hit(
+    needle: str,
+    foreign: list[tuple[str, int]],
+    hits: list[tuple[dict[str, Any], str, int]],
+) -> bool:
+    if needle not in {phrase for phrase, _start in foreign}:
+        return False
+    return any(
+        other != needle and _path_has_core(row, {needle}) for row, other, _start in hits
+    )
+
+
+def ambiguous_phrases(question: str, rows: list[dict[str, Any]]) -> dict[str, set[str]]:
+    """Catalog phrases in the question that can be a header, a sheet, or a label."""
+    folded = " ".join(question.casefold().split())
+    roles = _phrase_roles(folded, rows)
+    return {phrase: options for phrase, options in roles.items() if len(options) > 1}
+
+
+def _phrase_roles(folded: str, rows: list[dict[str, Any]]) -> dict[str, set[str]]:
+    found: dict[str, set[str]] = {}
+
+    def add(phrase: str, role: str) -> None:
+        if len(phrase) >= 3 and _bounded_phrase(folded, phrase):
+            found.setdefault(phrase, set()).add(role)
+
+    for row in rows:
+        if not isinstance(row, dict) or row.get("hidden") is True:
+            continue
+        add(_plain(str(row.get("sheet") or "")), "sheet")
+        core = _label_core(str(row.get("label") or ""))
+        full = _plain(str(row.get("label") or ""))
+        if _is_heading(row):
+            add(core, "header")
+        elif _value_row(row):
+            add(full, "label")
+            add(core, "label")
+        for item in row.get("label_path") or []:
+            add(_label_core(str(item or "")), "header")
+    return found
+
+
+def _chosen_roles(
+    options: dict[str, set[str]], roles: dict[str, str] | None
+) -> dict[str, str]:
+    decided: dict[str, str] = {}
+    given = roles or {}
+    for phrase, choices in options.items():
+        asked = given.get(phrase)
+        if asked in choices:
+            decided[phrase] = asked
+        elif len(choices) == 1:
+            decided[phrase] = next(iter(choices))
+        elif "label" in choices:
+            decided[phrase] = "label"
+    return decided
+
+
+def _label_hits(
+    folded: str, rows: list[dict[str, Any]]
+) -> list[tuple[dict[str, Any], str, int]]:
+    hits: list[tuple[dict[str, Any], str, int]] = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("hidden") is True or not _value_row(row):
+            continue
+        needle = _needle(folded, str(row.get("label") or ""))
+        if not needle:
+            continue
+        start = _at(folded, needle)
+        if start is None:
+            continue
+        hits.append((row, needle, start))
+    return hits
+
+
+def _needle(folded: str, label: str) -> str:
+    full = _plain(label)
+    core = _label_core(label)
+    if len(full) >= 3 and _bounded_phrase(folded, full):
+        return full
+    if len(core) >= 3 and _bounded_phrase(folded, core):
+        return core
+    if core and len(core) < 3 and _question_body(folded) == core:
+        return core
+    return ""
+
+
+def _drop_covered(
+    folded: str, hits: list[tuple[dict[str, Any], str, int]]
+) -> list[tuple[dict[str, Any], str, int]]:
+    needles = {needle for _row, needle, _start in hits}
+    kept: list[tuple[dict[str, Any], str, int]] = []
+    for row, needle, start in hits:
+        longer = [
+            other
+            for other in needles
+            if len(other) > len(needle) and _bounded_phrase(other, needle)
+        ]
+        if longer and not _remains(folded, needle, longer):
+            continue
+        kept.append((row, needle, start))
+    return kept
+
+
+def _remains(folded: str, needle: str, longer: list[str]) -> bool:
+    reduced = folded
+    for other in sorted(longer, key=len, reverse=True):
+        reduced = reduced.replace(other, " ")
+    return _bounded_phrase(" ".join(reduced.split()), needle)
+
+
+def _uncovered(
+    folded: str, places: list[tuple[str, int]], needles: list[str]
+) -> list[tuple[str, int]]:
+    kept: list[tuple[str, int]] = []
+    for phrase, start in places:
+        longer = [
+            needle
+            for needle in needles
+            if len(needle) > len(phrase) and _bounded_phrase(needle, phrase)
+        ]
+        if longer and not _remains(folded, phrase, longer):
+            continue
+        kept.append((phrase, start))
+    return kept
+
+
+def _placed(folded: str, phrases: Any) -> list[tuple[str, int]]:
+    placed: list[tuple[str, int]] = []
+    for phrase in phrases:
+        start = _at(folded, phrase)
+        if start is not None:
+            placed.append((phrase, start))
+    return placed
+
+
+def _section_rows(
+    rows: list[dict[str, Any]],
+    headers: list[tuple[str, int]],
+    sheets: list[tuple[str, int]],
+) -> list[dict[str, Any]]:
+    cores = {phrase for phrase, _start in headers}
+    found: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("hidden") is True or not _value_row(row):
+            continue
+        if not _path_has_core(row, cores):
+            continue
+        if _near(row, _header_at(row, headers), sheets, "sheet"):
+            found.append(row)
+    return found
+
+
+def _header_at(row: dict[str, Any], headers: list[tuple[str, int]]) -> int:
+    path = row.get("label_path") or []
+    cores = {_label_core(str(item or "")) for item in path} if isinstance(path, list) else set()
+    starts = [start for phrase, start in headers if phrase in cores]
+    return min(starts) if starts else 0
+
+
+def _near(row: dict[str, Any], start: int, places: list[tuple[str, int]], kind: str) -> bool:
+    if not places:
+        return True
+    if len({phrase for phrase, _start in places}) == 1:
+        phrase = places[0][0]
+    else:
+        phrase = min(places, key=lambda item: abs(item[1] - start))[0]
+    if kind == "sheet":
+        return _plain(str(row.get("sheet") or "")) == phrase
+    return _path_has_core(row, {phrase})
+
+
+def _unique(rows: list[dict[str, Any]], picked: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    wanted = {id(row) for row in picked}
+    chosen: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or id(row) not in wanted:
+            continue
+        key = str(row.get("row_key") or "")
+        if key in seen:
+            continue
+        seen.add(key)
+        chosen.append(row)
+    return chosen
+
+
+def _plain(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def _at(haystack: str, needle: str) -> int | None:
+    if not needle:
+        return None
+    start = 0
+    while True:
+        found = haystack.find(needle, start)
+        if found < 0:
+            return None
+        end = found + len(needle)
+        before = found == 0 or not haystack[found - 1].isalnum()
+        after = end == len(haystack) or not haystack[end].isalnum()
+        if before and after:
+            return found
+        start = found + 1
+
+
+def heading_named(question: str, rows: list[dict[str, Any]]) -> bool:
+    """True when a section heading's core is written in the question."""
+    return bool(_core_hits(question, rows, value_only=False))
+
+
+def _core_hits(
+    question: str, rows: list[dict[str, Any]], *, value_only: bool
+) -> list[tuple[dict[str, Any], str]]:
+    folded = " ".join(question.casefold().split())
+    body = _question_body(question)
+    hits: list[tuple[dict[str, Any], str]] = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("hidden") is True:
+            continue
+        if value_only and not _value_row(row):
+            continue
+        if not value_only and not _is_heading(row):
+            continue
+        core = _label_core(str(row.get("label") or ""))
+        if not core:
+            continue
+        if len(core) < 3:
+            if body == core:
+                hits.append((row, core))
+            continue
+        if _bounded_phrase(folded, core):
+            hits.append((row, core))
+    return hits
+
+
+def _value_row(row: dict[str, Any]) -> bool:
+    if row.get("disposition") == "excluded" or row.get("article_role") == "check":
+        return False
+    if _is_heading(row) or row.get("disposition") not in _LIVE:
+        return False
+    return True
+
+
+def _label_core(label: str) -> str:
+    text = " ".join(label.casefold().split())
+    previous = ""
+    while previous != text:
+        previous = text
+        text = " ".join(_PARENS.sub(" ", text).split())
+    return text
+
+
+def _question_body(question: str) -> str:
+    text = " ".join(question.casefold().split())
+    if text.endswith("…"):
+        text = text[:-1].strip()
+    elif text and text[-1] in _QUESTION_MARK:
+        text = text[:-1].strip()
+    return text
+
+
+def _bounded_phrase(haystack: str, needle: str) -> bool:
+    if not needle:
+        return False
+    start = 0
+    while True:
+        found = haystack.find(needle, start)
+        if found < 0:
+            return False
+        end = found + len(needle)
+        before = found == 0 or not haystack[found - 1].isalnum()
+        after = end == len(haystack) or not haystack[end].isalnum()
+        if before and after:
+            return True
+        start = found + 1
+
+
+def _path_has_core(row: dict[str, Any], cores: set[str]) -> bool:
+    path = row.get("label_path") or []
+    if not isinstance(path, list) or not cores:
+        return False
+    return any(_label_core(str(item or "")) in cores for item in path)
+
+
+def _is_heading(row: dict[str, Any]) -> bool:
+    return row.get("kind") == "abstract" or row.get("disposition") == "header"
+
+
+_LEAD_KEYS = ("label", "source_filename")
+
+
+def markdown_table(
+    records: list[dict[str, Any]], *, order: list[str] | None = None
+) -> str | None:
+    """A GFM table when the records are tabular. ``None`` leaves the reply a sentence."""
+    rows = [row for row in records if isinstance(row, dict) and row]
+    columns = [name for name in order if name] if order is not None else _columns(rows)
+    if not rows or not columns:
+        return None
+    if len(rows) < 2 and len(columns) < 2:
+        return None
+    header = "| " + " | ".join(_cell(name) for name in columns) + " |"
+    rule = "| " + " | ".join("---" for _ in columns) + " |"
+    body = [
+        "| " + " | ".join(_cell(row.get(name)) for name in columns) + " |" for row in rows
+    ]
+    return "\n".join([header, rule, *body])
+
+
+def _columns(rows: list[dict[str, Any]]) -> list[str]:
+    seen: list[str] = []
+    for row in rows:
+        for key in row:
+            name = str(key)
+            if name not in seen:
+                seen.append(name)
+    lead = [key for key in _LEAD_KEYS if key in seen]
+    return lead + [key for key in seen if key not in lead]
+
+
+def _cell(raw: Any) -> str:
+    if raw is None:
+        return ""
+    text = str(raw).strip().replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def summary_text(brief: dict[str, Any]) -> str:
+    """Section headings and a table when the rows are tabular. No derived figures."""
+    blocks: list[str] = []
+    saw_row = False
+    for section in brief.get("sections") or []:
+        if not isinstance(section, dict):
+            continue
+        rows = [row for row in (section.get("rows") or []) if isinstance(row, dict)]
+        if rows:
+            saw_row = True
+        block = _section_block(str(section.get("heading") or ""), rows)
+        if block:
+            blocks.append(block)
+    if not saw_row:
+        return "В срезе нет строк."
+    return "\n\n".join(blocks)
+
+
+def _section_block(heading: str, rows: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    title = " ".join(heading.split())
+    if title:
+        parts.append(f"## {title}")
+    table = markdown_table(rows)
+    if table:
+        if parts:
+            parts.append("")
+        parts.append(table)
+    else:
+        parts.extend(_summary_line(row) for row in rows if _summary_line(row))
+    return "\n".join(parts)
+
+
+def _summary_line(row: dict[str, Any]) -> str:
+    label = str(row.get("label") or "").strip()
+    bits = [
+        f"{key} {row.get(key)}"
+        for key in _SUMMARY_KEYS
+        if row.get(key) is not None and str(row.get(key)).strip() != ""
+    ]
+    if label and bits:
+        return f"{label}: {', '.join(bits)}"
+    return label

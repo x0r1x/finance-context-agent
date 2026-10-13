@@ -54,6 +54,19 @@ def periods_from_question(question: str, axes: list[dict[str, Any]]) -> list[dic
     return years
 
 
+def calendar_years_in_question(question: str) -> list[dict[str, str]]:
+    """Calendar years written in the question. Phrases such as repayment are not years."""
+    years: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for match in _CALENDAR_YEAR.finditer(question):
+        year = match.group(0)
+        if year in seen:
+            continue
+        seen.add(year)
+        years.append({"year": year})
+    return years
+
+
 def resolve_periods(
     requested: list[Any],
     axes: list[dict[str, Any]],
