@@ -27,7 +27,6 @@ from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outsid
 from finance_context_agent.select import (
     ambiguous_phrases,
     first_xlsx,
-    heading_named,
     is_book_list,
     is_greeting,
     is_summary,
@@ -78,7 +77,6 @@ def build_graph(
     *,
     topic: Any = None,
     ranker: Any = None,
-    embedder: Any = None,
 ) -> Any:
     settings = settings or Settings()
 
@@ -448,6 +446,19 @@ def build_graph(
             return [], True
         return keys, False
 
+    async def _translate(question: str) -> str:
+        try:
+            result = await model.complete(
+                messages=[
+                    {"role": "system", "content": _TRANSLATE},
+                    {"role": "user", "content": question},
+                ],
+                tools=[],
+            )
+        except ModelError:
+            return ""
+        return str(result.get("content") or "").strip()
+
     async def _row_turn(
         state: dict[str, Any],
         messages: list[dict[str, Any]],
@@ -505,21 +516,21 @@ def build_graph(
         )
         roles = await _phrase_choices(question, catalog)
         matched = labels_named(question, catalog, roles)
-        if not matched:
-            _prior_user, prior_answer = _previous_exchange(messages, question)
-            if prior_answer:
-                roles = await _phrase_choices(prior_answer, catalog)
-                matched = labels_named(prior_answer, catalog, roles)
-        if not matched:
-            if heading_named(question, catalog):
+        if not matched and catalog:
+            translated = await _translate(question)
+            if translated:
+                roles = await _phrase_choices(translated, catalog)
+                matched = labels_named(translated, catalog, roles)
+            if not matched:
                 return _spoken(
                     messages,
-                    "не нашёл",
+                    _UNCLEAR,
                     steps=steps,
                     job_id=job_id,
                     book_name=book_name,
                     evidence=evidence,
                 )
+        if not matched:
             return None
         aspect = await _aspect(question)
         return await _read_row(
@@ -893,6 +904,15 @@ _ROLE_TEXT = {
     "sheet": "Это имя листа. Оставить строки только на этом листе.",
     "label": "Это подпись строки. Секцию под ней не открывать.",
 }
+
+_TRANSLATE = (
+    "Переведи реплику на английский. Не отвечай. "
+    "Не добавляй лист, заголовок или подпись, которых не было. "
+    "Латинские имена и скобки оставь как есть."
+)
+_UNCLEAR = (
+    "Не понял, какую строку, лист или заголовок вы имеете в виду. Напишите ещё раз."
+)
 
 
 def _own_axis(row: dict[str, Any]) -> bool:

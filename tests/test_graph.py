@@ -8,7 +8,6 @@ from finance_context_agent.select import heading_named, labels_named, markdown_t
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
 from tests.fakes import (
-    FakeEmbed,
     FakeParser,
     FakeRanker,
     FakeTopic,
@@ -16,6 +15,10 @@ from tests.fakes import (
     catalog_row,
     observation,
     page,
+)
+
+_UNCLEAR = (
+    "Не понял, какую строку, лист или заголовок вы имеете в виду. Напишите ещё раз."
 )
 
 
@@ -292,7 +295,6 @@ def _graph(
     model: ScriptedModel,
     topic: FakeTopic | None = None,
     ranker: FakeRanker | None = None,
-    embedder: FakeEmbed | None = None,
 ) -> object:
     return build_graph(
         parser,
@@ -301,7 +303,6 @@ def _graph(
         Settings(_env_file=None),
         topic=topic,
         ranker=ranker,
-        embedder=embedder,
     )
 
 
@@ -720,16 +721,14 @@ async def test_the_offer_is_removed_from_a_greeting() -> None:
 async def test_a_yes_greeting_reaches_the_model() -> None:
     model = ScriptedModel().push_text("Привет! Я работаю с готовыми книгами.")
     topic = FakeTopic([1])
-    embedder = FakeEmbed()
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(FakeParser(), model, topic, ranker, embedder),
+        _graph(FakeParser(), model, topic, ranker),
         "привет",
         job=None,
     )
     assert model.seen
     assert "Привет" in snap.values["draft"]
-    assert embedder.calls == []
     assert topic.documents == []
     assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
 
@@ -740,10 +739,9 @@ async def test_a_named_summary_follows_the_score() -> None:
     parser.jobs = [{"job_id": "job-1", "source_filename": "packt-project-finance.xlsx"}]
     model = ScriptedModel().push_text("В книге есть долг.")
     topic = FakeTopic([1])
-    embedder = FakeEmbed()
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, topic, ranker, embedder),
+        _graph(parser, model, topic, ranker),
         "дай саммари по packt-project-finance.xlsx",
         job=None,
     )
@@ -751,7 +749,6 @@ async def test_a_named_summary_follows_the_score() -> None:
     assert model.seen
     assert model.seen[0]["tools"] == []
     assert "2" in snap.values["draft"]
-    assert embedder.calls == []
     assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
 
 
@@ -775,7 +772,7 @@ async def test_a_digit_in_the_label_stays_in_the_summary() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_book_list_does_not_rank_or_embed() -> None:
+async def test_a_book_list_does_not_rank_before_the_tool() -> None:
     parser = FakeParser()
     parser.jobs = [
         {"job_id": "a", "source_filename": "packt-project-finance.xlsx"},
@@ -786,15 +783,13 @@ async def test_a_book_list_does_not_rank_or_embed() -> None:
         .push_tools([{"name": "list_books", "arguments": {}}])
         .push_text("Есть packt-project-finance.xlsx и rvi-project-finance.xlsx.")
     )
-    embedder = FakeEmbed()
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, FakeTopic([1]), ranker, embedder),
+        _graph(parser, model, FakeTopic([1]), ranker),
         "Какие книги есть?",
         job=None,
     )
     assert "packt-project-finance.xlsx" in snap.values["draft"]
-    assert embedder.calls == []
     assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
 
 
@@ -808,7 +803,7 @@ async def test_several_summary_files_are_named_when_the_ranker_misses() -> None:
     model = ScriptedModel().push_text("Вот саммари.")
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, FakeTopic([1]), ranker, FakeEmbed()),
+        _graph(parser, model, FakeTopic([1]), ranker),
         "саммари project-finance.xlsx",
         job=None,
     )
@@ -862,10 +857,9 @@ async def test_a_leading_row_is_read_without_the_ranker() -> None:
     ]
     model = ScriptedModel()
     topic = FakeTopic([1])
-    embedder = FakeEmbed()
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, topic, ranker, embedder),
+        _graph(parser, model, topic, ranker),
         "Какой EBITDA?",
     )
     assert any(step["name"] == "read_cells" for step in snap.values["steps"])
@@ -881,7 +875,6 @@ async def test_a_leading_row_is_read_without_the_ranker() -> None:
     assert "value_status" not in draft
     assert "cached" not in draft
     assert model.seen == []
-    assert embedder.calls == []
     assert topic.documents == []
     assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
     assert len(ranker.calls) == 3
@@ -894,14 +887,14 @@ async def test_a_question_without_a_catalog_label_stays_with_the_model() -> None
     topic = FakeTopic()
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, topic, ranker, FakeEmbed()),
+        _graph(parser, model, topic, ranker),
         "Какой показатель?",
     )
     assert parser.observation_calls == []
     assert parser.catalog_calls == []
     assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
     assert len(ranker.calls) == 1
-    assert snap.values["draft"] == "Смотрю открытую книгу."
+    assert snap.values["draft"] == _UNCLEAR
 
 
 @pytest.mark.asyncio
@@ -911,30 +904,12 @@ async def test_a_missed_row_is_asked_without_a_number() -> None:
     topic = FakeTopic()
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, topic, ranker, FakeEmbed()),
+        _graph(parser, model, topic, ranker),
         "Какой показатель?",
     )
     assert parser.observation_calls == []
     assert parser.catalog_calls == []
-    assert snap.values["draft"] == "Смотрю открытую книгу."
-
-
-@pytest.mark.asyncio
-async def test_a_failing_embedder_is_not_called() -> None:
-    parser = _two_rows()
-    model = ScriptedModel().push_text("Смотрю открытую книгу.")
-    topic = FakeTopic()
-    embedder = FakeEmbed().fail()
-    ranker = FakeRanker()
-    snap = await _turn(
-        _graph(parser, model, topic, ranker, embedder),
-        "Какой показатель?",
-    )
-    assert embedder.calls == []
-    assert topic.documents == []
-    assert parser.catalog_calls == []
-    assert parser.observation_calls == []
-    assert snap.values["draft"] == "Смотрю открытую книгу."
+    assert snap.values["draft"] == _UNCLEAR
 
 
 @pytest.mark.asyncio
@@ -944,12 +919,12 @@ async def test_a_ranker_error_on_a_row_asks_which_label() -> None:
     topic = FakeTopic()
     ranker = FakeRanker()
     snap = await _turn(
-        _graph(parser, model, topic, ranker, FakeEmbed()),
+        _graph(parser, model, topic, ranker),
         "Какой показатель?",
     )
     assert topic.documents == []
     assert parser.observation_calls == []
-    assert snap.values["draft"] == "Смотрю открытую книгу."
+    assert snap.values["draft"] == _UNCLEAR
 
 
 @pytest.mark.asyncio
@@ -965,7 +940,7 @@ async def test_calculate_follows_the_read_row() -> None:
     ]
     model = ScriptedModel()
     snap = await _turn(
-        _graph(parser, model, FakeTopic([1]), FakeRanker(), FakeEmbed()),
+        _graph(parser, model, FakeTopic([1]), FakeRanker()),
         "Посчитай EBITDA.",
     )
     assert [step["name"] for step in snap.values["steps"] if step["kind"] == "tool"] == [
@@ -1018,7 +993,7 @@ async def test_a_question_without_the_label_does_not_read_cells() -> None:
     )
     assert parser.observation_calls == []
     assert parser.catalog_calls == []
-    assert snap.values["draft"] == "Уточните строку."
+    assert snap.values["draft"] == _UNCLEAR
 
 
 def _heading(key: str, label: str) -> dict:
@@ -1143,9 +1118,8 @@ async def test_capex_on_every_sheet_is_one_long_table() -> None:
     ]
     model = ScriptedModel()
     ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
-    embedder = FakeEmbed()
     snap = await _turn(
-        _graph(parser, model, FakeTopic(), ranker, embedder),
+        _graph(parser, model, FakeTopic(), ranker),
         "выведи мне значения CAPEX по всему интервалу",
     )
     draft = snap.values["draft"]
@@ -1177,7 +1151,6 @@ async def test_capex_on_every_sheet_is_one_long_table() -> None:
     assert "Uses" not in draft
     assert "Я выведу тебе" not in draft
     assert model.seen == []
-    assert embedder.calls == []
     assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
     assert all(set(call["criteria"]) != {"header", "label"} for call in ranker.calls)
     assert "Подтверждённого числа" not in draft
@@ -1217,12 +1190,14 @@ async def test_a_heading_without_children_is_not_read() -> None:
     parser = FakeParser()
     parser.rows["job-1"] = [_heading("capex", "CAPEX")]
     parser.axes = _forecast("Y1", "Y2", "Y3")
+    model = ScriptedModel().push_text("Show me Capex")
     snap = await _turn(
-        _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker()),
+        _graph(parser, model, FakeTopic(), FakeRanker()),
         "Выведи мне Capex",
     )
     assert parser.observation_calls == []
-    assert snap.values["draft"] == "не нашёл"
+    assert snap.values["draft"] == _UNCLEAR
+    assert model.seen[-1]["tools"] == []
 
 
 @pytest.mark.asyncio
@@ -1618,13 +1593,13 @@ async def test_a_follow_up_without_a_label_rereads_the_previous_row() -> None:
         ],
     }
     parser.observations[("job-1", "capex")] = [item]
-    graph = _graph(parser, ScriptedModel(), FakeTopic(), FakeRanker())
+    model = ScriptedModel().push_text("Show formula values")
+    graph = _graph(parser, model, FakeTopic(), FakeRanker())
     await _turn(graph, "выведи мне capex", thread="follow-formula")
     snap = await _turn(graph, "выведи значений формул", thread="follow-formula")
     draft = snap.values["draft"]
-    assert "Не удалось получить ответ." not in draft
-    assert "Construction Cost (k£) E12 = -75000" in draft
-    assert "-Construction!E12" in draft
+    assert draft == _UNCLEAR
+    assert "Construction Cost" not in draft
 
 
 @pytest.mark.asyncio
@@ -1736,4 +1711,120 @@ async def test_a_minus_stays_on_the_formula_not_the_source() -> None:
     assert "-Construction!E12" in draft
     assert "Construction Cost (k£) E12 = 75000" in draft
     assert "E12 = -75000" not in draft
+
+
+def _alias_parser() -> FakeParser:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        catalog_row("ebitda-pl", "EBITDA", sheet="P&L"),
+        catalog_row("ebitda-build", "EBITDA", sheet="Construction"),
+        catalog_row("capex-build", "CAPEX", sheet="Construction"),
+        _heading("irr-h", "Project IRR"),
+        catalog_row(
+            "irr",
+            "CAPEX (incl. SPV costs)",
+            sheet="Ratios",
+            label_path=["Project IRR"],
+        ),
+        catalog_row("revenue", "Gross revenues", sheet="P&L"),
+        catalog_row("opex", "OPEX", sheet="P&L"),
+        catalog_row("asset", "Asset Value opening (k£)", sheet="Amortization"),
+    ]
+    parser.axes = _forecast("Y1")
+    for key, label in (
+        ("ebitda-pl", "EBITDA"),
+        ("ebitda-build", "EBITDA"),
+        ("capex-build", "CAPEX"),
+        ("irr", "CAPEX (incl. SPV costs)"),
+    ):
+        parser.observations[("job-1", key)] = [observation(key, "Y1", "1", "C1", label=label)]
+    return parser
+
+
+async def _translated(parser: FakeParser, english: str, question: str, thread: str):
+    model = ScriptedModel().push_text(english)
+    ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
+    snap = await _turn(
+        _graph(parser, model, FakeTopic(), ranker),
+        question,
+        thread=thread,
+    )
+    return model, snap
+
+
+@pytest.mark.asyncio
+async def test_a_russian_name_is_translated_before_the_same_selector() -> None:
+    parser = _alias_parser()
+    model, snap = await _translated(
+        parser,
+        "Show EBITDA for all intervals",
+        "Выведи мне ЕБИДА за все интервалы",
+        "ru-ebitda",
+    )
+    draft = snap.values["draft"]
+    assert [call["row_key"] for call in parser.observation_calls] == [
+        "ebitda-pl",
+        "ebitda-build",
+    ]
+    assert "EBITDA" in draft
+    assert "CAPEX" not in draft
+    assert "Gross revenues" not in draft
+    assert "OPEX" not in draft
+    assert "Asset Value" not in draft
+    assert model.seen[-1]["tools"] == []
+    assert "Переведи реплику" in model.seen[-1]["messages"][0]["content"]
+    assert "На приветствие" not in model.seen[-1]["messages"][0]["content"]
+    assert "Show EBITDA" not in draft
+    header = "| sheet | section | label | period_id | value | formula | sources |"
+    assert draft.splitlines().count(header) == 2
+
+    parser = _alias_parser()
+    _model, snap = await _translated(
+        parser,
+        "Show EBITDA and CAPEX",
+        "Выведи ЕБИДА и КАПЕКС",
+        "ru-pair",
+    )
+    assert [call["row_key"] for call in parser.observation_calls] == [
+        "ebitda-pl",
+        "ebitda-build",
+        "capex-build",
+        "irr",
+    ]
+    assert "Gross revenues" not in snap.values["draft"]
+    assert "OPEX" not in snap.values["draft"]
+    assert "Asset Value" not in snap.values["draft"]
+
+    parser = _alias_parser()
+    _model, snap = await _translated(
+        parser,
+        "EBITDA on the P&L sheet",
+        "ЕБИДА на листе ПиЭль",
+        "ru-sheet",
+    )
+    assert [call["row_key"] for call in parser.observation_calls] == ["ebitda-pl"]
+    assert "Construction" not in snap.values["draft"]
+
+    parser = _alias_parser()
+    _model, snap = await _translated(
+        parser,
+        "Project IRR CAPEX (incl. SPV costs)",
+        "Выведи проект ирр капекс",
+        "ru-header",
+    )
+    assert [call["row_key"] for call in parser.observation_calls] == ["irr"]
+    assert "CAPEX (including SPV costs)" not in snap.values["draft"]
+
+    parser = _alias_parser()
+    model, snap = await _translated(
+        parser,
+        "Show the book",
+        "Выведи мне ЕБИДА за все интервалы",
+        "ru-miss",
+    )
+    assert parser.observation_calls == []
+    assert snap.values["draft"] == _UNCLEAR
+    assert "Gross revenues" not in snap.values["draft"]
+    assert model.seen[-1]["tools"] == []
+
 

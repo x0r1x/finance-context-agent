@@ -24,7 +24,13 @@ _BLANK_INTS = (
     "max_dependent_rows",
     "dependent_observation_limit",
 )
-_BLANK_FLOATS = ("parser_timeout_sec", "llm_timeout_sec", "llm_temperature", "topic_margin")
+_BLANK_FLOATS = (
+    "parser_timeout_sec",
+    "llm_timeout_sec",
+    "llm_temperature",
+    "ranker_timeout_sec",
+    "topic_margin",
+)
 _BLANK_BOOLS = ("checkpoint_refresh_on_read", "langgraph_strict_msgpack")
 _BLANK_STRINGS = (
     "redis_url",
@@ -35,7 +41,6 @@ _BLANK_STRINGS = (
     "ranker_base_url",
     "ranker_api_key",
     "ranker_model",
-    "embed_model",
     "topic_base_url",
     "topic_api_key",
     "topic_model",
@@ -121,7 +126,7 @@ class Settings(BaseSettings):
     ranker_base_url: str = "http://127.0.0.1:8700/v1/systemone"
     ranker_api_key: str = ""
     ranker_model: str = "clm-latest"
-    embed_model: str = "text-embedding-qwen3-embedding-4b"
+    ranker_timeout_sec: float = Field(default=60, gt=0)
     topic_base_url: str = "http://127.0.0.1:1234/v1"
     topic_api_key: str = ""
     topic_model: str = "qwen3-reranker-0.6b"
