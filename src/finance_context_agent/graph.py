@@ -344,12 +344,20 @@ def build_graph(
             cut = cut or piece_cut
         return found, cut
 
-    async def _reading_note(
-        messages: list[dict[str, Any]], text: str, *, job_id: str, book_name: str
-    ) -> str:
+    async def _reading_note(messages: list[dict[str, Any]], text: str) -> str:
         result = await model.complete(
             messages=[
-                _system(book_name, job_id, "", ""),
+                {
+                    "role": "system",
+                    "content": (
+                        "Заключение по-русски по суммам из сообщения ниже. "
+                        "Не здоровайся и не пиши, что работаешь с книгами. "
+                        "Косая черта между секцией и подписью — заголовок блока, "
+                        "не деление и не другая операция. "
+                        "Не переписывай строки таблицы. "
+                        "Не добавляй число, которого нет в таблице."
+                    ),
+                },
                 *messages,
                 {
                     "role": "user",
@@ -419,7 +427,7 @@ def build_graph(
             if partial:
                 text = f"{text}\n\nПоказана только часть интервала."
             if aspect == "reading":
-                text = await _reading_note(messages, text, job_id=job_id, book_name=book_name)
+                text = await _reading_note(messages, text)
             return _spoken(
                 messages,
                 text,
@@ -590,10 +598,7 @@ def build_graph(
                 "structure": (
                     "Как строка устроена: формула, входы или место, где формула обрывается."
                 ),
-                "reading": (
-                    "Заключение по уже показанным суммам этих строк, "
-                    "без нового расчёта и без переписывания таблицы."
-                ),
+                "reading": "Письменное заключение по названным строкам.",
             },
         )
         if coarse != "structure":

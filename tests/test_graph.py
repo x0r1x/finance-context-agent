@@ -1084,14 +1084,15 @@ async def test_a_header_and_label_do_not_read_other_capex() -> None:
     model = ScriptedModel()
     snap = await _turn(
         _graph(parser, model, FakeTopic(), ranker),
-        "Проведи анализ Project IRR CAPEX (incl. SPV costs) "
-        "с относительно финансовой отчетности",
+        "Выведи Project IRR CAPEX (incl. SPV costs)",
     )
     assert [call["row_key"] for call in parser.observation_calls] == ["irr"]
     assert model.seen == []
     draft = snap.values["draft"]
     assert "CAPEX (incl. SPV costs)" in draft
     assert "-75000" in draft
+    assert "готовыми книгами" not in draft
+    assert "divided" not in draft
     assert "CAPEX (including SPV costs)" not in draft
     assert "Construction Cost" not in draft
     assert "DSCR" not in draft
@@ -1530,13 +1531,20 @@ async def test_a_reading_adds_no_new_number() -> None:
     assert draft.index("| sheet |") < draft.index("отрицательная")
     assert "Подтверждённого числа" not in draft
     sent = model.seen[-1]["messages"][-1]["content"]
+    system = model.seen[-1]["messages"][0]["content"]
     assert "Заключение по суммам таблицы ниже" in sent
     assert "Не переписывай строки таблицы" in sent
     assert "-82610" in sent
     assert "| sheet |" in sent
     assert "отчётност" not in sent
+    assert "На приветствие" not in system
+    assert "готовыми книгами" not in system
+    assert "Косая черта" in system
+    assert "Не здоровайся" in system
     asked = next(call for call in ranker.calls if "reading" in call["criteria"])
     assert "отчётност" not in asked["criteria"]["reading"]
+    assert "таблиц" not in asked["criteria"]["reading"]
+    assert "уже показан" not in asked["criteria"]["reading"]
     missed_model = ScriptedModel()
     missed = await _turn(
         _graph(_investment_parser(), missed_model, FakeTopic(), _ranker()),
