@@ -1675,7 +1675,8 @@ def _catalog_failure(exc: ParserError) -> tuple[str, list[str]]:
         return "Книга ещё собирается.", [code]
     if code == "not_found":
         return "Книга не найдена.", [code]
-    return "Книга не найдена.", []
+    logger.warning("catalog read failed status=%s code=%s", exc.status, exc.code)
+    return "Не удалось прочитать каталог книги.", ["catalog:error"]
 
 
 def _plain_rows(loaded: Any) -> list[dict[str, Any]]:
@@ -2199,23 +2200,20 @@ def walk_dependents(document: Any, *, origin: str, depth: int) -> dict[str, Any]
             for node in parsed_nodes:
                 node_id = str(node["node_id"])
                 status, cell = _coordinate(node)
-                if status == "mismatch":
-                    remember(
-                        "trace:addr",
-                        "Координаты ячейки "
-                        f"{node_id} не сходятся с sheet и addr. "
-                        f"Связь по диапазону {target} не проверена.",
-                    )
-                    broken = True
-                    continue
-                if status == "unread":
-                    remember(
-                        "trace:addr",
-                        "Координаты ячейки "
-                        f"{node_id} прочитать не удалось. "
-                        f"Связь по диапазону {target} не проверена.",
-                    )
-                    broken = True
+                if status in {"mismatch", "unread"}:
+                    if _trace_row_key(node) == origin:
+                        detail = (
+                            "не сходятся с sheet и addr"
+                            if status == "mismatch"
+                            else "прочитать не удалось"
+                        )
+                        remember(
+                            "trace:addr",
+                            "Координаты ячейки "
+                            f"{node_id} {detail}. "
+                            f"Связь по диапазону {target} не проверена.",
+                        )
+                        broken = True
                     continue
                 if cell is None:
                     continue

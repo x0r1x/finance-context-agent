@@ -7,7 +7,14 @@ from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.graph import build_graph
 from finance_context_agent.prompts import system_prompt
 from finance_context_agent.scope import SCOPE_REPLY
-from finance_context_agent.select import heading_named, labels_named, markdown_table, summary_text
+from finance_context_agent.select import (
+    dual_clarification,
+    explicit_roles,
+    heading_named,
+    labels_named,
+    markdown_table,
+    summary_text,
+)
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
 from tests.fakes import (
@@ -1253,6 +1260,137 @@ async def test_an_unnamed_dual_asks_before_any_read() -> None:
     assert "цикл" not in draft
     assert _VALUE_HEADER not in draft
     assert snap.values.get("gaps") in (None, [])
+
+
+def _dual(label: str, *, sheet: str = "Ratios", path: list[str] | None = None) -> list[dict]:
+    heading = _heading(f"{label}-h", label, sheet=sheet)
+    fact = _live_fact(label.casefold().replace(" ", "-"), label, sheet=sheet, label_path=path or [])
+    return [heading, fact]
+
+
+def test_an_unrelated_longer_label_does_not_hide_a_dual() -> None:
+    rows = [
+        *_dual("Tax", sheet="P&L", path=["Tax"]),
+        _live_fact("rate", "Tax rate", sheet="P&L", label_path=["Tax"]),
+        _live_fact("growth", "Revenue growth", sheet="P&L", label_path=["Revenue"]),
+    ]
+    text = dual_clarification("выведи Tax и Revenue growth", rows)
+    assert "лейбл Tax" in text
+    assert "хедер Tax" in text
+    assert "не нашёл" not in text
+
+
+def test_two_duals_beside_another_row_still_ask() -> None:
+    rows = [
+        *_dual("Tax", sheet="P&L", path=["Tax"]),
+        _live_fact("rate", "Tax rate", sheet="P&L", label_path=["Tax"]),
+        *_dual("Margin", sheet="P&L", path=["Margin"]),
+        _live_fact("growth", "Revenue growth", sheet="P&L", label_path=["Revenue"]),
+    ]
+    text = dual_clarification("сравни Tax, Margin и Revenue growth", rows)
+    assert "лейбл Tax" in text
+    assert "лейбл Margin" in text
+    assert "хедер Margin" in text
+
+
+def test_a_standalone_dual_beside_a_longer_name_still_asks() -> None:
+    rows = [
+        *_dual("Project IRR"),
+        _live_fact("levered", "Project IRR levered", label_path=["Project IRR"]),
+        _live_fact("dscr", "DSCR", label_path=["Project IRR"]),
+    ]
+    text = dual_clarification("выведи Project IRR и Project IRR levered", rows)
+    assert "лейбл Project IRR" in text
+    assert "хедер Project IRR" in text
+
+
+def test_a_longer_name_that_replaces_the_dual_does_not_ask() -> None:
+    rows = [
+        *_dual("Project IRR"),
+        _live_fact("levered", "Project IRR levered", label_path=["Project IRR"]),
+        _live_fact("dscr", "DSCR", label_path=["Project IRR"]),
+    ]
+    assert dual_clarification("выведи Project IRR levered", rows) == ""
+
+
+def test_a_different_longer_row_does_not_ask_about_project_irr() -> None:
+    rows = [
+        _heading("irr-h", "Project IRR"),
+        catalog_row(
+            "irr",
+            "CAPEX (incl. SPV costs)",
+            sheet="Ratios",
+            label_path=["Project IRR"],
+        ),
+        catalog_row("dscr", "DSCR", sheet="Ratios", label_path=["Project IRR"]),
+        catalog_row("irr-value", "Project IRR", sheet="Ratios", label_path=["Returns"]),
+    ]
+    assert dual_clarification("Выведи Project IRR CAPEX (incl. SPV costs)", rows) == ""
+
+
+def test_a_comma_does_not_give_the_previous_name_the_next_role() -> None:
+    rows = [*_dual("Project IRR"), _live_fact("dscr", "DSCR", label_path=["Project IRR"])]
+    assert explicit_roles("выведи Project IRR, лейбл DSCR", rows) == {}
+    text = dual_clarification("выведи Project IRR, лейбл DSCR", rows)
+    assert "лейбл Project IRR" in text
+    assert "хедер Project IRR" in text
+    assert explicit_roles("выведи Project IRR лейбл DSCR", rows) == {"project irr": "label"}
+    assert dual_clarification("выведи Project IRR лейбл DSCR", rows) == ""
+    assert explicit_roles("лейбл: Project IRR", rows) == {"project irr": "label"}
+    assert explicit_roles("хедер: Project IRR", rows) == {"project irr": "header"}
+
+
+def test_a_role_word_after_a_comma_keeps_the_header() -> None:
+    rows = [*_dual("Project IRR"), _live_fact("dscr", "DSCR", label_path=["Project IRR"])]
+    assert explicit_roles("выведи хедер Project IRR, лейбл DSCR", rows) == {"project irr": "header"}
+    assert dual_clarification("выведи хедер Project IRR, лейбл DSCR", rows) == ""
+    assert explicit_roles("раздел Project IRR, подпись DSCR", rows) == {"project irr": "header"}
+    assert dual_clarification("раздел Project IRR, подпись DSCR", rows) == ""
+
+
+def test_the_clarification_sheet_comes_from_the_dual_rows() -> None:
+    rows = [
+        *_dual("Project IRR", sheet="Ratios"),
+        _live_fact("price", "Price", sheet="Input"),
+    ]
+    text = dual_clarification("сравни Project IRR и лист Input", rows)
+    assert "на листе Ratios" in text
+    assert "на листе Input" not in text
+    split = [
+        _heading("irr-h", "Project IRR", sheet="Ratios"),
+        _live_fact("irr", "Project IRR", sheet="Input"),
+    ]
+    assert "на листе" not in dual_clarification("выведи Project IRR", split)
+
+
+@pytest.mark.asyncio
+async def test_a_comma_before_another_label_asks_instead_of_reading() -> None:
+    parser = _project_irr_parser()
+    model = ScriptedModel()
+    ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
+    snap = await _turn(_graph(parser, model, ranker), "выведи Project IRR, лейбл DSCR")
+    draft = snap.values["draft"]
+    assert parser.observation_calls == []
+    assert parser.context_calls == []
+    assert model.seen == []
+    assert "лейбл Project IRR" in draft
+    assert "хедер Project IRR" in draft
+    assert "не нашёл" not in draft
+    assert _VALUE_HEADER not in draft
+
+
+@pytest.mark.asyncio
+async def test_a_header_before_a_comma_still_reads_the_section() -> None:
+    parser = _project_irr_parser()
+    model = ScriptedModel()
+    ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
+    snap = await _turn(_graph(parser, model, ranker), "выведи хедер Project IRR, лейбл DSCR")
+    draft = snap.values["draft"]
+    assert {call["row_key"] for call in parser.observation_calls} == {"irr", "dscr"}
+    assert "1.2" in draft
+    assert "17.97%" in draft
+    assert "Напишите" not in draft
+    assert model.seen == []
 
 
 @pytest.mark.asyncio
@@ -3069,6 +3207,25 @@ async def test_an_early_catalog_error_does_not_call_the_ranker() -> None:
     assert parser.trace_calls == []
     assert snap.values["draft"] == "Книга ещё собирается."
     assert snap.values["gaps"] == ["report_not_ready"]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_catalog_error_is_not_a_missing_book(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [_value_row("ebitda", "EBITDA")]
+    parser.error = ParserError(500, "upstream")
+    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(parser, ScriptedModel(), ranker), "На что влияет EBITDA?")
+    assert ranker.calls == []
+    assert parser.trace_calls == []
+    assert snap.values["draft"] == "Не удалось прочитать каталог книги."
+    assert snap.values["gaps"] == ["catalog:error"]
+    assert snap.values["satisfactory"] is False
+    assert "Книга не найдена." not in snap.values["draft"]
+    assert "catalog read failed status=500 code=upstream" in caplog.text
 
 
 @pytest.mark.asyncio

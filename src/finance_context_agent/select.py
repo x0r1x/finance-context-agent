@@ -80,13 +80,11 @@ def labels_named(
         for phrase, choices in options.items()
         if "header" in choices and "label" in choices
     )
-    sections = [] if foreign else _uncovered(folded, _placed(folded, dual), needles)
     given = roles or {}
-    sections = [
-        (phrase, start)
-        for phrase, start in sections
-        if given.get(phrase) != "label"
-    ]
+    sections = _uncovered(folded, _placed(folded, dual), needles)
+    if foreign:
+        sections = [item for item in sections if given.get(item[0]) == "header"]
+    sections = [item for item in sections if given.get(item[0]) != "label"]
     sheet_phrases = [
         phrase
         for phrase, choices in options.items()
@@ -237,8 +235,15 @@ def dual_clarification(question: str, rows: list[dict[str, Any]]) -> str:
     ]
     if not pending:
         return ""
-    sheet = _one_sheet(folded, rows)
-    return "\n".join(_dual_line(_display_name(phrase, rows), sheet) for phrase in pending)
+    chosen = labels_named(question, rows)
+    pending = [
+        phrase for phrase in pending if not _settled_on_another_row(question, chosen, phrase)
+    ]
+    if not pending:
+        return ""
+    return "\n".join(
+        _dual_line(_display_name(phrase, rows), _dual_sheet(phrase, rows)) for phrase in pending
+    )
 
 
 def _exact_duals(question: str, rows: list[dict[str, Any]]) -> list[str]:
@@ -261,15 +266,42 @@ def _exact_duals(question: str, rows: list[dict[str, Any]]) -> list[str]:
 
 
 def _longer_label(folded: str, rows: list[dict[str, Any]], phrase: str) -> bool:
+    longer: list[str] = []
+    seen: set[str] = set()
     for row in rows:
         if not isinstance(row, dict) or not _value_row(row):
             continue
         full = _plain(str(row.get("label") or ""))
-        if len(full) <= len(phrase) or full == phrase:
+        if len(full) <= len(phrase) or full == phrase or full in seen:
             continue
-        if _bounded_phrase(folded, full):
-            return True
-    return False
+        if not _bounded_phrase(folded, full) or not _bounded_phrase(full, phrase):
+            continue
+        seen.add(full)
+        longer.append(full)
+    return bool(longer) and not _remains(folded, phrase, longer)
+
+
+def _settled_on_another_row(
+    question: str, chosen: list[dict[str, Any]], phrase: str
+) -> bool:
+    """A longer named child was kept, without this dual's fact or its other children."""
+    if not chosen:
+        return False
+    folded = " ".join(question.casefold().split())
+    named_longer = False
+    for row in chosen:
+        if not isinstance(row, dict) or not _value_row(row):
+            continue
+        full = _plain(str(row.get("label") or ""))
+        if full == phrase:
+            return False
+        if not _path_has_core(row, {phrase}):
+            continue
+        if len(full) > len(phrase) and _bounded_phrase(folded, full):
+            named_longer = True
+            continue
+        return False
+    return named_longer
 
 
 def _role_beside(question: str, phrase: str) -> str | None:
@@ -308,8 +340,8 @@ def _word_before(text: str, index: int) -> str:
 
 def _word_after(text: str, index: int) -> str:
     tail = text[index:].lstrip(" \t")
-    while tail and not tail[0].isalnum():
-        tail = tail[1:]
+    if not tail or not tail[0].isalnum():
+        return ""
     end = 0
     while end < len(tail) and tail[end].isalnum():
         end += 1
@@ -325,15 +357,19 @@ def _display_name(phrase: str, rows: list[dict[str, Any]]) -> str:
     return phrase
 
 
-def _one_sheet(folded: str, rows: list[dict[str, Any]]) -> str:
+def _dual_sheet(phrase: str, rows: list[dict[str, Any]]) -> str:
     found: list[str] = []
     seen: set[str] = set()
     for row in rows:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or row.get("hidden") is True:
+            continue
+        if _plain(str(row.get("label") or "")) != phrase:
+            continue
+        if not _is_heading(row) and not _value_row(row):
             continue
         sheet = " ".join(str(row.get("sheet") or "").split())
         plain = _plain(sheet)
-        if len(plain) < 3 or plain in seen or not _bounded_phrase(folded, plain):
+        if not plain or plain in seen:
             continue
         seen.add(plain)
         found.append(sheet)

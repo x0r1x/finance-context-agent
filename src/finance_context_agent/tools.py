@@ -473,7 +473,7 @@ def _live_row(row: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _summary_figures(summary: dict[str, Any]) -> dict[str, Any] | None:
-    if summary.get("n") or summary.get("first") is not None:
+    if any(summary.get(key) is not None for key in ("first", "last", "minimum", "maximum")):
         return summary
     return None
 

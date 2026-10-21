@@ -411,3 +411,19 @@ def test_an_exact_edge_ignores_a_coordinate_mismatch() -> None:
     result = walk_dependents(document, origin="ebitda", depth=2)
     assert _row(result, "ocf")["path"] == ["Model!C11", "OCF!D20"]
     assert "trace:addr" not in result["gaps"]
+
+
+def test_an_unreadable_bystander_does_not_drop_a_confirmed_range_hop() -> None:
+    document = _doc(
+        [
+            _node("Model!C10", "ebitda"),
+            _node("n-opaque", "opaque", sheet="", addr=""),
+            _node("OCF!D20", "ocf", 1),
+        ],
+        [_edge("OCF!D20", "Model!C10:C12", "range")],
+    )
+    result = walk_dependents(document, origin="ebitda", depth=2)
+    assert _row(result, "ocf")["depth"] == 1
+    assert _row(result, "ocf")["path"] == ["Model!C10", "OCF!D20"]
+    assert "trace:addr" not in result["gaps"]
+    assert "Координаты ячейки n-opaque" not in _texts(result)
