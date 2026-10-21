@@ -39,6 +39,7 @@ _KEYS = (
     "OBSERVATION_CAP",
     "CATALOG_SEARCH_LIMIT",
     "PRECEDENT_DEPTH",
+    "DEPENDENT_DEPTH",
     "MAX_DEPENDENT_ROWS",
     "DEPENDENT_OBSERVATION_LIMIT",
     "LANGGRAPH_STRICT_MSGPACK",
@@ -76,6 +77,7 @@ def test_defaults_match_today(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.observation_cap == 48
     assert settings.catalog_search_limit == 32
     assert settings.precedent_depth == 2
+    assert settings.dependent_depth == 2
     assert settings.max_dependent_rows == 4
     assert settings.dependent_observation_limit == 8
     assert settings.langgraph_strict_msgpack is True
@@ -108,14 +110,28 @@ def test_blank_value_keeps_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear(monkeypatch)
     monkeypatch.setenv("CONTENT_BUDGET", "  ")
     monkeypatch.setenv("PARSER_BASE_URL", "")
+    monkeypatch.setenv("DEPENDENT_DEPTH", " ")
     settings = Settings(_env_file=None)
     assert settings.content_budget == 4
     assert settings.parser_base_url == "http://127.0.0.1:8080"
+    assert settings.dependent_depth == 2
 
 
 def test_out_of_range_stops_startup(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear(monkeypatch)
     monkeypatch.setenv("OBSERVATION_CAP", "49")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+
+def test_dependent_depth_stays_between_one_and_three(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear(monkeypatch)
+    monkeypatch.setenv("DEPENDENT_DEPTH", "3")
+    assert Settings(_env_file=None).dependent_depth == 3
+    monkeypatch.setenv("DEPENDENT_DEPTH", "0")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+    monkeypatch.setenv("DEPENDENT_DEPTH", "4")
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
 

@@ -8,3 +8,5 @@ tests
 *.pyc
 dist
 *.egg-info
+
+.grok

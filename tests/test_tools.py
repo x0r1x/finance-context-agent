@@ -198,6 +198,138 @@ async def test_book_brief_keeps_raw_endpoints() -> None:
 
 
 @pytest.mark.asyncio
+async def test_book_brief_keeps_a_fact_without_a_mapped_disposition() -> None:
+    parser = FakeParser()
+    parser.context = {
+        "blocks": [
+            {
+                "rows": [
+                    {"label": "CAPEX", "kind": "abstract", "disposition": None},
+                    {
+                        "label": "EBITDA",
+                        "kind": "fact",
+                        "disposition": None,
+                        "numeric_summary": {"first": "10", "last": "12", "n": 2},
+                    },
+                    {
+                        "label": "Helper",
+                        "kind": "helper",
+                        "disposition": None,
+                        "numeric_summary": {"first": "99", "last": "99"},
+                    },
+                    {
+                        "label": "Spare",
+                        "kind": "fact",
+                        "disposition": "excluded",
+                        "numeric_summary": {"first": "7", "last": "7"},
+                    },
+                ]
+            }
+        ]
+    }
+    found = await run_tool(
+        "book_brief",
+        {},
+        parser=parser,
+        job_id="job-1",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+    text = str(found["result"])
+    assert "EBITDA" in text
+    assert "10" in text
+    assert "Helper" not in text
+    assert "99" not in text
+    assert "Spare" not in text
+    assert found["result"]["sections"][0]["heading"] == "CAPEX"
+    assert found["result"]["sections"][0]["rows"][0]["first"] == "10"
+    assert "10" in found["brief_values"]
+
+
+@pytest.mark.asyncio
+async def test_book_brief_shows_a_percent_stored_beside_the_periods() -> None:
+    parser = FakeParser()
+    parser.context = {
+        "blocks": [
+            {
+                "rows": [
+                    {
+                        "label": "Project IRR",
+                        "kind": "fact",
+                        "disposition": None,
+                        "cells": [
+                            {"role": "unit", "cached_value": "%"},
+                            {"role": "value", "cached_value": "0.17974705561048743"},
+                        ],
+                    },
+                    {
+                        "label": "Duration",
+                        "kind": "fact",
+                        "disposition": None,
+                        "cells": [
+                            {"role": "unit", "cached_value": "years"},
+                            {"role": "value", "cached_value": "4"},
+                        ],
+                    },
+                ]
+            }
+        ]
+    }
+    found = await run_tool(
+        "book_brief",
+        {},
+        parser=parser,
+        job_id="job-1",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+    irr = found["result"]["sections"][0]["rows"][0]
+    duration = found["result"]["sections"][0]["rows"][1]
+    assert irr["first"] == irr["last"] == irr["minimum"] == irr["maximum"] == "17.97%"
+    assert irr["n"] == 1
+    assert irr["constant"] is True
+    assert irr["unit"] == "%"
+    assert duration["first"] == "4"
+    assert "%" not in duration["first"]
+    assert "17.97%" in found["brief_values"]
+
+
+@pytest.mark.asyncio
+async def test_book_brief_ignores_a_summary_that_has_no_endpoint() -> None:
+    parser = FakeParser()
+    parser.context = {
+        "blocks": [
+            {
+                "rows": [
+                    {
+                        "label": "Project IRR",
+                        "kind": "fact",
+                        "disposition": None,
+                        "numeric_summary": {"n": 5, "first": None, "last": None},
+                        "cells": [
+                            {"role": "unit", "cached_value": "%"},
+                            {"role": "value", "cached_value": "0.17974705561048743"},
+                        ],
+                    }
+                ]
+            }
+        ]
+    }
+    found = await run_tool(
+        "book_brief",
+        {},
+        parser=parser,
+        job_id="job-1",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+    irr = found["result"]["sections"][0]["rows"][0]
+    assert irr["first"] == irr["last"] == irr["minimum"] == irr["maximum"] == "17.97%"
+    assert irr["n"] == 1
+    assert "17.97%" in found["brief_values"]
+
+
+@pytest.mark.asyncio
 async def test_data_quality_names_the_exclusion_and_the_warning() -> None:
     parser = FakeParser()
     parser.context = {

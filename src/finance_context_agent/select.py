@@ -80,7 +80,11 @@ def labels_named(
         for phrase, choices in options.items()
         if "header" in choices and "label" in choices
     )
-    sections = [] if foreign else _uncovered(folded, _placed(folded, dual), needles)
+    given = roles or {}
+    sections = _uncovered(folded, _placed(folded, dual), needles)
+    if foreign:
+        sections = [item for item in sections if given.get(item[0]) == "header"]
+    sections = [item for item in sections if given.get(item[0]) != "label"]
     sheet_phrases = [
         phrase
         for phrase, choices in options.items()
@@ -145,6 +149,240 @@ def _locator_hit(
         return False
     return any(
         other != needle and _path_has_core(row, {needle}) for row, other, _start in hits
+    )
+
+
+_LABEL_WORDS = frozenset(
+    {
+        "лейбл",
+        "лейбла",
+        "лейбле",
+        "лейблу",
+        "лейблом",
+        "лейблы",
+        "лейблов",
+        "лейблам",
+        "лейблами",
+        "лейблах",
+        "подпись",
+        "подписи",
+        "подписью",
+        "подписей",
+        "подписям",
+        "подписями",
+        "подписях",
+        "label",
+        "labels",
+    }
+)
+_HEADER_WORDS = frozenset(
+    {
+        "хедер",
+        "хедера",
+        "хедере",
+        "хедеру",
+        "хедером",
+        "хедеры",
+        "хедеров",
+        "хедерам",
+        "хедерами",
+        "хедерах",
+        "раздел",
+        "раздела",
+        "разделе",
+        "разделу",
+        "разделом",
+        "разделы",
+        "разделов",
+        "разделам",
+        "разделами",
+        "разделах",
+        "заголовок",
+        "заголовка",
+        "заголовке",
+        "заголовку",
+        "заголовком",
+        "заголовки",
+        "заголовков",
+        "заголовкам",
+        "заголовками",
+        "заголовках",
+        "header",
+        "headers",
+        "section",
+        "sections",
+    }
+)
+
+
+def explicit_roles(question: str, rows: list[dict[str, Any]]) -> dict[str, str]:
+    """Role words sitting against an exact header and the same full label."""
+    found: dict[str, str] = {}
+    for phrase in _exact_duals(question, rows):
+        role = _role_beside(question, phrase)
+        if role:
+            found[phrase] = role
+    return found
+
+
+def dual_clarification(question: str, rows: list[dict[str, Any]]) -> str:
+    """Ask when a full label is also a header and the prompt names neither role."""
+    folded = " ".join(question.casefold().split())
+    pending = [
+        phrase
+        for phrase in _exact_duals(question, rows)
+        if _role_beside(question, phrase) is None and not _longer_label(folded, rows, phrase)
+    ]
+    if not pending:
+        return ""
+    chosen = labels_named(question, rows)
+    pending = [
+        phrase for phrase in pending if not _settled_on_another_row(question, chosen, phrase)
+    ]
+    if not pending:
+        return ""
+    return "\n".join(
+        _dual_line(_display_name(phrase, rows), _dual_sheet(phrase, rows)) for phrase in pending
+    )
+
+
+def _exact_duals(question: str, rows: list[dict[str, Any]]) -> list[str]:
+    folded = " ".join(question.casefold().split())
+    headings: set[str] = set()
+    labels: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("hidden") is True:
+            continue
+        name = _plain(str(row.get("label") or ""))
+        if len(name) < 3:
+            continue
+        if _is_heading(row):
+            headings.add(name)
+        elif _value_row(row):
+            labels.add(name)
+    found = [name for name in headings if name in labels and _bounded_phrase(folded, name)]
+    found.sort(key=lambda name: _at(folded, name) or 0)
+    return found
+
+
+def _longer_label(folded: str, rows: list[dict[str, Any]], phrase: str) -> bool:
+    longer: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or not _value_row(row):
+            continue
+        full = _plain(str(row.get("label") or ""))
+        if len(full) <= len(phrase) or full == phrase or full in seen:
+            continue
+        if not _bounded_phrase(folded, full) or not _bounded_phrase(full, phrase):
+            continue
+        seen.add(full)
+        longer.append(full)
+    return bool(longer) and not _remains(folded, phrase, longer)
+
+
+def _settled_on_another_row(
+    question: str, chosen: list[dict[str, Any]], phrase: str
+) -> bool:
+    """A longer named child was kept, without this dual's fact or its other children."""
+    if not chosen:
+        return False
+    folded = " ".join(question.casefold().split())
+    named_longer = False
+    for row in chosen:
+        if not isinstance(row, dict) or not _value_row(row):
+            continue
+        full = _plain(str(row.get("label") or ""))
+        if full == phrase:
+            return False
+        if not _path_has_core(row, {phrase}):
+            continue
+        if len(full) > len(phrase) and _bounded_phrase(folded, full):
+            named_longer = True
+            continue
+        return False
+    return named_longer
+
+
+def _role_beside(question: str, phrase: str) -> str | None:
+    folded = " ".join(question.casefold().split())
+    seen: set[str] = set()
+    cursor = 0
+    while phrase and cursor <= len(folded):
+        found = folded.find(phrase, cursor)
+        if found < 0:
+            break
+        end = found + len(phrase)
+        before = found == 0 or not folded[found - 1].isalnum()
+        after = end == len(folded) or not folded[end].isalnum()
+        if before and after:
+            for word in (_word_before(folded, found), _word_after(folded, end)):
+                if word in _LABEL_WORDS:
+                    seen.add("label")
+                elif word in _HEADER_WORDS:
+                    seen.add("header")
+        cursor = found + 1
+    if len(seen) == 1:
+        return next(iter(seen))
+    return None
+
+
+def _word_before(text: str, index: int) -> str:
+    head = text[:index].rstrip(" \t")
+    while head and not head[-1].isalnum():
+        head = head[:-1]
+    end = len(head)
+    start = end
+    while start > 0 and head[start - 1].isalnum():
+        start -= 1
+    return head[start:end]
+
+
+def _word_after(text: str, index: int) -> str:
+    tail = text[index:].lstrip(" \t")
+    if not tail or not tail[0].isalnum():
+        return ""
+    end = 0
+    while end < len(tail) and tail[end].isalnum():
+        end += 1
+    return tail[:end]
+
+
+def _display_name(phrase: str, rows: list[dict[str, Any]]) -> str:
+    for row in rows:
+        if not isinstance(row, dict) or not _is_heading(row):
+            continue
+        if _plain(str(row.get("label") or "")) == phrase:
+            return " ".join(str(row.get("label") or "").split())
+    return phrase
+
+
+def _dual_sheet(phrase: str, rows: list[dict[str, Any]]) -> str:
+    found: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("hidden") is True:
+            continue
+        if _plain(str(row.get("label") or "")) != phrase:
+            continue
+        if not _is_heading(row) and not _value_row(row):
+            continue
+        sheet = " ".join(str(row.get("sheet") or "").split())
+        plain = _plain(sheet)
+        if not plain or plain in seen:
+            continue
+        seen.add(plain)
+        found.append(sheet)
+    if len(found) == 1:
+        return found[0]
+    return ""
+
+
+def _dual_line(name: str, sheet: str) -> str:
+    place = f" на листе {sheet}" if sheet else ""
+    return (
+        f"{name} есть и у заголовка раздела, и у строки{place}. "
+        f"Напишите «лейбл {name}» или «хедер {name}»."
     )
 
 
@@ -376,9 +614,11 @@ def _core_hits(
 def _value_row(row: dict[str, Any]) -> bool:
     if row.get("disposition") == "excluded" or row.get("article_role") == "check":
         return False
-    if _is_heading(row) or row.get("disposition") not in _LIVE:
+    if _is_heading(row):
         return False
-    return True
+    if row.get("disposition") in _LIVE:
+        return True
+    return row.get("disposition") is None and row.get("kind") == "fact"
 
 
 def _label_core(label: str) -> str:

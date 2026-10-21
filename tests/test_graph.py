@@ -1,9 +1,20 @@
+import logging
+
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
+from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.graph import build_graph
 from finance_context_agent.prompts import system_prompt
-from finance_context_agent.select import heading_named, labels_named, markdown_table, summary_text
+from finance_context_agent.scope import SCOPE_REPLY
+from finance_context_agent.select import (
+    dual_clarification,
+    explicit_roles,
+    heading_named,
+    labels_named,
+    markdown_table,
+    summary_text,
+)
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
 from tests.fakes import (
@@ -32,6 +43,49 @@ def test_a_table_follows_the_shape_of_the_records() -> None:
     escaped = markdown_table([{"label": "A|B", "first": "1"}])
     assert escaped is not None
     assert "A\\|B" in escaped
+
+
+def test_a_live_fact_is_named_and_a_heading_still_opens_its_children() -> None:
+    ebitda = {
+        "label": "EBITDA",
+        "row_key": "ebitda",
+        "disposition": None,
+        "kind": "fact",
+        "sheet": "P&L",
+    }
+    assert labels_named("Какой EBITDA?", [ebitda]) == [ebitda]
+    header = {
+        "label": "CAPEX",
+        "row_key": "capex-h",
+        "disposition": None,
+        "kind": "abstract",
+        "sheet": "Construction",
+    }
+    cost = {
+        "label": "Construction Cost (k£)",
+        "row_key": "cost",
+        "disposition": None,
+        "kind": "fact",
+        "sheet": "Construction",
+        "label_path": ["CAPEX"],
+    }
+    total = {
+        "label": "Total Costs (k£)",
+        "row_key": "total",
+        "disposition": None,
+        "kind": "fact",
+        "sheet": "Construction",
+        "label_path": ["CAPEX"],
+    }
+    excluded = {
+        "label": "Old",
+        "row_key": "old",
+        "disposition": "excluded",
+        "kind": "fact",
+        "label_path": ["CAPEX"],
+    }
+    named = labels_named("Что входит в CAPEX?", [header, cost, total, excluded])
+    assert [row["row_key"] for row in named] == ["cost", "total"]
 
 
 def test_a_label_matches_only_as_its_own_span() -> None:
@@ -292,12 +346,13 @@ def _graph(
     parser: FakeParser,
     model: ScriptedModel,
     ranker: FakeRanker | None = None,
+    settings: Settings | None = None,
 ) -> object:
     return build_graph(
         parser,
         model,
         InMemorySaver(),
-        Settings(_env_file=None),
+        settings or Settings(_env_file=None),
         ranker=ranker,
     )
 
@@ -1046,6 +1101,347 @@ async def test_a_header_and_label_do_not_read_other_capex() -> None:
     assert "CAPEX (including SPV costs)" not in draft
     assert "Construction Cost" not in draft
     assert "DSCR" not in draft
+
+
+@pytest.mark.asyncio
+async def test_a_named_label_does_not_open_its_section() -> None:
+    parser = FakeParser()
+    heading = _heading("irr-h", "Project IRR")
+    heading["sheet"] = "Ratios"
+    fact = catalog_row(
+        "irr",
+        "Project IRR",
+        sheet="Ratios",
+        label_path=["Project IRR"],
+        axis=["Ratios!r3"],
+        kind="fact",
+    )
+    fact["disposition"] = None
+    parser.rows["job-1"] = [
+        heading,
+        fact,
+        catalog_row("dscr", "DSCR", sheet="Ratios", label_path=["Project IRR"]),
+    ]
+    parser.axes = [{"id": "Ratios!r3", "periods": [{"period_key": "Y1"}]}]
+    parser.observations[("job-1", "irr")] = [
+        observation("irr", "Y1", "", "E19", status="empty", label="Project IRR")
+    ]
+    parser.observations[("job-1", "dscr")] = [
+        observation("dscr", "Y1", "1.2", "E8", label="DSCR")
+    ]
+    parser.context = {
+        "blocks": [
+            {
+                "rows": [
+                    {
+                        "row_key": "irr",
+                        "label": "Project IRR",
+                        "cells": [
+                            {"role": "unit", "cached_value": "%"},
+                            {"role": "value", "cached_value": "0.17974705561048743"},
+                        ],
+                    }
+                ]
+            }
+        ]
+    }
+    model = ScriptedModel()
+    ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
+    snap = await _turn(
+        _graph(parser, model, ranker),
+        "выведи из листа Ratios Project IRR лейбл Project IRR",
+    )
+    assert [call["row_key"] for call in parser.observation_calls] == ["irr"]
+    draft = snap.values["draft"]
+    header = "| sheet | section | label | period_id | value | formula | sources |"
+    assert header in draft.splitlines()
+    assert "17.97%" in draft
+    assert "Project IRR —" not in draft
+    assert "DSCR" not in draft
+    assert "1.2" not in draft
+    assert model.seen == []
+
+
+def _project_irr_parser() -> FakeParser:
+    parser = FakeParser()
+    heading = _heading("irr-h", "Project IRR")
+    heading["sheet"] = "Ratios"
+    fact = catalog_row(
+        "irr",
+        "Project IRR",
+        sheet="Ratios",
+        label_path=["Project IRR"],
+        axis=["Ratios!r3"],
+        kind="fact",
+    )
+    fact["disposition"] = None
+    parser.rows["job-1"] = [
+        heading,
+        fact,
+        catalog_row(
+            "dscr",
+            "DSCR",
+            sheet="Ratios",
+            label_path=["Project IRR"],
+            axis=["Ratios!r3"],
+        ),
+    ]
+    parser.axes = [{"id": "Ratios!r3", "periods": [{"period_key": "Y1"}]}]
+    parser.observations[("job-1", "irr")] = [
+        observation("irr", "Y1", "", "E19", status="empty", label="Project IRR")
+    ]
+    parser.observations[("job-1", "dscr")] = [
+        observation("dscr", "Y1", "1.2", "E8", label="DSCR")
+    ]
+    parser.context = {
+        "blocks": [
+            {
+                "rows": [
+                    {
+                        "row_key": "irr",
+                        "label": "Project IRR",
+                        "sheet": "Ratios",
+                        "cells": [
+                            {"role": "unit", "cached_value": "%"},
+                            {"role": "value", "cached_value": "0.17974705561048743"},
+                        ],
+                    }
+                ]
+            }
+        ]
+    }
+    return parser
+
+
+_VALUE_HEADER = "| sheet | section | label | period_id | value | formula | sources |"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "question",
+    [
+        "выведи хедер Project IRR",
+        "выведи раздел Project IRR",
+        "Что в разделе Project IRR?",
+    ],
+)
+async def test_a_named_section_reads_children_and_the_scalar(question: str) -> None:
+    parser = _project_irr_parser()
+    model = ScriptedModel()
+    ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
+    snap = await _turn(_graph(parser, model, ranker), question)
+    assert {call["row_key"] for call in parser.observation_calls} == {"irr", "dscr"}
+    draft = snap.values["draft"]
+    assert draft.splitlines().count(_VALUE_HEADER) == 2
+    assert "1.2" in draft
+    assert "17.97%" in draft
+    assert "Project IRR —" not in draft
+    assert "Напишите" not in draft
+    assert model.seen == []
+
+
+@pytest.mark.asyncio
+async def test_an_unnamed_dual_asks_before_any_read() -> None:
+    parser = _project_irr_parser()
+    model = ScriptedModel()
+    ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
+    snap = await _turn(
+        _graph(parser, model, ranker),
+        "выведи из листа Ratios Project IRR",
+    )
+    draft = snap.values["draft"]
+    assert parser.observation_calls == []
+    assert parser.context_calls == []
+    assert model.seen == []
+    assert "лейбл Project IRR" in draft
+    assert "хедер Project IRR" in draft
+    assert "на листе Ratios" in draft
+    assert "не нашёл" not in draft
+    assert "цикл" not in draft
+    assert _VALUE_HEADER not in draft
+    assert snap.values.get("gaps") in (None, [])
+
+
+def _dual(label: str, *, sheet: str = "Ratios", path: list[str] | None = None) -> list[dict]:
+    heading = _heading(f"{label}-h", label, sheet=sheet)
+    fact = _live_fact(label.casefold().replace(" ", "-"), label, sheet=sheet, label_path=path or [])
+    return [heading, fact]
+
+
+def test_an_unrelated_longer_label_does_not_hide_a_dual() -> None:
+    rows = [
+        *_dual("Tax", sheet="P&L", path=["Tax"]),
+        _live_fact("rate", "Tax rate", sheet="P&L", label_path=["Tax"]),
+        _live_fact("growth", "Revenue growth", sheet="P&L", label_path=["Revenue"]),
+    ]
+    text = dual_clarification("выведи Tax и Revenue growth", rows)
+    assert "лейбл Tax" in text
+    assert "хедер Tax" in text
+    assert "не нашёл" not in text
+
+
+def test_two_duals_beside_another_row_still_ask() -> None:
+    rows = [
+        *_dual("Tax", sheet="P&L", path=["Tax"]),
+        _live_fact("rate", "Tax rate", sheet="P&L", label_path=["Tax"]),
+        *_dual("Margin", sheet="P&L", path=["Margin"]),
+        _live_fact("growth", "Revenue growth", sheet="P&L", label_path=["Revenue"]),
+    ]
+    text = dual_clarification("сравни Tax, Margin и Revenue growth", rows)
+    assert "лейбл Tax" in text
+    assert "лейбл Margin" in text
+    assert "хедер Margin" in text
+
+
+def test_a_standalone_dual_beside_a_longer_name_still_asks() -> None:
+    rows = [
+        *_dual("Project IRR"),
+        _live_fact("levered", "Project IRR levered", label_path=["Project IRR"]),
+        _live_fact("dscr", "DSCR", label_path=["Project IRR"]),
+    ]
+    text = dual_clarification("выведи Project IRR и Project IRR levered", rows)
+    assert "лейбл Project IRR" in text
+    assert "хедер Project IRR" in text
+
+
+def test_a_longer_name_that_replaces_the_dual_does_not_ask() -> None:
+    rows = [
+        *_dual("Project IRR"),
+        _live_fact("levered", "Project IRR levered", label_path=["Project IRR"]),
+        _live_fact("dscr", "DSCR", label_path=["Project IRR"]),
+    ]
+    assert dual_clarification("выведи Project IRR levered", rows) == ""
+
+
+def test_a_different_longer_row_does_not_ask_about_project_irr() -> None:
+    rows = [
+        _heading("irr-h", "Project IRR"),
+        catalog_row(
+            "irr",
+            "CAPEX (incl. SPV costs)",
+            sheet="Ratios",
+            label_path=["Project IRR"],
+        ),
+        catalog_row("dscr", "DSCR", sheet="Ratios", label_path=["Project IRR"]),
+        catalog_row("irr-value", "Project IRR", sheet="Ratios", label_path=["Returns"]),
+    ]
+    assert dual_clarification("Выведи Project IRR CAPEX (incl. SPV costs)", rows) == ""
+
+
+def test_a_comma_does_not_give_the_previous_name_the_next_role() -> None:
+    rows = [*_dual("Project IRR"), _live_fact("dscr", "DSCR", label_path=["Project IRR"])]
+    assert explicit_roles("выведи Project IRR, лейбл DSCR", rows) == {}
+    text = dual_clarification("выведи Project IRR, лейбл DSCR", rows)
+    assert "лейбл Project IRR" in text
+    assert "хедер Project IRR" in text
+    assert explicit_roles("выведи Project IRR лейбл DSCR", rows) == {"project irr": "label"}
+    assert dual_clarification("выведи Project IRR лейбл DSCR", rows) == ""
+    assert explicit_roles("лейбл: Project IRR", rows) == {"project irr": "label"}
+    assert explicit_roles("хедер: Project IRR", rows) == {"project irr": "header"}
+
+
+def test_a_role_word_after_a_comma_keeps_the_header() -> None:
+    rows = [*_dual("Project IRR"), _live_fact("dscr", "DSCR", label_path=["Project IRR"])]
+    assert explicit_roles("выведи хедер Project IRR, лейбл DSCR", rows) == {"project irr": "header"}
+    assert dual_clarification("выведи хедер Project IRR, лейбл DSCR", rows) == ""
+    assert explicit_roles("раздел Project IRR, подпись DSCR", rows) == {"project irr": "header"}
+    assert dual_clarification("раздел Project IRR, подпись DSCR", rows) == ""
+
+
+def test_the_clarification_sheet_comes_from_the_dual_rows() -> None:
+    rows = [
+        *_dual("Project IRR", sheet="Ratios"),
+        _live_fact("price", "Price", sheet="Input"),
+    ]
+    text = dual_clarification("сравни Project IRR и лист Input", rows)
+    assert "на листе Ratios" in text
+    assert "на листе Input" not in text
+    split = [
+        _heading("irr-h", "Project IRR", sheet="Ratios"),
+        _live_fact("irr", "Project IRR", sheet="Input"),
+    ]
+    assert "на листе" not in dual_clarification("выведи Project IRR", split)
+
+
+@pytest.mark.asyncio
+async def test_a_comma_before_another_label_asks_instead_of_reading() -> None:
+    parser = _project_irr_parser()
+    model = ScriptedModel()
+    ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
+    snap = await _turn(_graph(parser, model, ranker), "выведи Project IRR, лейбл DSCR")
+    draft = snap.values["draft"]
+    assert parser.observation_calls == []
+    assert parser.context_calls == []
+    assert model.seen == []
+    assert "лейбл Project IRR" in draft
+    assert "хедер Project IRR" in draft
+    assert "не нашёл" not in draft
+    assert _VALUE_HEADER not in draft
+
+
+@pytest.mark.asyncio
+async def test_a_header_before_a_comma_still_reads_the_section() -> None:
+    parser = _project_irr_parser()
+    model = ScriptedModel()
+    ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
+    snap = await _turn(_graph(parser, model, ranker), "выведи хедер Project IRR, лейбл DSCR")
+    draft = snap.values["draft"]
+    assert {call["row_key"] for call in parser.observation_calls} == {"irr", "dscr"}
+    assert "1.2" in draft
+    assert "17.97%" in draft
+    assert "Напишите" not in draft
+    assert model.seen == []
+
+
+@pytest.mark.asyncio
+async def test_a_section_without_other_children_still_reads_the_fact() -> None:
+    parser = FakeParser()
+    heading = _heading("growth-h", "Темп роста выручки")
+    heading["sheet"] = "Предпосылки"
+    fact = catalog_row(
+        "growth",
+        "Темп роста выручки",
+        sheet="Предпосылки",
+        label_path=["УПРОЩЕННО"],
+        axis=["Pred!r93"],
+        kind="fact",
+    )
+    fact["disposition"] = None
+    parser.rows["job-1"] = [heading, fact]
+    parser.axes = [{"id": "Pred!r93", "periods": [{"period_key": "Y1"}]}]
+    parser.observations[("job-1", "growth")] = [
+        observation("growth", "Y1", "", "E93", status="empty", label="Темп роста выручки")
+    ]
+    parser.context = {
+        "blocks": [
+            {
+                "rows": [
+                    {
+                        "row_key": "growth",
+                        "label": "Темп роста выручки",
+                        "sheet": "Предпосылки",
+                        "cells": [
+                            {"role": "unit", "cached_value": "%"},
+                            {"role": "value", "cached_value": "0.05"},
+                        ],
+                    }
+                ]
+            }
+        ]
+    }
+    model = ScriptedModel()
+    ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
+    snap = await _turn(
+        _graph(parser, model, ranker),
+        "Что в разделе Темп роста выручки?",
+    )
+    draft = snap.values["draft"]
+    assert [call["row_key"] for call in parser.observation_calls] == ["growth"]
+    assert _VALUE_HEADER in draft.splitlines()
+    assert "5%" in draft
+    assert "Напишите" not in draft
+    assert "Темп роста выручки —" not in draft
+    assert model.seen == []
 
 
 @pytest.mark.asyncio
@@ -1799,5 +2195,1293 @@ async def test_a_russian_name_is_translated_before_the_same_selector() -> None:
     assert snap.values["draft"] == _UNCLEAR
     assert "Gross revenues" not in snap.values["draft"]
     assert model.seen[-1]["tools"] == []
+
+
+def _value_row(key: str, label: str, **extra: object) -> dict:
+    row = {
+        "row_key": key,
+        "label": label,
+        "sheet": "Model",
+        "label_path": [],
+        "disposition": "mapped",
+        "axis_ids": [],
+    }
+    row.update(extra)
+    return row
+
+
+def _live_fact(key: str, label: str, **extra: object) -> dict:
+    row = {
+        "row_key": key,
+        "label": label,
+        "sheet": "Model",
+        "label_path": [],
+        "disposition": None,
+        "kind": "fact",
+        "axis_ids": [],
+    }
+    row.update(extra)
+    return row
+
+
+def _heading(key: str, label: str, **extra: object) -> dict:
+    row = {
+        "row_key": key,
+        "label": label,
+        "sheet": "Model",
+        "label_path": [],
+        "disposition": None,
+        "kind": "abstract",
+        "axis_ids": [],
+    }
+    row.update(extra)
+    return row
+
+
+def _trace_node(node_id: str, row_key: str | None = None, depth: int = 0, **extra: object) -> dict:
+    node: dict = {"node_id": node_id, "depth": depth}
+    if row_key is not None:
+        node["row_key"] = row_key
+    node.update(extra)
+    return node
+
+
+def _trace_edge(source: str, target: str, kind: str | None = "ref") -> dict:
+    edge: dict = {"source": source, "target": target}
+    if kind is not None:
+        edge["kind"] = kind
+    return edge
+
+
+def _trace(
+    nodes: list[dict],
+    edges: list[dict],
+    *,
+    origin: str = "ebitda",
+    depth: int = 2,
+    stopped: str | None = "complete",
+) -> dict:
+    document: dict = {
+        "origin": origin,
+        "direction": "dependents",
+        "depth": depth,
+        "nodes": nodes,
+        "edges": edges,
+    }
+    if stopped is not None:
+        document["stopped"] = stopped
+    return document
+
+
+def _influence_parser(catalog: list[dict], document: dict, *, origin: str = "ebitda") -> FakeParser:
+    parser = FakeParser()
+    parser.rows["job-1"] = catalog
+    parser.traces[("job-1", origin)] = document
+    return parser
+
+
+def _tool_step(snap: object) -> dict:
+    steps = [step for step in snap.values["steps"] if step.get("kind") == "tool"]
+    assert len(steps) == 1
+    return steps[0]
+
+
+_PREFACE = (
+    "Ниже перечислены подтверждённые зависимости в доступном графе. "
+    "Полнота этого списка контрактом парсера не гарантируется."
+)
+_EMPTY_LINKS = "В доступном графе не найдено подтверждённых зависимостей."
+
+
+@pytest.mark.asyncio
+async def test_influence_lists_a_direct_row_before_an_indirect_one() -> None:
+    document = _trace(
+        [
+            _trace_node("EBITDA!C10", "ebitda", cached_value="999999"),
+            _trace_node("OCF!D20", "ocf", 1, cached_value="888888"),
+            _trace_node("DSCR!E30", "dscr", 2, cached_value="777777"),
+        ],
+        [
+            _trace_edge("OCF!D20", "EBITDA!C10"),
+            _trace_edge("DSCR!E30", "OCF!D20"),
+        ],
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF"), _value_row("dscr", "DSCR")],
+        document,
+    )
+    parser.observations[("job-1", "ocf")] = [observation("ocf", "Y1", "11", "D20", label="OCF")]
+    parser.observations[("job-1", "dscr")] = [observation("dscr", "Y1", "22", "E30", label="DSCR")]
+    model = ScriptedModel()
+    ranker = FakeRanker().push("other", {"other": 0.9, "books": 0.1})
+    snap = await _turn(_graph(parser, model, ranker), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert text.startswith(_PREFACE)
+    assert "все зависимые" not in text
+    direct, indirect = text.split("Косвенные зависимости", maxsplit=1)
+    assert "Прямые зависимости" in direct
+    assert "через" not in direct
+    assert "через OCF" in indirect
+    assert "999999" not in text
+    assert "888888" not in text
+    assert "777777" not in text
+    step = _tool_step(snap)
+    assert step["name"] == "trace_dependents"
+    assert "precedent_depth" not in step
+    dscr = next(row for row in step["rows"] if row["row_key"] == "dscr")
+    assert dscr["chain"] == ["ebitda", "ocf", "dscr"]
+    assert dscr["depth"] == 2
+    assert model.seen == []
+    assert ranker.calls == []
+    assert snap.values["draft"] != SCOPE_REPLY
+    assert snap.values["satisfactory"] is True
+    assert parser.trace_calls == [{"job_id": "job-1", "origin": "ebitda", "depth": 2}]
+    assert parser.list_row_calls == ["job-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_revenue_bridge_keeps_three_edges_in_the_step() -> None:
+    document = _trace(
+        [
+            _trace_node("EBITDA!C10", "ebitda"),
+            _trace_node("Revenue!B2", "revenue", 1),
+            _trace_node("Revenue!C2", "revenue", 2),
+            _trace_node("OCF!D20", "ocf", 3),
+        ],
+        [
+            _trace_edge("Revenue!B2", "EBITDA!C10"),
+            _trace_edge("Revenue!C2", "Revenue!B2"),
+            _trace_edge("OCF!D20", "Revenue!C2"),
+        ],
+        depth=3,
+    )
+    parser = _influence_parser(
+        [
+            _value_row("ebitda", "EBITDA"),
+            _value_row("revenue", "Revenue"),
+            _value_row("ocf", "OCF"),
+        ],
+        document,
+    )
+    model = ScriptedModel()
+    settings = Settings(_env_file=None, dependent_depth=3)
+    snap = await _turn(
+        _graph(parser, model, settings=settings),
+        "На что влияет EBITDA?",
+    )
+    step = _tool_step(snap)
+    ocf = next(row for row in step["rows"] if row["row_key"] == "ocf")
+    assert ocf["chain"] == ["ebitda", "revenue", "ocf"]
+    assert ocf["depth"] == 3
+    assert "через Revenue" in snap.values["draft"]
+    assert parser.trace_calls[0]["depth"] == 3
+    assert model.seen == []
+
+
+@pytest.mark.asyncio
+async def test_direct_rows_follow_the_node_list() -> None:
+    document = _trace(
+        [
+            _trace_node("Model!C10", "ebitda"),
+            _trace_node("Revenue!D20", "revenue", 1),
+            _trace_node("OCF!E30", "ocf", 1),
+        ],
+        [
+            _trace_edge("OCF!E30", "Model!C10"),
+            _trace_edge("Revenue!D20", "Model!C10"),
+        ],
+    )
+    parser = _influence_parser(
+        [
+            _value_row("ebitda", "EBITDA"),
+            _value_row("revenue", "Revenue"),
+            _value_row("ocf", "OCF"),
+        ],
+        document,
+    )
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert text.index("Revenue") < text.index("OCF")
+
+
+@pytest.mark.asyncio
+async def test_a_catalog_label_wins_over_the_observation_and_the_node() -> None:
+    document = _trace(
+        [
+            _trace_node("Model!C10", "ebitda"),
+            _trace_node("OCF!D20", "ocf", 1, label="Из узла"),
+        ],
+        [_trace_edge("OCF!D20", "Model!C10")],
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "Из каталога")],
+        document,
+    )
+    parser.observations[("job-1", "ocf")] = [
+        observation("ocf", "Y1", "11", "D20", label="Из наблюдения")
+    ]
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert "Из каталога" in text
+    assert "Из наблюдения" not in text
+    assert "Из узла" not in text
+
+
+@pytest.mark.asyncio
+async def test_an_observation_label_is_used_when_the_catalog_label_is_blank() -> None:
+    document = _trace(
+        [_trace_node("Model!C10", "ebitda"), _trace_node("OCF!D20", "ocf", 1)],
+        [_trace_edge("OCF!D20", "Model!C10")],
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "   ")],
+        document,
+    )
+    parser.observations[("job-1", "ocf")] = [
+        observation("ocf", "Y1", "11", "D20", label="Из наблюдения")
+    ]
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    assert "Из наблюдения" in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_a_blank_label_falls_back_to_the_row_key() -> None:
+    document = _trace(
+        [
+            _trace_node("Model!C10", "ebitda"),
+            _trace_node("OCF!D20", "ocf-row", 1, label="Из узла"),
+        ],
+        [_trace_edge("OCF!D20", "Model!C10")],
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf-row", " ")],
+        document,
+        origin="ebitda",
+    )
+    parser.traces[("job-1", "ebitda")] = document
+    parser.observations[("job-1", "ocf-row")] = [
+        observation("ocf-row", "Y1", "11", "D20", label=" ")
+    ]
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert "ocf-row" in text
+    assert "Из узла" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_bad_trace_is_schema_and_not_an_empty_walk() -> None:
+    nodes = [_trace_node("Model!C10", "ebitda"), _trace_node("OCF!D20", "ocf", 1)]
+    edges = [_trace_edge("OCF!D20", "Model!C10")]
+    precedents = _trace(nodes, edges)
+    precedents["direction"] = "precedents"
+    foreign = _trace(nodes, edges, origin="other")
+    missing = _trace([{"node_id": "Model!C10", "row_key": "ebitda"}], [])
+    for document in (precedents, foreign, missing):
+        parser = _influence_parser([_value_row("ebitda", "EBITDA")], document)
+        snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+        assert snap.values["gaps"] == ["schema"]
+        assert "Прямые зависимости" not in snap.values["draft"]
+        assert "не найдено" not in snap.values["draft"]
+        assert snap.values["steps"][0]["kind"] == "verdict"
+
+
+@pytest.mark.asyncio
+async def test_two_cells_of_one_row_request_observations_once() -> None:
+    document = _trace(
+        [
+            _trace_node("Model!C10", "ebitda"),
+            _trace_node("OCF!D20", "ocf", 1),
+            _trace_node("OCF!E20", "ocf", 1),
+        ],
+        [
+            _trace_edge("OCF!D20", "Model!C10"),
+            _trace_edge("OCF!E20", "Model!C10"),
+        ],
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF")],
+        document,
+    )
+    parser.observations[("job-1", "ocf")] = [
+        observation("ocf", "Y2", "11", "D20", label="OCF", scale="k", scale_factor=1000),
+        observation("ocf", "Y1", "12", "E20", label="OCF", scale="k", scale_factor=1000),
+    ]
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    assert [call["row_key"] for call in parser.observation_calls] == ["ocf"]
+    call = parser.observation_calls[0]
+    assert call["precedent_depth"] == 0
+    assert call["period_ids"] == []
+    assert call["limit"] == 8
+    text = snap.values["draft"]
+    assert text.index("Y2") < text.index("Y1")
+    assert "тыс." in text
+
+
+@pytest.mark.asyncio
+async def test_observation_truncation_follows_the_flag() -> None:
+    document = _trace(
+        [_trace_node("Model!C10", "ebitda"), _trace_node("OCF!D20", "ocf", 1)],
+        [_trace_edge("OCF!D20", "Model!C10")],
+    )
+    settings = Settings(_env_file=None, dependent_observation_limit=2)
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF")],
+        document,
+    )
+    parser.observations[("job-1", "ocf")] = [
+        observation("ocf", "Y1", "11", "D20", label="OCF"),
+        observation("ocf", "Y2", "12", "E20", label="OCF"),
+    ]
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), settings=settings),
+        "На что влияет EBITDA?",
+    )
+    assert "Показана только часть интервала." not in snap.values["draft"]
+    parser.observations[("job-1", "ocf")].append(
+        observation("ocf", "Y3", "13", "F20", label="OCF")
+    )
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), settings=settings),
+        "На что влияет EBITDA?",
+        thread="thread-trunc",
+    )
+    assert "Показана только часть интервала." in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_the_row_cap_does_not_claim_the_whole_book() -> None:
+    nodes = [_trace_node("Model!C10", "ebitda")]
+    edges = []
+    catalog = [_value_row("ebitda", "EBITDA")]
+    for index in range(6):
+        key = f"row-{index}"
+        nodes.append(_trace_node(f"Dep!A{index + 1}", key, 1))
+        edges.append(_trace_edge(f"Dep!A{index + 1}", "Model!C10"))
+        catalog.append(_value_row(key, f"Row {index}"))
+    document = _trace(nodes, edges, stopped="complete")
+    parser = _influence_parser(catalog, document)
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert "Показаны 4 из 6 найденных в пределах выполненного обхода." in text
+    assert "интервала" not in text
+    assert "trace:rows" in snap.values["gaps"]
+    assert "всего" not in text
+    document["stopped"] = "depth"
+    parser = _influence_parser(catalog, document)
+    snap = await _turn(
+        _graph(parser, ScriptedModel()),
+        "На что влияет EBITDA?",
+        thread="thread-depth-cap",
+    )
+    text = snap.values["draft"]
+    assert "Показаны 4 из 6 найденных в пределах выполненного обхода." in text
+    assert "Обход зависимостей остановлен на глубине." in text
+    assert "trace:depth" in snap.values["gaps"]
+    assert "trace:rows" in snap.values["gaps"]
+    assert "всего" not in text
+    assert "интервала" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_depth_stop_with_only_the_origin_has_no_empty_phrase() -> None:
+    document = _trace([_trace_node("Model!C10", "ebitda")], [], stopped="depth")
+    parser = _influence_parser([_value_row("ebitda", "EBITDA")], document)
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert "Обход зависимостей остановлен на глубине." in text
+    assert _EMPTY_LINKS not in text
+    assert _PREFACE not in text
+
+
+@pytest.mark.asyncio
+async def test_a_leaf_without_edges_states_the_available_graph() -> None:
+    for stopped in ("leaf", "complete"):
+        document = _trace([_trace_node("Model!C10", "ebitda")], [], stopped=stopped)
+        parser = _influence_parser([_value_row("ebitda", "EBITDA")], document)
+        snap = await _turn(
+            _graph(parser, ScriptedModel()),
+            "На что влияет EBITDA?",
+            thread=f"thread-{stopped}",
+        )
+        text = snap.values["draft"]
+        assert text.startswith(_PREFACE)
+        assert _EMPTY_LINKS in text
+        assert "не нашёл" not in text
+        assert "граф полон" not in text
+        assert "trace:depth" not in snap.values["gaps"]
+        assert snap.values["satisfactory"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_visit_is_not_called_a_cycle() -> None:
+    document = _trace(
+        [
+            _trace_node("Model!C10", "ebitda"),
+            _trace_node("Model!A1", "left", 1),
+            _trace_node("Model!B1", "right", 1),
+            _trace_node("OCF!D20", "ocf", 2),
+        ],
+        [
+            _trace_edge("Model!A1", "Model!C10"),
+            _trace_edge("Model!B1", "Model!C10"),
+            _trace_edge("OCF!D20", "Model!A1"),
+            _trace_edge("OCF!D20", "Model!B1"),
+        ],
+        stopped="cycle",
+    )
+    parser = _influence_parser(
+        [
+            _value_row("ebitda", "EBITDA"),
+            _value_row("left", "Left"),
+            _value_row("right", "Right"),
+            _value_row("ocf", "OCF"),
+        ],
+        document,
+    )
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert "повторное достижение" in text
+    assert "цикл" not in text.casefold()
+    assert "trace:cycle" in snap.values["gaps"]
+
+
+@pytest.mark.asyncio
+async def test_an_unreached_row_is_not_printed_as_a_value() -> None:
+    document = _trace(
+        [
+            _trace_node("Model!C10", "ebitda"),
+            _trace_node("Spare!A1", "spare", 1),
+        ],
+        [],
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("spare", "Spare")],
+        document,
+    )
+    parser.observations[("job-1", "spare")] = [
+        observation("spare", "Y1", "777", "A1", label="Spare")
+    ]
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert "777" not in text
+    assert "Связь со строкой Spare в рёбрах графа не подтверждена." in text
+    assert "trace:edge" in snap.values["gaps"]
+    assert _EMPTY_LINKS not in text
+
+
+@pytest.mark.asyncio
+async def test_a_depth_stop_keeps_an_observation_failure() -> None:
+    document = _trace(
+        [_trace_node("Model!C10", "ebitda"), _trace_node("OCF!D20", "ocf", 1)],
+        [_trace_edge("OCF!D20", "Model!C10")],
+        stopped="depth",
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF")],
+        document,
+    )
+    parser.observation_errors[("job-1", "ocf")] = ParserError(500, "boom")
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert "Обход зависимостей остановлен на глубине." in text
+    assert "Строку OCF прочитать не удалось." in text
+    assert _EMPTY_LINKS not in text
+    assert "trace:depth" in snap.values["gaps"]
+    assert "observation:ocf" in snap.values["gaps"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_is_not_replaced_with_an_empty_walk() -> None:
+    document = _trace(
+        [_trace_node("Model!C10", "ebitda"), _trace_node("OCF!D20", "ocf", 1)],
+        [_trace_edge("OCF!D20", "Model!C10")],
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF")],
+        document,
+    )
+    parser.observation_errors[("job-1", "ocf")] = ParserError(500, "boom")
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert "Строку OCF прочитать не удалось." in text
+    assert _EMPTY_LINKS not in text
+    assert "| --- |" not in text
+
+
+@pytest.mark.asyncio
+async def test_range_links_and_caps_are_spoken() -> None:
+    confirmed = _trace(
+        [_trace_node("Model!C10", "ebitda"), _trace_node("OCF!D20", "ocf", 1)],
+        [_trace_edge("OCF!D20", "Model!C10:C12", "range")],
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF")],
+        confirmed,
+    )
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    assert "OCF" in snap.values["draft"]
+    assert "trace:cap" not in snap.values["gaps"]
+
+    capped = _trace(
+        [
+            _trace_node("Model!C10", "ebitda"),
+            _trace_node("Model!C5000", None),
+            _trace_node("OCF!D20", "ocf", 1),
+        ],
+        [_trace_edge("OCF!D20", "Model!C:C", "range")],
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF")],
+        capped,
+    )
+    snap = await _turn(
+        _graph(parser, ScriptedModel()),
+        "На что влияет EBITDA?",
+        thread="thread-cap",
+    )
+    text = snap.values["draft"]
+    assert "OCF" in text
+    assert "Узлов этого ответа вне развёртки: 1" in text
+    assert "trace:cap" in snap.values["gaps"]
+    assert _EMPTY_LINKS not in text
+
+    missing = _trace([_trace_node("Model!C10", "ebitda")], [])
+    parser = _influence_parser([_value_row("ebitda", "EBITDA")], missing)
+    snap = await _turn(
+        _graph(parser, ScriptedModel()),
+        "На что влияет EBITDA?",
+        thread="thread-no-edge",
+    )
+    assert "trace:cap" not in snap.values["gaps"]
+
+
+@pytest.mark.asyncio
+async def test_kind_and_coordinates_are_spoken_without_a_false_hop() -> None:
+    nodes = [
+        _trace_node("Model!C10", "ebitda"),
+        _trace_node("Model!C11", "ebitda"),
+        _trace_node("Model!C12", "ebitda"),
+        _trace_node("OCF!D20", "ocf", 1),
+    ]
+    document = _trace(nodes, [_trace_edge("OCF!D20", "Model!C10:C12", "ref")])
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF")],
+        document,
+    )
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    assert "не является диапазоном" in snap.values["draft"]
+    assert "trace:kind" in snap.values["gaps"]
+    assert "Прямые зависимости" not in snap.values["draft"]
+
+    unread = _trace(
+        [
+            _trace_node("n1", "ebitda", sheet="", addr=""),
+            _trace_node("OCF!D20", "ocf", 1),
+        ],
+        [_trace_edge("OCF!D20", "Model!C10:C12", "range")],
+    )
+    parser = _influence_parser([_value_row("ebitda", "EBITDA")], unread)
+    snap = await _turn(
+        _graph(parser, ScriptedModel()),
+        "На что влияет EBITDA?",
+        thread="thread-addr",
+    )
+    assert "прочитать не удалось" in snap.values["draft"]
+    assert "trace:addr" in snap.values["gaps"]
+    assert "вне развёртки" not in snap.values["draft"]
+
+    mismatch = _trace(
+        [
+            _trace_node("Model!C11", "ebitda", sheet="Model", addr="C10"),
+            _trace_node("OCF!D20", "ocf", 1),
+        ],
+        [_trace_edge("OCF!D20", "Model!C10:C12", "range")],
+    )
+    parser = _influence_parser([_value_row("ebitda", "EBITDA")], mismatch)
+    snap = await _turn(
+        _graph(parser, ScriptedModel()),
+        "На что влияет EBITDA?",
+        thread="thread-mismatch",
+    )
+    assert "не сходятся" in snap.values["draft"]
+    assert "Прямые зависимости" not in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_cap_phrases_are_grouped() -> None:
+    nodes = [_trace_node(f"Model!C{5000 + index}", None) for index in range(4)]
+    nodes.append(_trace_node("OCF!D20", None, 1))
+    document = _trace(nodes, [_trace_edge("OCF!D20", "Model!C:C", "range")])
+    parser = _influence_parser([_value_row("ebitda", "EBITDA")], document)
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert text.count("Узлов этого ответа вне развёртки: 4") == 1
+    assert snap.values["gaps"].count("trace:cap") == 1
+    assert "Model!C5003" not in text
+
+    wide_nodes = []
+    wide_edges = []
+    for index, column in enumerate("ABCDEF"):
+        wide_nodes.append(_trace_node(f"Formula!Z{index + 1}", None, 1))
+        wide_nodes.append(_trace_node(f"Model!{column}5000", None))
+        wide_edges.append(
+            _trace_edge(f"Formula!Z{index + 1}", f"Model!{column}:{column}", "range")
+        )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA")],
+        _trace(wide_nodes, wide_edges),
+    )
+    snap = await _turn(
+        _graph(parser, ScriptedModel()),
+        "На что влияет EBITDA?",
+        thread="thread-wide",
+    )
+    text = snap.values["draft"]
+    assert text.count("развёрнута не целиком") == 5
+    assert "Ещё ссылок с неполной развёрткой: 1." in text
+    assert snap.values["gaps"].count("trace:cap") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_broken_trace_element_does_not_crash() -> None:
+    document = _trace([None], [{}])  # type: ignore[list-item]
+    parser = _influence_parser([_value_row("ebitda", "EBITDA")], document)
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    assert snap.values["gaps"] == ["schema"]
+    assert "не найдено" not in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_a_missing_stopped_field_hides_the_empty_phrase() -> None:
+    document = _trace([_trace_node("Model!C10", "ebitda")], [], stopped=None)
+    parser = _influence_parser([_value_row("ebitda", "EBITDA")], document)
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert _EMPTY_LINKS not in text
+    assert "Парсер не сообщил, чем закончился обход." in text
+    assert "trace:stopped" in snap.values["gaps"]
+
+
+@pytest.mark.asyncio
+async def test_empty_and_input_stops_hide_dependency_blocks() -> None:
+    empty = _trace([], [], stopped="empty")
+    parser = _influence_parser([_value_row("ebitda", "EBITDA")], empty)
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    assert snap.values["draft"] == "Исходная строка в графе не найдена."
+    assert snap.values["gaps"] == ["trace:empty"]
+    assert _EMPTY_LINKS not in snap.values["draft"]
+
+    entered = _trace(
+        [_trace_node("Model!C10", "ebitda"), _trace_node("OCF!D20", "ocf", 1)],
+        [_trace_edge("OCF!D20", "Model!C10")],
+        stopped="input",
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF")],
+        entered,
+    )
+    snap = await _turn(
+        _graph(parser, ScriptedModel()),
+        "На что влияет EBITDA?",
+        thread="thread-input",
+    )
+    assert snap.values["draft"] == "Ответ обхода зависимостей помечен статусом обхода входов."
+    assert "Прямые зависимости" not in snap.values["draft"]
+    assert snap.values["gaps"] == ["trace:input"]
+
+
+@pytest.mark.asyncio
+async def test_a_trace_500_is_logged_without_a_step(caplog: pytest.LogCaptureFixture) -> None:
+    parser = _influence_parser([_value_row("ebitda", "EBITDA")], _trace([], []))
+    parser.trace_error = ParserError(500, "parser_boom")
+    model = ScriptedModel()
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(parser, model), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert text == "Не удалось прочитать граф зависимостей."
+    assert "Книга не найдена." not in text
+    assert "500" not in text
+    assert "parser_boom" not in text
+    assert snap.values["gaps"] == ["trace:error"]
+    assert snap.values["satisfactory"] is False
+    assert all(step.get("name") != "trace_dependents" for step in snap.values["steps"])
+    assert all(step.get("kind") in {"tool", "verdict"} for step in snap.values["steps"])
+    assert caplog.text.count("trace dependents failed") == 1
+    assert (
+        "trace dependents failed job_id=job-1 origin=ebitda depth=2 status=500 code=parser_boom"
+        in caplog.text
+    )
+    assert model.seen == []
+
+
+@pytest.mark.asyncio
+async def test_a_building_book_is_not_logged_as_a_trace_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    parser = _influence_parser([_value_row("ebitda", "EBITDA")], _trace([], []))
+    parser.trace_error = ParserError(409, "report_not_ready")
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    assert snap.values["draft"] == "Книга ещё собирается."
+    assert snap.values["gaps"] == ["report_not_ready"]
+    assert all(step.get("name") != "trace_dependents" for step in snap.values["steps"])
+    assert "trace dependents failed" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_one_observation_failure_leaves_the_other_row() -> None:
+    document = _trace(
+        [
+            _trace_node("Model!C10", "ebitda"),
+            _trace_node("OCF!D20", "ocf", 1),
+            _trace_node("DSCR!E30", "dscr", 1),
+        ],
+        [
+            _trace_edge("OCF!D20", "Model!C10"),
+            _trace_edge("DSCR!E30", "Model!C10"),
+        ],
+    )
+    parser = _influence_parser(
+        [
+            _value_row("ebitda", "EBITDA"),
+            _value_row("ocf", "OCF"),
+            _value_row("dscr", "DSCR"),
+        ],
+        document,
+    )
+    parser.observations[("job-1", "dscr")] = [observation("dscr", "Y1", "22", "E30", label="DSCR")]
+    parser.observation_errors[("job-1", "ocf")] = ParserError(500, "boom")
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert text.startswith(_PREFACE)
+    assert "Строку OCF прочитать не удалось." in text
+    assert "22" in text
+    assert "observation:ocf" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_bridge_without_a_row_key_is_indirect_and_has_no_via() -> None:
+    document = _trace(
+        [
+            _trace_node("EBITDA!C10", "ebitda"),
+            _trace_node("Model!Z1", None, 1),
+            _trace_node("OCF!D20", "ocf", 2),
+        ],
+        [
+            _trace_edge("Model!Z1", "EBITDA!C10"),
+            _trace_edge("OCF!D20", "Model!Z1"),
+        ],
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF")],
+        document,
+    )
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    text = snap.values["draft"]
+    assert "Косвенные зависимости" in text
+    assert "Прямые зависимости" not in text
+    assert "через" not in text
+    step = _tool_step(snap)
+    assert step["rows"] == [
+        {"row_key": "ocf", "label": "OCF", "depth": 2, "chain": ["ebitda", "ocf"]}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_influence_runs_before_the_ranker_for_one_value_label() -> None:
+    document = _trace([_trace_node("Model!C10", "ebitda")], [], stopped="leaf")
+    parser = _influence_parser([_value_row("ebitda", "EBITDA")], document)
+    model = ScriptedModel()
+    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    snap = await _turn(_graph(parser, model, ranker), "На что влияет EBITDA?")
+    assert ranker.calls == []
+    assert model.seen == []
+    assert snap.values["draft"] != SCOPE_REPLY
+    assert parser.trace_calls[0]["origin"] == "ebitda"
+
+
+@pytest.mark.asyncio
+async def test_a_section_child_does_not_take_the_influence_fast_path() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        {
+            "label": "EBITDA",
+            "row_key": "ebitda-h",
+            "disposition": "header",
+            "kind": "abstract",
+            "sheet": "Model",
+            "axis_ids": [],
+        },
+        _value_row("margin", "Margin", label_path=["EBITDA"]),
+    ]
+    parser.traces[("job-1", "margin")] = _trace(
+        [_trace_node("Model!C10", "margin")],
+        [],
+        origin="margin",
+    )
+    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "На что влияет EBITDA?",
+    )
+    assert all(call["origin"] != "margin" for call in parser.trace_calls)
+    assert parser.trace_calls == []
+    assert ranker.calls == []
+    assert "заголовок раздела" in snap.values["draft"]
+    assert "Margin" in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_an_ambiguous_label_does_not_trace() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        _value_row("ebitda", "EBITDA"),
+        {
+            "label": "EBITDA",
+            "row_key": "ebitda-h",
+            "disposition": "header",
+            "kind": "abstract",
+            "sheet": "Model",
+            "axis_ids": [],
+        },
+    ]
+    parser.traces[("job-1", "ebitda")] = _trace([_trace_node("Model!C10", "ebitda")], [])
+    model = ScriptedModel()
+    snap = await _turn(_graph(parser, model), "На что влияет EBITDA?")
+    assert parser.trace_calls == []
+    assert model.seen == []
+    assert "Подпись EBITDA есть и у заголовка, и у строки." in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_two_influence_labels_do_not_pick_the_first_row() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        _value_row("ebitda", "EBITDA"),
+        _value_row("revenue", "Revenue"),
+    ]
+    parser.traces[("job-1", "ebitda")] = _trace([_trace_node("Model!C10", "ebitda")], [])
+    parser.traces[("job-1", "revenue")] = _trace(
+        [_trace_node("Model!D10", "revenue")],
+        [],
+        origin="revenue",
+    )
+    model = ScriptedModel()
+    snap = await _turn(_graph(parser, model), "На что влияет EBITDA и Revenue?")
+    assert parser.trace_calls == []
+    assert parser.list_row_calls == ["job-1"]
+    assert model.seen == []
+    assert "Одной строки для обхода нет." in snap.values["draft"]
+    assert "EBITDA" in snap.values["draft"]
+    assert "Revenue" in snap.values["draft"]
+    assert "trace_dependents" not in {step.get("name") for step in snap.values["steps"]}
+
+
+@pytest.mark.asyncio
+async def test_a_plain_question_reads_a_live_fact_and_does_not_trace() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        {
+            "label": "EBITDA",
+            "row_key": "ebitda",
+            "disposition": None,
+            "kind": "fact",
+            "sheet": "P&L",
+            "axis_ids": [],
+            "label_path": ["P&L"],
+        }
+    ]
+    parser.observations[("job-1", "ebitda")] = [
+        observation("ebitda", "Y1", "10", "C13", label="EBITDA")
+    ]
+    parser.traces[("job-1", "ebitda")] = _trace([_trace_node("P&L!C13", "ebitda")], [])
+    snap = await _turn(_graph(parser, ScriptedModel()), "Какой EBITDA?")
+    assert parser.trace_calls == []
+    assert parser.observation_calls[-1]["row_key"] == "ebitda"
+    assert "EBITDA" in snap.values["draft"]
+    assert snap.values["draft"] != _UNCLEAR
+
+
+@pytest.mark.asyncio
+async def test_a_section_question_reads_live_children_and_does_not_trace() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        {
+            "label": "CAPEX",
+            "row_key": "capex-h",
+            "disposition": None,
+            "kind": "abstract",
+            "sheet": "Construction",
+            "axis_ids": [],
+        },
+        {
+            "label": "Construction Cost (k£)",
+            "row_key": "cost",
+            "disposition": None,
+            "kind": "fact",
+            "sheet": "Construction",
+            "axis_ids": [],
+            "label_path": ["CAPEX"],
+        },
+        {
+            "label": "Total Costs (k£)",
+            "row_key": "total",
+            "disposition": None,
+            "kind": "fact",
+            "sheet": "Construction",
+            "axis_ids": [],
+            "label_path": ["CAPEX"],
+        },
+    ]
+    parser.observations[("job-1", "cost")] = [
+        observation("cost", "Y1", "5", "C6", label="Construction Cost (k£)")
+    ]
+    parser.observations[("job-1", "total")] = [
+        observation("total", "Y1", "9", "C8", label="Total Costs (k£)")
+    ]
+    snap = await _turn(_graph(parser, ScriptedModel()), "Что входит в CAPEX?")
+    assert parser.trace_calls == []
+    assert {call["row_key"] for call in parser.observation_calls} == {"cost", "total"}
+    assert "Construction Cost" in snap.values["draft"]
+    assert "Total Costs" in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_two_sections_are_read_when_a_label_core_clears_the_selector() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        _heading("capex-h", "CAPEX", sheet="Construction"),
+        _live_fact(
+            "cost",
+            "Construction Cost (k£)",
+            sheet="Construction",
+            label_path=["CAPEX"],
+        ),
+        _live_fact(
+            "spv",
+            "CAPEX (including SPV costs)",
+            sheet="Input Assumptions",
+            label_path=["COSTS DURING CONSTRUCTION"],
+        ),
+        _heading("uses-h", "Uses", sheet="Construction"),
+        _live_fact(
+            "fee",
+            "Arrangement fee (k£)",
+            sheet="Construction",
+            label_path=["Uses"],
+        ),
+    ]
+    parser.observations[("job-1", "cost")] = [
+        observation("cost", "Y1", "5", "C6", label="Construction Cost (k£)")
+    ]
+    parser.observations[("job-1", "fee")] = [
+        observation("fee", "Y1", "2", "C14", label="Arrangement fee (k£)")
+    ]
+    snap = await _turn(_graph(parser, ScriptedModel()), "Что в разделах CAPEX и Uses?")
+    assert parser.trace_calls == []
+    assert {call["row_key"] for call in parser.observation_calls} == {"cost", "fee"}
+    assert "Construction Cost" in snap.values["draft"]
+    assert "Arrangement fee" in snap.values["draft"]
+    assert snap.values["draft"] != _UNCLEAR
+
+
+@pytest.mark.asyncio
+async def test_a_plain_ebitda_question_does_not_trace() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [_value_row("ebitda", "EBITDA")]
+    parser.traces[("job-1", "ebitda")] = _trace([_trace_node("Model!C10", "ebitda")], [])
+    snap = await _turn(_graph(parser, ScriptedModel()), "Какой EBITDA?")
+    assert parser.trace_calls == []
+    assert "trace_dependents" not in {step.get("name") for step in snap.values["steps"]}
+
+
+@pytest.mark.asyncio
+async def test_an_early_catalog_error_does_not_call_the_ranker() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [_value_row("ebitda", "EBITDA")]
+    parser.error = ParserError(409, "report_not_ready")
+    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    snap = await _turn(_graph(parser, ScriptedModel(), ranker), "На что влияет EBITDA?")
+    assert ranker.calls == []
+    assert parser.trace_calls == []
+    assert snap.values["draft"] == "Книга ещё собирается."
+    assert snap.values["gaps"] == ["report_not_ready"]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_catalog_error_is_not_a_missing_book(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [_value_row("ebitda", "EBITDA")]
+    parser.error = ParserError(500, "upstream")
+    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(parser, ScriptedModel(), ranker), "На что влияет EBITDA?")
+    assert ranker.calls == []
+    assert parser.trace_calls == []
+    assert snap.values["draft"] == "Не удалось прочитать каталог книги."
+    assert snap.values["gaps"] == ["catalog:error"]
+    assert snap.values["satisfactory"] is False
+    assert "Книга не найдена." not in snap.values["draft"]
+    assert "catalog read failed status=500 code=upstream" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_fact_row_without_a_mapped_disposition_traces() -> None:
+    document = _trace([_trace_node("P&L!C13", "ebitda")], [], stopped="leaf")
+    parser = _influence_parser(
+        [
+            {
+                "label": "EBITDA",
+                "row_key": "ebitda",
+                "disposition": None,
+                "kind": "fact",
+                "sheet": "P&L",
+                "axis_ids": [],
+            }
+        ],
+        document,
+    )
+    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "На что влияет EBITDA?",
+    )
+    assert ranker.calls == []
+    assert parser.trace_calls[0]["origin"] == "ebitda"
+    assert "подтверждённые зависимости" in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_a_fact_label_shared_with_a_header_does_not_trace() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        {
+            "label": "EBITDA",
+            "row_key": "ebitda",
+            "disposition": None,
+            "kind": "fact",
+            "sheet": "P&L",
+            "axis_ids": [],
+        },
+        {
+            "label": "EBITDA",
+            "row_key": "ebitda-h",
+            "disposition": None,
+            "kind": "abstract",
+            "sheet": "P&L",
+            "axis_ids": [],
+        },
+    ]
+    model = ScriptedModel()
+    snap = await _turn(_graph(parser, model), "На что влияет EBITDA?")
+    assert parser.trace_calls == []
+    assert model.seen == []
+    assert "Подпись EBITDA есть и у заголовка, и у строки." in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_a_shorter_label_inside_a_longer_one_does_not_block_the_trace() -> None:
+    document = _trace([_trace_node("Construction!C8", "total")], [], origin="total", stopped="leaf")
+    parser = _influence_parser(
+        [
+            _live_fact("total", "Total Costs (k£)", sheet="Construction"),
+            _live_fact("t1", "Total", sheet="Balance Sheet"),
+            _live_fact("t2", "Total", sheet="Balance Sheet"),
+        ],
+        document,
+        origin="total",
+    )
+    snap = await _turn(
+        _graph(parser, ScriptedModel()),
+        "На что влияет Total Costs (k£)?",
+    )
+    assert parser.trace_calls == [{"job_id": "job-1", "origin": "total", "depth": 2}]
+    assert "подтверждённые зависимости" in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_a_parenthetical_label_traces_the_long_row() -> None:
+    document = _trace(
+        [_trace_node("PF Model!AA262", "long")],
+        [],
+        origin="long",
+        stopped="leaf",
+    )
+    parser = _influence_parser(
+        [
+            _live_fact("long", "Operating Income or Loss (EBITDA)", sheet="PF Model"),
+            _live_fact("short", "EBITDA", sheet="PF Model"),
+        ],
+        document,
+        origin="long",
+    )
+    snap = await _turn(
+        _graph(parser, ScriptedModel()),
+        "На что влияет Operating Income or Loss (EBITDA)?",
+    )
+    assert parser.trace_calls == [{"job_id": "job-1", "origin": "long", "depth": 2}]
+    assert "подтверждённые зависимости" in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_two_construction_costs_are_named_and_not_traced() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        _live_fact(
+            "cost-capex",
+            "Construction Cost (k£)",
+            sheet="Construction",
+            label_path=["CAPEX"],
+        ),
+        _live_fact(
+            "cost-uses",
+            "Construction Cost (k£)",
+            sheet="Construction",
+            label_path=["Uses"],
+        ),
+    ]
+    snap = await _turn(
+        _graph(parser, ScriptedModel()),
+        "На что влияет Construction Cost (k£)?",
+    )
+    assert parser.trace_calls == []
+    draft = snap.values["draft"]
+    assert "Одной строки для обхода нет." in draft
+    assert "Назовите лист или раздел." in draft
+    assert "CAPEX" in draft
+    assert "Uses" in draft
+
+
+@pytest.mark.asyncio
+async def test_a_fact_and_a_header_are_not_traced_as_the_fact() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        _live_fact("P&L|13", "EBITDA", sheet="P&L"),
+        _heading("capex-h", "CAPEX", sheet="Construction"),
+        _live_fact(
+            "cost",
+            "Construction Cost (k£)",
+            sheet="Construction",
+            label_path=["CAPEX"],
+        ),
+        _live_fact(
+            "total",
+            "Total Costs (k£)",
+            sheet="Construction",
+            label_path=["CAPEX"],
+        ),
+    ]
+    parser.traces[("job-1", "P&L|13")] = _trace(
+        [_trace_node("P&L!C13", "P&L|13")],
+        [],
+        origin="P&L|13",
+        stopped="leaf",
+    )
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA и CAPEX?")
+    assert parser.trace_calls == []
+    draft = snap.values["draft"]
+    assert "В вопросе названы и строка, и заголовок." in draft
+    assert "CAPEX" in draft
+    assert "Construction Cost (k£)" in draft
+    assert "Total Costs (k£)" in draft
+
+
+@pytest.mark.asyncio
+async def test_a_header_lists_children_and_does_not_trace_them() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        _heading("capex-h", "CAPEX", sheet="Construction"),
+        _live_fact(
+            "cost",
+            "Construction Cost (k£)",
+            sheet="Construction",
+            label_path=["CAPEX"],
+        ),
+        _live_fact(
+            "total",
+            "Total Costs (k£)",
+            sheet="Construction",
+            label_path=["CAPEX"],
+        ),
+        _live_fact(
+            "secret",
+            "Secret excluded",
+            sheet="Construction",
+            disposition="excluded",
+            label_path=["CAPEX"],
+        ),
+    ]
+    parser.traces[("job-1", "cost")] = _trace(
+        [_trace_node("Construction!C6", "cost")],
+        [],
+        origin="cost",
+        stopped="leaf",
+    )
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет CAPEX?")
+    assert parser.trace_calls == []
+    draft = snap.values["draft"]
+    assert "заголовок раздела" in draft
+    assert "Construction Cost (k£)" in draft
+    assert "Total Costs (k£)" in draft
+    assert "Secret excluded" not in draft
+
+
+@pytest.mark.asyncio
+async def test_two_headers_are_listed() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        _heading("capex-h", "CAPEX", sheet="Construction"),
+        _live_fact(
+            "cost",
+            "Construction Cost (k£)",
+            sheet="Construction",
+            label_path=["CAPEX"],
+        ),
+        _heading("uses-h", "Uses", sheet="Construction"),
+        _live_fact(
+            "fee",
+            "Arrangement fee (k£)",
+            sheet="Construction",
+            label_path=["Uses"],
+        ),
+    ]
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет CAPEX и Uses?")
+    assert parser.trace_calls == []
+    draft = snap.values["draft"]
+    assert "CAPEX" in draft
+    assert "Uses" in draft
+    assert "Arrangement fee (k£)" in draft
+
+
+@pytest.mark.asyncio
+async def test_several_equal_facts_are_listed() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [
+        _live_fact("a", "EBITDA", sheet="Коэффициенты"),
+        _live_fact("b", "EBITDA", sheet="Для Стратегии 2017"),
+    ]
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    assert parser.trace_calls == []
+    draft = snap.values["draft"]
+    assert "Одной строки для обхода нет." in draft
+    assert "Коэффициенты" in draft
+    assert "Для Стратегии 2017" in draft
+
+
+@pytest.mark.asyncio
+async def test_influence_without_a_book_stays_on_the_ordinary_path() -> None:
+    parser = FakeParser()
+    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "На что влияет EBITDA?",
+        job=None,
+    )
+    assert parser.list_row_calls == []
+    assert parser.trace_calls == []
+    assert snap.values["draft"] == SCOPE_REPLY
 
 

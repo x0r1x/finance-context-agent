@@ -105,6 +105,58 @@ async def test_trace_query_uses_from() -> None:
 
 
 @pytest.mark.asyncio
+async def test_trace_dependents_returns_the_trace_body() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = {
+            "stopped": "leaf",
+            "nodes": [{"node_id": "Model!C10"}],
+            "edges": [{"source": "OCF!D20", "target": "Model!C10"}],
+        }
+        return httpx.Response(200, json=body)
+
+    parser = ParserClient(
+        "http://parser", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    body = await parser.trace_dependents("job-1", "ebitda", depth=2)
+    assert body["stopped"] == "leaf"
+    assert body["nodes"] == [{"node_id": "Model!C10"}]
+    assert body["edges"][0]["source"] == "OCF!D20"
+    await parser.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(409, "report_not_ready"), (404, "not_found")],
+)
+async def test_trace_dependents_raises_the_parser_code(status: int, code: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"error": code})
+
+    parser = ParserClient(
+        "http://parser", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    with pytest.raises(ParserError) as caught:
+        await parser.trace_dependents("job-1", "ebitda", depth=2)
+    assert caught.value.status == status
+    assert caught.value.code == code
+    await parser.aclose()
+
+
+@pytest.mark.asyncio
+async def test_trace_dependents_returns_a_json_array() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=["not-a-document"])
+
+    parser = ParserClient(
+        "http://parser", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    body = await parser.trace_dependents("job-1", "ebitda", depth=2)
+    assert body == ["not-a-document"]
+    await parser.aclose()
+
+
+@pytest.mark.asyncio
 async def test_list_rows_joins_pages_without_concept_or_query() -> None:
     pages = {
         0: [
