@@ -172,6 +172,9 @@ class FakeParser:
         self.observations: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.traces: dict[tuple[str, str], dict[str, Any]] = {}
         self.observation_calls: list[dict[str, Any]] = []
+        self.observation_errors: dict[tuple[str, str], ParserError] = {}
+        self.trace_calls: list[dict[str, Any]] = []
+        self.trace_error: ParserError | dict[tuple[str, str], ParserError] | None = None
         self.catalog_calls: list[dict[str, Any]] = []
         self.rows: dict[str, list[dict[str, Any]]] = {}
         self.list_row_calls: list[str] = []
@@ -256,6 +259,18 @@ class FakeParser:
         precedent_depth: int = 0,
         limit: int = 24,
     ) -> dict[str, Any]:
+        error = self.observation_errors.get((job_id, row_key))
+        if error is not None:
+            self.observation_calls.append(
+                {
+                    "job_id": job_id,
+                    "row_key": row_key,
+                    "period_ids": list(period_ids or []),
+                    "precedent_depth": precedent_depth,
+                    "limit": limit,
+                }
+            )
+            raise error
         self._raise()
         self.observation_calls.append(
             {
@@ -280,6 +295,14 @@ class FakeParser:
         return {"observations": rows[:limit], "truncated": truncated}
 
     async def trace_dependents(self, job_id: str, origin: str, *, depth: int = 2) -> dict[str, Any]:
+        self.trace_calls.append({"job_id": job_id, "origin": origin, "depth": depth})
+        error = self.trace_error
+        if isinstance(error, dict):
+            found = error.get((job_id, origin))
+            if found is not None:
+                raise found
+        elif error is not None:
+            raise error
         self._raise()
         return self.traces.get((job_id, origin), {"nodes": []})
 

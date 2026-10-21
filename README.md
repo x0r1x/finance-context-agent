@@ -62,7 +62,8 @@ A row the parser left without a concept is still found by its label. Its `concep
 | `CLARIFY_BUDGET` | `2` | Clarification replies before the turn closes, at least 1 |
 | `OBSERVATION_CAP` | `48` | Observations kept for one answer, from 1 to 48 |
 | `CATALOG_SEARCH_LIMIT` | `32` | Catalog hits requested per needle, from 1 to 100 |
-| `PRECEDENT_DEPTH` | `2` | Precedent and dependent graph depth, from 0 to 3 |
+| `PRECEDENT_DEPTH` | `2` | Precedent graph depth, from 0 to 3 |
+| `DEPENDENT_DEPTH` | `2` | Dependent graph depth for an influence question, from 1 to 3 |
 | `MAX_DEPENDENT_ROWS` | `4` | Dependent rows for an influence question, from 1 to 8 |
 | `DEPENDENT_OBSERVATION_LIMIT` | `8` | Observations requested per dependent row, from 1 to 48 |
 | `LANGGRAPH_STRICT_MSGPACK` | `true` | Strict checkpoint serialization |

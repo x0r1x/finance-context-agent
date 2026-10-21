@@ -1,0 +1,15 @@
+{
+  "origin": "ebitda",
+  "direction": "dependents",
+  "depth": 2,
+  "stopped": "complete",
+  "nodes": [
+    {"node_id": "EBITDA!C10", "row_key": "ebitda", "depth": 0},
+    {"node_id": "OCF!D20", "row_key": "ocf", "depth": 1},
+    {"node_id": "DSCR!E30", "row_key": "dscr", "depth": 2}
+  ],
+  "edges": [
+    {"source": "OCF!D20", "target": "EBITDA!C10", "kind": "ref"},
+    {"source": "DSCR!E30", "target": "OCF!D20", "kind": "ref"}
+  ]
+}

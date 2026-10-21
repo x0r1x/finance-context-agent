@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import heapq
 import json
+import logging
 import re
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from finance_context_agent.citations import direct_precedents, ground_reply
+from finance_context_agent.citations import direct_precedents, ground_reply, wants_influence
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserClient, ParserError
 from finance_context_agent.clients.ranker import decide_margin
@@ -26,6 +28,8 @@ from finance_context_agent.prompts import (
 from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
 from finance_context_agent.select import (
     ambiguous_phrases,
+    dual_clarification,
+    explicit_roles,
     first_xlsx,
     is_book_list,
     is_greeting,
@@ -36,7 +40,9 @@ from finance_context_agent.select import (
 )
 from finance_context_agent.settings import Settings
 from finance_context_agent.text_numbers import NUMBER, fold_decimal
-from finance_context_agent.tools import _periods, run_tool, tool_schemas
+from finance_context_agent.tools import _periods, _scalar_figures, run_tool, tool_schemas
+
+logger = logging.getLogger(__name__)
 
 _NUMBER_TOOLS = frozenset({"read_cells", "book_brief", "calculate"})
 _TOOL_NAMES = frozenset(
@@ -353,8 +359,10 @@ def build_graph(
         aspect: str,
     ) -> dict[str, Any]:
         asks_period = await _asks_period(question, job_id)
-        found: list[dict[str, Any]] = []
+        raw: list[dict[str, Any]] = []
+        kept: list[dict[str, Any]] = []
         partial = False
+        empty_rows: list[dict[str, Any]] = []
         for row in rows:
             row_key = str(row.get("row_key") or "")
             if not row_key:
@@ -362,6 +370,7 @@ def build_graph(
             if _own_axis(row):
                 keys, missed = await _period_keys(question, [row], job_id)
                 if missed or not keys:
+                    empty_rows.append(row)
                     continue
                 items, cut = await _axis_periods(job_id, row_key, keys)
                 partial = partial or cut
@@ -371,16 +380,22 @@ def build_graph(
                 items, cut = await _stored_periods(job_id, row_key)
                 partial = partial or cut
             steps = [*steps, {"kind": "tool", "name": "read_cells"}]
-            found.extend(_stamp(item, row) for item in items)
-        kept = [item for item in found if not _observation_blank(item)]
+            stamped = [_stamp(item, row) for item in items]
+            raw.extend(stamped)
+            kept_items = [item for item in stamped if not _observation_blank(item)]
+            if kept_items:
+                kept.extend(kept_items)
+            else:
+                empty_rows.append(row)
         if aspect == "formula":
-            text = _formula_table(found)
+            text = _formula_table(raw)
         elif aspect == "inputs":
-            text = _inputs_table(found)
+            text = _inputs_table(raw)
         elif aspect == "adjustments":
-            text = _adjustments_table(found)
+            text = _adjustments_table(raw)
         else:
-            if not kept:
+            scalar, scalar_values = await _scalar_lines(job_id, empty_rows)
+            if not kept and not scalar:
                 return _spoken(
                     messages,
                     "не нашёл",
@@ -389,7 +404,9 @@ def build_graph(
                     book_name=book_name,
                     evidence=evidence,
                 )
-            text = _values_table(kept)
+            text = _values_table(kept) if kept else ""
+            if scalar:
+                text = f"{text}\n\n{scalar}" if text else scalar
             if partial:
                 text = f"{text}\n\nПоказана только часть интервала."
             return _spoken(
@@ -399,6 +416,7 @@ def build_graph(
                 job_id=job_id,
                 book_name=book_name,
                 evidence=[*evidence, *kept],
+                brief_values=scalar_values,
             )
         if text == "не нашёл":
             return _spoken(
@@ -415,8 +433,53 @@ def build_graph(
             steps=steps,
             job_id=job_id,
             book_name=book_name,
-            evidence=[*evidence, *found],
+            evidence=[*evidence, *raw],
         )
+
+    async def _scalar_lines(
+        job_id: str, rows: list[dict[str, Any]]
+    ) -> tuple[str, list[str]]:
+        if not rows or not job_id:
+            return "", []
+        try:
+            document = await parser.get_context(job_id)
+        except ParserError:
+            return "", []
+        by_key: dict[str, dict[str, Any]] = {}
+        for block in document.get("blocks") or []:
+            if not isinstance(block, dict):
+                continue
+            for item in block.get("rows") or []:
+                if isinstance(item, dict):
+                    by_key[str(item.get("row_key") or "")] = item
+        records: list[dict[str, Any]] = []
+        values: list[str] = []
+        for row in rows:
+            source = by_key.get(str(row.get("row_key") or ""))
+            if source is None:
+                continue
+            figures = _scalar_figures(source)
+            if not figures:
+                continue
+            label = " ".join(str(row.get("label") or source.get("label") or "").split())
+            shown = str(figures.get("first") or "")
+            if not label or not shown:
+                continue
+            records.append(
+                {
+                    "sheet": str(row.get("sheet") or source.get("sheet") or ""),
+                    "section": _section_name(row),
+                    "label": label,
+                    "period_id": "",
+                    "value": shown,
+                }
+            )
+            for key in ("first", "last", "minimum", "maximum", "n"):
+                if fold_decimal(figures.get(key)) is not None:
+                    values.append(str(figures.get(key)))
+        if not records:
+            return "", values
+        return _values_table(records), values
 
     async def _period_keys(
         question: str, rows: list[dict[str, Any]], job_id: str
@@ -465,6 +528,7 @@ def build_graph(
         question: str,
         job_id: str,
         book_name: str,
+        catalog: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         if is_greeting(question) or is_summary(question) or is_book_list(question):
             return None
@@ -495,31 +559,57 @@ def build_graph(
             job_id = str(opened["job_id"])
             book_name = str(opened["book_name"])
             steps = list(opened.get("steps") or steps)
-        try:
-            loaded = await parser.list_rows(job_id)
-        except ParserError as exc:
-            code = exc.code
-            text = "Книга ещё собирается." if code == "report_not_ready" else "Книга не найдена."
-            gaps = [code] if code in ("report_not_ready", "not_found") else []
+        if catalog is None:
+            try:
+                loaded = await parser.list_rows(job_id)
+            except ParserError as exc:
+                text, gaps = _catalog_failure(exc)
+                return _spoken(
+                    messages,
+                    text,
+                    steps=steps,
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=evidence,
+                    gaps=gaps,
+                )
+            catalog = _plain_rows(loaded)
+        asked = dual_clarification(question, catalog) if catalog else ""
+        if asked:
             return _spoken(
                 messages,
-                text,
+                asked,
                 steps=steps,
                 job_id=job_id,
                 book_name=book_name,
                 evidence=evidence,
-                gaps=gaps,
+                gaps=[],
             )
-        catalog = (
-            [row for row in loaded if isinstance(row, dict)] if isinstance(loaded, list) else []
-        )
         roles = await _phrase_choices(question, catalog)
+        if catalog:
+            roles.update(explicit_roles(question, catalog))
         matched = labels_named(question, catalog, roles)
+        if not matched and catalog:
+            matched = _named_section_children(question, catalog)
         if not matched and catalog:
             translated = await _translate(question)
             if translated:
+                asked = dual_clarification(translated, catalog)
+                if asked:
+                    return _spoken(
+                        messages,
+                        asked,
+                        steps=steps,
+                        job_id=job_id,
+                        book_name=book_name,
+                        evidence=evidence,
+                        gaps=[],
+                    )
                 roles = await _phrase_choices(translated, catalog)
+                roles.update(explicit_roles(translated, catalog))
                 matched = labels_named(translated, catalog, roles)
+                if not matched:
+                    matched = _named_section_children(translated, catalog)
             if not matched:
                 return _spoken(
                     messages,
@@ -618,6 +708,117 @@ def build_graph(
             menu = smaller
             shrunk = True
 
+    async def _influence_turn(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+        origin: str,
+        catalog: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        del question
+        depth = settings.dependent_depth
+        steps = list(state.get("steps") or [])
+        evidence = list(state.get("evidence") or [])
+
+        def finish(
+            text: str,
+            gaps: list[str],
+            *,
+            step: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            if step is not None:
+                steps.append(step)
+            return _spoken(
+                messages,
+                text,
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+                gaps=gaps,
+            )
+
+        try:
+            document = await parser.trace_dependents(job_id, origin, depth=depth)
+        except ParserError as exc:
+            if exc.code == "report_not_ready":
+                return finish("Книга ещё собирается.", ["report_not_ready"])
+            if exc.code == "not_found":
+                return finish("Книга не найдена.", ["not_found"])
+            logger.warning(
+                "trace dependents failed job_id=%s origin=%s depth=%s status=%s code=%s",
+                job_id,
+                origin,
+                depth,
+                exc.status,
+                exc.code,
+            )
+            return finish("Не удалось прочитать граф зависимостей.", ["trace:error"])
+        walked = walk_dependents(document, origin=origin, depth=depth)
+        if walked["schema"]:
+            return finish("Не удалось прочитать граф зависимостей.", ["schema"])
+        stopped = walked["stopped"]
+        if stopped == "empty":
+            return finish(
+                "Исходная строка в графе не найдена.",
+                ["trace:empty"],
+                step=_influence_step(depth, stopped, origin, []),
+            )
+        if stopped == "input":
+            return finish(
+                "Ответ обхода зависимостей помечен статусом обхода входов.",
+                ["trace:input"],
+                step=_influence_step(depth, stopped, origin, []),
+            )
+        labels = _influence_labels(catalog, walked)
+        blocks: dict[str, str] = {}
+        failures: dict[str, str] = {}
+        shown = walked["rows"][: settings.max_dependent_rows]
+        for row in shown:
+            key = str(row["row_key"])
+            try:
+                observed = await parser.get_observations(
+                    job_id,
+                    row_key=key,
+                    precedent_depth=0,
+                    limit=settings.dependent_observation_limit,
+                )
+            except ParserError:
+                failures[key] = f"Строку {labels.get(key) or key} прочитать не удалось."
+                continue
+            items = _observation_items(observed)
+            if not _catalog_label(catalog, key):
+                observed_label = _observation_label(items)
+                if observed_label:
+                    labels[key] = observed_label
+            meta = dict(_catalog_match(catalog, key) or {})
+            meta["label"] = labels.get(key) or key
+            stamped = [_stamp(item, meta) for item in items]
+            evidence.extend(stamped)
+            if not stamped:
+                continue
+            table = _values_table(stamped)
+            if not table or table == "не нашёл":
+                continue
+            if isinstance(observed, dict) and observed.get("truncated") is True:
+                table = f"{table}\n\nПоказана только часть интервала."
+            blocks[key] = table
+        text, gaps = _compose_influence(
+            walked,
+            labels=labels,
+            blocks=blocks,
+            failures=failures,
+            max_rows=settings.max_dependent_rows,
+        )
+        return finish(
+            text,
+            gaps,
+            step=_influence_step(depth, stopped, origin, walked["rows"], labels),
+        )
+
     async def model_node(state: dict[str, Any]) -> dict[str, Any]:
         messages = list(state.get("messages") or [])
         question = str(state.get("question") or "")
@@ -630,6 +831,43 @@ def build_graph(
         book_name = str(state.get("book_name") or "")
         job_id = str(state.get("job_id") or "")
         if not turn and not state.get("nudged"):
+            catalog: list[dict[str, Any]] | None = None
+            if job_id and wants_influence(question, ""):
+                try:
+                    loaded = await parser.list_rows(job_id)
+                except ParserError as exc:
+                    text, gaps = _catalog_failure(exc)
+                    return _spoken(
+                        messages,
+                        text,
+                        steps=list(state.get("steps") or []),
+                        job_id=job_id,
+                        book_name=book_name,
+                        evidence=list(state.get("evidence") or []),
+                        gaps=gaps,
+                    )
+                catalog = _plain_rows(loaded)
+                origin, clarification = _influence_choice(question, catalog)
+                if origin:
+                    return await _influence_turn(
+                        state,
+                        messages,
+                        question=question,
+                        job_id=job_id,
+                        book_name=book_name,
+                        origin=origin,
+                        catalog=catalog,
+                    )
+                if clarification:
+                    return _spoken(
+                        messages,
+                        clarification,
+                        steps=list(state.get("steps") or []),
+                        job_id=job_id,
+                        book_name=book_name,
+                        evidence=list(state.get("evidence") or []),
+                        gaps=[],
+                    )
             if await outside(ranker, question, book_name, prior_answer):
                 messages = [*messages, {"role": "assistant", "content": SCOPE_REPLY}]
                 return {
@@ -657,6 +895,7 @@ def build_graph(
                 question=question,
                 job_id=job_id,
                 book_name=book_name,
+                catalog=catalog,
             )
             if picked is not None:
                 return picked
@@ -1391,3 +1630,841 @@ def _publish(messages: list[dict[str, Any]], draft: str) -> list[dict[str, Any]]
     if messages and messages[-1].get("role") == "assistant":
         messages[-1] = {**messages[-1], "content": draft}
     return messages
+
+
+# Range membership copies kind == "range", the _take order, and the 2000 cap
+# from finance-context-builder commit 323974563a305fb1886024cfed0c0c0e01309729.
+# If that source changes, re-check this copy instead of keeping it.
+_RANGE_CAP = 2000
+_EXCEL_MAX_ROW = 1_048_576
+_EXCEL_MAX_COL = 16_384
+_CELL_BODY = re.compile(r"^\$?([A-Za-z]+)\$?(\d+)$", re.IGNORECASE)
+_RECT_BODY = re.compile(
+    r"^\$?([A-Za-z]+)\$?(\d+):\$?([A-Za-z]+)\$?(\d+)$",
+    re.IGNORECASE,
+)
+_COLS_BODY = re.compile(r"^\$?([A-Za-z]+):\$?([A-Za-z]+)$", re.IGNORECASE)
+_ROWS_BODY = re.compile(r"^\$?(\d+):\$?(\d+)$")
+_KNOWN_STOPPED = frozenset({"empty", "cycle", "input", "depth", "leaf", "complete"})
+_EXACT_KINDS = frozenset({"ref", "cross_sheet"})
+_EMPTY_BLOCKERS = frozenset(
+    {
+        "trace:edge",
+        "trace:range",
+        "trace:cap",
+        "trace:kind",
+        "trace:addr",
+        "trace:stopped",
+        "trace:empty",
+        "trace:input",
+        "schema",
+        "trace:error",
+    }
+)
+_SCHEMA_TEXT = "Не удалось прочитать граф зависимостей."
+_PREFACE = (
+    "Ниже перечислены подтверждённые зависимости в доступном графе. "
+    "Полнота этого списка контрактом парсера не гарантируется."
+)
+_EMPTY_GRAPH = "В доступном графе не найдено подтверждённых зависимостей."
+
+
+def _catalog_failure(exc: ParserError) -> tuple[str, list[str]]:
+    code = exc.code
+    if code == "report_not_ready":
+        return "Книга ещё собирается.", [code]
+    if code == "not_found":
+        return "Книга не найдена.", [code]
+    return "Книга не найдена.", []
+
+
+def _plain_rows(loaded: Any) -> list[dict[str, Any]]:
+    if not isinstance(loaded, list):
+        return []
+    return [row for row in loaded if isinstance(row, dict)]
+
+
+def _bounded_label(haystack: str, needle: str) -> bool:
+    if not needle:
+        return False
+    start = 0
+    while True:
+        found = haystack.find(needle, start)
+        if found < 0:
+            return False
+        end = found + len(needle)
+        before = found == 0 or not haystack[found - 1].isalnum()
+        after = end == len(haystack) or not haystack[end].isalnum()
+        if before and after:
+            return True
+        start = found + 1
+
+
+_LABEL_PARENS = re.compile(r"\([^()]*\)")
+_VALUE_DISPOSITION = frozenset({"mapped", "abstained"})
+_HEADER_CHILD_CAP = 8
+
+
+def _folded(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def _core_label(label: str) -> str:
+    text = _folded(label)
+    previous = ""
+    while previous != text:
+        previous = text
+        text = _folded(_LABEL_PARENS.sub(" ", text))
+    return text
+
+
+def _covered(question: str, short: str, longer: list[str]) -> bool:
+    if not any(len(other) > len(short) and _bounded_label(other, short) for other in longer):
+        return False
+    reduced = question
+    for other in sorted(longer, key=len, reverse=True):
+        reduced = reduced.replace(other, " ")
+    return not _bounded_label(_folded(reduced), short)
+
+
+def _influence_row_key(question: str, catalog: list[dict[str, Any]]) -> str | None:
+    """One value-row label named in the question. A section child does not qualify."""
+    origin, _clarification = _influence_choice(question, catalog)
+    return origin
+
+
+def _influence_choice(
+    question: str, catalog: list[dict[str, Any]]
+) -> tuple[str | None, str | None]:
+    """A single origin, a clarification, or neither when the ordinary path should run."""
+    folded = _folded(question)
+    facts = _fact_rows_named(question, catalog)
+    labels = [_folded(str(row.get("label") or "")) for row in facts]
+    facts = [
+        row
+        for row, label in zip(facts, labels, strict=True)
+        if not _covered(folded, label, labels)
+    ]
+    kept = [_folded(str(row.get("label") or "")) for row in facts]
+    headers = [
+        row
+        for row in _header_rows_named(question, catalog)
+        if not _covered(folded, _core_label(str(row.get("label") or "")), kept)
+    ]
+    headers = _with_shared_headers(facts, headers, catalog)
+    if not facts and not headers:
+        return None, None
+    if len(facts) == 1 and not headers:
+        return str(facts[0].get("row_key") or "") or None, None
+    return None, _influence_clarification(facts, headers, catalog)
+
+
+def _fact_rows_named(question: str, catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Facts whose own full label is a bounded phrase. A shorter label stays for now."""
+    folded = _folded(question)
+    hits: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in catalog:
+        if not isinstance(row, dict) or not _influence_fact(row):
+            continue
+        key = str(row.get("row_key") or "")
+        label = _folded(str(row.get("label") or ""))
+        if not key or key in seen or not label or not _bounded_label(folded, label):
+            continue
+        seen.add(key)
+        hits.append(row)
+    return hits
+
+
+def _header_rows_named(question: str, catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    folded = _folded(question)
+    hits: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in catalog:
+        if not isinstance(row, dict) or row.get("hidden") is True or not _row_header(row):
+            continue
+        key = str(row.get("row_key") or "")
+        core = _core_label(str(row.get("label") or ""))
+        if not key or key in seen or len(core) < 3 or not _bounded_label(folded, core):
+            continue
+        seen.add(key)
+        hits.append(row)
+    return hits
+
+
+def _with_shared_headers(
+    facts: list[dict[str, Any]],
+    headers: list[dict[str, Any]],
+    catalog: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    labels = {_folded(str(row.get("label") or "")) for row in facts}
+    seen = {str(row.get("row_key") or "") for row in headers}
+    shared = list(headers)
+    for row in catalog:
+        if not isinstance(row, dict) or row.get("hidden") is True or not _row_header(row):
+            continue
+        key = str(row.get("row_key") or "")
+        label = _folded(str(row.get("label") or ""))
+        if not key or key in seen or label not in labels:
+            continue
+        seen.add(key)
+        shared.append(row)
+    return shared
+
+
+def _influence_fact(row: dict[str, Any]) -> bool:
+    if row.get("hidden") is True or row.get("article_role") == "check":
+        return False
+    if row.get("disposition") == "excluded" or _row_header(row):
+        return False
+    if row.get("disposition") in _VALUE_DISPOSITION:
+        return True
+    return row.get("disposition") is None and row.get("kind") == "fact"
+
+
+def _row_header(row: dict[str, Any]) -> bool:
+    return row.get("kind") == "abstract" or row.get("disposition") == "header"
+
+
+def _influence_clarification(
+    facts: list[dict[str, Any]],
+    headers: list[dict[str, Any]],
+    catalog: list[dict[str, Any]],
+) -> str:
+    shared = _shared_labels(facts, headers)
+    parts: list[str] = []
+    if shared:
+        parts.extend(
+            f"Подпись {label} есть и у заголовка, и у строки. Обход не запускается."
+            for label in shared
+        )
+    elif facts and headers:
+        parts.append(
+            "В вопросе названы и строка, и заголовок. Обход одной из них не запускается."
+        )
+    elif len(facts) >= 2:
+        parts.append("Одной строки для обхода нет.")
+    else:
+        names = " и ".join(_header_title(row, headers) for row in headers)
+        parts.append(
+            f"{names} — заголовок раздела, не строка формулы. "
+            "Обход зависимостей от заголовка не запускается."
+        )
+    if facts:
+        parts.extend(_fact_line(row) for row in facts)
+    if len(facts) >= 2 and not headers:
+        parts.append("Назовите лист или раздел.")
+    several = len(headers) > 1
+    parts.extend(_header_block(row, headers, catalog, several=several) for row in headers)
+    return "\n".join(parts)
+
+
+def _shared_labels(facts: list[dict[str, Any]], headers: list[dict[str, Any]]) -> list[str]:
+    header_labels = {_folded(str(row.get("label") or "")) for row in headers}
+    found: list[str] = []
+    seen: set[str] = set()
+    for row in facts:
+        label = _folded(str(row.get("label") or ""))
+        if label not in header_labels or label in seen:
+            continue
+        seen.add(label)
+        found.append(str(row.get("label") or "").strip())
+    return found
+
+
+def _fact_line(row: dict[str, Any]) -> str:
+    label = str(row.get("label") or "").strip()
+    sheet = str(row.get("sheet") or "").strip()
+    path = [str(item).strip() for item in (row.get("label_path") or []) if str(item).strip()]
+    if path:
+        return f"{label} — лист {sheet}, раздел {path[-1]}."
+    return f"{label} — лист {sheet}."
+
+
+def _header_title(row: dict[str, Any], headers: list[dict[str, Any]]) -> str:
+    label = str(row.get("label") or "").strip()
+    folded = _folded(label)
+    twins = [other for other in headers if _folded(str(other.get("label") or "")) == folded]
+    sheet = str(row.get("sheet") or "").strip()
+    if len(twins) > 1 and sheet:
+        return f"{label} — лист {sheet}"
+    return label
+
+
+def _header_block(
+    row: dict[str, Any],
+    headers: list[dict[str, Any]],
+    catalog: list[dict[str, Any]],
+    *,
+    several: bool,
+) -> str:
+    labels = [
+        str(child.get("label") or "").strip()
+        for child in _header_children(row, catalog)
+        if str(child.get("label") or "").strip()
+    ]
+    shown = labels[:_HEADER_CHILD_CAP]
+    if not shown:
+        body = "В разделе строк нет."
+    else:
+        body = "; ".join(shown)
+        extra = len(labels) - len(shown)
+        body = f"{body}. Ещё строк в разделе: {extra}." if extra else f"{body}."
+    title = _header_title(row, headers)
+    if several:
+        return f"{title}: {body}"
+    return f"{title}. {body}"
+
+
+def _named_section_children(
+    question: str, catalog: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Header children when the ordinary label match found nothing."""
+    folded = _folded(question)
+    labels = [_folded(str(row.get("label") or "")) for row in _fact_rows_named(question, catalog)]
+    headers = [
+        row
+        for row in _header_rows_named(question, catalog)
+        if not _covered(folded, _core_label(str(row.get("label") or "")), labels)
+    ]
+    found: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for header in headers:
+        for child in _header_children(header, catalog):
+            key = str(child.get("row_key") or "")
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            found.append(child)
+    return found
+
+
+def _header_children(header: dict[str, Any], catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    core = _core_label(str(header.get("label") or ""))
+    found: list[dict[str, Any]] = []
+    for row in catalog:
+        if not isinstance(row, dict) or not _influence_fact(row):
+            continue
+        path = row.get("label_path") or []
+        if not isinstance(path, list):
+            continue
+        if any(_core_label(str(item or "")) == core for item in path):
+            found.append(row)
+    return found
+
+
+def _schema_walk() -> dict[str, Any]:
+    return {
+        "schema": True,
+        "rows": [],
+        "unreached": [],
+        "gaps": ["schema"],
+        "texts": [_SCHEMA_TEXT],
+        "stopped": None,
+    }
+
+
+def _split_sheet(target: str) -> tuple[str, str] | None:
+    if target.startswith("'"):
+        end = target.find("'!")
+        if end < 0:
+            return None
+        return target[1:end], target[end + 2 :]
+    if "!" not in target:
+        return None
+    sheet, body = target.split("!", 1)
+    return sheet, body
+
+
+def _col_index(col: str) -> int:
+    number = 0
+    for char in col.upper():
+        number = number * 26 + (ord(char) - 64)
+    return number
+
+
+def _norm_sheet(sheet: str) -> str:
+    text = sheet.strip()
+    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+        text = text[1:-1]
+    return text.casefold()
+
+
+def _parse_cell(node_id: str) -> tuple[str, int, int] | None:
+    if ":" in node_id:
+        return None
+    split = _split_sheet(node_id)
+    if split is None:
+        return None
+    sheet, body = split
+    match = _CELL_BODY.fullmatch(body)
+    if match is None:
+        return None
+    column = _col_index(match.group(1))
+    row = int(match.group(2))
+    if column < 1 or row < 1:
+        return None
+    return sheet, column, row
+
+
+def _parse_pair(sheet: Any, addr: Any) -> tuple[str, int, int] | None:
+    if not isinstance(sheet, str) or not isinstance(addr, str):
+        return None
+    sheet_text = sheet.strip()
+    addr_text = addr.strip()
+    if not sheet_text or not addr_text or ":" in addr_text:
+        return None
+    match = _CELL_BODY.fullmatch(addr_text)
+    if match is None:
+        return None
+    column = _col_index(match.group(1))
+    row = int(match.group(2))
+    if column < 1 or row < 1:
+        return None
+    return sheet_text, column, row
+
+
+def _same_cell(left: tuple[str, int, int], right: tuple[str, int, int]) -> bool:
+    return (
+        _norm_sheet(left[0]) == _norm_sheet(right[0])
+        and left[1] == right[1]
+        and left[2] == right[2]
+    )
+
+
+def _coordinate(node: dict[str, Any]) -> tuple[str, tuple[str, int, int] | None]:
+    parsed = _parse_cell(str(node.get("node_id") or ""))
+    pair = _parse_pair(node.get("sheet"), node.get("addr"))
+    if parsed is not None and pair is not None:
+        if _same_cell(parsed, pair):
+            return "ok", parsed
+        return "mismatch", None
+    if parsed is None and pair is not None:
+        return "ok", pair
+    if pair is None and parsed is not None:
+        return "ok", parsed
+    return "unread", None
+
+
+def _range_bounds(target: str) -> tuple[str, int, int, int, int] | None:
+    split = _split_sheet(target)
+    if split is None:
+        return None
+    sheet, body = split
+    cell = _CELL_BODY.fullmatch(body)
+    if cell:
+        column = _col_index(cell.group(1))
+        row = int(cell.group(2))
+        return sheet, column, column, row, row
+    rect = _RECT_BODY.fullmatch(body)
+    if rect:
+        c1 = _col_index(rect.group(1))
+        r1 = int(rect.group(2))
+        c2 = _col_index(rect.group(3))
+        r2 = int(rect.group(4))
+        if c1 > c2:
+            c1, c2 = c2, c1
+        if r1 > r2:
+            r1, r2 = r2, r1
+        return sheet, c1, c2, r1, r2
+    cols = _COLS_BODY.fullmatch(body)
+    if cols:
+        c1 = _col_index(cols.group(1))
+        c2 = _col_index(cols.group(2))
+        if c1 > c2:
+            c1, c2 = c2, c1
+        return sheet, c1, c2, 1, _EXCEL_MAX_ROW
+    rows = _ROWS_BODY.fullmatch(body)
+    if rows:
+        r1 = int(rows.group(1))
+        r2 = int(rows.group(2))
+        if r1 > r2:
+            r1, r2 = r2, r1
+        return sheet, 1, _EXCEL_MAX_COL, r1, r2
+    return None
+
+
+def _range_shaped(target: str) -> bool:
+    split = _split_sheet(target)
+    body = split[1] if split is not None else target
+    if _RECT_BODY.fullmatch(body) or _COLS_BODY.fullmatch(body) or _ROWS_BODY.fullmatch(body):
+        return True
+    return ":" in body
+
+
+def _membership(bounds: tuple[str, int, int, int, int], cell: tuple[str, int, int]) -> str:
+    sheet, c1, c2, r1, r2 = bounds
+    cell_sheet, column, row = cell
+    if _norm_sheet(cell_sheet) != _norm_sheet(sheet):
+        return "out"
+    if not (r1 <= row <= r2 and c1 <= column <= c2):
+        return "out"
+    width = c2 - c1 + 1
+    offset = (row - r1) * width + (column - c1)
+    if 0 <= offset < _RANGE_CAP:
+        return "hop"
+    return "cap"
+
+
+def _trace_row_key(node: dict[str, Any]) -> str:
+    raw = node.get("row_key")
+    if isinstance(raw, str) and raw:
+        return raw
+    return ""
+
+
+def _compress(path: tuple[str, ...], nodes: dict[str, dict[str, Any]]) -> list[str]:
+    chain: list[str] = []
+    for node_id in path:
+        key = _trace_row_key(nodes[node_id])
+        if not key or (chain and chain[-1] == key):
+            continue
+        chain.append(key)
+    return chain
+
+
+def walk_dependents(document: Any, *, origin: str, depth: int) -> dict[str, Any]:
+    """Confirm dependents from a parser trace. Adjacency is target to source."""
+    if not isinstance(document, dict):
+        return _schema_walk()
+    nodes = document.get("nodes")
+    edges = document.get("edges")
+    if not isinstance(nodes, list) or not isinstance(edges, list):
+        return _schema_walk()
+    if document.get("origin") != origin or document.get("direction") != "dependents":
+        return _schema_walk()
+    reported = document.get("depth")
+    if type(reported) is not int or reported != depth:
+        return _schema_walk()
+    index: dict[str, int] = {}
+    parsed_nodes: list[dict[str, Any]] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            return _schema_walk()
+        node_id = node.get("node_id")
+        if not isinstance(node_id, str) or not node_id or node_id in index:
+            return _schema_walk()
+        if "depth" not in node or type(node.get("depth")) is not int or node["depth"] < 0:
+            return _schema_walk()
+        index[node_id] = len(parsed_nodes)
+        parsed_nodes.append(node)
+    parsed_edges: list[dict[str, Any]] = []
+    for edge in edges:
+        if not isinstance(edge, dict):
+            return _schema_walk()
+        source = edge.get("source")
+        target = edge.get("target")
+        if not isinstance(source, str) or not source:
+            return _schema_walk()
+        if not isinstance(target, str) or not target or source not in index:
+            return _schema_walk()
+        parsed_edges.append(edge)
+    by_id = {str(node["node_id"]): node for node in parsed_nodes}
+    adjacency: dict[str, list[str]] = {}
+    texts: list[str] = []
+    gaps: list[str] = []
+    explained: set[str] = set()
+    cap_groups: list[tuple[str, str, list[str]]] = []
+
+    def remember(gap: str, text: str) -> None:
+        if text not in texts:
+            texts.append(text)
+        if gap not in gaps:
+            gaps.append(gap)
+
+    def link(current: str, nxt: str) -> None:
+        bucket = adjacency.setdefault(current, [])
+        if nxt not in bucket:
+            bucket.append(nxt)
+
+    for edge in parsed_edges:
+        source = str(edge["source"])
+        target = str(edge["target"])
+        kind = edge.get("kind")
+        kind_text = kind if isinstance(kind, str) else None
+        if target in index:
+            link(target, source)
+            continue
+        if kind_text == "range":
+            bounds = _range_bounds(target)
+            if bounds is None:
+                remember(
+                    "trace:range",
+                    f"Ссылку {target} разобрать не удалось. Связь по ней не проверена.",
+                )
+                explained.add(source)
+                continue
+            refused: list[str] = []
+            broken = False
+            for node in parsed_nodes:
+                node_id = str(node["node_id"])
+                status, cell = _coordinate(node)
+                if status == "mismatch":
+                    remember(
+                        "trace:addr",
+                        "Координаты ячейки "
+                        f"{node_id} не сходятся с sheet и addr. "
+                        f"Связь по диапазону {target} не проверена.",
+                    )
+                    broken = True
+                    continue
+                if status == "unread":
+                    remember(
+                        "trace:addr",
+                        "Координаты ячейки "
+                        f"{node_id} прочитать не удалось. "
+                        f"Связь по диапазону {target} не проверена.",
+                    )
+                    broken = True
+                    continue
+                if cell is None:
+                    continue
+                place = _membership(bounds, cell)
+                if place == "hop":
+                    link(node_id, source)
+                elif place == "cap":
+                    refused.append(node_id)
+            if broken:
+                explained.add(source)
+            if refused:
+                cap_groups.append((source, target, refused))
+            continue
+        if _range_shaped(target) or kind_text not in _EXACT_KINDS:
+            remember(
+                "trace:kind",
+                f"Ребро к {target} не является диапазоном. Связь по его границам не проверена.",
+            )
+            explained.add(source)
+    for source, target, refused in cap_groups[:5]:
+        examples = ", ".join(refused[:3])
+        remember(
+            "trace:cap",
+            f"Ссылка {target} ребра {source} развёрнута не целиком. "
+            f"Узлов этого ответа вне развёртки: {len(refused)}. "
+            f"Примеры: {examples}. Связи для них не подтверждены.",
+        )
+    if len(cap_groups) > 5:
+        remember(
+            "trace:cap",
+            f"Ещё ссылок с неполной развёрткой: {len(cap_groups) - 5}. "
+            "Подсчёт относится к узлам этого ответа trace.",
+        )
+    best: dict[str, tuple[str, ...]] = {}
+    settled: set[str] = set()
+    heap: list[tuple[int, tuple[str, ...], str]] = []
+    for node in parsed_nodes:
+        if _trace_row_key(node) != origin:
+            continue
+        node_id = str(node["node_id"])
+        heapq.heappush(heap, (0, (node_id,), node_id))
+    while heap:
+        edge_count, path, node_id = heapq.heappop(heap)
+        if node_id in settled:
+            continue
+        settled.add(node_id)
+        best[node_id] = path
+        if edge_count >= depth:
+            continue
+        for nxt in adjacency.get(node_id, ()):
+            if nxt in settled:
+                continue
+            heapq.heappush(heap, (edge_count + 1, path + (nxt,), nxt))
+    grouped: dict[str, list[str]] = {}
+    order: list[str] = []
+    for node in parsed_nodes:
+        key = _trace_row_key(node)
+        if not key or key == origin:
+            continue
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(str(node["node_id"]))
+    rows: list[dict[str, Any]] = []
+    unreached: list[str] = []
+    for key in order:
+        ids = grouped[key]
+        candidates = [best[node_id] for node_id in ids if node_id in best]
+        if not candidates:
+            if ids and all(node_id in explained for node_id in ids):
+                continue
+            unreached.append(key)
+            continue
+        chosen = min(candidates, key=lambda item: (len(item) - 1, item))
+        rows.append(
+            {
+                "row_key": key,
+                "depth": len(chosen) - 1,
+                "chain": _compress(chosen, by_id),
+                "path": list(chosen),
+                "node_index": index[chosen[-1]],
+            }
+        )
+    rows.sort(key=lambda item: (item["depth"] != 1, item["node_index"]))
+    return {
+        "schema": False,
+        "rows": rows,
+        "unreached": unreached,
+        "gaps": gaps,
+        "texts": texts,
+        "stopped": document.get("stopped"),
+    }
+
+
+def _catalog_label(catalog: list[dict[str, Any]], row_key: str) -> str:
+    for row in catalog:
+        if str(row.get("row_key") or "") != row_key:
+            continue
+        label = " ".join(str(row.get("label") or "").split())
+        if label:
+            return label
+    return ""
+
+
+def _catalog_match(catalog: list[dict[str, Any]], row_key: str) -> dict[str, Any] | None:
+    for row in catalog:
+        if str(row.get("row_key") or "") == row_key:
+            return row
+    return None
+
+
+def _observation_label(items: list[dict[str, Any]]) -> str:
+    for item in items:
+        label = " ".join(str(item.get("label") or "").split())
+        if label:
+            return label
+    return ""
+
+
+def _observation_items(document: Any) -> list[dict[str, Any]]:
+    if not isinstance(document, dict):
+        return []
+    raw = document.get("observations")
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict)]
+
+
+def _influence_labels(
+    catalog: list[dict[str, Any]], walked: dict[str, Any]
+) -> dict[str, str]:
+    keys: list[str] = []
+    for row in walked["rows"]:
+        key = str(row["row_key"])
+        if key not in keys:
+            keys.append(key)
+        for item in row["chain"]:
+            if item and item not in keys:
+                keys.append(str(item))
+    for key in walked["unreached"]:
+        if key not in keys:
+            keys.append(str(key))
+    return {key: _catalog_label(catalog, key) or key for key in keys}
+
+
+def _influence_step(
+    depth: int,
+    stopped: Any,
+    origin: str,
+    rows: list[dict[str, Any]],
+    labels: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    names = labels or {}
+    return {
+        "kind": "tool",
+        "name": "trace_dependents",
+        "dependent_depth": depth,
+        "stopped": stopped,
+        "origin": origin,
+        "rows": [
+            {
+                "row_key": row["row_key"],
+                "label": names.get(str(row["row_key"])) or row["row_key"],
+                "depth": row["depth"],
+                "chain": list(row["chain"]),
+            }
+            for row in rows
+        ],
+    }
+
+
+def _blocks_empty(gaps: list[str]) -> bool:
+    return any(gap in _EMPTY_BLOCKERS or gap.startswith("observation:") for gap in gaps)
+
+
+def _unique(items: list[str]) -> list[str]:
+    found: list[str] = []
+    for item in items:
+        if item not in found:
+            found.append(item)
+    return found
+
+
+def _compose_influence(
+    walked: dict[str, Any],
+    *,
+    labels: dict[str, str],
+    blocks: dict[str, str],
+    failures: dict[str, str],
+    max_rows: int,
+) -> tuple[str, list[str]]:
+    rows = list(walked["rows"])
+    shown = rows[:max_rows]
+    found = len(rows)
+    gaps = list(walked["gaps"])
+    stopped = walked["stopped"]
+    sections: list[str] = []
+    extras: list[str] = []
+
+    def add_section(title: str, group: list[dict[str, Any]]) -> None:
+        if not group:
+            return
+        chunks = [title]
+        for row in group:
+            key = str(row["row_key"])
+            chunks.append(labels.get(key) or key)
+            mids = [str(item) for item in row["chain"][1:-1] if item]
+            if mids:
+                rendered = ", ".join(labels.get(item) or item for item in mids)
+                chunks.append(f"через {rendered}")
+            if key in failures:
+                chunks.append(failures[key])
+            elif blocks.get(key):
+                chunks.append(blocks[key])
+        sections.append("\n\n".join(chunks))
+
+    add_section("Прямые зависимости", [row for row in shown if row["depth"] == 1])
+    add_section("Косвенные зависимости", [row for row in shown if row["depth"] != 1])
+    for key in failures:
+        gaps.append(f"observation:{key}")
+    if len(shown) < found:
+        gaps.append("trace:rows")
+        extras.append(
+            f"Показаны {len(shown)} из {found} найденных в пределах выполненного обхода."
+        )
+    if stopped == "depth":
+        gaps.append("trace:depth")
+        extras.append(
+            "Обход зависимостей остановлен на глубине. Строки за этой границей не показаны."
+        )
+    if stopped == "cycle":
+        gaps.append("trace:cycle")
+        extras.append("Обход встретил повторное достижение узла. Результат может быть неполным.")
+    if stopped not in _KNOWN_STOPPED:
+        gaps.append("trace:stopped")
+        extras.append("Парсер не сообщил, чем закончился обход. Полнота списка неизвестна.")
+    if walked["unreached"]:
+        gaps.append("trace:edge")
+        for key in walked["unreached"]:
+            label = labels.get(str(key)) or str(key)
+            extras.append(f"Связь со строкой {label} в рёбрах графа не подтверждена.")
+    extras.extend(str(text) for text in walked["texts"])
+    known = stopped in _KNOWN_STOPPED
+    honest = found == 0 and known and stopped != "depth" and not _blocks_empty(gaps)
+    parts: list[str] = []
+    if found or honest:
+        parts.append(_PREFACE)
+    if honest:
+        parts.append(_EMPTY_GRAPH)
+    parts.extend(sections)
+    parts.extend(extra for extra in extras if extra)
+    return "\n\n".join(parts), _unique(gaps)

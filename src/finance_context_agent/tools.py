@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from decimal import Decimal
 from typing import Any
 
 from finance_context_agent.calculate import calculate
@@ -11,7 +12,7 @@ from finance_context_agent.citations import direct_precedents
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.periods import periods_from_question, resolve_periods
 from finance_context_agent.settings import Settings
-from finance_context_agent.text_numbers import fold_decimal
+from finance_context_agent.text_numbers import display_cached, fold_decimal
 
 _WORD = re.compile(r"[0-9A-Za-zА-Яа-яЁё]+")
 _LIVE = frozenset({"mapped", "abstained"})
@@ -447,23 +448,57 @@ def _brief(document: dict[str, Any]) -> dict[str, Any]:
 
 
 def _live_row(row: dict[str, Any]) -> dict[str, Any] | None:
-    if row.get("disposition") not in _LIVE:
+    disposition = row.get("disposition")
+    published = disposition is None and row.get("kind") == "fact"
+    if disposition not in _LIVE and not published:
         return None
     label = str(row.get("label") or "").strip()
     if not label or label.casefold() == "none":
         return None
     summary = row.get("numeric_summary") if isinstance(row.get("numeric_summary"), dict) else {}
     hints = row.get("hints") if isinstance(row.get("hints"), dict) else {}
+    unit = _unit(row)
+    figures = _summary_figures(summary) or _scalar_figures(row) or {}
     return {
         "label": label,
-        "first": summary.get("first"),
-        "last": summary.get("last"),
-        "minimum": summary.get("minimum"),
-        "maximum": summary.get("maximum"),
-        "n": summary.get("n"),
-        "constant": summary.get("constant"),
+        "first": figures.get("first"),
+        "last": figures.get("last"),
+        "minimum": figures.get("minimum"),
+        "maximum": figures.get("maximum"),
+        "n": figures.get("n"),
+        "constant": figures.get("constant"),
         "scale": str(hints.get("scale") or ""),
-        "unit": _unit(row),
+        "unit": unit,
+    }
+
+
+def _summary_figures(summary: dict[str, Any]) -> dict[str, Any] | None:
+    if summary.get("n") or summary.get("first") is not None:
+        return summary
+    return None
+
+
+def _scalar_figures(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Point values left of the period ruler. Empty when the row has none."""
+    percent = "%" in _unit(row)
+    numbers: list[tuple[Decimal, str]] = []
+    for cell in row.get("cells") or []:
+        if not isinstance(cell, dict) or cell.get("role") != "value":
+            continue
+        folded = fold_decimal(cell.get("cached_value"))
+        shown = display_cached(cell.get("cached_value"), percent=percent)
+        if folded is None or shown is None:
+            continue
+        numbers.append((Decimal(folded), shown))
+    if not numbers:
+        return None
+    return {
+        "first": numbers[0][1],
+        "last": numbers[-1][1],
+        "minimum": min(numbers)[1],
+        "maximum": max(numbers)[1],
+        "n": len(numbers),
+        "constant": len({value for value, _shown in numbers}) <= 1,
     }
 
 
