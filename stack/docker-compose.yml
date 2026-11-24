@@ -1,0 +1,254 @@
+# Builder, analysis service and agent with one Redis and one MinIO.
+# Configuration comes from stack/.env through ${...} interpolation only.
+# There is no env_file: a copied repo .env would bring loopback URLs
+# (127.0.0.1) into the containers. See .env.example for every variable.
+name: finance-stack
+
+services:
+  # Redis of the builder (database 0) and the analysis service (database 1).
+  # 15 is used by the pytest suites of the sibling repos.
+  redis:
+    image: redis:8.6.8-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --requirepass
+      - ${REDIS_PASSWORD:-devpassword}
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-2gb}
+      - --maxmemory-policy
+      - noeviction
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-devpassword}
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # The region is ap-northeast-1 on purpose. The analysis service engine
+  # (Wren) hardcodes that region for MinIO, so the server, the bucket and
+  # the builder must use the same one.
+  minio:
+    image: alpine/minio:RELEASE.2025-10-15T17-29-55Z
+    user: "0:0"
+    command: ["server", "/data", "--console-address", ":9001"]
+    ports:
+      - "127.0.0.1:${MINIO_HOST_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9001}:9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_REGION: ap-northeast-1
+      MINIO_SITE_REGION: ap-northeast-1
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  minio-init:
+    image: alpine/minio:RELEASE.2025-10-15T17-29-55Z
+    user: "0:0"
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "apk add --no-cache minio-client && mcli alias set local http://minio:9000 \"$$MINIO_ROOT_USER\" \"$$MINIO_ROOT_PASSWORD\" && mcli mb --ignore-existing --region ap-northeast-1 local/finance-context"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    restart: "no"
+
+  # finance-context-builder (FCB). Parses a workbook into a job.
+  # REDIS_URL carries no userinfo; the password goes in REDIS_PASSWORD.
+  # The default context is a sibling checkout; a relative path is resolved
+  # from this directory (stack/).
+  finance-context:
+    build:
+      context: ${FCB_CONTEXT:-../../finance-context-builder}
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${BUILDER_HOST_PORT:-8080}:8080"
+    environment:
+      DATA_DIR: /app/data
+      REDIS_URL: redis://redis:6379/0
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-devpassword}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_BUCKET: finance-context
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_REGION: ap-northeast-1
+    # 4 GiB container. One job stops at 1536 MiB RSS.
+    mem_limit: 4g
+    volumes:
+      - finance-context-data:/app/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    depends_on:
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+  # finance-analysis-service (FAS). Its worker and scheduler run inside
+  # this container. A model stage stays off until both its URL and its
+  # model name are set. RERANK_DIALECT cannot be blank (cohere or tei).
+  # The Redis URL carries the password; redis-py accepts that form.
+  finance-analysis:
+    build:
+      context: ${FAS_CONTEXT:-../../finance-analysis-service}
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${FAS_HOST_PORT:-8088}:8080"
+    environment:
+      FAS_DATA_DIR: /data
+      FAS_HOST: 0.0.0.0
+      FAS_PORT: "8080"
+      FAS_EMBEDDED_WORKERS: "true"
+      FAS_IN_CONTAINER: "true"
+      FAS_REDIS_URL: redis://:${REDIS_PASSWORD:-devpassword}@redis:6379/1
+      FAS_S3_BUCKET: finance-context
+      FAS_S3_PREFIX: fas
+      FAS_S3_ENDPOINT: http://minio:9000
+      FAS_S3_REGION: ap-northeast-1
+      FAS_S3_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      FAS_S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      FAS_S3_SSL: "false"
+      BUILDER_BASE_URL: http://finance-context:8080
+      EMBED_BASE_URL: ${FAS_EMBED_BASE_URL:-}
+      EMBED_MODEL: ${FAS_EMBED_MODEL:-}
+      RERANK_BASE_URL: ${FAS_RERANK_BASE_URL:-}
+      RERANK_MODEL: ${FAS_RERANK_MODEL:-}
+      RERANK_DIALECT: ${FAS_RERANK_DIALECT:-cohere}
+      CLM_BASE_URL: ${FAS_CLM_BASE_URL:-}
+      CLM_MODEL: ${FAS_CLM_MODEL:-}
+      CLM_API_KEY: ${FAS_CLM_API_KEY:-}
+      LLM_BASE_URL: ${FAS_LLM_BASE_URL:-}
+      LLM_MODEL: ${FAS_LLM_MODEL:-}
+      LLM_API_KEY: ${FAS_LLM_API_KEY:-}
+    volumes:
+      - fas-data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/ready')",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    depends_on:
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      finance-context:
+        condition: service_healthy
+
+  # The agent. It calls the builder only; it does not call the analysis
+  # service yet. Its models stay on the host by default.
+  agent:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${AGENT_HOST_PORT:-8090}:8090"
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8090"
+      REDIS_URL: redis://:${REDIS_PASSWORD:-devpassword}@agent-redis:6379/0
+      PARSER_BASE_URL: http://finance-context:8080
+      LLM_BASE_URL: ${AGENT_LLM_BASE_URL:-http://host.docker.internal:1234/v1}
+      LLM_MODEL: ${AGENT_LLM_MODEL:-local}
+      LLM_API_KEY: ${AGENT_LLM_API_KEY:-}
+      RANKER_BASE_URL: ${AGENT_RANKER_BASE_URL:-http://host.docker.internal:8700/v1/systemone}
+      RANKER_MODEL: ${AGENT_RANKER_MODEL:-clm-latest}
+      RANKER_API_KEY: ${AGENT_RANKER_API_KEY:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os,urllib.request; port=os.environ.get('PORT') or '8090'; urllib.request.urlopen('http://127.0.0.1:%s/healthz' % port)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    depends_on:
+      agent-redis:
+        condition: service_healthy
+      finance-context:
+        condition: service_healthy
+
+  # Dialog checkpoints of the agent. They need a RediSearch index, and Redis
+  # creates one only in database 0. The builder queue already uses database 0
+  # of the shared Redis, so the agent gets its own. The port is not published.
+  agent-redis:
+    image: redis:8.6.8-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --requirepass
+      - ${REDIS_PASSWORD:-devpassword}
+      - --maxmemory
+      - ${AGENT_REDIS_MAXMEMORY:-1gb}
+      - --maxmemory-policy
+      - noeviction
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-devpassword}
+    volumes:
+      - agent-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  agent-redis-data:
+  minio-data:
+  finance-context-data:
+  fas-data:
