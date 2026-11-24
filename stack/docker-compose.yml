@@ -1,12 +1,12 @@
-# Builder, analysis service and agent with one Redis and one MinIO.
-# Configuration comes from stack/.env through ${...} interpolation only.
-# There is no env_file: a copied repo .env would bring loopback URLs
-# (127.0.0.1) into the containers. See .env.example for every variable.
+# Парсер, сервис анализа и агент с одним Redis и одним MinIO.
+# Конфигурация берётся из stack/.env только через подстановку ${...}.
+# env_file нет: скопированный .env репозитория принёс бы в контейнеры
+# loopback-адреса (127.0.0.1). Все переменные описаны в .env.example.
 name: finance-stack
 
 services:
-  # Redis of the builder (database 0) and the analysis service (database 1).
-  # 15 is used by the pytest suites of the sibling repos.
+  # Redis парсера (база 0) и сервиса анализа (база 1).
+  # База 15 занята pytest-наборами соседних репозиториев.
   redis:
     image: redis:8.6.8-alpine
     command:
@@ -34,9 +34,9 @@ services:
       retries: 10
     restart: unless-stopped
 
-  # The region is ap-northeast-1 on purpose. The analysis service engine
-  # (Wren) hardcodes that region for MinIO, so the server, the bucket and
-  # the builder must use the same one.
+  # Регион ap-northeast-1 выбран намеренно. Движок сервиса анализа
+  # (Wren) жёстко задаёт этот регион для MinIO, поэтому сервер, бакет и
+  # парсер должны использовать тот же.
   minio:
     image: alpine/minio:RELEASE.2025-10-15T17-29-55Z
     user: "0:0"
@@ -73,10 +73,10 @@ services:
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
     restart: "no"
 
-  # finance-context-builder (FCB). Parses a workbook into a job.
-  # REDIS_URL carries no userinfo; the password goes in REDIS_PASSWORD.
-  # The default context is a sibling checkout; a relative path is resolved
-  # from this directory (stack/).
+  # finance-context-builder (FCB). Разбирает рабочую книгу в job.
+  # В REDIS_URL нет userinfo; пароль передаётся в REDIS_PASSWORD.
+  # Контекст по умолчанию - соседний checkout; относительный путь считается
+  # от этого каталога (stack/).
   finance-context:
     build:
       context: ${FCB_CONTEXT:-../../finance-context-builder}
@@ -93,7 +93,7 @@ services:
       MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
       MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
       MINIO_REGION: ap-northeast-1
-    # 4 GiB container. One job stops at 1536 MiB RSS.
+    # Контейнер на 4 GiB. Один job останавливается на 1536 MiB RSS.
     mem_limit: 4g
     volumes:
       - finance-context-data:/app/data
@@ -117,10 +117,10 @@ services:
       minio-init:
         condition: service_completed_successfully
 
-  # finance-analysis-service (FAS). Its worker and scheduler run inside
-  # this container. A model stage stays off until both its URL and its
-  # model name are set. RERANK_DIALECT cannot be blank (cohere or tei).
-  # The Redis URL carries the password; redis-py accepts that form.
+  # finance-analysis-service (FAS). Его worker и scheduler работают внутри
+  # этого контейнера. Стадия с моделью выключена, пока не заданы и её URL,
+  # и имя модели. RERANK_DIALECT не может быть пустым (cohere или tei).
+  # В URL Redis есть пароль; redis-py принимает такую форму.
   finance-analysis:
     build:
       context: ${FAS_CONTEXT:-../../finance-analysis-service}
@@ -180,8 +180,8 @@ services:
       finance-context:
         condition: service_healthy
 
-  # The agent. It calls the builder only; it does not call the analysis
-  # service yet. Its models stay on the host by default.
+  # Агент. Он обращается только к парсеру; к сервису анализа
+  # пока не обращается. Его модели по умолчанию остаются на хосте.
   agent:
     build:
       context: ..
@@ -220,9 +220,9 @@ services:
       finance-context:
         condition: service_healthy
 
-  # Dialog checkpoints of the agent. They need a RediSearch index, and Redis
-  # creates one only in database 0. The builder queue already uses database 0
-  # of the shared Redis, so the agent gets its own. The port is not published.
+  # Checkpoints диалога агента. Им нужен индекс RediSearch, а Redis
+  # создаёт его только в базе 0. Очередь парсера уже занимает базу 0
+  # общего Redis, поэтому у агента свой. Порт не публикуется.
   agent-redis:
     image: redis:8.6.8-alpine
     command:
@@ -248,8 +248,8 @@ services:
       retries: 10
     restart: unless-stopped
 
-  # Local stand-in for CLM (dev only). Starts with --profile local-models.
-  # The agent does not depend on it, so the default `up` is unchanged.
+  # Локальная замена CLM (только для разработки). Запускается с --profile local-models.
+  # Агент от неё не зависит, поэтому обычный `up` не меняется.
   clm:
     profiles: ["local-models"]
     build: ./clm-emulator

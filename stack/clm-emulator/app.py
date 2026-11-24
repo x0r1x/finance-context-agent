@@ -1,7 +1,7 @@
-"""Local stand-in for the CLM choice model (dev only, not the bank CLM).
+"""Локальная замена модели выбора CLM (только для разработки, это не банковский CLM).
 
 POST /v1/systemone  {model, state, questions}  ->  {answers: {name: {choice, probabilities}}}
-Probabilities come from the top logprobs of the label token in an Ollama chat reply.
+Вероятности берутся из top logprobs токена-метки в ответе Ollama chat.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from fastapi import FastAPI, HTTPException, Request
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("clm-emulator")
 
-LABELS = string.ascii_uppercase + string.ascii_lowercase  # 52 single-character labels
+LABELS = string.ascii_uppercase + string.ascii_lowercase  # 52 однобуквенные метки
 
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://host.docker.internal:11434").rstrip("/")
 MODEL = os.environ.get("CLM_EMULATOR_MODEL", "gpt-oss:20b")
@@ -72,7 +72,7 @@ def build_prompt(state: str, instructions: str, labeled: list[tuple[str, str, st
 
 
 def distribution(entry: dict[str, Any], labels: set[str]) -> dict[str, float]:
-    """Softmax over the labels present among top_logprobs; absent labels get 0."""
+    """Softmax по меткам, присутствующим среди top_logprobs; у отсутствующих меток 0."""
     found: dict[str, float] = {}
     for item in entry.get("top_logprobs") or []:
         token = str(item.get("token", "")).strip()

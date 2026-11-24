@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Smoke check of the full stack (stack/docker-compose.yml).
-# Without arguments: GET the readiness probe of builder, analysis service and agent.
-# With a path to an .xlsx: also upload it to the builder, wait for the job, load it
-# into the analysis service, print its book summary, then print the agent model list.
-# Usage: scripts/stack-smoke.sh [path/to/book.xlsx]
-# Env: BUILDER_HOST_PORT (8080), FAS_HOST_PORT (8088), AGENT_HOST_PORT (8090),
-#      SMOKE_HOST (127.0.0.1), SMOKE_TIMEOUT_SEC (300, for the job and for the load),
+# Smoke-проверка полного стека (stack/docker-compose.yml).
+# Без аргументов: GET на readiness-проверку парсера, сервиса анализа и агента.
+# С путём к .xlsx: дополнительно загружает файл в парсер, ждёт job, загружает его
+# в сервис анализа, печатает сводку по книге, затем печатает список моделей агента.
+# Использование: scripts/stack-smoke.sh [path/to/book.xlsx]
+# Переменные окружения: BUILDER_HOST_PORT (8080), FAS_HOST_PORT (8088), AGENT_HOST_PORT (8090),
+#      SMOKE_HOST (127.0.0.1), SMOKE_TIMEOUT_SEC (300, для job и для загрузки),
 #      SMOKE_POLL_SEC (2), OUT_DIR, RUN_DIR.
-# The builder loads a book into the analysis service only for status succeeded.
-# A degraded job fails this script.
+# Парсер загружает книгу в сервис анализа только при статусе succeeded.
+# Job со статусом degraded роняет этот скрипт.
 
 # shellcheck source=common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
@@ -23,7 +23,7 @@ FAS_URL="http://${SMOKE_HOST}:${FAS_HOST_PORT:-8088}"
 AGENT_URL="http://${SMOKE_HOST}:${AGENT_HOST_PORT:-8090}"
 SMOKE_TIMEOUT_SEC="${SMOKE_TIMEOUT_SEC:-300}"
 SMOKE_POLL_SEC="${SMOKE_POLL_SEC:-2}"
-# Labels only. FAS does not authenticate these headers.
+# Только метки. FAS не проверяет эти заголовки.
 ACTOR_HEADERS=(-H "X-User-Id: stack-smoke" -H "X-Client-Id: stack-smoke")
 
 die() {
@@ -32,8 +32,8 @@ die() {
   exit 1
 }
 
-# Usage: fetch URL OUTFILE [curl args...]
-# Prints the HTTP status. curl prints 000 on a connection error; that does not stop the script.
+# Использование: fetch URL OUTFILE [curl args...]
+# Печатает HTTP-статус. При ошибке соединения curl печатает 000; скрипт при этом не останавливается.
 fetch() {
   local url="$1"
   local outfile="$2"
@@ -41,7 +41,7 @@ fetch() {
   curl -sS --max-time 60 -o "$outfile" -w "%{http_code}" "$@" "$url" 2>"${outfile}.err" || true
 }
 
-# Usage: check_ready NAME URL OUTFILE
+# Использование: check_ready NAME URL OUTFILE
 check_ready() {
   local name="$1"
   local url="$2"
@@ -74,7 +74,7 @@ fi
 
 deadline=$(( $(date +%s) + SMOKE_TIMEOUT_SEC ))
 
-# 1. Upload to the builder. 202 for a new or reused job.
+# 1. Загрузка в парсер. 202 для нового или переиспользованного job.
 code="$(fetch "${FCB_URL}/v1/context-jobs" "$RUN_DIR/fcb-upload.json" -F "file=@${xlsx}")"
 if [[ "$code" != "200" && "$code" != "202" ]]; then
   die "upload expected HTTP 202, got ${code}: $(head -c 300 "$RUN_DIR/fcb-upload.json" 2>/dev/null)"
@@ -83,7 +83,7 @@ job_id="$(json_field "$RUN_DIR/fcb-upload.json" job_id)"
 [[ -n "$job_id" ]] || die "upload response has no job_id"
 echo "OK    uploaded job_id=${job_id}"
 
-# 2. Poll the job. Statuses: queued, running, then succeeded, degraded, needs_input or failed.
+# 2. Опрос job. Статусы: queued, running, затем succeeded, degraded, needs_input или failed.
 status=""
 while :; do
   code="$(fetch "${FCB_URL}/v1/context-jobs/${job_id}" "$RUN_DIR/fcb-job.json")"
@@ -103,7 +103,7 @@ while :; do
 done
 echo "OK    builder job succeeded"
 
-# 3. Ask the analysis service to load it. 200 with loaded=true, or 202 with an operation.
+# 3. Просим сервис анализа загрузить книгу. 200 с loaded=true или 202 с операцией.
 code="$(fetch "${FAS_URL}/v1/books/${job_id}:load" "$RUN_DIR/fas-load.json" -X POST "${ACTOR_HEADERS[@]}")"
 case "$code" in
   200)
@@ -114,7 +114,7 @@ case "$code" in
     op_id="$(json_field "$RUN_DIR/fas-load.json" id)"
     [[ -n "$op_id" ]] || die "load answered 202 without an operation id"
     while :; do
-      # wait_ms is capped by OPERATION_WAIT_MAX_MS on the server (30000 by default).
+      # wait_ms ограничен на сервере значением OPERATION_WAIT_MAX_MS (по умолчанию 30000).
       code="$(fetch "${FAS_URL}/v1/operations/${op_id}?wait_ms=10000" "$RUN_DIR/fas-op.json" "${ACTOR_HEADERS[@]}")"
       [[ "$code" == "200" ]] || die "operation ${op_id} expected HTTP 200, got ${code}"
       op_status="$(json_field "$RUN_DIR/fas-op.json" status)"
@@ -129,7 +129,7 @@ case "$code" in
 esac
 echo "OK    analysis service load finished"
 
-# 4. Read the book. 202 here means another operation is running; wait like above.
+# 4. Чтение книги. 202 здесь значит, что идёт другая операция; ждём так же, как выше.
 while :; do
   code="$(fetch "${FAS_URL}/v1/books/${job_id}" "$RUN_DIR/fas-book.json" "${ACTOR_HEADERS[@]}")"
   [[ "$code" == "200" || "$code" == "202" ]] || die "book read expected HTTP 200, got ${code}"
@@ -143,7 +143,7 @@ echo "OK    book job_id=${job_id} loaded=true build_key=$(json_field "$RUN_DIR/f
   "builds=$(json_field "$RUN_DIR/fas-book.json" build_count)" \
   "coverage=$(json_field "$RUN_DIR/fas-book.json" coverage_summary.status)"
 
-# 5. Agent model list.
+# 5. Список моделей агента.
 code="$(fetch "${AGENT_URL}/v1/models" "$RUN_DIR/agent-models.json")"
 [[ "$code" == "200" ]] || die "agent /v1/models expected HTTP 200, got ${code}"
 echo "OK    agent models: $(python3 -c '
