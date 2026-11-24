@@ -246,6 +246,36 @@ services:
       retries: 10
     restart: unless-stopped
 
+  # Local stand-in for CLM (dev only). Starts with --profile local-models.
+  # The agent does not depend on it, so the default `up` is unchanged.
+  clm:
+    profiles: ["local-models"]
+    build: ./clm-emulator
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${CLM_HOST_PORT:-8700}:8700"
+    environment:
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      CLM_EMULATOR_MODEL: ${CLM_EMULATOR_MODEL:-gpt-oss:20b}
+      CLM_EMULATOR_THINK: ${CLM_EMULATOR_THINK:-low}
+      CLM_EMULATOR_NUM_PREDICT: ${CLM_EMULATOR_NUM_PREDICT:-512}
+      CLM_EMULATOR_CONCURRENCY: ${CLM_EMULATOR_CONCURRENCY:-2}
+      CLM_EMULATOR_TIMEOUT_SEC: ${CLM_EMULATOR_TIMEOUT_SEC:-120}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8700/healthz')",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
 volumes:
   redis-data:
   agent-redis-data:
