@@ -135,7 +135,7 @@ docker compose -f stack/docker-compose.yml down
 
 `stack-smoke.sh` проверяет готовность трёх сервисов. С путём к `.xlsx` он ещё загружает книгу в парсер, ждёт задачу, загружает её в сервис анализа, печатает одну строку со сводкой книги и печатает `GET /v1/models` агента. `SMOKE_TIMEOUT_SEC` (по умолчанию 300) ограничивает каждое ожидание. Задача должна закончиться как `succeeded`; сервис анализа не загружает `degraded`.
 
-Без банковских моделей можно включить профиль `local-models`: сервис `clm` эмулирует модель выбора CLM поверх Ollama на хосте (по умолчанию `gpt-oss:20b`; это заглушка для разработки, не банковский CLM). Пропишите адреса моделей в `stack/.env` и запустите профиль; подробности в `stack/clm-emulator/README.md`.
+Без банковских моделей можно включить профиль `local-models`: сервис `clm` эмулирует модель выбора CLM поверх Ollama на хосте (по умолчанию `gpt-oss:20b`; это заглушка для разработки, не банковский CLM). Пропишите адреса моделей в `stack/.env` и запустите профиль; подробности в `stack/clm-emulator/README.md`. Сервис анализа сопоставляет строки, только если задана модель embedding или rerank; подойдёт `bge-m3` в Ollama (`ollama pull bge-m3`). Холодная локальная модель отвечает дольше, чем ждёт сервис анализа по умолчанию (embed 2 с, CLM 10 с), поэтому пример поднимает оба таймаута.
 
 ```bash
 docker compose -f stack/docker-compose.yml --profile local-models up -d --build --wait
@@ -147,6 +147,10 @@ AGENT_LLM_MODEL=gpt-oss:20b
 AGENT_RANKER_BASE_URL=http://clm:8700/v1/systemone
 FAS_CLM_BASE_URL=http://clm:8700/v1/systemone
 FAS_CLM_MODEL=clm-emulator
+FAS_CLM_TIMEOUT_SEC=120
+FAS_EMBED_BASE_URL=http://host.docker.internal:11434
+FAS_EMBED_MODEL=bge-m3
+FAS_EMBED_TIMEOUT_SEC=60
 ```
 
 `down -v` удаляет и тома (Redis, MinIO, данные парсера, данные сервиса анализа). Не запускайте одновременно собственные локальные Compose-файлы парсера и сервиса анализа и корневой `docker-compose.yml` этого репозитория: они публикуют те же порты хоста.
