@@ -135,6 +135,20 @@ docker compose -f stack/docker-compose.yml down
 
 `stack-smoke.sh` checks readiness of the three services. With an `.xlsx` it also uploads the book to the builder, waits for the job, loads it into the analysis service, prints a one-line book summary, and prints `GET /v1/models` of the agent. `SMOKE_TIMEOUT_SEC` (default 300) bounds each wait. The job must end as `succeeded`; the analysis service does not load a `degraded` one.
 
+Without bank models, the optional `local-models` profile adds `clm`, an emulator of the CLM choice model on top of Ollama on the host (`gpt-oss:20b` by default; a dev stand-in, not the bank CLM). Set the model URLs in `stack/.env` and start the profile; see `stack/clm-emulator/README.md`.
+
+```bash
+docker compose -f stack/docker-compose.yml --profile local-models up -d --build --wait
+```
+
+```bash
+AGENT_LLM_BASE_URL=http://host.docker.internal:11434/v1
+AGENT_LLM_MODEL=gpt-oss:20b
+AGENT_RANKER_BASE_URL=http://clm:8700/v1/systemone
+FAS_CLM_BASE_URL=http://clm:8700/v1/systemone
+FAS_CLM_MODEL=clm-emulator
+```
+
 `down -v` also removes the volumes (Redis, MinIO, builder data, analysis data). Do not run the own local Compose files of the builder or the analysis service, or the root `docker-compose.yml` of this repo, at the same time: they publish the same host ports.
 
 ## Ask a question
