@@ -15,6 +15,7 @@
 - [Переменные](#переменные)
 - [Локальный запуск](#локальный-запуск)
 - [Docker](#docker)
+- [Весь стек](#весь-стек)
 - [Вопрос](#вопрос)
 - [HTTP API](#http-api)
 - [Чаты](#чаты)
@@ -103,6 +104,38 @@ docker compose up --build
 ```
 
 API опубликован на `127.0.0.1:8090`. Процесс слушает `PORT` (по умолчанию 8090); проброс порта в compose берёт тот же `PORT`. Redis остаётся в сети compose, порт 6379 наружу не публикуется. Пароль `devpassword` — локальный дефолт; его меняет `REDIS_PASSWORD`. Парсер и сервер модели должны слушать gateway хоста: контейнер ходит на `host.docker.internal`.
+
+## Весь стек
+
+`stack/docker-compose.yml` собирает и запускает весь проект: finance-context-builder, finance-analysis-service, этого агента, два Redis и один MinIO. Проект Compose называется `finance-stack`. Модели (LLM, CLM, embedding, rerank) остаются снаружи; стек только указывает на них.
+
+| Сервис | Порт хоста | Примечание |
+| --- | --- | --- |
+| `finance-context` (парсер) | `127.0.0.1:8080` | Redis, база 0 |
+| `finance-analysis` | `127.0.0.1:8088` | Redis, база 1. Воркер и планировщик работают внутри контейнера |
+| `agent` | `127.0.0.1:8090` | Свой Redis `agent-redis`, база 0, порт не публикуется. Ходит только в парсер |
+| `redis` | `127.0.0.1:6379` | Пароль `REDIS_PASSWORD` (по умолчанию `devpassword`). У Redis агента тот же пароль |
+| `minio` | `127.0.0.1:9000`, консоль `9001` | Бакет `finance-context`, регион `ap-northeast-1`, пользователь и пароль `minioadmin` |
+
+Настройки берутся из `stack/.env`. Compose читает его только для подстановки `${...}` в compose-файле; в контейнеры файл не попадает. `stack/.env.example` перечисляет все переменные с их значениями по умолчанию. Файл необязателен. Главная причина его создать — адреса моделей: `AGENT_LLM_*` и `AGENT_RANKER_*` для агента, `FAS_EMBED_*`, `FAS_RERANK_*`, `FAS_CLM_*` и `FAS_LLM_*` для сервиса анализа. Стадия модели в сервисе анализа выключена, пока не заданы и адрес, и имя модели. Модель на хосте доступна как `host.docker.internal`.
+
+Парсер и сервис анализа собираются из соседних checkout: склонируйте `finance-context-builder` и `finance-analysis-service` рядом с этим репозиторием. `FCB_CONTEXT` и `FAS_CONTEXT` в `stack/.env` меняют эти пути. Относительный путь считается от `stack/`. По умолчанию:
+
+```bash
+FCB_CONTEXT=../../finance-context-builder
+FAS_CONTEXT=../../finance-analysis-service
+```
+
+```bash
+cp stack/.env.example stack/.env   # необязательно
+docker compose -f stack/docker-compose.yml up -d --build --wait
+scripts/stack-smoke.sh path/to/book.xlsx
+docker compose -f stack/docker-compose.yml down
+```
+
+`stack-smoke.sh` проверяет готовность трёх сервисов. С путём к `.xlsx` он ещё загружает книгу в парсер, ждёт задачу, загружает её в сервис анализа, печатает одну строку со сводкой книги и печатает `GET /v1/models` агента. `SMOKE_TIMEOUT_SEC` (по умолчанию 300) ограничивает каждое ожидание. Задача должна закончиться как `succeeded`; сервис анализа не загружает `degraded`.
+
+`down -v` удаляет и тома (Redis, MinIO, данные парсера, данные сервиса анализа). Не запускайте одновременно собственные локальные Compose-файлы парсера и сервиса анализа и корневой `docker-compose.yml` этого репозитория: они публикуют те же порты хоста.
 
 ## Вопрос
 

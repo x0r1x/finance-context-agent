@@ -15,6 +15,7 @@ The questions the agent asks the user are in Russian, because the prompts are Ru
 - [Environment](#environment)
 - [Local run](#local-run)
 - [Docker](#docker)
+- [Full stack](#full-stack)
 - [Ask a question](#ask-a-question)
 - [HTTP API](#http-api)
 - [Chat clients](#chat-clients)
@@ -103,6 +104,38 @@ docker compose up --build
 ```
 
 The API is published on `127.0.0.1:8090`. The process binds `PORT` (default 8090); the compose port mapping uses the same `PORT`. Redis is on the compose network only; port 6379 is not published. The compose password `devpassword` is the local default; `REDIS_PASSWORD` changes it. The parser and the model must listen on the host gateway, because the container calls `host.docker.internal`.
+
+## Full stack
+
+`stack/docker-compose.yml` builds and runs the whole project: finance-context-builder, finance-analysis-service, this agent, two Redis instances and one MinIO. The Compose project is `finance-stack`. The models (LLM, CLM, embedding, rerank) stay outside; the stack only points at them.
+
+| Service | Host port | Notes |
+| --- | --- | --- |
+| `finance-context` (builder) | `127.0.0.1:8080` | Redis database 0 |
+| `finance-analysis` | `127.0.0.1:8088` | Redis database 1. Worker and scheduler run inside the container |
+| `agent` | `127.0.0.1:8090` | Own Redis `agent-redis`, database 0, port not published. Calls the builder only |
+| `redis` | `127.0.0.1:6379` | Password `REDIS_PASSWORD` (default `devpassword`). The agent Redis uses the same password |
+| `minio` | `127.0.0.1:9000`, console `9001` | Bucket `finance-context`, region `ap-northeast-1`, user and password `minioadmin` |
+
+Settings come from `stack/.env`. Compose reads it only to fill `${...}` in the compose file; it is not passed into the containers. `stack/.env.example` lists every variable with its default. The file is optional. Model URLs are the main reason to create it: `AGENT_LLM_*` and `AGENT_RANKER_*` for the agent, `FAS_EMBED_*`, `FAS_RERANK_*`, `FAS_CLM_*` and `FAS_LLM_*` for the analysis service. A model stage of the analysis service stays off until its URL and model name are both set. A model on the host is reached as `host.docker.internal`.
+
+Builder and analysis service are built from sibling checkouts: clone `finance-context-builder` and `finance-analysis-service` next to this repo. `FCB_CONTEXT` and `FAS_CONTEXT` in `stack/.env` change those paths. A relative path is resolved from `stack/`. The defaults:
+
+```bash
+FCB_CONTEXT=../../finance-context-builder
+FAS_CONTEXT=../../finance-analysis-service
+```
+
+```bash
+cp stack/.env.example stack/.env   # optional
+docker compose -f stack/docker-compose.yml up -d --build --wait
+scripts/stack-smoke.sh path/to/book.xlsx
+docker compose -f stack/docker-compose.yml down
+```
+
+`stack-smoke.sh` checks readiness of the three services. With an `.xlsx` it also uploads the book to the builder, waits for the job, loads it into the analysis service, prints a one-line book summary, and prints `GET /v1/models` of the agent. `SMOKE_TIMEOUT_SEC` (default 300) bounds each wait. The job must end as `succeeded`; the analysis service does not load a `degraded` one.
+
+`down -v` also removes the volumes (Redis, MinIO, builder data, analysis data). Do not run the own local Compose files of the builder or the analysis service, or the root `docker-compose.yml` of this repo, at the same time: they publish the same host ports.
 
 ## Ask a question
 
