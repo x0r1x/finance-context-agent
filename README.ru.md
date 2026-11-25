@@ -15,6 +15,7 @@
 - [Переменные](#переменные)
 - [Локальный запуск](#локальный-запуск)
 - [Docker](#docker)
+- [Весь стек](#весь-стек)
 - [Вопрос](#вопрос)
 - [HTTP API](#http-api)
 - [Чаты](#чаты)
@@ -35,7 +36,7 @@ Excel разбирает finance-context-builder. Загрузка остаёт�
 - finance-context-builder на `http://127.0.0.1:8080`, джоба в статусе `succeeded`.
 - OpenAI-совместимая модель на `http://127.0.0.1:1234/v1`. Ожидаемый сервер — LM Studio на хосте.
 - Gemma на этом адресе пишет ответ и вызывает инструменты. CLM на `RANKER_BASE_URL` на каждом ходе выбирает `books` или `other`, затем говорит Gemma. Саммари с именем файла — этот выбор, затем код вызывает `open_book` и `book_brief`, затем Gemma без инструментов. Вопрос о строке идёт в лексический поиск и, если подписей несколько, ещё в один выбор CLM. Ошибка CLM не блокирует вопрос о книге.
-- Redis 8 для снимков диалога. `docker compose` поднимает его сам. Процессу на хосте нужен Redis, доступный по `REDIS_URL`.
+- Redis 8 для снимков диалога. `docker compose` поднимает для агента собственный Redis. Процессу на хосте нужен Redis, доступный по `REDIS_URL`.
 
 ## Переменные
 
@@ -51,7 +52,7 @@ Excel разбирает finance-context-builder. Загрузка остаёт�
 | `RANKER_BASE_URL` | `http://127.0.0.1:8700/v1/systemone` | Выбор CLM. Внутри контейнера loopback-хост переписывается на `host.docker.internal`. Путь сохраняется. Каждый ход выбирает `books` или `other`. Несколько подписей или имён файлов спрашивают его ещё раз |
 | `RANKER_API_KEY` | пусто | Уходит как `Authorization: Bearer …`, если задан |
 | `RANKER_MODEL` | `clm-latest` | Имя модели в запросе ранкера |
-| `REDIS_URL` | `redis://localhost:6379/0` | Снимки диалогов. Незаданный в Compose `REDIS_URL` — `redis://:devpassword@redis:6379/0`. Пароль этого Redis — `REDIS_PASSWORD` |
+| `REDIS_URL` | `redis://localhost:6379/0` | Снимки диалогов. Незаданный в Compose `REDIS_URL` — `redis://:devpassword@agent-redis:6379/0`; пароль меняет переменная оболочки `REDIS_PASSWORD` |
 | `HOST` | `0.0.0.0` | Адрес процесса. Compose всегда ставит `0.0.0.0` |
 | `PORT` | `8090` | Порт процесса |
 | `CHECKPOINT_TTL_MINUTES` | `1440` | Время жизни снимка без обращений, не меньше 1 минуты |
@@ -68,7 +69,7 @@ Excel разбирает finance-context-builder. Загрузка остаёт�
 | `DEPENDENT_OBSERVATION_LIMIT` | `8` | Наблюдений на одну зависимую строку, от 1 до 48 |
 | `LANGGRAPH_STRICT_MSGPACK` | `true` | Строгая сериализация снимка |
 
-Скопируйте `.env.example` в `.env`, чтобы заменить значение по умолчанию. `uv run` и Compose читают этот файл. Для Compose файл необязателен. Пустое значение оставляет дефолт. Значение из файла заменяет дефолт. Число вне диапазона из таблицы останавливает процесс при старте. Переменные процесса важнее `.env`. Незаданный `REDIS_URL` внутри Compose — `redis://:devpassword@redis:6379/0`. Пароль этого Redis — `REDIS_PASSWORD`. Внутри контейнера петлевые хосты парсера, модели и ранкера становятся `host.docker.internal`.
+Скопируйте `.env.example` в `.env`, чтобы заменить значение по умолчанию. `uv run` и Compose читают этот файл. Для Compose файл необязателен. Пустое значение оставляет дефолт. Значение из файла заменяет дефолт. Число вне диапазона из таблицы останавливает процесс при старте. Переменные процесса важнее `.env`. В Compose `REDIS_URL` и `REDIS_PASSWORD` берутся из оболочки, а не из этого файла; незаданный `REDIS_URL` — `redis://:devpassword@agent-redis:6379/0`. Внутри контейнера петлевые хосты парсера, модели и ранкера становятся `host.docker.internal`.
 
 Публичное поле `model` в ответе всегда `finance-context-agent`. `LLM_MODEL` — только имя, которое уходит на сервер модели.
 
@@ -96,13 +97,64 @@ curl -s http://127.0.0.1:8090/readyz
 
 ## Docker
 
-Парсер и LM Studio остаются на хосте. Compose запускает агента и Redis.
+Парсер и LM Studio остаются на хосте. Compose запускает агента и его собственный Redis. Файлы лежат в `deploy/`.
 
 ```bash
-docker compose up --build
+docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
-API опубликован на `127.0.0.1:8090`. Процесс слушает `PORT` (по умолчанию 8090); проброс порта в compose берёт тот же `PORT`. Redis остаётся в сети compose, порт 6379 наружу не публикуется. Пароль `devpassword` — локальный дефолт; его меняет `REDIS_PASSWORD`. Парсер и сервер модели должны слушать gateway хоста: контейнер ходит на `host.docker.internal`.
+API опубликован на `127.0.0.1:8090`; порт хоста меняет `AGENT_HOST_PORT`. Процесс в контейнере всегда слушает 8090. Redis (`agent-redis`) остаётся в сети compose, порт 6379 наружу не публикуется. Пароль `devpassword` — локальный дефолт; его меняет переменная оболочки `REDIS_PASSWORD`. Парсер и сервер модели должны слушать gateway хоста: контейнер ходит на `host.docker.internal`. Настройки агента берутся из `.env` в корне репозитория. Для подстановки `${...}` Compose этот файл не читает, поэтому `REDIS_URL` и `REDIS_PASSWORD` из него в контейнере не действуют. Чтобы направить агента на другой Redis, задайте `REDIS_URL` в оболочке (или передайте `--env-file .env`).
+
+## Весь стек
+
+`deploy/docker-compose.yml` вместе с `deploy/docker-compose.override.yml` собирает и запускает весь проект: finance-context-builder, finance-analysis-service, этого агента, два Redis и один MinIO. Проект Compose называется `finance-context-agent`. Модели (LLM, CLM, embedding, rerank) остаются снаружи; стек только указывает на них.
+
+| Сервис | Порт хоста | Примечания |
+| --- | --- | --- |
+| `finance-context` (парсер) | `127.0.0.1:8080` | Redis, база 0 |
+| `finance-analysis` | `127.0.0.1:8088` | Redis, база 1. Воркер и планировщик работают внутри контейнера |
+| `agent` | `127.0.0.1:8090` | Свой Redis `agent-redis`, база 0, порт не публикуется. Ходит только в парсер |
+| `redis` | `127.0.0.1:6379` | Пароль `REDIS_PASSWORD` (по умолчанию `devpassword`). У Redis агента тот же пароль |
+| `minio` | `127.0.0.1:9000`, консоль `9001` | Бакет `finance-context`, регион `ap-northeast-1`, пользователь и пароль `minioadmin` |
+
+Каждый сервис читает свои настройки. Агент читает `.env` этого репозитория. Парсер и сервис анализа читают `.env` из своих checkout; файл override заменяет только адреса контейнерной сети (Redis, MinIO, адрес парсера). Порты хоста задаются переменными оболочки: `AGENT_HOST_PORT` (8090), `BUILDER_HOST_PORT` (8080), `FAS_HOST_PORT` (8088), `REDIS_HOST_PORT` (6379), `MINIO_HOST_PORT` (9000), `MINIO_CONSOLE_HOST_PORT` (9001), `CLM_HOST_PORT` (8700). `REDIS_PASSWORD`, `MINIO_ROOT_USER` и `MINIO_ROOT_PASSWORD` — тоже переменные оболочки.
+
+Парсер и сервис анализа собираются из соседних checkout: склонируйте `finance-context-builder` и `finance-analysis-service` рядом с этим репозиторием. Переменные оболочки `FCB_CONTEXT` и `FAS_CONTEXT` меняют эти пути; относительный путь считается от `deploy/`. По умолчанию `../../finance-context-builder` и `../../finance-analysis-service`. Git URL в роли контекста не работает в Docker Desktop for Windows (Compose 5.0.2): buildx bake читает его как путь к файлу. Клонируйте репозитории рядом.
+
+```bash
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml up -d --build --wait
+scripts/stack-smoke.sh path/to/book.xlsx
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml down
+```
+
+`stack-smoke.sh` проверяет готовность трёх сервисов. С путём к `.xlsx` он ещё загружает книгу в парсер, ждёт задачу, загружает её в сервис анализа, печатает одну строку со сводкой книги и печатает `GET /v1/models` агента. `SMOKE_TIMEOUT_SEC` (по умолчанию 300) ограничивает каждое ожидание. Задача должна закончиться как `succeeded`; сервис анализа не загружает `degraded`.
+
+Без банковских моделей можно включить профиль `local-models`: сервис `clm` эмулирует модель выбора CLM поверх Ollama на хосте (по умолчанию `gpt-oss:20b`; это заглушка для разработки, не банковский CLM). Сервис `clm` читает `.env` этого репозитория (`OLLAMA_BASE_URL`, `CLM_EMULATOR_*`; см. `.env.example`; `OLLAMA_BASE_URL` — адрес для контейнера, `host.docker.internal`); подробности в `deploy/clm-emulator/README.md`. Сервис анализа сопоставляет строки, только если задана модель embedding или rerank; подойдёт `bge-m3` в Ollama (`ollama pull bge-m3`). Холодная локальная модель отвечает дольше, чем ждёт сервис анализа по умолчанию (embed 2 с, CLM 10 с), поэтому пример поднимает оба таймаута.
+
+```bash
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml --profile local-models up -d --build --wait
+```
+
+В `.env` этого репозитория:
+
+```bash
+LLM_BASE_URL=http://host.docker.internal:11434/v1
+LLM_MODEL=gpt-oss:20b
+RANKER_BASE_URL=http://clm:8700/v1/systemone
+```
+
+В `.env` сервиса анализа (настройки его моделей живут там, под его именами):
+
+```bash
+CLM_BASE_URL=http://clm:8700/v1/systemone
+CLM_MODEL=clm-emulator
+CLM_TIMEOUT_SEC=120
+EMBED_BASE_URL=http://host.docker.internal:11434
+EMBED_MODEL=bge-m3
+EMBED_TIMEOUT_SEC=60
+```
+
+`down -v` удаляет и тома (Redis, MinIO, данные парсера, данные сервиса анализа). Не запускайте одновременно собственные локальные Compose-файлы парсера и сервиса анализа: они публикуют те же порты хоста.
 
 ## Вопрос
 

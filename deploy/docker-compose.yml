@@ -1,0 +1,73 @@
+# Агент и его Redis. Парсер и модели остаются на хосте.
+# Весь проект целиком: добавьте docker-compose.override.yml (см. README).
+# Имя проекта прежнее, поэтому том redis-data от старого запуска подхватывается.
+name: finance-context-agent
+
+services:
+  agent:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${AGENT_HOST_PORT:-8090}:8090"
+    # Настройки агента берутся из .env в корне репозитория. Файл необязателен.
+    env_file:
+      - path: ../.env
+        required: false
+    # environment важнее env_file. Подстановка ${...} читает переменные оболочки
+    # и deploy/.env, но не ../.env. Поэтому REDIS_URL из ../.env в контейнере
+    # игнорируется. Чтобы направить агента на чужой Redis, задайте REDIS_URL
+    # в оболочке (или передайте --env-file ../.env).
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8090"
+      REDIS_URL: ${REDIS_URL:-redis://:${REDIS_PASSWORD:-devpassword}@agent-redis:6379/0}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os,urllib.request; port=os.environ.get('PORT') or '8090'; urllib.request.urlopen('http://127.0.0.1:%s/healthz' % port)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    depends_on:
+      agent-redis:
+        condition: service_healthy
+
+  # Checkpoints диалога агента. Им нужен индекс RediSearch, а Redis
+  # создаёт его только в базе 0. Очередь парсера в полном стеке уже занимает
+  # базу 0 общего Redis, поэтому у агента свой. Порт не публикуется.
+  agent-redis:
+    image: redis:8.6.8-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --requirepass
+      - ${REDIS_PASSWORD:-devpassword}
+      - --maxmemory
+      - ${AGENT_REDIS_MAXMEMORY:-1gb}
+      - --maxmemory-policy
+      - noeviction
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-devpassword}
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  redis-data:
