@@ -19,6 +19,17 @@ from tests.fakes import FakeParser, ScriptedModel, catalog_row, observation, pag
 THREAD = "thread-1"
 JOB = "job-1"
 _DERIVED = re.compile(r"^c[0-9a-f]{32}$")
+# Вопрос, который гарантированно уходит в модель: приветствие обрабатывает сама модель,
+# а вопросы с названием строки каталога («Какой DSCR?») агент отвечает по данным парсера
+# и вопросы по существу сначала идут в перевод. Тесты, которым нужен вызов модели,
+# берут этот вопрос и проверяют предусловие через _assert_reached_model.
+MODEL_QUESTION = "Привет"
+
+
+def _assert_reached_model(model: ScriptedModel) -> None:
+    """Запрос дошёл до модели: она вызвана, а заготовленная очередь ответов израсходована."""
+    assert model.seen, "запрос не дошёл до модели: изменилась маршрутизация вопроса"
+    assert model.queue == [], "заготовленные ответы модели не израсходованы"
 
 
 def _ready(parser: FakeParser, needle: str = "DSCR", key: str = "row-dscr") -> None:
@@ -194,19 +205,20 @@ class GateModel(ScriptedModel):
 async def test_thread_busy_while_the_lock_is_held() -> None:
     parser = FakeParser()
     _ready(parser)
-    model = GateModel().push_text("Смотрю строку DSCR.")
+    model = GateModel().push_text("Здравствуйте.")
     app, _graph = _app(parser, model)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
         first = asyncio.create_task(
-            client.post("/v1/chat/completions", json=_payload("Какой DSCR?"))
+            client.post("/v1/chat/completions", json=_payload(MODEL_QUESTION))
         )
-        await model.entered.wait()
+        await asyncio.wait_for(model.entered.wait(), timeout=5)
         second = await client.post("/v1/chat/completions", json=_payload("ещё"))
         assert second.status_code == 409
         assert second.json()["error"] == "thread_busy"
         model.release.set()
         finished = await first
     assert finished.status_code == 200
+    _assert_reached_model(model)
 
 
 @pytest.mark.asyncio
@@ -216,14 +228,15 @@ async def test_a_failed_model_call_is_continued() -> None:
     model = ScriptedModel().fail().push_text("Продолжаю.")
     app, graph = _app(parser, model)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
-        failed = await client.post("/v1/chat/completions", json=_payload("Какой EBITDA?"))
+        failed = await client.post("/v1/chat/completions", json=_payload(MODEL_QUESTION))
         assert failed.status_code == 503
         assert failed.json()["error"] == "upstream_unavailable"
         continued = await client.post("/v1/chat/completions", json=_payload("другой вопрос"))
     assert continued.status_code == 200
     assert continued.json()["choices"][0]["message"]["content"] == "Продолжаю."
     snap = await graph.aget_state(run_config(THREAD))
-    assert snap.values["question"] == "Какой EBITDA?"
+    assert snap.values["question"] == MODEL_QUESTION
+    _assert_reached_model(model)
 
 
 @pytest.mark.asyncio
@@ -234,7 +247,8 @@ async def test_model_error_is_logged_and_hidden(caplog: pytest.LogCaptureFixture
     app, _graph = _app(parser, model)
     with caplog.at_level(logging.WARNING, logger="finance_context_agent.api"):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
-            failed = await client.post("/v1/chat/completions", json=_payload("Какой DSCR?"))
+            failed = await client.post("/v1/chat/completions", json=_payload(MODEL_QUESTION))
+    _assert_reached_model(model)
     assert failed.status_code == 503
     assert failed.json() == {"error": "upstream_unavailable"}
     assert "boom" in caplog.text
