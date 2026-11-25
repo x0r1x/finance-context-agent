@@ -36,7 +36,7 @@ A row the parser left without a concept is still found by its label. Its `concep
 - finance-context-builder listening on `http://127.0.0.1:8080`, with the job in `succeeded`.
 - An OpenAI-compatible model on `http://127.0.0.1:1234/v1`. LM Studio on the host is the expected server.
 - Gemma on that chat endpoint writes the reply and calls tools. CLM on `RANKER_BASE_URL` chooses `books` or `other` on every turn, then Gemma speaks. A named summary is that choice, then code runs `open_book` and `book_brief`, then Gemma without tools. A row question uses lexical search and, when several labels match, one more CLM choice. A CLM error does not block a book question.
-- Redis 8 for dialog checkpoints. `docker compose` starts it. A host process needs a Redis you can reach at `REDIS_URL`.
+- Redis 8 for dialog checkpoints. `docker compose` starts its own Redis for the agent. A host process needs a Redis you can reach at `REDIS_URL`.
 
 ## Environment
 
@@ -52,7 +52,7 @@ A row the parser left without a concept is still found by its label. Its `concep
 | `RANKER_BASE_URL` | `http://127.0.0.1:8700/v1/systemone` | CLM choice. Inside the container a loopback host is rewritten to `host.docker.internal`. The path is kept. Every turn chooses `books` or `other`. Several row labels or file names ask it again |
 | `RANKER_API_KEY` | empty | Sent as `Authorization: Bearer …` when set |
 | `RANKER_MODEL` | `clm-latest` | Model name sent to the ranker |
-| `REDIS_URL` | `redis://localhost:6379/0` | Dialog checkpoints. An unset Compose value is `redis://:devpassword@redis:6379/0`. `REDIS_PASSWORD` changes that password |
+| `REDIS_URL` | `redis://localhost:6379/0` | Dialog checkpoints. An unset value in Compose is `redis://:devpassword@agent-redis:6379/0`; the shell variable `REDIS_PASSWORD` changes that password |
 | `HOST` | `0.0.0.0` | Bind address of the process. Compose always sets `0.0.0.0` |
 | `PORT` | `8090` | Bind port of the process |
 | `CHECKPOINT_TTL_MINUTES` | `1440` | Idle lifetime of a checkpoint, at least 1 minute |
@@ -69,7 +69,7 @@ A row the parser left without a concept is still found by its label. Its `concep
 | `DEPENDENT_OBSERVATION_LIMIT` | `8` | Observations requested per dependent row, from 1 to 48 |
 | `LANGGRAPH_STRICT_MSGPACK` | `true` | Strict checkpoint serialization |
 
-Copy `.env.example` to `.env` to override a default. `uv run` and Compose both read that file. The file is optional for Compose. A blank value keeps the default. A value in the file replaces the default. A number outside the range in the table stops the process at startup. The process environment wins over `.env`. An unset `REDIS_URL` is `redis://:devpassword@redis:6379/0` inside Compose. `REDIS_PASSWORD` is the password of that Redis. Inside the container, loopback hosts of the parser, the model, and the ranker become `host.docker.internal`.
+Copy `.env.example` to `.env` to override a default. `uv run` and Compose both read that file. The file is optional for Compose. A blank value keeps the default. A value in the file replaces the default. A number outside the range in the table stops the process at startup. The process environment wins over `.env`. In Compose, `REDIS_URL` and `REDIS_PASSWORD` come from the shell, not from this file; an unset `REDIS_URL` is `redis://:devpassword@agent-redis:6379/0`. Inside the container, loopback hosts of the parser, the model, and the ranker become `host.docker.internal`.
 
 The public `model` field of a completion is always `finance-context-agent`. `LLM_MODEL` is only the name sent upstream.
 
@@ -97,17 +97,17 @@ The route schema is also on [Swagger UI](http://127.0.0.1:8090/docs).
 
 ## Docker
 
-Parser and LM Studio stay on the host. Compose runs the agent and Redis.
+Parser and LM Studio stay on the host. Compose runs the agent and its own Redis. The files are in `deploy/`.
 
 ```bash
-docker compose up --build
+docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
-The API is published on `127.0.0.1:8090`. The process binds `PORT` (default 8090); the compose port mapping uses the same `PORT`. Redis is on the compose network only; port 6379 is not published. The compose password `devpassword` is the local default; `REDIS_PASSWORD` changes it. The parser and the model must listen on the host gateway, because the container calls `host.docker.internal`.
+The API is published on `127.0.0.1:8090`; `AGENT_HOST_PORT` changes the host port. The process inside the container always binds 8090. Redis (`agent-redis`) is on the compose network only; port 6379 is not published. The compose password `devpassword` is the local default; the shell variable `REDIS_PASSWORD` changes it. The parser and the model must listen on the host gateway, because the container calls `host.docker.internal`. Agent settings come from `.env` in the repo root. Compose does not read that file for `${...}` substitution, so `REDIS_URL` and `REDIS_PASSWORD` in it do not apply in the container. To point the agent at another Redis, set `REDIS_URL` in the shell (or pass `--env-file .env`).
 
 ## Full stack
 
-`stack/docker-compose.yml` builds and runs the whole project: finance-context-builder, finance-analysis-service, this agent, two Redis instances and one MinIO. The Compose project is `finance-stack`. The models (LLM, CLM, embedding, rerank) stay outside; the stack only points at them.
+`deploy/docker-compose.yml` plus `deploy/docker-compose.override.yml` build and run the whole project: finance-context-builder, finance-analysis-service, this agent, two Redis instances and one MinIO. The Compose project is `finance-context-agent`. The models (LLM, CLM, embedding, rerank) stay outside; the stack only points at them.
 
 | Service | Host port | Notes |
 | --- | --- | --- |
@@ -117,43 +117,44 @@ The API is published on `127.0.0.1:8090`. The process binds `PORT` (default 8090
 | `redis` | `127.0.0.1:6379` | Password `REDIS_PASSWORD` (default `devpassword`). The agent Redis uses the same password |
 | `minio` | `127.0.0.1:9000`, console `9001` | Bucket `finance-context`, region `ap-northeast-1`, user and password `minioadmin` |
 
-Settings come from `stack/.env`. Compose reads it only to fill `${...}` in the compose file; it is not passed into the containers. `stack/.env.example` lists every variable with its default. The file is optional. Model URLs are the main reason to create it: `AGENT_LLM_*` and `AGENT_RANKER_*` for the agent, `FAS_EMBED_*`, `FAS_RERANK_*`, `FAS_CLM_*` and `FAS_LLM_*` for the analysis service. A model stage of the analysis service stays off until its URL and model name are both set. A model on the host is reached as `host.docker.internal`.
+Each service reads its own settings. The agent reads `.env` in this repo. The builder and the analysis service read `.env` in their own checkouts; the override file replaces only container-network addresses (Redis, MinIO, the builder URL). Host ports are shell variables: `AGENT_HOST_PORT` (8090), `BUILDER_HOST_PORT` (8080), `FAS_HOST_PORT` (8088), `REDIS_HOST_PORT` (6379), `MINIO_HOST_PORT` (9000), `MINIO_CONSOLE_HOST_PORT` (9001), `CLM_HOST_PORT` (8700). `REDIS_PASSWORD`, `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` are shell variables too.
 
-Builder and analysis service are built from sibling checkouts: clone `finance-context-builder` and `finance-analysis-service` next to this repo. `FCB_CONTEXT` and `FAS_CONTEXT` in `stack/.env` change those paths. A relative path is resolved from `stack/`. The defaults:
-
-```bash
-FCB_CONTEXT=../../finance-context-builder
-FAS_CONTEXT=../../finance-analysis-service
-```
+Builder and analysis service are built from sibling checkouts: clone `finance-context-builder` and `finance-analysis-service` next to this repo. The shell variables `FCB_CONTEXT` and `FAS_CONTEXT` change those paths; a relative path is resolved from `deploy/`. The defaults are `../../finance-context-builder` and `../../finance-analysis-service`. A Git URL as context does not work in Docker Desktop for Windows (Compose 5.0.2): buildx bake reads it as a file path. Clone the repos side by side instead.
 
 ```bash
-cp stack/.env.example stack/.env   # optional
-docker compose -f stack/docker-compose.yml up -d --build --wait
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml up -d --build --wait
 scripts/stack-smoke.sh path/to/book.xlsx
-docker compose -f stack/docker-compose.yml down
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml down
 ```
 
 `stack-smoke.sh` checks readiness of the three services. With an `.xlsx` it also uploads the book to the builder, waits for the job, loads it into the analysis service, prints a one-line book summary, and prints `GET /v1/models` of the agent. `SMOKE_TIMEOUT_SEC` (default 300) bounds each wait. The job must end as `succeeded`; the analysis service does not load a `degraded` one.
 
-Without bank models, the optional `local-models` profile adds `clm`, an emulator of the CLM choice model on top of Ollama on the host (`gpt-oss:20b` by default; a dev stand-in, not the bank CLM). Set the model URLs in `stack/.env` and start the profile; see `stack/clm-emulator/README.md`. The analysis service maps rows only when an embedding or rerank model is set; `bge-m3` in Ollama works (`ollama pull bge-m3`). A cold local model answers slower than the analysis service defaults (embed 2 s, CLM 10 s), so the example raises both timeouts.
+Without bank models, the optional `local-models` profile adds `clm`, an emulator of the CLM choice model on top of Ollama on the host (`gpt-oss:20b` by default; a dev stand-in, not the bank CLM). The `clm` service reads `.env` in this repo (`OLLAMA_BASE_URL`, `CLM_EMULATOR_*`; see `.env.example`; `OLLAMA_BASE_URL` is a container address, `host.docker.internal`); see `deploy/clm-emulator/README.md`. The analysis service maps rows only when an embedding or rerank model is set; `bge-m3` in Ollama works (`ollama pull bge-m3`). A cold local model answers slower than the analysis service defaults (embed 2 s, CLM 10 s), so the example raises both timeouts.
 
 ```bash
-docker compose -f stack/docker-compose.yml --profile local-models up -d --build --wait
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml --profile local-models up -d --build --wait
 ```
+
+In `.env` of this repo:
 
 ```bash
-AGENT_LLM_BASE_URL=http://host.docker.internal:11434/v1
-AGENT_LLM_MODEL=gpt-oss:20b
-AGENT_RANKER_BASE_URL=http://clm:8700/v1/systemone
-FAS_CLM_BASE_URL=http://clm:8700/v1/systemone
-FAS_CLM_MODEL=clm-emulator
-FAS_CLM_TIMEOUT_SEC=120
-FAS_EMBED_BASE_URL=http://host.docker.internal:11434
-FAS_EMBED_MODEL=bge-m3
-FAS_EMBED_TIMEOUT_SEC=60
+LLM_BASE_URL=http://host.docker.internal:11434/v1
+LLM_MODEL=gpt-oss:20b
+RANKER_BASE_URL=http://clm:8700/v1/systemone
 ```
 
-`down -v` also removes the volumes (Redis, MinIO, builder data, analysis data). Do not run the own local Compose files of the builder or the analysis service, or the root `docker-compose.yml` of this repo, at the same time: they publish the same host ports.
+In `.env` of the analysis service (its model settings live there, under its own names):
+
+```bash
+CLM_BASE_URL=http://clm:8700/v1/systemone
+CLM_MODEL=clm-emulator
+CLM_TIMEOUT_SEC=120
+EMBED_BASE_URL=http://host.docker.internal:11434
+EMBED_MODEL=bge-m3
+EMBED_TIMEOUT_SEC=60
+```
+
+`down -v` also removes the volumes (Redis, MinIO, builder data, analysis data). Do not run the own local Compose files of the builder or the analysis service at the same time: they publish the same host ports.
 
 ## Ask a question
 

@@ -1,12 +1,12 @@
-# Парсер, сервис анализа и агент с одним Redis и одним MinIO.
-# Конфигурация берётся из stack/.env только через подстановку ${...}.
-# env_file нет: скопированный .env репозитория принёс бы в контейнеры
-# loopback-адреса (127.0.0.1). Все переменные описаны в .env.example.
-name: finance-stack
-
+# Остальной проект для локальной разработки: общий Redis, MinIO, парсер,
+# сервис анализа и эмулятор CLM. В продакшене этот файл не используется.
+# Запуск вместе с базовым файлом:
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml up -d --build --wait
+# Пути ниже считаются от этого каталога (deploy/).
 services:
   # Redis парсера (база 0) и сервиса анализа (база 1).
   # База 15 занята pytest-наборами соседних репозиториев.
+  # У агента свой Redis (agent-redis в базовом файле); тома у них разные.
   redis:
     image: redis:8.6.8-alpine
     command:
@@ -26,7 +26,7 @@ services:
     ports:
       - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
     volumes:
-      - redis-data:/data
+      - shared-redis-data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -73,10 +73,12 @@ services:
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
     restart: "no"
 
-  # finance-context-builder (FCB). Разбирает рабочую книгу в job.
-  # В REDIS_URL нет userinfo; пароль передаётся в REDIS_PASSWORD.
+  # Парсер (finance-context-builder). Разбирает рабочую книгу в job.
+  # Настройки берутся из его собственного .env; адреса контейнерной сети
+  # в environment важнее env_file. В REDIS_URL нет userinfo; пароль
+  # передаётся в REDIS_PASSWORD.
   # Контекст по умолчанию - соседний checkout; относительный путь считается
-  # от этого каталога (stack/).
+  # от этого каталога (deploy/).
   finance-context:
     build:
       context: ${FCB_CONTEXT:-../../finance-context-builder}
@@ -84,6 +86,9 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:${BUILDER_HOST_PORT:-8080}:8080"
+    env_file:
+      - path: "${FCB_CONTEXT:-../../finance-context-builder}/.env"
+        required: false
     environment:
       DATA_DIR: /app/data
       REDIS_URL: redis://redis:6379/0
@@ -117,10 +122,11 @@ services:
       minio-init:
         condition: service_completed_successfully
 
-  # finance-analysis-service (FAS). Его worker и scheduler работают внутри
-  # этого контейнера. Стадия с моделью выключена, пока не заданы и её URL,
-  # и имя модели. RERANK_DIALECT не может быть пустым (cohere или tei).
-  # В URL Redis есть пароль; redis-py принимает такую форму.
+  # Сервис анализа (finance-analysis-service). Его worker и scheduler
+  # работают внутри этого контейнера. Настройки моделей (EMBED_*, RERANK_*,
+  # CLM_*, LLM_* и таймауты) берутся из его собственного .env под его
+  # собственными именами. Стадия с моделью выключена, пока не заданы и её URL,
+  # и имя модели. В URL Redis есть пароль; redis-py принимает такую форму.
   finance-analysis:
     build:
       context: ${FAS_CONTEXT:-../../finance-analysis-service}
@@ -128,6 +134,9 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:${FAS_HOST_PORT:-8088}:8080"
+    env_file:
+      - path: "${FAS_CONTEXT:-../../finance-analysis-service}/.env"
+        required: false
     environment:
       FAS_DATA_DIR: /data
       FAS_HOST: 0.0.0.0
@@ -143,19 +152,6 @@ services:
       FAS_S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
       FAS_S3_SSL: "false"
       BUILDER_BASE_URL: http://finance-context:8080
-      EMBED_BASE_URL: ${FAS_EMBED_BASE_URL:-}
-      EMBED_MODEL: ${FAS_EMBED_MODEL:-}
-      EMBED_TIMEOUT_SEC: ${FAS_EMBED_TIMEOUT_SEC:-2}
-      RERANK_BASE_URL: ${FAS_RERANK_BASE_URL:-}
-      RERANK_MODEL: ${FAS_RERANK_MODEL:-}
-      RERANK_DIALECT: ${FAS_RERANK_DIALECT:-cohere}
-      CLM_BASE_URL: ${FAS_CLM_BASE_URL:-}
-      CLM_MODEL: ${FAS_CLM_MODEL:-}
-      CLM_API_KEY: ${FAS_CLM_API_KEY:-}
-      CLM_TIMEOUT_SEC: ${FAS_CLM_TIMEOUT_SEC:-10}
-      LLM_BASE_URL: ${FAS_LLM_BASE_URL:-}
-      LLM_MODEL: ${FAS_LLM_MODEL:-}
-      LLM_API_KEY: ${FAS_LLM_API_KEY:-}
     volumes:
       - fas-data:/data
     extra_hosts:
@@ -180,89 +176,28 @@ services:
       finance-context:
         condition: service_healthy
 
-  # Агент. Он обращается только к парсеру; к сервису анализа
-  # пока не обращается. Его модели по умолчанию остаются на хосте.
+  # Агент в полном стеке. Он обращается только к парсеру; к сервису анализа
+  # пока не обращается. Остальное берётся из базового файла и из ../.env.
   agent:
-    build:
-      context: ..
-      dockerfile: Dockerfile
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:${AGENT_HOST_PORT:-8090}:8090"
     environment:
-      HOST: 0.0.0.0
-      PORT: "8090"
-      REDIS_URL: redis://:${REDIS_PASSWORD:-devpassword}@agent-redis:6379/0
       PARSER_BASE_URL: http://finance-context:8080
-      LLM_BASE_URL: ${AGENT_LLM_BASE_URL:-http://host.docker.internal:1234/v1}
-      LLM_MODEL: ${AGENT_LLM_MODEL:-local}
-      LLM_API_KEY: ${AGENT_LLM_API_KEY:-}
-      RANKER_BASE_URL: ${AGENT_RANKER_BASE_URL:-http://host.docker.internal:8700/v1/systemone}
-      RANKER_MODEL: ${AGENT_RANKER_MODEL:-clm-latest}
-      RANKER_API_KEY: ${AGENT_RANKER_API_KEY:-}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import os,urllib.request; port=os.environ.get('PORT') or '8090'; urllib.request.urlopen('http://127.0.0.1:%s/healthz' % port)",
-        ]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 15s
     depends_on:
-      agent-redis:
-        condition: service_healthy
       finance-context:
         condition: service_healthy
 
-  # Checkpoints диалога агента. Им нужен индекс RediSearch, а Redis
-  # создаёт его только в базе 0. Очередь парсера уже занимает базу 0
-  # общего Redis, поэтому у агента свой. Порт не публикуется.
-  agent-redis:
-    image: redis:8.6.8-alpine
-    command:
-      - redis-server
-      - --appendonly
-      - "yes"
-      - --appendfsync
-      - everysec
-      - --requirepass
-      - ${REDIS_PASSWORD:-devpassword}
-      - --maxmemory
-      - ${AGENT_REDIS_MAXMEMORY:-1gb}
-      - --maxmemory-policy
-      - noeviction
-    environment:
-      REDISCLI_AUTH: ${REDIS_PASSWORD:-devpassword}
-    volumes:
-      - agent-redis-data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-    restart: unless-stopped
-
   # Локальная замена CLM (только для разработки). Запускается с --profile local-models.
   # Агент от неё не зависит, поэтому обычный `up` не меняется.
+  # Настройки (OLLAMA_BASE_URL, CLM_EMULATOR_*) берутся из .env в корне
+  # репозитория; значения по умолчанию заданы в коде эмулятора.
   clm:
     profiles: ["local-models"]
     build: ./clm-emulator
     restart: unless-stopped
     ports:
       - "127.0.0.1:${CLM_HOST_PORT:-8700}:8700"
-    environment:
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
-      CLM_EMULATOR_MODEL: ${CLM_EMULATOR_MODEL:-gpt-oss:20b}
-      CLM_EMULATOR_THINK: ${CLM_EMULATOR_THINK:-low}
-      CLM_EMULATOR_NUM_PREDICT: ${CLM_EMULATOR_NUM_PREDICT:-512}
-      CLM_EMULATOR_CONCURRENCY: ${CLM_EMULATOR_CONCURRENCY:-2}
-      CLM_EMULATOR_TIMEOUT_SEC: ${CLM_EMULATOR_TIMEOUT_SEC:-120}
+    env_file:
+      - path: ../.env
+        required: false
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
@@ -279,8 +214,7 @@ services:
       start_period: 5s
 
 volumes:
-  redis-data:
-  agent-redis-data:
+  shared-redis-data:
   minio-data:
   finance-context-data:
   fas-data:

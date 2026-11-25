@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Smoke-проверка полного стека (stack/docker-compose.yml).
+# Smoke-проверка полного стека (deploy/docker-compose.yml и deploy/docker-compose.override.yml).
 # Без аргументов: GET на readiness-проверку парсера, сервиса анализа и агента.
 # С путём к .xlsx: дополнительно загружает файл в парсер, ждёт job, загружает его
 # в сервис анализа, печатает сводку по книге, затем печатает список моделей агента.
@@ -61,7 +61,7 @@ check_ready "builder " "${FCB_URL}/readyz" "$RUN_DIR/fcb-readyz.json" || fail=1
 check_ready "analysis" "${FAS_URL}/health/ready" "$RUN_DIR/fas-ready.json" || fail=1
 check_ready "agent   " "${AGENT_URL}/readyz" "$RUN_DIR/agent-readyz.json" || fail=1
 if [[ "$fail" -ne 0 ]]; then
-  die "a service is not ready. Check: docker compose -f stack/docker-compose.yml ps"
+  die "a service is not ready. Check: docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml ps"
 fi
 
 xlsx="${1:-}"
