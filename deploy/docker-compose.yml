@@ -7,7 +7,7 @@ services:
   agent:
     build:
       context: ..
-      dockerfile: Dockerfile
+      dockerfile: deploy/Dockerfile
     restart: unless-stopped
     ports:
       - "127.0.0.1:${AGENT_HOST_PORT:-8090}:8090"

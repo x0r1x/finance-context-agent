@@ -187,11 +187,19 @@ services:
 
   # Локальная замена CLM (только для разработки). Запускается с --profile local-models.
   # Агент от неё не зависит, поэтому обычный `up` не меняется.
+  # Своего Dockerfile нет: образ собирается из того же deploy/Dockerfile, что
+  # и агент (в нём уже есть fastapi, uvicorn и httpx), а код эмулятора
+  # подключается томом из deploy/clm-emulator.
   # Настройки (OLLAMA_BASE_URL, CLM_EMULATOR_*) берутся из .env в корне
   # репозитория; значения по умолчанию заданы в коде эмулятора.
   clm:
     profiles: ["local-models"]
-    build: ./clm-emulator
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["uvicorn", "--app-dir", "/emulator", "app:app", "--host", "0.0.0.0", "--port", "8700"]
+    volumes:
+      - ./clm-emulator:/emulator:ro
     restart: unless-stopped
     ports:
       - "127.0.0.1:${CLM_HOST_PORT:-8700}:8700"
