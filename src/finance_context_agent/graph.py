@@ -509,16 +509,14 @@ def build_graph(
         return keys, False
 
     async def _translate(question: str) -> str:
-        try:
-            result = await model.complete(
-                messages=[
-                    {"role": "system", "content": _TRANSLATE},
-                    {"role": "user", "content": question},
-                ],
-                tools=[],
-            )
-        except ModelError:
-            return ""
+        # ModelError не ловим: недоступная модель — сбой (503), а не «нет перевода».
+        result = await model.complete(
+            messages=[
+                {"role": "system", "content": _TRANSLATE},
+                {"role": "user", "content": question},
+            ],
+            tools=[],
+        )
         return str(result.get("content") or "").strip()
 
     async def _row_turn(
