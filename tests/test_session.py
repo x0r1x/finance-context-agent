@@ -84,3 +84,13 @@ def test_empty_snapshot_accepts_the_request_job() -> None:
     payload = decide_input(_snap(), "вопрос", "job-1")
     assert payload["job_id"] == "job-1"
     assert payload["question"] == "вопрос"
+
+
+def test_run_config_carries_client_and_user_in_configurable() -> None:
+    config = run_config("key-1", client="openwebui", user_id="alice")
+    assert config["configurable"] == {
+        "thread_id": "key-1",
+        "client": "openwebui",
+        "user_id": "alice",
+    }
+    assert "client" not in run_config("key-1")["configurable"]

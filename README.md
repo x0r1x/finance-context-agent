@@ -52,6 +52,11 @@ A row the parser left without a concept is still found by its label. Its `concep
 | `RANKER_BASE_URL` | `http://127.0.0.1:8700/v1/systemone` | CLM choice. Inside the container a loopback host is rewritten to `host.docker.internal`. The path is kept. Every turn chooses `books` or `other`. Several row labels or file names ask it again |
 | `RANKER_API_KEY` | empty | Sent as `Authorization: Bearer …` when set |
 | `RANKER_MODEL` | `clm-latest` | Model name sent to the ranker |
+| `CLIENT_KEY_OPENWEBUI` | empty | Key of the Open WebUI client. A request with `Authorization: Bearer <key>` is that client. An empty key is never accepted |
+| `CLIENT_KEY_LIBRECHAT` | empty | Key of the LibreChat client, same rule |
+| `AUTH_DISABLED` | `false` | `true` skips the key check: the client is `local`, and a missing user header means user `local`. For local debugging only. With no key set and this `false`, every request to `/v1/chat/completions` and `/v1/models` is 401 |
+| `USER_HEADER` | `X-User-Id` | Header with the user id |
+| `THREAD_HEADER` | `X-Thread-Id` | Header with the chat id |
 | `REDIS_URL` | `redis://localhost:6379/0` | Dialog checkpoints. An unset value in Compose is `redis://:devpassword@agent-redis:6379/0`; the shell variable `REDIS_PASSWORD` changes that password |
 | `HOST` | `0.0.0.0` | Bind address of the process. Compose always sets `0.0.0.0` |
 | `PORT` | `8090` | Bind port of the process |
@@ -160,7 +165,9 @@ EMBED_TIMEOUT_SEC=60
 
 ## Ask a question
 
-`POST /v1/chat/completions`. The body is a chat completion plus `job_id` and `thread_id`. The same two values may be sent as `X-Job-Id` and `X-Thread-Id`. A non-empty body field wins over the header. An empty body field falls through to the header.
+`POST /v1/chat/completions` and `GET /v1/models` need `Authorization: Bearer <client key>` (`CLIENT_KEY_OPENWEBUI`, `CLIENT_KEY_LIBRECHAT`); the key that matches names the client. A missing or wrong key is 401 `unauthorized`, and so is every request when no key is set and `AUTH_DISABLED` is off. `/healthz` and `/readyz` need no key. The chat request also needs the user id in the `USER_HEADER` header (`X-User-Id`): a missing header is 400 `user_required`, a value outside `^[A-Za-z0-9_-]{1,255}$` is 400 `bad_user_id`. With `AUTH_DISABLED=true` the key is not checked, the client is `local`, and a missing user header means user `local`.
+
+The body is a chat completion plus `job_id` and `thread_id`. The same two values may be sent as `X-Job-Id` and the `THREAD_HEADER` header (`X-Thread-Id`). A non-empty body field wins over the header. An empty body field falls through to the header. The body field `user` is not used.
 
 ```bash
 curl -sS http://127.0.0.1:8090/v1/chat/completions \
@@ -172,7 +179,7 @@ curl -sS http://127.0.0.1:8090/v1/chat/completions \
   }'
 ```
 
-`job_id` matches `^[A-Za-z0-9._-]{1,128}$`. `thread_id` matches `^[A-Za-z0-9_-]{1,255}$`. Omit `thread_id` and the agent derives a stable id from the first user message and the optional `user` field: `c` plus 32 hex characters of SHA-256. The same opening returns the same id. A later request that includes the assistant reply continues that dialog. Open WebUI sends its chat id in `X-Thread-Id`, so a new chat does not share that dialog. A derived id repeats an open pause only when the same question arrives again with no assistant reply. Omit `job_id` and a question that needs a book lists succeeded books by file name and waits:
+`job_id` matches `^[A-Za-z0-9._-]{1,128}$`. `thread_id` matches `^[A-Za-z0-9_-]{1,255}$`. Omit `thread_id` and the agent derives a stable id from the client, the user id and the first user message: `c` plus 32 hex characters of SHA-256. The same opening from the same client and user returns the same id. The response `thread_id` is always the chat id the client sent or the derived one. Inside, a dialog (its lock and its checkpoints) lives under a key built from the client, the user and that chat id, so two users with the same chat id never share a dialog. A later request that includes the assistant reply continues that dialog. Open WebUI sends its chat id in the `X-Thread-Id` header, so a new chat does not share that dialog. A derived id repeats an open pause only when the same question arrives again with no assistant reply. Omit `job_id` and a question that needs a book lists succeeded books by file name and waits:
 
 ```text
 Какую книгу открыть?
@@ -234,6 +241,9 @@ An error body is always `{"error": "<code>"}`.
 | `last_message_not_user` | 400 |
 | `user_message_required` | 400 |
 | `bad_thread_id` | 400 |
+| `user_required` | 400 |
+| `bad_user_id` | 400 |
+| `unauthorized` | 401 |
 | `bad_job_id` | 400 |
 | `thread_busy` | 409 |
 | `job_mismatch` | 409 |
@@ -247,18 +257,31 @@ A book that is still building is a normal 200. The assistant text is `Книга
 
 ## Chat clients
 
-Open WebUI and LibreChat call the agent as an OpenAI-compatible chat server. The base URL is the `/v1` root: `http://127.0.0.1:8090/v1` from the host, or `http://host.docker.internal:8090/v1` from a chat container. The agent does not check the API key.
+Open WebUI and LibreChat call the agent as an OpenAI-compatible chat server. The base URL is the `/v1` root: `http://127.0.0.1:8090/v1` from the host, or `http://host.docker.internal:8090/v1` from a chat container. The API key is the client key (`CLIENT_KEY_OPENWEBUI` or `CLIENT_KEY_LIBRECHAT`), and the chat must send the user id in the `USER_HEADER` header (`X-User-Id`).
 
-Open WebUI: Admin → Connections → OpenAI. Use that URL, Provider Default, and any key. After Verify Connection succeeds, Model IDs can stay empty, or set `finance-context-agent`. Leave conversation titles on another model. A title request to this agent is a question about the book.
+The settings below were checked against the source of upstream Open WebUI 0.9.5 and LibreChat v0.8.8-rc1. A customized Open WebUI build may differ.
 
-LibreChat, in `librechat.yaml`:
+Open WebUI: Admin → Connections → OpenAI. Use that URL, Provider Default, and the key from `CLIENT_KEY_OPENWEBUI`; it goes out as `Authorization: Bearer`. After Verify Connection succeeds, Model IDs can stay empty, or set `finance-context-agent`. Leave conversation titles on another model. A title request to this agent is a question about the book. The user and chat ids reach the agent in one of two ways:
+
+- In the connection's Headers field (JSON). Open WebUI fills the placeholders on every request:
+
+  ```json
+  {"X-User-Id": "{{USER_ID}}", "X-Thread-Id": "{{CHAT_ID}}"}
+  ```
+
+- Or with `ENABLE_FORWARD_USER_INFO_HEADERS=true` on the Open WebUI server. It then sends `X-OpenWebUI-User-Id` and `X-OpenWebUI-Chat-Id` (plus the user's name, email, and role) to every OpenAI connection. Set `USER_HEADER=X-OpenWebUI-User-Id` and `THREAD_HEADER=X-OpenWebUI-Chat-Id` on the agent.
+
+LibreChat, in `librechat.yaml`. `headers` placeholders are filled on every request:
 
 ```yaml
 endpoints:
   custom:
     - name: "Finance"
-      apiKey: "local"
+      apiKey: "<CLIENT_KEY_LIBRECHAT value>"
       baseURL: "http://host.docker.internal:8090/v1"
+      headers:
+        X-User-Id: "{{LIBRECHAT_USER_ID}}"
+        X-Thread-Id: "{{LIBRECHAT_BODY_CONVERSATIONID}}"
       models:
         default: ["finance-context-agent"]
         fetch: true
@@ -296,6 +319,8 @@ The suite fakes the parser and the model. `tests/test_redis_checkpoint.py` start
 Redis, the parser, and LM Studio are already running, and the agent is already listening. `scripts/run.sh` sends HTTP only. The workbook stays on the parser. A question goes out only when `JOB_ID` is set.
 
 ```bash
+# Against an agent with keys set, export AGENT_CLIENT_KEY=<client key> and AGENT_USER_ID=<user id> first.
+# They go out as `Authorization: Bearer` and `X-User-Id`; without them the scripts send no identity (AUTH_DISABLED=true).
 bash scripts/run.sh
 JOB_ID=<parser job_id> bash scripts/run.sh 'Какой DSCR в 2030?'
 THREAD_ID=<thread_id from summary.txt> JOB_ID=<parser job_id> bash scripts/ask.sh 'Наблюдённый'
