@@ -257,16 +257,29 @@ curl -sS http://127.0.0.1:8090/v1/chat/completions \
 
 Open WebUI и LibreChat вызывают агента как сервер Chat Completions. Базовый URL — корень `/v1`: с хоста `http://127.0.0.1:8090/v1`, из контейнера чата к опубликованному порту `http://host.docker.internal:8090/v1`. Ключ API — это ключ клиента (`CLIENT_KEY_OPENWEBUI` или `CLIENT_KEY_LIBRECHAT`), а чат должен слать id пользователя в заголовке `USER_HEADER` (`X-User-Id`).
 
-Open WebUI: Admin → Connections → OpenAI. Тот же URL, Provider Default, ключ из `CLIENT_KEY_OPENWEBUI`. После успешного Verify Connection поле Model IDs можно оставить пустым или вписать `finance-context-agent`. Заголовки диалогов оставьте на другой модели: просьба о заголовке для этого агента — вопрос по книге.
+Настройки ниже сверены с исходниками Open WebUI 0.9.5 (upstream) и LibreChat v0.8.8-rc1. В доработанной сборке Open WebUI они могут отличаться.
 
-LibreChat, в `librechat.yaml`:
+Open WebUI: Admin → Connections → OpenAI. Тот же URL, Provider Default, ключ из `CLIENT_KEY_OPENWEBUI`, он уходит как `Authorization: Bearer`. После успешного Verify Connection поле Model IDs можно оставить пустым или вписать `finance-context-agent`. Заголовки диалогов оставьте на другой модели: просьба о заголовке для этого агента — вопрос по книге. Id пользователя и чата доходят до агента одним из двух способов:
+
+- В поле Headers подключения (JSON). Open WebUI подставляет значения в каждый запрос:
+
+  ```json
+  {"X-User-Id": "{{USER_ID}}", "X-Thread-Id": "{{CHAT_ID}}"}
+  ```
+
+- Или переменной `ENABLE_FORWARD_USER_INFO_HEADERS=true` на сервере Open WebUI. Тогда он шлёт во все OpenAI-подключения `X-OpenWebUI-User-Id` и `X-OpenWebUI-Chat-Id`, а также имя, почту и роль пользователя. На агенте в этом случае задайте `USER_HEADER=X-OpenWebUI-User-Id` и `THREAD_HEADER=X-OpenWebUI-Chat-Id`.
+
+LibreChat, в `librechat.yaml`. Подстановки в `headers` заполняются в каждом запросе:
 
 ```yaml
 endpoints:
   custom:
     - name: "Finance"
-      apiKey: "local"
+      apiKey: "<значение CLIENT_KEY_LIBRECHAT>"
       baseURL: "http://host.docker.internal:8090/v1"
+      headers:
+        X-User-Id: "{{LIBRECHAT_USER_ID}}"
+        X-Thread-Id: "{{LIBRECHAT_BODY_CONVERSATIONID}}"
       models:
         default: ["finance-context-agent"]
         fetch: true
