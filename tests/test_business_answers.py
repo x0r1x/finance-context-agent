@@ -276,3 +276,61 @@ def _only(observation: dict[str, Any]) -> Any:
         return None
 
     return observation_for
+
+
+class _FakeResponse:
+    status = 200
+
+    def __enter__(self) -> _FakeResponse:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return b'{"observations": [], "ok": true}'
+
+
+def _capture_requests(monkeypatch) -> list[Any]:
+    seen: list[Any] = []
+
+    def fake_urlopen(request: Any, timeout: float = 0) -> _FakeResponse:
+        seen.append(request)
+        return _FakeResponse()
+
+    monkeypatch.setattr(check_answers.urllib.request, "urlopen", fake_urlopen)
+    return seen
+
+
+def test_agent_request_carries_key_and_user_from_env(monkeypatch) -> None:
+    monkeypatch.setenv("AGENT_CLIENT_KEY", "secret-key")
+    monkeypatch.setenv("AGENT_USER_ID", "user-7")
+    seen = _capture_requests(monkeypatch)
+    check_answers._request_json(
+        "GET", "http://agent/readyz", None, 5, headers=check_answers._agent_headers()
+    )
+    assert seen[0].get_header("Authorization") == "Bearer secret-key"
+    assert seen[0].get_header("X-user-id") == "user-7"
+
+
+def test_agent_request_has_no_identity_headers_without_env(monkeypatch) -> None:
+    monkeypatch.delenv("AGENT_CLIENT_KEY", raising=False)
+    monkeypatch.delenv("AGENT_USER_ID", raising=False)
+    seen = _capture_requests(monkeypatch)
+    check_answers._request_json(
+        "GET", "http://agent/readyz", None, 5, headers=check_answers._agent_headers()
+    )
+    assert seen[0].get_header("Authorization") is None
+    assert seen[0].get_header("X-user-id") is None
+
+
+def test_parser_request_never_gets_the_agent_identity(monkeypatch) -> None:
+    monkeypatch.setenv("AGENT_CLIENT_KEY", "secret-key")
+    monkeypatch.setenv("AGENT_USER_ID", "user-7")
+    seen = _capture_requests(monkeypatch)
+    check_answers._observation("http://parser", "job", "PF|53", "")
+    check_answers._jobs("http://parser")
+    assert len(seen) == 2
+    for request in seen:
+        assert request.get_header("Authorization") is None
+        assert request.get_header("X-user-id") is None
