@@ -68,7 +68,10 @@ async def healthz() -> dict[str, str]:
 
 def build_prompt(state: str, instructions: str, labeled: list[tuple[str, str, str]]) -> str:
     options = "\n".join(f"{label}: {desc}" for label, _key, desc in labeled)
-    return f"State:\n{state}\n\nQuestion:\n{instructions}\n\nOptions:\n{options}\n\nAnswer with one label."
+    return (
+        f"State:\n{state}\n\nQuestion:\n{instructions}\n\n"
+        f"Options:\n{options}\n\nAnswer with one label."
+    )
 
 
 def distribution(entry: dict[str, Any], labels: set[str]) -> dict[str, float]:
@@ -87,7 +90,9 @@ def distribution(entry: dict[str, Any], labels: set[str]) -> dict[str, float]:
     return {label: weights.get(label, 0.0) / total for label in labels}
 
 
-async def ask_once(http: httpx.AsyncClient, user: str, labels: set[str]) -> tuple[str, dict[str, float]] | None:
+async def ask_once(
+    http: httpx.AsyncClient, user: str, labels: set[str]
+) -> tuple[str, dict[str, float]] | None:
     body = {
         "model": MODEL,
         "stream": False,
@@ -116,14 +121,22 @@ async def ask_once(http: httpx.AsyncClient, user: str, labels: set[str]) -> tupl
     return None
 
 
-async def answer_question(app: FastAPI, name: str, question: dict[str, Any], state: str) -> dict[str, Any]:
+async def answer_question(
+    app: FastAPI, name: str, question: dict[str, Any], state: str
+) -> dict[str, Any]:
     started = time.perf_counter()
     criteria = {str(k): str(v) for k, v in (question.get("criteria") or {}).items()}
     if not criteria:
         raise HTTPException(422, f"question {name!r} has no criteria")
     if len(criteria) > len(LABELS):
-        logger.warning("question %s has %d criteria, keeping first %d", name, len(criteria), len(LABELS))
-    labeled = [(LABELS[i], key, desc) for i, (key, desc) in enumerate(criteria.items()) if i < len(LABELS)]
+        logger.warning(
+            "question %s has %d criteria, keeping first %d", name, len(criteria), len(LABELS)
+        )
+    labeled = [
+        (LABELS[i], key, desc)
+        for i, (key, desc) in enumerate(criteria.items())
+        if i < len(LABELS)
+    ]
     by_label = {label: key for label, key, _ in labeled}
     prompt = build_prompt(state, str(question.get("instructions") or ""), labeled)
     result = None
@@ -144,7 +157,13 @@ async def answer_question(app: FastAPI, name: str, question: dict[str, Any], sta
         share = 1.0 / len(labeled)
         probabilities = {key: (share if key in by_label.values() else 0.0) for key in criteria}
     elapsed = (time.perf_counter() - started) * 1000
-    logger.info("question=%s choice=%s top=%.3f elapsed_ms=%.0f", name, choice, max(probabilities.values()), elapsed)
+    logger.info(
+        "question=%s choice=%s top=%.3f elapsed_ms=%.0f",
+        name,
+        choice,
+        max(probabilities.values()),
+        elapsed,
+    )
     return {"choice": choice, "probabilities": probabilities}
 
 
@@ -159,5 +178,7 @@ async def systemone(request: Request) -> dict[str, Any]:
         raise HTTPException(422, "questions must be a non-empty object")
     state = str(body.get("state") or "")
     names = list(questions)
-    results = await asyncio.gather(*(answer_question(request.app, n, questions[n], state) for n in names))
-    return {"answers": dict(zip(names, results))}
+    results = await asyncio.gather(
+        *(answer_question(request.app, n, questions[n], state) for n in names)
+    )
+    return {"answers": dict(zip(names, results, strict=True))}

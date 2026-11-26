@@ -3,6 +3,7 @@ import logging
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
+from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.graph import build_graph
 from finance_context_agent.prompts import system_prompt
@@ -2195,6 +2196,22 @@ async def test_a_russian_name_is_translated_before_the_same_selector() -> None:
     assert snap.values["draft"] == _UNCLEAR
     assert "Gross revenues" not in snap.values["draft"]
     assert model.seen[-1]["tools"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_model_failure_during_translation_is_not_hidden_as_unclear() -> None:
+    # Сбой модели при переводе — это недоступность, а не «нет перевода»:
+    # ошибка идёт наверх (API отдаёт 503), а не прячется за «Не понял…».
+    parser = _alias_parser()
+    model = ScriptedModel().fail()
+    ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
+    with pytest.raises(ModelError):
+        await _turn(
+            _graph(parser, model, ranker),
+            "Выведи мне ЕБИДА за все интервалы",
+            thread="ru-model-down",
+        )
+    assert model.queue == []
 
 
 def _value_row(key: str, label: str, **extra: object) -> dict:
