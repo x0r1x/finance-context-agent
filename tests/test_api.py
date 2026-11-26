@@ -10,7 +10,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from finance_context_agent.app import create_app
 from finance_context_agent.clients.lock import MemoryThreadLock
 from finance_context_agent.clients.parser import ParserError
-from finance_context_agent.graph import build_graph
+from finance_context_agent.graph import _TRANSLATE, build_graph
 from finance_context_agent.session import derived_thread_id
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import run_config
@@ -26,9 +26,12 @@ _DERIVED = re.compile(r"^c[0-9a-f]{32}$")
 MODEL_QUESTION = "Привет"
 
 
-def _assert_reached_model(model: ScriptedModel) -> None:
-    """Запрос дошёл до модели: она вызвана, а заготовленная очередь ответов израсходована."""
-    assert model.seen, "запрос не дошёл до модели: изменилась маршрутизация вопроса"
+def _assert_reached_model(model: ScriptedModel, calls: int = 1) -> None:
+    """Модель вызвана ровно calls раз, ни один вызов не перевод, очередь ответов израсходована."""
+    assert len(model.seen) == calls, "число вызовов модели другое: изменилась маршрутизация вопроса"
+    for call in model.seen:
+        prompts = [message.get("content") for message in call["messages"]]
+        assert _TRANSLATE not in prompts, "вызов модели оказался переводом, а не ответом"
     assert model.queue == [], "заготовленные ответы модели не израсходованы"
 
 
@@ -211,12 +214,21 @@ async def test_thread_busy_while_the_lock_is_held() -> None:
         first = asyncio.create_task(
             client.post("/v1/chat/completions", json=_payload(MODEL_QUESTION))
         )
-        await asyncio.wait_for(model.entered.wait(), timeout=5)
-        second = await client.post("/v1/chat/completions", json=_payload("ещё"))
-        assert second.status_code == 409
-        assert second.json()["error"] == "thread_busy"
-        model.release.set()
-        finished = await first
+        # Без блокировки второй запрос тоже ждал бы release: пределы и finally
+        # превращают такую поломку в падение теста, а не в зависание прогона.
+        try:
+            await asyncio.wait_for(model.entered.wait(), timeout=5)
+            second = await asyncio.wait_for(
+                client.post("/v1/chat/completions", json=_payload("ещё")), timeout=5
+            )
+            assert second.status_code == 409
+            assert second.json()["error"] == "thread_busy"
+            model.release.set()
+            finished = await asyncio.wait_for(first, timeout=5)
+        finally:
+            model.release.set()
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
     assert finished.status_code == 200
     _assert_reached_model(model)
 
@@ -236,7 +248,7 @@ async def test_a_failed_model_call_is_continued() -> None:
     assert continued.json()["choices"][0]["message"]["content"] == "Продолжаю."
     snap = await graph.aget_state(run_config(THREAD))
     assert snap.values["question"] == MODEL_QUESTION
-    _assert_reached_model(model)
+    _assert_reached_model(model, calls=2)
 
 
 @pytest.mark.asyncio
