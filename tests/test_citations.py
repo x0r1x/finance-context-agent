@@ -423,3 +423,67 @@ def test_thousands_separator_matches() -> None:
         [obs],
     )
     assert gaps == []
+
+
+def _ground(text: str, obs: dict) -> dict:
+    return ground_reply(
+        question="Покажи значение.",
+        text=text,
+        observations=[obs],
+        calculations=[],
+        brief_values=[],
+    )
+
+
+@pytest.mark.parametrize("value", ["7.5091174244880696E-2", "-7.58E-2", "2.1191226551309228E-10"])
+def test_an_exponent_value_is_not_split_into_foreign_numbers(value: str) -> None:
+    obs = observation("row", "Y5", value, "C5", normalized="0.075")
+    grounded = _ground(f"В Y5 значение {value}.", obs)
+    assert grounded["draft"] != "Подтверждённого числа в срезе нет."
+    assert grounded["satisfactory"] is True
+    assert [item["period_id"] for item in grounded["citations"]] == ["Y5"]
+
+
+def test_a_date_value_is_not_split_into_foreign_numbers() -> None:
+    obs = observation("row", "Y5", "15.02.2026", "C5", normalized="15.02.2026")
+    grounded = _ground("Дата в Y5: 15.02.2026.", obs)
+    assert grounded["draft"] != "Подтверждённого числа в срезе нет."
+    assert grounded["satisfactory"] is True
+
+
+def test_a_foreign_number_next_to_an_exponent_value_still_refuses() -> None:
+    obs = observation("row", "Y5", "7.5091174244880696E-2", "C5", normalized="0.075")
+    grounded = _ground("В Y5 значение 7.5091174244880696E-2, а запас 42.", obs)
+    assert grounded["draft"] == "Подтверждённого числа в срезе нет."
+    assert grounded["gaps"] == ["number:42"]
+
+
+def test_a_piece_of_an_exponent_value_standing_alone_is_foreign() -> None:
+    obs = observation("row", "Y5", "7.5091174244880696E-2", "C5", normalized="0.075")
+    grounded = _ground("В Y5 значение 2.", obs)
+    assert grounded["draft"] == "Подтверждённого числа в срезе нет."
+    assert grounded["gaps"] == ["number:2"]
+
+
+def test_verify_answer_accepts_an_exponent_and_a_date_whole() -> None:
+    exp = observation("row", "Y5", "7.5091174244880696E-2", "C5", normalized="0.075")
+    date = observation("when", "Y5", "15.02.2026", "C6", normalized="15.02.2026")
+    gaps = _check(
+        "В Y5 значение 7.5091174244880696E-2, дата 15.02.2026.",
+        [
+            {"row_key": "row", "period_id": "Y5", "cell": "C5", "value": "7.5091174244880696E-2"},
+            {"row_key": "when", "period_id": "Y5", "cell": "C6", "value": "15.02.2026"},
+        ],
+        [exp, date],
+    )
+    assert gaps == []
+
+
+def test_verify_answer_still_flags_a_foreign_number_near_an_exponent() -> None:
+    exp = observation("row", "Y5", "7.5091174244880696E-2", "C5", normalized="0.075")
+    gaps = _check(
+        "В Y5 значение 7.5091174244880696E-2 и 42.",
+        [{"row_key": "row", "period_id": "Y5", "cell": "C5", "value": "7.5091174244880696E-2"}],
+        [exp],
+    )
+    assert gaps == ["number:42"]

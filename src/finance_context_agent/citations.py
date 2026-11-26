@@ -84,7 +84,7 @@ def ground_reply(
         _allow(allowed, value)
     stray = [
         token.strip()
-        for token in NUMBER.findall(text)
+        for token in NUMBER.findall(_without_whole_values(text, allowed))
         if fold_decimal(token) not in allowed and token.strip() not in allowed
     ]
     if stray and enforce_numbers:
@@ -202,7 +202,7 @@ def _numbers(
             _allow(allowed, precedent.get("value"))
             _allow(allowed, precedent.get("normalized_value"))
             _allow_period(allowed, precedent.get("period_id"))
-    for token in NUMBER.findall(text):
+    for token in NUMBER.findall(_without_whole_values(text, allowed)):
         normalized = fold_decimal(token)
         if normalized is not None and normalized in allowed:
             continue
@@ -334,6 +334,8 @@ def _named(text: str, observation: dict[str, Any]) -> bool:
     allowed: set[str] = set()
     _allow(allowed, observation.get("value"))
     _allow(allowed, observation.get("normalized_value"))
+    if _without_whole_values(text, allowed) != text:
+        return True
     for token in NUMBER.findall(text):
         if fold_decimal(token) in allowed or token.strip() in allowed:
             return True
@@ -357,6 +359,27 @@ def _citation_from(observation: dict[str, Any]) -> dict[str, Any]:
     if normalized not in (None, ""):
         citation["normalized_value"] = normalized
     return citation
+
+
+def _without_whole_values(text: str, allowed: set[str]) -> str:
+    """Убирает из текста разрешённые значения, которые NUMBER режет на куски.
+
+    Экспонента (`7.5E-2`) и дата (`15.02.2026`) разрешены целой строкой, а NUMBER
+    нашёл бы в них «чужие» `7` и `2`. Самые длинные значения убираются первыми;
+    вхождение считается только целым, внутри слова или другого числа оно не в счёт.
+    """
+    wholes = sorted(
+        (
+            item
+            for item in allowed
+            if any(char.isdigit() for char in item) and NUMBER.fullmatch(item) is None
+        ),
+        key=len,
+        reverse=True,
+    )
+    for item in wholes:
+        text = re.sub(rf"(?<![\w.]){re.escape(item)}(?!\w|[.,]\d)", " ", text)
+    return text
 
 
 def _allow(allowed: set[str], raw: Any) -> None:
