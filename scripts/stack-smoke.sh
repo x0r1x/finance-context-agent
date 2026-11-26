@@ -9,6 +9,9 @@ set -euo pipefail
 # Переменные окружения: BUILDER_HOST_PORT (8080), FAS_HOST_PORT (8088), AGENT_HOST_PORT (8090),
 #      SMOKE_HOST (127.0.0.1), SMOKE_TIMEOUT_SEC (300, для job и для загрузки),
 #      SMOKE_POLL_SEC (2), OUT_DIR, RUN_DIR.
+#      AGENT_CLIENT_KEY (ключ клиента, уходит агенту как Authorization: Bearer) и
+#      AGENT_USER_ID (уходит как X-User-Id). Без них запрос к агенту идёт без ключа,
+#      что работает только при AUTH_DISABLED=true на агенте.
 # Парсер загружает книгу в сервис анализа только при статусе succeeded.
 # Job со статусом degraded роняет этот скрипт.
 
@@ -144,7 +147,8 @@ echo "OK    book job_id=${job_id} loaded=true build_key=$(json_field "$RUN_DIR/f
   "coverage=$(json_field "$RUN_DIR/fas-book.json" coverage_summary.status)"
 
 # 5. Список моделей агента.
-code="$(fetch "${AGENT_URL}/v1/models" "$RUN_DIR/agent-models.json")"
+agent_auth_args
+code="$(fetch "${AGENT_URL}/v1/models" "$RUN_DIR/agent-models.json" ${AGENT_AUTH_ARGS[@]+"${AGENT_AUTH_ARGS[@]}"})"
 [[ "$code" == "200" ]] || die "agent /v1/models expected HTTP 200, got ${code}"
 echo "OK    agent models: $(python3 -c '
 import json, sys

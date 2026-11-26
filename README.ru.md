@@ -52,6 +52,11 @@ Excel разбирает finance-context-builder. Загрузка остаёт�
 | `RANKER_BASE_URL` | `http://127.0.0.1:8700/v1/systemone` | Выбор CLM. Внутри контейнера loopback-хост переписывается на `host.docker.internal`. Путь сохраняется. Каждый ход выбирает `books` или `other`. Несколько подписей или имён файлов спрашивают его ещё раз |
 | `RANKER_API_KEY` | пусто | Уходит как `Authorization: Bearer …`, если задан |
 | `RANKER_MODEL` | `clm-latest` | Имя модели в запросе ранкера |
+| `CLIENT_KEY_OPENWEBUI` | пусто | Ключ клиента Open WebUI. Запрос с `Authorization: Bearer <ключ>` считается запросом этого клиента. Пустой ключ не принимается никогда |
+| `CLIENT_KEY_LIBRECHAT` | пусто | Ключ клиента LibreChat, правило то же |
+| `AUTH_DISABLED` | `false` | `true` отключает проверку ключа: клиент `local`, а без заголовка пользователя пользователь `local`. Только для локальной отладки. Если ключей нет и значение `false`, все запросы к `/v1/chat/completions` и `/v1/models` получают 401 |
+| `USER_HEADER` | `X-User-Id` | Заголовок с id пользователя |
+| `THREAD_HEADER` | `X-Thread-Id` | Заголовок с id чата |
 | `REDIS_URL` | `redis://localhost:6379/0` | Снимки диалогов. Незаданный в Compose `REDIS_URL` — `redis://:devpassword@agent-redis:6379/0`; пароль меняет переменная оболочки `REDIS_PASSWORD` |
 | `HOST` | `0.0.0.0` | Адрес процесса. Compose всегда ставит `0.0.0.0` |
 | `PORT` | `8090` | Порт процесса |
@@ -158,7 +163,9 @@ EMBED_TIMEOUT_SEC=60
 
 ## Вопрос
 
-`POST /v1/chat/completions`. Тело — chat completion плюс `job_id` и `thread_id`. Те же два значения можно передать заголовками `X-Job-Id` и `X-Thread-Id`. Непустое поле тела важнее заголовка. Пустое поле тела уступает заголовку.
+`POST /v1/chat/completions` и `GET /v1/models` требуют `Authorization: Bearer <ключ клиента>` (`CLIENT_KEY_OPENWEBUI`, `CLIENT_KEY_LIBRECHAT`); подошедший ключ называет клиента. Нет ключа или ключ неверный — 401 `unauthorized`; так же отвечает агент всем, если ни один ключ не задан и `AUTH_DISABLED` выключен. `/healthz` и `/readyz` ключа не требуют. Запросу к чату нужен ещё id пользователя в заголовке `USER_HEADER` (`X-User-Id`): нет заголовка — 400 `user_required`, значение не по `^[A-Za-z0-9_-]{1,255}$` — 400 `bad_user_id`. При `AUTH_DISABLED=true` ключ не проверяется, клиент `local`, а без заголовка пользователя пользователь `local`.
+
+Тело — chat completion плюс `job_id` и `thread_id`. Те же два значения можно передать заголовками `X-Job-Id` и `THREAD_HEADER` (`X-Thread-Id`). Непустое поле тела важнее заголовка. Пустое поле тела уступает заголовку. Поле тела `user` не используется.
 
 ```bash
 curl -sS http://127.0.0.1:8090/v1/chat/completions \
@@ -170,7 +177,7 @@ curl -sS http://127.0.0.1:8090/v1/chat/completions \
   }'
 ```
 
-`job_id` совпадает с `^[A-Za-z0-9._-]{1,128}$`. `thread_id` совпадает с `^[A-Za-z0-9_-]{1,255}$`. Без `thread_id` агент выводит устойчивый id из первого сообщения пользователя и необязательного поля `user`: `c` и 32 hex-символа SHA-256. То же открытие даёт тот же id. Поздний запрос, в котором уже есть ответ ассистента, продолжает этот диалог. Open WebUI присылает id чата заголовком `X-Thread-Id`, поэтому новый чат этот диалог не делит. Выведенный id повторяет открытую паузу, только если тот же вопрос пришёл снова и ответа ассистента в истории ещё нет. Без `job_id` вопрос, которому нужна книга, перечисляет готовые книги по имени файла и ждёт:
+`job_id` совпадает с `^[A-Za-z0-9._-]{1,128}$`. `thread_id` совпадает с `^[A-Za-z0-9_-]{1,255}$`. Без `thread_id` агент выводит устойчивый id из клиента, id пользователя и первого сообщения пользователя: `c` и 32 hex-символа SHA-256. То же открытие от того же клиента и пользователя даёт тот же id. В ответе `thread_id` всегда тот id чата, что прислал клиент, или выведенный. Внутри диалог (блокировка и чекпоинты) живёт под ключом из клиента, пользователя и этого id чата, поэтому два пользователя с одним id чата диалог не делят. Поздний запрос, в котором уже есть ответ ассистента, продолжает этот диалог. Open WebUI присылает id чата заголовком `X-Thread-Id`, поэтому новый чат этот диалог не делит. Выведенный id повторяет открытую паузу, только если тот же вопрос пришёл снова и ответа ассистента в истории ещё нет. Без `job_id` вопрос, которому нужна книга, перечисляет готовые книги по имени файла и ждёт:
 
 ```text
 Какую книгу открыть?
@@ -232,6 +239,9 @@ curl -sS http://127.0.0.1:8090/v1/chat/completions \
 | `last_message_not_user` | 400 |
 | `user_message_required` | 400 |
 | `bad_thread_id` | 400 |
+| `user_required` | 400 |
+| `bad_user_id` | 400 |
+| `unauthorized` | 401 |
 | `bad_job_id` | 400 |
 | `thread_busy` | 409 |
 | `job_mismatch` | 409 |
@@ -245,9 +255,9 @@ curl -sS http://127.0.0.1:8090/v1/chat/completions \
 
 ## Чаты
 
-Open WebUI и LibreChat вызывают агента как сервер Chat Completions. Базовый URL — корень `/v1`: с хоста `http://127.0.0.1:8090/v1`, из контейнера чата к опубликованному порту `http://host.docker.internal:8090/v1`. Ключ API агент не проверяет.
+Open WebUI и LibreChat вызывают агента как сервер Chat Completions. Базовый URL — корень `/v1`: с хоста `http://127.0.0.1:8090/v1`, из контейнера чата к опубликованному порту `http://host.docker.internal:8090/v1`. Ключ API — это ключ клиента (`CLIENT_KEY_OPENWEBUI` или `CLIENT_KEY_LIBRECHAT`), а чат должен слать id пользователя в заголовке `USER_HEADER` (`X-User-Id`).
 
-Open WebUI: Admin → Connections → OpenAI. Тот же URL, Provider Default, ключ любой. После успешного Verify Connection поле Model IDs можно оставить пустым или вписать `finance-context-agent`. Заголовки диалогов оставьте на другой модели: просьба о заголовке для этого агента — вопрос по книге.
+Open WebUI: Admin → Connections → OpenAI. Тот же URL, Provider Default, ключ из `CLIENT_KEY_OPENWEBUI`. После успешного Verify Connection поле Model IDs можно оставить пустым или вписать `finance-context-agent`. Заголовки диалогов оставьте на другой модели: просьба о заголовке для этого агента — вопрос по книге.
 
 LibreChat, в `librechat.yaml`:
 
@@ -294,6 +304,8 @@ uv run pytest
 Redis, парсер и LM Studio уже запущены, агент уже слушает порт. `scripts/run.sh` только шлёт HTTP. Книга остаётся на парсере. Вопрос уходит, только если задан `JOB_ID`.
 
 ```bash
+# Для агента с ключами сначала задайте AGENT_CLIENT_KEY=<ключ клиента> и AGENT_USER_ID=<id пользователя>.
+# Они уходят как `Authorization: Bearer` и `X-User-Id`; без них скрипты не шлют идентичность (AUTH_DISABLED=true).
 bash scripts/run.sh
 JOB_ID=<job_id парсера> bash scripts/run.sh 'Какой DSCR в 2030?'
 THREAD_ID=<thread_id из summary.txt> JOB_ID=<job_id парсера> bash scripts/ask.sh 'Наблюдённый'

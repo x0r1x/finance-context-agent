@@ -2,6 +2,9 @@
 # CHAT_TIMEOUT_SEC is how long this client waits for one POST. It does not
 # release the server's thread lock. A dead run keeps the thread until
 # LOCK_TTL_SEC on the server (default 900).
+# AGENT_CLIENT_KEY — ключ клиента, уходит как `Authorization: Bearer <ключ>`, если задан.
+# AGENT_USER_ID — id пользователя, уходит как `X-User-Id`, если задан. Без них скрипты
+# идут к агенту без ключа и пользователя; так работает только агент с AUTH_DISABLED=true.
 
 _COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$_COMMON_DIR/.." && pwd)"
@@ -9,6 +12,18 @@ ROOT="$(cd "$_COMMON_DIR/.." && pwd)"
 BASE_URL="${BASE_URL:-http://127.0.0.1:8090}"
 OUT_DIR="${OUT_DIR:-$ROOT/out}"
 CHAT_TIMEOUT_SEC="${CHAT_TIMEOUT_SEC:-180}"
+
+# Заполняет глобальный массив AGENT_AUTH_ARGS аргументами curl -H из
+# AGENT_CLIENT_KEY и AGENT_USER_ID. Пустой, если не задана ни одна переменная.
+agent_auth_args() {
+  AGENT_AUTH_ARGS=()
+  if [[ -n "${AGENT_CLIENT_KEY:-}" ]]; then
+    AGENT_AUTH_ARGS+=(-H "Authorization: Bearer ${AGENT_CLIENT_KEY}")
+  fi
+  if [[ -n "${AGENT_USER_ID:-}" ]]; then
+    AGENT_AUTH_ARGS+=(-H "X-User-Id: ${AGENT_USER_ID}")
+  fi
+}
 
 need_cmds() {
   local missing=0
@@ -69,7 +84,8 @@ http_get() {
   local quiet="${3:-}"
   local code
   mkdir -p "$(dirname "$outfile")"
-  code="$(curl -sS --max-time 10 -o "$outfile" -w "%{http_code}" "${BASE_URL}${path}")"
+  agent_auth_args
+  code="$(curl -sS --max-time 10 -o "$outfile" -w "%{http_code}" ${AGENT_AUTH_ARGS[@]+"${AGENT_AUTH_ARGS[@]}"} "${BASE_URL}${path}")"
   if [[ "$quiet" != "quiet" ]]; then
     log_summary "GET ${path} -> ${code} (${outfile#"$ROOT/"})"
   fi
@@ -85,8 +101,10 @@ http_post_json() {
   shift 3
   local code
   mkdir -p "$(dirname "$outfile")"
+  agent_auth_args
   code="$(
     curl -sS --max-time "$CHAT_TIMEOUT_SEC" \
+      ${AGENT_AUTH_ARGS[@]+"${AGENT_AUTH_ARGS[@]}"} \
       -o "$outfile" \
       -w "%{http_code}" \
       -H "content-type: application/json" \
