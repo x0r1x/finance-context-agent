@@ -137,10 +137,7 @@ async def _run(
                 job_id = taken.job_id
             if taken.reply is None and not text.strip():
                 # Вопроса нет: граф не запускаем, спрашиваем, что узнать о книге.
-                taken.reply = (
-                    f"Книга {taken.book_name} загружена, но вопроса в сообщении нет. "
-                    "Напишите, что хотите узнать."
-                )
+                taken.reply = f"Книга {taken.book_name} загружена. Что хотите узнать?"
             if taken.reply is not None:
                 completion = message_completion(taken.reply, thread_id=chat_id)
                 return _event_stream(completion) if stream else JSONResponse(completion)

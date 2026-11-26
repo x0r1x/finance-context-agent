@@ -550,7 +550,7 @@ async def test_a_file_that_cannot_be_taken_from_the_chat_offers_the_link() -> No
 
 # --- Файл без текста -----------------------------------------------------------------------
 
-LOADED = "Книга book.xlsx загружена, но вопроса в сообщении нет. Напишите, что хотите узнать."
+LOADED = "Книга book.xlsx загружена. Что хотите узнать?"
 
 
 @pytest.mark.asyncio
