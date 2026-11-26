@@ -150,7 +150,7 @@ echo "OK    book job_id=${job_id} loaded=true build_key=$(json_field "$RUN_DIR/f
 agent_auth_args
 code="$(fetch "${AGENT_URL}/v1/models" "$RUN_DIR/agent-models.json" ${AGENT_AUTH_ARGS[@]+"${AGENT_AUTH_ARGS[@]}"})"
 [[ "$code" == "200" ]] || die "agent /v1/models expected HTTP 200, got ${code}"
-echo "OK    agent models: $(python3 -c '
+echo "OK    agent models: $("$PYTHON" -c '
 import json, sys
 print(", ".join(m.get("id", "") for m in json.load(open(sys.argv[1], encoding="utf-8")).get("data", [])))
 ' "$RUN_DIR/agent-models.json")"

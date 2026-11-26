@@ -25,10 +25,32 @@ agent_auth_args() {
   fi
 }
 
+# Выбирает интерпретатор Python в глобальную PYTHON. Заданная PYTHON берётся как есть.
+# Иначе первый из python3, python, который реально запускается: на Windows `python3`
+# — заглушка Microsoft Store, она находится через command -v, но не запускается.
+# Возвращает 1, если подходящего нет.
+select_python() {
+  if [[ -n "${PYTHON:-}" ]]; then
+    return 0
+  fi
+  local cand
+  for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys' >/dev/null 2>&1; then
+      PYTHON="$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
 need_cmds() {
   local missing=0
   local cmd
-  for cmd in curl python3; do
+  if ! select_python; then
+    echo "missing required command: python (neither python3 nor python runs; set PYTHON)" >&2
+    missing=1
+  fi
+  for cmd in curl; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
       echo "missing required command: $cmd" >&2
       missing=1
@@ -55,7 +77,8 @@ log_summary() {
 # Usage: json_field FILE dotted.key
 # Dots walk objects. A numeric part indexes a list. Booleans print true/false.
 json_field() {
-  python3 -c '
+  select_python || { echo "python interpreter not found (set PYTHON)" >&2; return 1; }
+  "$PYTHON" -c '
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 cur = data
