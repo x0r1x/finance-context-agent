@@ -4,6 +4,11 @@
 The oracle is the cached cell, compared as text. Decimal folding only accepts
 grouping spaces and a decimal comma. It is not a binary float compare.
 A catalog total in a menu (``«EBITDA»: 2.``) is not a cell value.
+
+Переменные окружения: AGENT_BASE_URL (или BASE_URL), PARSER_BASE_URL, CHAT_TIMEOUT_SEC,
+OUT_DIR, CORPUS_DIR. AGENT_CLIENT_KEY уходит агенту как ``Authorization: Bearer <ключ>``,
+AGENT_USER_ID как ``X-User-Id``, если заданы (как в scripts/common.sh). Парсеру они не
+отправляются. Без них запросы идут без ключа: так работает агент с AUTH_DISABLED=true.
 """
 
 from __future__ import annotations
@@ -491,7 +496,10 @@ def main() -> int:
     run_dir = out_root / "business-answers" / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
     corpus = Path(os.environ.get("CORPUS_DIR", _DEFAULT_CORPUS))
-    ready_status, ready_body = _request_json("GET", f"{agent}/readyz", None, 10)
+    agent_headers = _agent_headers()
+    ready_status, ready_body = _request_json(
+        "GET", f"{agent}/readyz", None, 10, headers=agent_headers
+    )
     ready = (
         ready_status == 200
         and isinstance(ready_body, dict)
@@ -532,6 +540,7 @@ def _run_cases(
     thread_stamp: str,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
+    agent_headers = _agent_headers()
     for case in cases:
         job_id = jobs.get(str(case["book"]))
         if not job_id:
@@ -559,6 +568,7 @@ def _run_cases(
                 "messages": [{"role": "user", "content": case["question"]}],
             },
             chat_timeout,
+            headers=agent_headers,
         )
         seconds = (datetime.now() - started).total_seconds()
         completion = body if isinstance(body, dict) else {}
@@ -802,13 +812,27 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _agent_headers() -> dict[str, str]:
+    """Заголовки личности для агента из AGENT_CLIENT_KEY и AGENT_USER_ID (только заданные)."""
+    headers: dict[str, str] = {}
+    key = os.environ.get("AGENT_CLIENT_KEY", "")
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    user = os.environ.get("AGENT_USER_ID", "")
+    if user:
+        headers["X-User-Id"] = user
+    return headers
+
+
 def _request_json(
     method: str,
     url: str,
     payload: dict[str, Any] | None,
     timeout: float,
+    headers: dict[str, str] | None = None,
 ) -> tuple[int, Any]:
-    headers = {"Accept": "application/json"}
+    """Запрос с JSON-телом. ``headers`` — дополнительные заголовки (ключ и пользователь агента)."""
+    headers = {"Accept": "application/json", **(headers or {})}
     data = None
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
