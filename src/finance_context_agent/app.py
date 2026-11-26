@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 
 from finance_context_agent.api import router
+from finance_context_agent.api.auth import ApiError, api_error_handler
 from finance_context_agent.clients.llm import OpenAIChat
 from finance_context_agent.clients.lock import RedisThreadLock
 from finance_context_agent.clients.parser import ParserClient
@@ -78,6 +79,7 @@ def create_app(
         app.state.lock = lock
         app.state.parser = parser
         app.state.redis = redis
+    app.add_exception_handler(ApiError, api_error_handler)  # type: ignore[arg-type]
     app.include_router(router)
     return app
 

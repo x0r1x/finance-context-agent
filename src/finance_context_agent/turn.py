@@ -31,6 +31,21 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
     return payload
 
 
-def run_config(thread_id: str, settings: Settings | None = None) -> dict[str, Any]:
+def run_config(
+    thread_id: str,
+    settings: Settings | None = None,
+    *,
+    client: str | None = None,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """Конфиг запуска графа. ``thread_id`` здесь внутренний ключ диалога (см. ``dialog_key``).
+
+    Клиент и пользователь идут в ``configurable``, а не в состояние графа.
+    """
     limit = settings.recursion_limit if settings is not None else field_default("recursion_limit")
-    return {"configurable": {"thread_id": thread_id}, "recursion_limit": limit}
+    configurable: dict[str, Any] = {"thread_id": thread_id}
+    if client is not None:
+        configurable["client"] = client
+    if user_id is not None:
+        configurable["user_id"] = user_id
+    return {"configurable": configurable, "recursion_limit": limit}

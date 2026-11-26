@@ -26,7 +26,7 @@ if [[ -z "${JOB_ID:-}" ]]; then
   exit 1
 fi
 
-python3 -c '
+"$PYTHON" -c '
 import json, os, sys
 body = {
     "job_id": os.environ["JOB_ID"],

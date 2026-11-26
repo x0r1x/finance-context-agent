@@ -6,14 +6,15 @@ import json
 import logging
 import re
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from langgraph.errors import GraphInterrupt, GraphRecursionError
 from redis.exceptions import RedisError
 
+from finance_context_agent.api.auth import Identity, require_identity
 from finance_context_agent.api.schemas import (
     ChatRequest,
     first_user_text,
@@ -27,6 +28,7 @@ from finance_context_agent.session import (
     JobMismatchError,
     decide_input,
     derived_thread_id,
+    dialog_key,
     ensure_same_job,
     interrupts_of,
     render_completion,
@@ -45,7 +47,11 @@ def error(status: int, code: str) -> JSONResponse:
 
 
 @router.post("/v1/chat/completions", response_model=None)
-async def chat_completions(request: Request, body: ChatRequest) -> JSONResponse | StreamingResponse:
+async def chat_completions(
+    request: Request,
+    body: ChatRequest,
+    identity: Annotated[Identity, Depends(require_identity)],
+) -> JSONResponse | StreamingResponse:
     try:
         text = last_user_text(body.messages)
     except ValueError as exc:
@@ -54,17 +60,20 @@ async def chat_completions(request: Request, body: ChatRequest) -> JSONResponse 
     if isinstance(job_id, JSONResponse):
         return job_id
     explicit = _optional_id(
-        body.thread_id or request.headers.get("x-thread-id"),
+        body.thread_id or request.headers.get(request.app.state.settings.thread_header),
         _THREAD_ID,
         "bad_thread_id",
     )
     if isinstance(explicit, JSONResponse):
         return explicit
     derived = explicit is None
-    thread_id = explicit or derived_thread_id(first_user_text(body.messages), body.user)
+    chat_id = explicit or derived_thread_id(
+        first_user_text(body.messages), identity.client, identity.user_id
+    )
     return await _run(
         request,
-        thread_id=thread_id,
+        identity=identity,
+        chat_id=chat_id,
         job_id=job_id,
         text=text,
         derived=derived,
@@ -77,7 +86,8 @@ async def chat_completions(request: Request, body: ChatRequest) -> JSONResponse 
 async def _run(
     request: Request,
     *,
-    thread_id: str,
+    identity: Identity,
+    chat_id: str,
     job_id: str | None,
     text: str,
     derived: bool,
@@ -85,11 +95,18 @@ async def _run(
     stream: bool,
     history: list[dict[str, str]] | None = None,
 ) -> JSONResponse | StreamingResponse:
+    # Блокировка и чекпоинты живут под внутренним ключом; клиент видит только свой id чата.
+    thread_key = dialog_key(identity.client, identity.user_id, chat_id)
     lock = request.app.state.lock
-    token = await lock.acquire(thread_id)
+    token = await lock.acquire(thread_key)
     if token is None:
         return error(409, "thread_busy")
-    config = run_config(thread_id, request.app.state.settings)
+    config = run_config(
+        thread_key,
+        request.app.state.settings,
+        client=identity.client,
+        user_id=identity.user_id,
+    )
     graph = request.app.state.graph
     completion: dict[str, Any] | None = None
     try:
@@ -113,12 +130,12 @@ async def _run(
                 snapshot = await graph.aget_state(config)
         except JobMismatchError:
             return error(409, "job_mismatch")
-        completion = render_completion(snapshot, thread_id=thread_id)
+        completion = render_completion(snapshot, thread_id=chat_id)
     except (ModelError, ParserError, httpx.HTTPError, RedisError, GraphRecursionError) as exc:
         logger.warning("upstream failed", exc_info=exc)
         return error(503, "upstream_unavailable")
     finally:
-        await lock.release(thread_id, token)
+        await lock.release(thread_key, token)
     assert completion is not None
     if stream:
         return _event_stream(completion)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from hashlib import sha256
 from typing import Any
@@ -32,10 +33,20 @@ def next_nodes(snapshot: Any) -> tuple[str, ...]:
     return tuple(getattr(snapshot, "next", ()) or ())
 
 
-def derived_thread_id(first_user_text: str, user: str | None = None) -> str:
-    """Stable dialog id for a client that resends the transcript."""
-    material = f"{(user or '').strip()}\0{first_user_text.strip()}"
+def derived_thread_id(first_user_text: str, client: str, user_id: str) -> str:
+    """Стабильный id чата для клиента, который присылает всю переписку заново."""
+    material = json.dumps([client, user_id, first_user_text.strip()], ensure_ascii=False)
     return "c" + sha256(material.encode()).hexdigest()[:32]
+
+
+def dialog_key(client: str, user_id: str, chat_id: str) -> str:
+    """Внутренний ключ диалога: клиент, пользователь и id чата.
+
+    Части сериализуются как JSON-список, поэтому ``a:b`` + ``c`` и ``a`` + ``b:c`` дают
+    разные ключи. Ключ нужен блокировке и чекпоинтам; клиенту отдаётся только id чата.
+    """
+    material = json.dumps([client, user_id, chat_id], ensure_ascii=False)
+    return "d" + sha256(material.encode()).hexdigest()
 
 
 def ensure_same_job(snapshot: Any, job_id: str | None) -> None:
