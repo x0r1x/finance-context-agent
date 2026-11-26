@@ -19,4 +19,4 @@
 | `CLM_EMULATOR_THINK` | `low` | `false`, `true`, `low`, `medium`, `high` (gpt-oss не умеет отключать thinking) |
 | `CLM_EMULATOR_NUM_PREDICT` | `512` | Лимит токенов на вопрос, включая thinking |
 | `CLM_EMULATOR_CONCURRENCY` | `2` | Параллельные вызовы Ollama |
-| `CLM_EMULATOR_TIMEOUT_SEC` | `120` | Таймаут вызова Ollama |
+| `CLM_EMULATOR_TIMEOUT_SEC` | `300` | Таймаут вызова Ollama. Первый вызов ждёт загрузку модели с диска |

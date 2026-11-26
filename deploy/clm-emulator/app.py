@@ -27,7 +27,7 @@ OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://host.docker.internal
 MODEL = os.environ.get("CLM_EMULATOR_MODEL", "gpt-oss:20b")
 NUM_PREDICT = int(os.environ.get("CLM_EMULATOR_NUM_PREDICT", "512"))
 CONCURRENCY = int(os.environ.get("CLM_EMULATOR_CONCURRENCY", "2"))
-TIMEOUT = float(os.environ.get("CLM_EMULATOR_TIMEOUT_SEC", "120"))
+TIMEOUT = float(os.environ.get("CLM_EMULATOR_TIMEOUT_SEC", "300"))
 
 
 def _parse_think(raw: str) -> bool | str:
