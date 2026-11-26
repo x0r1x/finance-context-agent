@@ -185,6 +185,14 @@ class FakeParser:
         self.error: ParserError | None = None
         self.force_truncated = False
         self.ready_ok = True
+        # Загрузка книги: что пришло в create_job и что парсер отвечает.
+        self.uploads: list[tuple[str, bytes]] = []
+        self.upload_ids: dict[str, str] = {}
+        self.upload_status = "succeeded"
+        self.upload_error: ParserError | None = None
+        # Статусы, которые get_job отдаёт по очереди; последний повторяется.
+        self.status_script: list[str] = ["succeeded"]
+        self.status_calls: list[str] = []
 
     async def list_jobs(
         self, *, status: str | None = None, q: str | None = None
@@ -192,6 +200,19 @@ class FakeParser:
         self._raise()
         self.list_calls.append({"status": status, "q": q})
         return list(self.jobs)
+
+    async def create_job(self, filename: str, data: bytes) -> dict[str, Any]:
+        if self.upload_error is not None:
+            raise self.upload_error
+        self.uploads.append((filename, data))
+        job_id = self.upload_ids.get(filename) or f"job-{len(self.uploads)}-{filename}"
+        return {"job_id": job_id, "status": self.upload_status}
+
+    async def get_job(self, job_id: str) -> dict[str, Any]:
+        self._raise()
+        self.status_calls.append(job_id)
+        step = min(len(self.status_calls), len(self.status_script)) - 1
+        return {"job_id": job_id, "status": self.status_script[step]}
 
     async def get_summary(self, job_id: str) -> tuple[dict[str, Any], str]:
         self._raise()

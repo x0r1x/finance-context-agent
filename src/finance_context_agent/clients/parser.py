@@ -64,6 +64,26 @@ class ParserClient:
             raise ParserError(502, "bad_jobs")
         return body
 
+    async def create_job(self, filename: str, data: bytes) -> dict[str, Any]:
+        """Загрузить книгу: ``POST /v1/context-jobs``. Повтор того же файла даёт тот же job_id."""
+        response = await self._client.post(
+            f"{self._base}/v1/context-jobs", files={"file": (filename, data)}
+        )
+        self._raise_for_status(response)
+        body = response.json()
+        if not isinstance(body, dict) or not isinstance(body.get("job_id"), str):
+            raise ParserError(502, "bad_job")
+        return body
+
+    async def get_job(self, job_id: str) -> dict[str, Any]:
+        """Статус одной джобы. Не кешируется: статус меняется."""
+        response = await self._client.get(f"{self._base}/v1/context-jobs/{job_id}")
+        self._raise_for_status(response)
+        body = response.json()
+        if not isinstance(body, dict):
+            raise ParserError(502, "bad_job")
+        return body
+
     async def get_summary(self, job_id: str) -> tuple[dict[str, Any], str]:
         body, etag = await self._get(f"/v1/context-jobs/{job_id}/summary", [])
         return body, etag

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from hashlib import sha256
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -121,3 +122,8 @@ def render_completion(snapshot: Any, *, thread_id: str) -> dict[str, Any]:
         "citations": public_citations(list(values.get("citations") or [])),
         "steps": list(values.get("steps") or []),
     }
+
+
+def message_completion(text: str, *, thread_id: str) -> dict[str, Any]:
+    """Ответ без запуска графа (приём файла): та же форма, что у ``render_completion``."""
+    return render_completion(SimpleNamespace(values={"draft": text}), thread_id=thread_id)

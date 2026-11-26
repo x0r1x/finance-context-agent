@@ -6,6 +6,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
+from finance_context_agent.intake import strip_attached_files, text_of
+
 
 class ChatMessage(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -65,14 +67,5 @@ def last_user_text(messages: list[ChatMessage]) -> str:
 
 
 def _content_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for part in content:
-            if isinstance(part, str):
-                parts.append(part)
-            elif isinstance(part, dict):
-                parts.append(str(part.get("text") or ""))
-        return "".join(parts)
-    return ""
+    """Текст сообщения без тега вложений: он не должен попадать в вопрос и в историю."""
+    return strip_attached_files(text_of(content))

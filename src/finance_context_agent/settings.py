@@ -24,12 +24,15 @@ _BLANK_INTS = (
     "dependent_depth",
     "max_dependent_rows",
     "dependent_observation_limit",
+    "upload_link_ttl_minutes",
 )
 _BLANK_FLOATS = (
     "parser_timeout_sec",
     "llm_timeout_sec",
     "llm_temperature",
     "ranker_timeout_sec",
+    "intake_wait_sec",
+    "intake_poll_sec",
 )
 _BLANK_BOOLS = ("checkpoint_refresh_on_read", "langgraph_strict_msgpack", "auth_disabled")
 _BLANK_STRINGS = (
@@ -45,6 +48,10 @@ _BLANK_STRINGS = (
     "client_key_librechat",
     "user_header",
     "thread_header",
+    "openwebui_base_url",
+    "openwebui_api_key",
+    "agent_public_url",
+    "upload_link_secret",
 )
 
 
@@ -136,6 +143,16 @@ class Settings(BaseSettings):
     auth_disabled: bool = False
     user_header: str = "X-User-Id"
     thread_header: str = "X-Thread-Id"
+    # Приём файлов из чата. Пустые адрес и ключ Open WebUI: файлы Open WebUI не берём.
+    openwebui_base_url: str = ""
+    openwebui_api_key: str = ""
+    # Сколько секунд ждать готовности загруженной книги и как часто спрашивать парсер.
+    intake_wait_sec: float = Field(default=60, ge=0)
+    intake_poll_sec: float = Field(default=2, gt=0)
+    # Запасная форма загрузки. Без адреса или секрета маршрут /upload отвечает 404.
+    agent_public_url: str = ""
+    upload_link_secret: str = ""
+    upload_link_ttl_minutes: int = Field(default=60, ge=1)
 
     @field_validator(*_BLANK_STRINGS, mode="before")
     @classmethod
@@ -169,6 +186,10 @@ class Settings(BaseSettings):
     def resolved_ranker_base_url(self) -> str:
         rewrite = "host.docker.internal" if Path("/.dockerenv").exists() else None
         return rewrite_loopback_host(self.ranker_base_url, rewrite_loopback_to=rewrite)
+
+    def resolved_openwebui_base_url(self) -> str:
+        rewrite = "host.docker.internal" if Path("/.dockerenv").exists() else None
+        return rewrite_loopback_host(self.openwebui_base_url, rewrite_loopback_to=rewrite)
 
     def saver_ttl(self) -> dict[str, Any]:
         return {

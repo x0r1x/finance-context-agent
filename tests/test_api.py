@@ -27,6 +27,7 @@ _DERIVED = re.compile(r"^c[0-9a-f]{32}$")
 # и вопросы по существу сначала идут в перевод. Тесты, которым нужен вызов модели,
 # берут этот вопрос и проверяют предусловие через _assert_reached_model.
 MODEL_QUESTION = "Привет"
+NO_BOOKS_REPLY = "У вас пока нет книг. Прикрепите файл Excel к сообщению."
 
 
 def _assert_reached_model(model: ScriptedModel, calls: int = 1) -> None:
@@ -49,6 +50,7 @@ def _app(
     model: ScriptedModel,
     settings: Settings | None = None,
     registry: Any = None,
+    openwebui: Any = None,
 ):
     """Приложение для тестов. По умолчанию авторизация выключена: клиент и пользователь local.
 
@@ -59,9 +61,7 @@ def _app(
         registry = MemoryBookRegistry(
             {owner_key("local", "local"): [job["job_id"] for job in parser.jobs]}
         )
-    graph = build_graph(
-        parser, model, InMemorySaver(), Settings(_env_file=None), registry=registry
-    )
+    graph = build_graph(parser, model, InMemorySaver(), settings, registry=registry)
     app = create_app(
         settings,
         graph=graph,
@@ -69,6 +69,7 @@ def _app(
         registry=registry,
         parser=parser,
         redis=None,
+        openwebui=openwebui,
     )
     return app, graph
 
@@ -628,7 +629,7 @@ async def test_a_job_id_puts_the_book_on_the_users_shelf_and_nobody_elses() -> N
     assert "model.xlsx" in mine.json()["choices"][0]["message"]["content"]
     for denied in (other_user, other_client):
         assert denied.status_code == 200
-        assert denied.json()["choices"][0]["message"]["content"] == "У вас пока нет книг."
+        assert denied.json()["choices"][0]["message"]["content"] == NO_BOOKS_REPLY
 
 
 @pytest.mark.asyncio
@@ -653,7 +654,7 @@ async def test_an_empty_shelf_says_so() -> None:
     app, _graph = _app(_shelf_parser(), _books_model(1), _auth_settings(), MemoryBookRegistry())
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
         response = await _books_question(client, _bearer(KEY_OWUI, user="carol"))
-    assert response.json()["choices"][0]["message"]["content"] == "У вас пока нет книг."
+    assert response.json()["choices"][0]["message"]["content"] == NO_BOOKS_REPLY
 
 
 @pytest.mark.asyncio
