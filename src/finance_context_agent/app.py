@@ -17,6 +17,7 @@ from finance_context_agent.clients.llm import OpenAIChat
 from finance_context_agent.clients.lock import RedisThreadLock
 from finance_context_agent.clients.parser import ParserClient
 from finance_context_agent.clients.ranker import RankerClient
+from finance_context_agent.clients.registry import RedisBookRegistry
 from finance_context_agent.graph import build_graph
 from finance_context_agent.settings import Settings
 
@@ -43,13 +44,16 @@ async def lifespan(app: FastAPI):
         settings.redis_url, ttl=settings.saver_ttl()
     ) as checkpointer:
         await checkpointer.asetup()
+        registry = RedisBookRegistry(redis)
         app.state.graph = build_graph(
             parser,
             model,
             checkpointer,
             settings,
+            registry=registry,
             ranker=ranker,
         )
+        app.state.registry = registry
         app.state.ranker = ranker
         app.state.redis = redis
         app.state.lock = RedisThreadLock(redis, ttl_seconds=settings.lock_ttl_sec)
@@ -69,6 +73,7 @@ def create_app(
     *,
     graph: Any = None,
     lock: Any = None,
+    registry: Any = None,
     parser: Any = None,
     redis: Any = None,
 ) -> FastAPI:
@@ -77,6 +82,7 @@ def create_app(
     if graph is not None:
         app.state.graph = graph
         app.state.lock = lock
+        app.state.registry = registry
         app.state.parser = parser
         app.state.redis = redis
     app.add_exception_handler(ApiError, api_error_handler)  # type: ignore[arg-type]

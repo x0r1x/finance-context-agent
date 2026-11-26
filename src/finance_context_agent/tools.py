@@ -99,6 +99,8 @@ async def run_tool(
     arguments: dict[str, Any] | None,
     *,
     parser: Any,
+    registry: Any,
+    owner: str,
     job_id: str,
     evidence: list[dict[str, Any]],
     settings: Settings,
@@ -107,9 +109,9 @@ async def run_tool(
     args = arguments or {}
     try:
         if name == "list_books":
-            return {"result": {"books": await _books(parser)}}
+            return {"result": {"books": await _books(parser, registry, owner)}}
         if name == "open_book":
-            return await _open(parser, str(args.get("filename") or ""))
+            return await _open(parser, registry, owner, str(args.get("filename") or ""))
         if name == "search_rows":
             if not job_id:
                 return {"result": {"error": "книга не открыта"}}
@@ -158,8 +160,16 @@ def _parser_failure(exc: ParserError) -> dict[str, Any]:
     return {"error": exc.code, "status": exc.status}
 
 
-async def _books(parser: Any) -> list[dict[str, str]]:
-    jobs = await parser.list_jobs(status="succeeded")
+async def _own_jobs(parser: Any, registry: Any, owner: str) -> list[dict[str, Any]]:
+    """Готовые джобы парсера из реестра владельца, последняя использованная первой."""
+    order = {job_id: place for place, job_id in enumerate(await registry.jobs(owner))}
+    ready = await parser.list_jobs(status="succeeded")
+    own = [job for job in ready if isinstance(job, dict) and str(job.get("job_id")) in order]
+    return sorted(own, key=lambda job: order[str(job.get("job_id"))])
+
+
+async def _books(parser: Any, registry: Any, owner: str) -> list[dict[str, str]]:
+    jobs = await _own_jobs(parser, registry, owner)
     books: list[dict[str, str]] = []
     for job in jobs:
         if not isinstance(job, dict):
@@ -173,8 +183,8 @@ async def _books(parser: Any) -> list[dict[str, str]]:
     return books
 
 
-async def _open(parser: Any, filename: str) -> dict[str, Any]:
-    jobs = await parser.list_jobs(status="succeeded")
+async def _open(parser: Any, registry: Any, owner: str, filename: str) -> dict[str, Any]:
+    jobs = await _own_jobs(parser, registry, owner)
     hits = _match_jobs(filename, jobs)
     if len(hits) != 1:
         return {"result": {"matches": [item["source_filename"] for item in hits]}}
@@ -182,6 +192,7 @@ async def _open(parser: Any, filename: str) -> dict[str, Any]:
     job_id = job["job_id"]
     summary, _etag = await parser.get_summary(job_id)
     catalog, _book = await parser.get_axes(job_id)
+    await registry.add(owner, job_id)
     return {
         "result": {
             "job_id": job_id,

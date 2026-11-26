@@ -5,6 +5,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
+from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
 from finance_context_agent.prompts import system_prompt
 from finance_context_agent.scope import SCOPE_REPLY
@@ -348,12 +349,19 @@ def _graph(
     model: ScriptedModel,
     ranker: FakeRanker | None = None,
     settings: Settings | None = None,
+    registry: MemoryBookRegistry | None = None,
 ) -> object:
+    """По умолчанию все готовые книги FakeParser записаны за владельцем local:local."""
+    if registry is None:
+        registry = MemoryBookRegistry(
+            {owner_key("local", "local"): [job["job_id"] for job in parser.jobs]}
+        )
     return build_graph(
         parser,
         model,
         InMemorySaver(),
         settings or Settings(_env_file=None),
+        registry=registry,
         ranker=ranker,
     )
 
@@ -3502,3 +3510,18 @@ async def test_influence_without_a_book_stays_on_the_ordinary_path() -> None:
     assert snap.values["draft"] == SCOPE_REPLY
 
 
+
+
+@pytest.mark.asyncio
+async def test_a_named_file_outside_the_owners_registry_is_not_found() -> None:
+    parser = _brief_parser()
+    parser.jobs = [{"job_id": "job-1", "source_filename": "packt-project-finance.xlsx"}]
+    model = ScriptedModel()
+    snap = await _turn(
+        _graph(parser, model, registry=MemoryBookRegistry()),
+        "дай саммари packt-project-finance.xlsx",
+        job=None,
+    )
+    assert snap.values["draft"] == "Книга не найдена."
+    assert not snap.values.get("job_id")
+    assert not any(step.get("name") == "book_brief" for step in snap.values["steps"])

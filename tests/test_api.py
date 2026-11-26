@@ -2,14 +2,17 @@ import asyncio
 import json
 import logging
 import re
+from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.memory import InMemorySaver
+from redis.exceptions import RedisError
 
 from finance_context_agent.app import create_app
 from finance_context_agent.clients.lock import MemoryThreadLock
 from finance_context_agent.clients.parser import ParserError
+from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import _TRANSLATE, build_graph
 from finance_context_agent.session import derived_thread_id, dialog_key
 from finance_context_agent.settings import Settings
@@ -41,11 +44,32 @@ def _ready(parser: FakeParser, needle: str = "DSCR", key: str = "row-dscr") -> N
     parser.observations[(JOB, key)] = [observation(key, "2030", "1.25", "C10", label=needle)]
 
 
-def _app(parser: FakeParser, model: ScriptedModel, settings: Settings | None = None):
-    """Приложение для тестов. По умолчанию авторизация выключена: клиент и пользователь local."""
+def _app(
+    parser: FakeParser,
+    model: ScriptedModel,
+    settings: Settings | None = None,
+    registry: Any = None,
+):
+    """Приложение для тестов. По умолчанию авторизация выключена: клиент и пользователь local.
+
+    Без ``registry`` все готовые книги FakeParser записаны за владельцем local:local.
+    """
     settings = settings or Settings(_env_file=None, auth_disabled=True)
-    graph = build_graph(parser, model, InMemorySaver(), Settings(_env_file=None))
-    app = create_app(settings, graph=graph, lock=MemoryThreadLock(), parser=parser, redis=None)
+    if registry is None:
+        registry = MemoryBookRegistry(
+            {owner_key("local", "local"): [job["job_id"] for job in parser.jobs]}
+        )
+    graph = build_graph(
+        parser, model, InMemorySaver(), Settings(_env_file=None), registry=registry
+    )
+    app = create_app(
+        settings,
+        graph=graph,
+        lock=MemoryThreadLock(),
+        registry=registry,
+        parser=parser,
+        redis=None,
+    )
     return app, graph
 
 
@@ -549,3 +573,93 @@ async def test_user_header_name_is_configurable() -> None:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
         response = await _chat(client, _bearer(KEY_OWUI, user="alice"))
     assert response.json() == {"error": "user_required"}
+
+
+class _FailingRegistry:
+    """Реестр, у которого Redis недоступен."""
+
+    async def add(self, owner: str, job_id: str) -> None:
+        raise RedisError("down")
+
+    async def jobs(self, owner: str) -> list[str]:
+        raise RedisError("down")
+
+
+def _books_question(client: AsyncClient, headers: dict[str, str], **extra):
+    body = {
+        "model": "finance-context-agent",
+        "messages": [{"role": "user", "content": "какие книги у меня есть?"}],
+        "thread_id": THREAD,
+    }
+    body.update(extra)
+    return client.post("/v1/chat/completions", json=body, headers=headers)
+
+
+def _shelf_parser() -> FakeParser:
+    parser = FakeParser()
+    parser.jobs = [{"job_id": JOB, "source_filename": "model.xlsx"}]
+    return parser
+
+
+def _books_model(times: int) -> ScriptedModel:
+    model = ScriptedModel()
+    for _ in range(times):
+        model.push_tools([{"name": "list_books", "arguments": {}}]).push_text("")
+    return model
+
+
+@pytest.mark.asyncio
+async def test_a_job_id_puts_the_book_on_the_users_shelf_and_nobody_elses() -> None:
+    registry = MemoryBookRegistry()
+    model = ScriptedModel().push_text("Здравствуйте.")
+    for _ in range(3):
+        model.push_tools([{"name": "list_books", "arguments": {}}]).push_text("")
+    app, _graph = _app(_shelf_parser(), model, _auth_settings(), registry)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        # Алиса присылает job_id, затем спрашивает про свои книги в другом чате.
+        sent = await _chat(client, _bearer(KEY_OWUI, user="alice"))
+        mine = await _books_question(
+            client, _bearer(KEY_OWUI, user="alice"), thread_id="another-chat"
+        )
+        other_user = await _books_question(client, _bearer(KEY_OWUI, user="bob"))
+        other_client = await _books_question(client, _bearer(KEY_LC, user="alice"))
+    assert sent.status_code == mine.status_code == 200
+    assert await registry.jobs(owner_key("openwebui", "alice")) == [JOB]
+    assert "model.xlsx" in mine.json()["choices"][0]["message"]["content"]
+    for denied in (other_user, other_client):
+        assert denied.status_code == 200
+        assert denied.json()["choices"][0]["message"]["content"] == "У вас пока нет книг."
+
+
+@pytest.mark.asyncio
+async def test_open_book_does_not_open_a_foreign_book_by_its_exact_name() -> None:
+    registry = MemoryBookRegistry({owner_key("openwebui", "alice"): [JOB]})
+    model = (
+        ScriptedModel()
+        .push_tools([{"name": "open_book", "arguments": {"filename": "model.xlsx"}}])
+        .push_text("Не вышло.")
+    )
+    app, graph = _app(_shelf_parser(), model, _auth_settings(), registry)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await _books_question(client, _bearer(KEY_OWUI, user="bob"))
+    assert response.status_code == 200
+    snap = await graph.aget_state(run_config(dialog_key("openwebui", "bob", THREAD)))
+    assert not snap.values.get("job_id")
+    assert await registry.jobs(owner_key("openwebui", "bob")) == []
+
+
+@pytest.mark.asyncio
+async def test_an_empty_shelf_says_so() -> None:
+    app, _graph = _app(_shelf_parser(), _books_model(1), _auth_settings(), MemoryBookRegistry())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await _books_question(client, _bearer(KEY_OWUI, user="carol"))
+    assert response.json()["choices"][0]["message"]["content"] == "У вас пока нет книг."
+
+
+@pytest.mark.asyncio
+async def test_a_failing_registry_is_upstream_unavailable() -> None:
+    app, _graph = _app(_shelf_parser(), ScriptedModel(), _auth_settings(), _FailingRegistry())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await _chat(client, _bearer(KEY_OWUI, user="alice"))
+    assert response.status_code == 503
+    assert response.json() == {"error": "upstream_unavailable"}

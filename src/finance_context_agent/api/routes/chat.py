@@ -24,6 +24,7 @@ from finance_context_agent.api.schemas import (
 )
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
+from finance_context_agent.clients.registry import owner_key
 from finance_context_agent.session import (
     JobMismatchError,
     decide_input,
@@ -110,6 +111,11 @@ async def _run(
     graph = request.app.state.graph
     completion: dict[str, Any] | None = None
     try:
+        if job_id:
+            # Книга пользователя попадает в реестр, как только он прислал её job_id.
+            await request.app.state.registry.add(
+                owner_key(identity.client, identity.user_id), job_id
+            )
         snapshot = await graph.aget_state(config)
         stored_question = str((getattr(snapshot, "values", None) or {}).get("question") or "")
         repeat_pause = (
