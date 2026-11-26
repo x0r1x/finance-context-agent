@@ -31,7 +31,7 @@ _BLANK_FLOATS = (
     "llm_temperature",
     "ranker_timeout_sec",
 )
-_BLANK_BOOLS = ("checkpoint_refresh_on_read", "langgraph_strict_msgpack")
+_BLANK_BOOLS = ("checkpoint_refresh_on_read", "langgraph_strict_msgpack", "auth_disabled")
 _BLANK_STRINGS = (
     "redis_url",
     "parser_base_url",
@@ -41,6 +41,10 @@ _BLANK_STRINGS = (
     "ranker_base_url",
     "ranker_api_key",
     "ranker_model",
+    "client_key_openwebui",
+    "client_key_librechat",
+    "user_header",
+    "thread_header",
 )
 
 
@@ -125,6 +129,13 @@ class Settings(BaseSettings):
     ranker_api_key: str = ""
     ranker_model: str = "clm-latest"
     ranker_timeout_sec: float = Field(default=60, gt=0)
+    # Ключи клиентов чата. Пустой ключ клиента не принимается.
+    client_key_openwebui: str = ""
+    client_key_librechat: str = ""
+    # Только для локальной отладки: ключ не проверяется, клиент = local.
+    auth_disabled: bool = False
+    user_header: str = "X-User-Id"
+    thread_header: str = "X-Thread-Id"
 
     @field_validator(*_BLANK_STRINGS, mode="before")
     @classmethod

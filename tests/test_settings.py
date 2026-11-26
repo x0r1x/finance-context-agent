@@ -47,6 +47,11 @@ _KEYS = (
     "RANKER_API_KEY",
     "RANKER_MODEL",
     "RANKER_TIMEOUT_SEC",
+    "CLIENT_KEY_OPENWEBUI",
+    "CLIENT_KEY_LIBRECHAT",
+    "AUTH_DISABLED",
+    "USER_HEADER",
+    "THREAD_HEADER",
 )
 
 
@@ -85,6 +90,11 @@ def test_defaults_match_today(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.ranker_api_key == ""
     assert settings.ranker_model == "clm-latest"
     assert settings.ranker_timeout_sec == 60
+    assert settings.client_key_openwebui == ""
+    assert settings.client_key_librechat == ""
+    assert settings.auth_disabled is False
+    assert settings.user_header == "X-User-Id"
+    assert settings.thread_header == "X-Thread-Id"
     assert settings.saver_ttl() == {"default_ttl": 1440, "refresh_on_read": True}
     assert os.environ["LANGGRAPH_STRICT_MSGPACK"] == "true"
     assert field_default("parser_timeout_sec") == 15
@@ -237,3 +247,31 @@ def test_base_url(
         "finance_context_agent.settings.Path", _DockerPath if docker else _HostPath
     )
     assert Settings(_env_file=None).resolved_parser_base_url() == expected
+
+
+def test_identity_settings_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear(monkeypatch)
+    monkeypatch.setenv("CLIENT_KEY_OPENWEBUI", "k1")
+    monkeypatch.setenv("CLIENT_KEY_LIBRECHAT", "k2")
+    monkeypatch.setenv("AUTH_DISABLED", "true")
+    monkeypatch.setenv("USER_HEADER", "X-Forwarded-User")
+    monkeypatch.setenv("THREAD_HEADER", "X-Chat-Id")
+    settings = Settings(_env_file=None)
+    assert settings.client_key_openwebui == "k1"
+    assert settings.client_key_librechat == "k2"
+    assert settings.auth_disabled is True
+    assert settings.user_header == "X-Forwarded-User"
+    assert settings.thread_header == "X-Chat-Id"
+
+
+def test_blank_identity_values_keep_the_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear(monkeypatch)
+    monkeypatch.setenv("AUTH_DISABLED", "")
+    monkeypatch.setenv("USER_HEADER", " ")
+    monkeypatch.setenv("THREAD_HEADER", "")
+    monkeypatch.setenv("CLIENT_KEY_OPENWEBUI", "")
+    settings = Settings(_env_file=None)
+    assert settings.auth_disabled is False
+    assert settings.user_header == "X-User-Id"
+    assert settings.thread_header == "X-Thread-Id"
+    assert settings.client_key_openwebui == ""

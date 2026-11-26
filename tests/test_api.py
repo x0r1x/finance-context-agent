@@ -11,7 +11,7 @@ from finance_context_agent.app import create_app
 from finance_context_agent.clients.lock import MemoryThreadLock
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.graph import build_graph
-from finance_context_agent.session import derived_thread_id
+from finance_context_agent.session import derived_thread_id, dialog_key
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import run_config
 from tests.fakes import FakeParser, ScriptedModel, catalog_row, observation, page, year_axes
@@ -38,10 +38,17 @@ def _ready(parser: FakeParser, needle: str = "DSCR", key: str = "row-dscr") -> N
     parser.observations[(JOB, key)] = [observation(key, "2030", "1.25", "C10", label=needle)]
 
 
-def _app(parser: FakeParser, model: ScriptedModel):
+def _app(parser: FakeParser, model: ScriptedModel, settings: Settings | None = None):
+    """Приложение для тестов. По умолчанию авторизация выключена: клиент и пользователь local."""
+    settings = settings or Settings(_env_file=None, auth_disabled=True)
     graph = build_graph(parser, model, InMemorySaver(), Settings(_env_file=None))
-    app = create_app(graph=graph, lock=MemoryThreadLock(), parser=parser, redis=None)
+    app = create_app(settings, graph=graph, lock=MemoryThreadLock(), parser=parser, redis=None)
     return app, graph
+
+
+def _local_config(chat_id: str) -> dict:
+    """Конфиг графа для диалога клиента local и пользователя local (режим auth_disabled)."""
+    return run_config(dialog_key("local", "local", chat_id))
 
 
 def _payload(text: str, **extra) -> dict:
@@ -142,8 +149,8 @@ async def test_missing_thread_id_is_minted() -> None:
             json={
                 "messages": [{"role": "user", "content": question}],
                 "job_id": JOB,
-                "user": "alice",
             },
+            headers={"X-User-Id": "alice"},
         )
         hello = "привет"
         opened_hello = await client.post(
@@ -153,9 +160,9 @@ async def test_missing_thread_id_is_minted() -> None:
     body = response.json()
     assert response.status_code == 200
     assert _DERIVED.fullmatch(body["thread_id"])
-    assert body["thread_id"] == derived_thread_id(question)
+    assert body["thread_id"] == derived_thread_id(question, "local", "local")
     assert again.status_code == 200
-    assert other.json()["thread_id"] == derived_thread_id(question, "alice")
+    assert other.json()["thread_id"] == derived_thread_id(question, "local", "alice")
     assert other.json()["thread_id"] != body["thread_id"]
     assert body["object"] == "chat.completion"
     assert body["choices"][0]["finish_reason"] == "stop"
@@ -165,7 +172,7 @@ async def test_missing_thread_id_is_minted() -> None:
     hello_body = opened_hello.json()
     hello_text = hello_body["choices"][0]["message"]["content"]
     assert opened_hello.status_code == 200
-    assert hello_body["thread_id"] == derived_thread_id(hello)
+    assert hello_body["thread_id"] == derived_thread_id(hello, "local", "local")
     assert hello_body["awaiting_user"] is False
     assert "finance-context-agent" not in hello_text
     assert "1. Обзор" not in hello_text
@@ -185,7 +192,7 @@ async def test_a_different_job_conflicts() -> None:
     assert chosen.status_code == 200
     assert mismatch.status_code == 409
     assert mismatch.json()["error"] == "job_mismatch"
-    snap = await graph.aget_state(run_config(THREAD))
+    snap = await graph.aget_state(_local_config(THREAD))
     assert snap.values["job_id"] == JOB
 
 
@@ -234,7 +241,7 @@ async def test_a_failed_model_call_is_continued() -> None:
         continued = await client.post("/v1/chat/completions", json=_payload("другой вопрос"))
     assert continued.status_code == 200
     assert continued.json()["choices"][0]["message"]["content"] == "Продолжаю."
-    snap = await graph.aget_state(run_config(THREAD))
+    snap = await graph.aget_state(_local_config(THREAD))
     assert snap.values["question"] == MODEL_QUESTION
     _assert_reached_model(model)
 
@@ -333,3 +340,200 @@ async def test_an_empty_thread_keeps_the_request_history() -> None:
     spoken = " ".join(message["content"] for message in model.seen[0]["messages"])
     assert "открой packt" in spoken
     assert "Книга packt-project-finance.xlsx открыта." in spoken
+
+
+KEY_OWUI = "owui-secret"
+KEY_LC = "lc-secret"
+
+
+def _auth_settings(**extra) -> Settings:
+    return Settings(
+        _env_file=None,
+        client_key_openwebui=KEY_OWUI,
+        client_key_librechat=KEY_LC,
+        **extra,
+    )
+
+
+def _bearer(key: str, user: str | None = "alice") -> dict[str, str]:
+    headers = {"Authorization": f"Bearer {key}"}
+    if user is not None:
+        headers["X-User-Id"] = user
+    return headers
+
+
+def _chat(client: AsyncClient, headers: dict[str, str], **extra):
+    return client.post(
+        "/v1/chat/completions", json=_payload(MODEL_QUESTION, **extra), headers=headers
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"X-User-Id": "alice"},
+        {"Authorization": "Bearer wrong", "X-User-Id": "alice"},
+        {"Authorization": KEY_OWUI, "X-User-Id": "alice"},
+        {"Authorization": "Bearer ", "X-User-Id": "alice"},
+    ],
+)
+async def test_chat_without_a_valid_key_is_401(headers: dict[str, str]) -> None:
+    app, _graph = _app(FakeParser(), ScriptedModel(), _auth_settings())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await _chat(client, headers)
+    assert response.status_code == 401
+    assert response.json() == {"error": "unauthorized"}
+
+
+@pytest.mark.asyncio
+async def test_no_configured_keys_closes_the_agent_for_everyone() -> None:
+    app, _graph = _app(FakeParser(), ScriptedModel(), Settings(_env_file=None))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        chat = await _chat(client, _bearer("", user="alice"))
+        guess = await _chat(client, _bearer("x"))
+        models = await client.get("/v1/models", headers={"Authorization": "Bearer "})
+    assert chat.status_code == guess.status_code == models.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_models_need_a_key() -> None:
+    app, _graph = _app(FakeParser(), ScriptedModel(), _auth_settings())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        bare = await client.get("/v1/models")
+        wrong = await client.get("/v1/models", headers={"Authorization": "Bearer nope"})
+        ok = await client.get("/v1/models", headers={"Authorization": f"Bearer {KEY_LC}"})
+    assert bare.status_code == 401
+    assert bare.json() == {"error": "unauthorized"}
+    assert wrong.status_code == 401
+    assert ok.status_code == 200
+    assert ok.json()["data"][0]["id"] == "finance-context-agent"
+
+
+@pytest.mark.asyncio
+async def test_health_probes_stay_open() -> None:
+    parser = FakeParser()
+    app, _graph = _app(parser, ScriptedModel(), _auth_settings())
+
+    class _Redis:
+        async def ping(self) -> bool:
+            return True
+
+    app.state.redis = _Redis()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        health = await client.get("/healthz")
+        ready = await client.get("/readyz")
+    assert health.status_code == 200
+    assert ready.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_user_header_is_required_and_checked() -> None:
+    app, _graph = _app(FakeParser(), ScriptedModel(), _auth_settings())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        missing = await _chat(client, _bearer(KEY_OWUI, user=None))
+        blank = await _chat(client, _bearer(KEY_OWUI, user="  "))
+        bad = await _chat(client, _bearer(KEY_OWUI, user="a b"))
+        long = await _chat(client, _bearer(KEY_OWUI, user="u" * 256))
+    assert missing.status_code == 400
+    assert missing.json() == {"error": "user_required"}
+    assert blank.json() == {"error": "user_required"}
+    assert bad.status_code == 400
+    assert bad.json() == {"error": "bad_user_id"}
+    assert long.json() == {"error": "bad_user_id"}
+
+
+@pytest.mark.asyncio
+async def test_a_key_and_a_user_get_through_and_each_key_names_its_client() -> None:
+    parser = FakeParser()
+    _ready(parser)
+    model = ScriptedModel().push_text("Здравствуйте.").push_text("Здравствуйте.")
+    app, graph = _app(parser, model, _auth_settings())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        owui = await _chat(client, _bearer(KEY_OWUI))
+        librechat = await _chat(client, _bearer(KEY_LC))
+    assert owui.status_code == librechat.status_code == 200
+    # Клиенту отдаётся его собственный id чата, а не внутренний ключ.
+    for client_name, response in (("openwebui", owui), ("librechat", librechat)):
+        assert response.json()["thread_id"] == THREAD
+        snap = await graph.aget_state(run_config(dialog_key(client_name, "alice", THREAD)))
+        assert snap.values["question"] == MODEL_QUESTION
+
+
+@pytest.mark.asyncio
+async def test_auth_disabled_runs_without_headers() -> None:
+    parser = FakeParser()
+    _ready(parser)
+    model = ScriptedModel().push_text("Здравствуйте.")
+    app, _graph = _app(parser, model, Settings(_env_file=None, auth_disabled=True))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        bare = await client.post("/v1/chat/completions", json=_payload(MODEL_QUESTION))
+        bad = await _chat(client, {"X-User-Id": "a b"})
+        models = await client.get("/v1/models")
+    assert bare.status_code == 200
+    assert bad.json() == {"error": "bad_user_id"}
+    assert models.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_two_users_with_one_chat_id_do_not_share_a_dialog() -> None:
+    parser = FakeParser()
+    _ready(parser)
+    model = GateModel().push_text("Здравствуйте.").push_text("Здравствуйте.")
+    app, graph = _app(parser, model, _auth_settings())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        first = asyncio.create_task(_chat(client, _bearer(KEY_OWUI, user="alice")))
+        await asyncio.wait_for(model.entered.wait(), timeout=5)
+        # Алиса держит блокировку: она сама получает thread_busy, а Боб с тем же id чата нет.
+        same_user = await _chat(client, _bearer(KEY_OWUI, user="alice"))
+        other_user = asyncio.create_task(_chat(client, _bearer(KEY_OWUI, user="bob")))
+        await asyncio.sleep(0.05)
+        model.release.set()
+        alice = await first
+        bob = await other_user
+    assert same_user.status_code == 409
+    assert alice.status_code == bob.status_code == 200
+    for user in ("alice", "bob"):
+        snap = await graph.aget_state(run_config(dialog_key("openwebui", user, THREAD)))
+        assert snap.values["question"] == MODEL_QUESTION
+
+
+def test_derived_id_depends_on_client_and_user() -> None:
+    base = derived_thread_id("вопрос", "openwebui", "alice")
+    assert _DERIVED.fullmatch(base)
+    assert base == derived_thread_id("вопрос", "openwebui", "alice")
+    assert base != derived_thread_id("вопрос", "librechat", "alice")
+    assert base != derived_thread_id("вопрос", "openwebui", "bob")
+
+
+def test_dialog_key_has_no_separator_collisions() -> None:
+    assert dialog_key("a:b", "c", "d") != dialog_key("a", "b:c", "d")
+    assert dialog_key("a", "b", "c:d") != dialog_key("a", "b:c", "d")
+    assert dialog_key("a\0b", "c", "d") != dialog_key("a", "b\0c", "d")
+    assert dialog_key("openwebui", "alice", "t") != dialog_key("librechat", "alice", "t")
+    assert dialog_key("openwebui", "alice", "t") == dialog_key("openwebui", "alice", "t")
+
+
+@pytest.mark.asyncio
+async def test_thread_header_name_is_configurable() -> None:
+    parser = FakeParser()
+    _ready(parser)
+    model = ScriptedModel().push_text("Здравствуйте.")
+    settings = Settings(_env_file=None, auth_disabled=True, thread_header="X-Chat")
+    app, _graph = _app(parser, model, settings)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            headers={"X-Chat": "from-header", "X-Thread-Id": "ignored"},
+            json={"messages": [{"role": "user", "content": MODEL_QUESTION}], "job_id": JOB},
+        )
+    assert response.json()["thread_id"] == "from-header"
+
+
+@pytest.mark.asyncio
+async def test_user_header_name_is_configurable() -> None:
+    settings = _auth_settings(user_header="X-Forwarded-User")
+    app, _graph = _app(FakeParser(), ScriptedModel(), settings)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await _chat(client, _bearer(KEY_OWUI, user="alice"))
+    assert response.json() == {"error": "user_required"}
