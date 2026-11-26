@@ -143,7 +143,7 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.ym
 
 `stack-smoke.sh` checks readiness of the three services. With an `.xlsx` it also uploads the book to the builder, waits for the job, loads it into the analysis service, prints a one-line book summary, and prints `GET /v1/models` of the agent. `SMOKE_TIMEOUT_SEC` (default 300) bounds each wait. The job must end as `succeeded`; the analysis service does not load a `degraded` one.
 
-Without bank models, the optional `local-models` profile adds `clm`, an emulator of the CLM choice model on top of Ollama on the host (`gpt-oss:20b` by default; a dev stand-in, not the bank CLM). The `clm` service reads `.env` in this repo (`OLLAMA_BASE_URL`, `CLM_EMULATOR_*`; see `.env.example`; `OLLAMA_BASE_URL` is a container address, `host.docker.internal`); see `deploy/clm-emulator/README.md`. The analysis service maps rows only when an embedding or rerank model is set; `bge-m3` in Ollama works (`ollama pull bge-m3`). A cold local model answers slower than the analysis service defaults (embed 2 s, CLM 10 s), so the example raises both timeouts.
+Without bank models, the optional `local-models` profile adds `clm`, an emulator of the CLM choice model on top of Ollama on the host (`gpt-oss:20b` by default; a dev stand-in, not the bank CLM). The `clm` service reads `.env` in this repo (`OLLAMA_BASE_URL`, `CLM_EMULATOR_*`; see `.env.example`; `OLLAMA_BASE_URL` is a container address, `host.docker.internal`); see `deploy/clm-emulator/README.md`. The analysis service maps rows only when an embedding or rerank model is set; `bge-m3` in Ollama works (`ollama pull bge-m3`). The first request to a cold model waits while Ollama loads it from disk: `gpt-oss:20b` took 84–163 s. The agent waits 60 s by default (`LLM_TIMEOUT_SEC`, `RANKER_TIMEOUT_SEC`), the analysis service even less (embed 2 s, CLM 10 s). If the client disconnects first, Ollama aborts the load, and the next request starts it again. So the examples below raise the timeouts.
 
 ```bash
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml --profile local-models up -d --build --wait
@@ -155,6 +155,8 @@ In `.env` of this repo:
 LLM_BASE_URL=http://host.docker.internal:11434/v1
 LLM_MODEL=gpt-oss:20b
 RANKER_BASE_URL=http://clm:8700/v1/systemone
+LLM_TIMEOUT_SEC=300
+RANKER_TIMEOUT_SEC=300
 ```
 
 In `.env` of the analysis service (its model settings live there, under its own names):
