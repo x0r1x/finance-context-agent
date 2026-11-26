@@ -24,7 +24,6 @@ _BLANK_INTS = (
     "dependent_depth",
     "max_dependent_rows",
     "dependent_observation_limit",
-    "upload_link_ttl_minutes",
 )
 _BLANK_FLOATS = (
     "parser_timeout_sec",
@@ -50,8 +49,6 @@ _BLANK_STRINGS = (
     "thread_header",
     "openwebui_base_url",
     "openwebui_api_key",
-    "agent_public_url",
-    "upload_link_secret",
 )
 
 
@@ -149,10 +146,6 @@ class Settings(BaseSettings):
     # Сколько секунд ждать готовности загруженной книги и как часто спрашивать парсер.
     intake_wait_sec: float = Field(default=60, ge=0)
     intake_poll_sec: float = Field(default=2, gt=0)
-    # Запасная форма загрузки. Без адреса или секрета маршрут /upload отвечает 404.
-    agent_public_url: str = ""
-    upload_link_secret: str = ""
-    upload_link_ttl_minutes: int = Field(default=60, ge=1)
 
     @field_validator(*_BLANK_STRINGS, mode="before")
     @classmethod

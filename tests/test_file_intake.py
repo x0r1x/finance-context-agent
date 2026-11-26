@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
-import time
-from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -18,7 +17,6 @@ from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.session import dialog_key
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import run_config
-from finance_context_agent.upload_link import UploadOwner, make_token, upload_url, verify_token
 from tests.fakes import FakeParser, ScriptedModel
 from tests.test_api import (
     JOB,
@@ -30,17 +28,12 @@ from tests.test_api import (
     _assert_reached_model,
     _auth_settings,
     _bearer,
-    _books_model,
-    _books_question,
     _ready,
-    _shelf_parser,
 )
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 BOOK = b"PK\x03\x04 workbook bytes"
 NEW_JOB = "job-new"
-PUBLIC = "http://agent.example"
-SECRET = "link-secret"
 
 
 def _settings(**extra) -> Settings:
@@ -48,10 +41,6 @@ def _settings(**extra) -> Settings:
     extra.setdefault("intake_wait_sec", 0.03)
     extra.setdefault("intake_poll_sec", 0.001)
     return _auth_settings(**extra)
-
-
-def _link_settings(**extra) -> Settings:
-    return _settings(agent_public_url=PUBLIC, upload_link_secret=SECRET, **extra)
 
 
 def _part(name: str, data: bytes = BOOK) -> dict:
@@ -411,143 +400,6 @@ async def test_the_open_webui_tag_is_parsed_for_the_local_client_without_auth() 
     assert (await _state(graph, "local", "alice"))["job_id"] == NEW_JOB
 
 
-# --- Форма загрузки и ссылка ---------------------------------------------------------------
-
-
-def _token(settings: Settings, client: str = "openwebui", user: str = "alice", **kw) -> str:
-    return make_token(settings, client, user, **kw)
-
-
-@pytest.mark.asyncio
-async def test_the_form_is_not_found_without_settings() -> None:
-    for extra in ({}, {"agent_public_url": PUBLIC}, {"upload_link_secret": SECRET}):
-        settings = _settings(**extra)
-        app, _graph = _app(_parser(), ScriptedModel(), settings, MemoryBookRegistry())
-        async with AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://agent"
-        ) as client:
-            shown = await client.get("/upload", params={"token": "x"})
-            posted = await client.post(
-                "/upload", data={"token": "x"}, files={"file": ("b.xlsx", BOOK)}
-            )
-        assert shown.status_code == posted.status_code == 404
-
-
-@pytest.mark.asyncio
-async def test_the_form_takes_a_book_for_the_owner_in_the_token_without_a_client_key() -> None:
-    settings = _link_settings()
-    parser = _parser(**{"book.xlsx": NEW_JOB})
-    registry = MemoryBookRegistry()
-    app, _graph = _app(parser, ScriptedModel(), settings, registry)
-    token = _token(settings)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
-        shown = await client.get("/upload", params={"token": token})
-        posted = await client.post(
-            "/upload", data={"token": token}, files={"file": ("book.xlsx", BOOK)}
-        )
-    assert shown.status_code == 200
-    assert shown.headers["content-type"].startswith("text/html")
-    assert 'type="file"' in shown.text
-    assert "<script" not in shown.text and "<link" not in shown.text
-    assert f'value="{token}"' in shown.text
-    assert posted.status_code == 200
-    assert "Книга book.xlsx принята. Вернитесь в чат и спросите о ней." in posted.text
-    assert parser.uploads == [("book.xlsx", BOOK)]
-    assert await registry.jobs(owner_key("openwebui", "alice")) == [NEW_JOB]
-
-
-@pytest.mark.asyncio
-async def test_an_expired_or_forged_token_is_403_and_uploads_nothing() -> None:
-    settings = _link_settings()
-    parser = _parser()
-    registry = MemoryBookRegistry()
-    app, _graph = _app(parser, ScriptedModel(), settings, registry)
-    good = _token(settings)
-    payload, _dot, signature = good.partition(".")
-    other = Settings(_env_file=None, agent_public_url=PUBLIC, upload_link_secret="other")
-    bad_tokens = {
-        "expired": _token(settings, now=time.time() - 7200),
-        "signed-with-another-secret": _token(other),
-        "tampered-signature": f"{payload}.{'0' * len(signature)}",
-        "tampered-payload": f"{payload[:-2]}AA.{signature}",
-        "garbage": "not-a-token",
-        "empty": "",
-    }
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
-        for name, token in bad_tokens.items():
-            shown = await client.get("/upload", params={"token": token})
-            posted = await client.post(
-                "/upload", data={"token": token}, files={"file": ("book.xlsx", BOOK)}
-            )
-            assert shown.status_code == 403, name
-            assert posted.status_code == 403, name
-    assert parser.uploads == []
-    assert await registry.jobs(owner_key("openwebui", "alice")) == []
-
-
-@pytest.mark.asyncio
-async def test_the_form_reports_a_parser_refusal_and_failure() -> None:
-    settings = _link_settings()
-    parser = _parser()
-    registry = MemoryBookRegistry()
-    app, _graph = _app(parser, ScriptedModel(), settings, registry)
-    token = _token(settings)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
-        parser.upload_error = ParserError(400, "unsupported_media_type")
-        refused = await client.post(
-            "/upload", data={"token": token}, files={"file": ("a.txt", b"x")}
-        )
-        parser.upload_error = ParserError(503, "down")
-        down = await client.post(
-            "/upload", data={"token": token}, files={"file": ("a.xlsx", BOOK)}
-        )
-    assert refused.status_code == 400
-    assert "unsupported_media_type" in refused.text
-    assert down.status_code == 503
-    assert await registry.jobs(owner_key("openwebui", "alice")) == []
-
-
-def test_a_token_roundtrips_and_names_its_owner() -> None:
-    settings = Settings(_env_file=None, agent_public_url=PUBLIC, upload_link_secret=SECRET)
-    token = make_token(settings, "librechat", "u-1")
-    assert verify_token(settings, token) == UploadOwner("librechat", "u-1")
-    ttl = settings.upload_link_ttl_minutes * 60
-    assert verify_token(settings, token, now=time.time() + ttl - 5) is not None
-    assert verify_token(settings, token, now=time.time() + ttl + 5) is None
-    assert upload_url(Settings(_env_file=None), "librechat", "u-1") == ""
-
-
-def _token_of(url: str) -> str:
-    return parse_qs(urlsplit(url).query)["token"][0]
-
-
-@pytest.mark.asyncio
-async def test_an_empty_shelf_offers_the_upload_link_when_it_is_configured() -> None:
-    settings = _link_settings()
-    app, _graph = _app(_shelf_parser(), _books_model(1), settings, MemoryBookRegistry())
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
-        response = await _books_question(client, _bearer(KEY_OWUI, user="carol"))
-    text = _reply(response)
-    prefix = "У вас пока нет книг. Прикрепите файл Excel к сообщению или загрузите его по ссылке: "
-    assert text.startswith(prefix)
-    url = text.removeprefix(prefix)
-    assert url.startswith(f"{PUBLIC}/upload?token=")
-    assert verify_token(settings, _token_of(url)) == UploadOwner("openwebui", "carol")
-
-
-@pytest.mark.asyncio
-async def test_a_file_that_cannot_be_taken_from_the_chat_offers_the_link() -> None:
-    settings = _link_settings()
-    app, _graph = _app(_parser(), ScriptedModel(), settings, MemoryBookRegistry(), None)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
-        response = await _send(client, _tag("f-1", "book.xlsx") + MODEL_QUESTION, _bearer(KEY_OWUI))
-    text = _reply(response)
-    head = "Не могу получить файл book.xlsx из Open WebUI: приём файлов не настроен."
-    assert text.startswith(head + " Загрузите файл по ссылке: ")
-    url = text.removeprefix(head + " Загрузите файл по ссылке: ")
-    assert verify_token(settings, _token_of(url)) == UploadOwner("openwebui", "alice")
-
-
 # --- Файл без текста -----------------------------------------------------------------------
 
 LOADED = "Книга book.xlsx загружена. Что хотите узнать?"
@@ -615,3 +467,149 @@ async def test_an_empty_message_without_a_usable_file_is_still_400() -> None:
     for response in (empty, pdf, foreign_tag):
         assert response.status_code == 400
         assert response.json() == {"error": "user_message_required"}
+
+
+# --- Прерванный ход ------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_file_discards_an_interrupted_turn_and_opens_the_new_book() -> None:
+    parser = _parser(**{"book.xlsx": NEW_JOB})
+    model = ScriptedModel().fail().push_text("Здравствуйте.")
+    app, graph = _app(parser, model, _settings(), MemoryBookRegistry())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        failed = await _send(client, MODEL_QUESTION, _bearer(KEY_LC), job_id=JOB)
+        stuck = await graph.aget_state(run_config(dialog_key("librechat", "alice", THREAD)))
+        assert failed.status_code == 503
+        assert stuck.next, "ход должен остаться прерванным"
+        answered = await _send(
+            client, _with_file(MODEL_QUESTION, _part("book.xlsx")), _bearer(KEY_LC)
+        )
+    assert answered.status_code == 200
+    values = await _state(graph, "librechat", "alice")
+    assert values["job_id"] == NEW_JOB
+    assert values["book_name"] == "book.xlsx"
+    assert values["question"] == MODEL_QUESTION
+    _assert_reached_model(model, calls=2)
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_job_id_still_gets_409_after_an_interrupted_turn() -> None:
+    parser = _parser()
+    model = ScriptedModel().fail()
+    app, _graph = _app(parser, model, _settings(), MemoryBookRegistry())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        await _send(client, MODEL_QUESTION, _bearer(KEY_LC), job_id=JOB)
+        other = await _send(client, MODEL_QUESTION, _bearer(KEY_LC), job_id="job-2")
+    assert other.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_a_file_without_text_after_an_interrupted_turn_leaves_no_pending_node() -> None:
+    parser = _parser(**{"book.xlsx": NEW_JOB})
+    model = ScriptedModel().fail()
+    app, graph = _app(parser, model, _settings(), MemoryBookRegistry())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        await _send(client, MODEL_QUESTION, _bearer(KEY_LC), job_id=JOB)
+        response = await _send(client, [_part("book.xlsx")], _bearer(KEY_LC))
+    assert _reply(response) == LOADED
+    snapshot = await graph.aget_state(run_config(dialog_key("librechat", "alice", THREAD)))
+    assert snapshot.next == ()
+    assert snapshot.values["job_id"] == NEW_JOB
+
+
+# --- Логи приёма ---------------------------------------------------------------------------
+
+
+def _log_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records]
+
+
+@pytest.mark.asyncio
+async def test_the_log_names_both_ids_of_a_foreign_open_webui_file(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="finance_context_agent")
+    owui = _OpenWebUI({"f-1": ("bob", BOOK)})
+    app, _graph = _app(
+        _parser(), ScriptedModel(), _owui_settings(), MemoryBookRegistry(), owui.client()
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        await _send(client, _tag("f-1", "book.xlsx") + MODEL_QUESTION, _bearer(KEY_OWUI))
+    lines = _log_lines(caplog)
+    assert "intake attachments found client=openwebui user=alice count=1" in lines
+    assert "intake attachment name='book.xlsx' source=openwebui file_id=f-1" in lines
+    assert "openwebui file meta file_id=f-1 status=200 size=" in " ".join(lines)
+    assert "intake openwebui owner mismatch file_id=f-1 owner=bob user=alice" in lines
+    assert "intake reply without graph kind=problem job_id=None" in lines
+    assert not any("file content" in line for line in lines)
+
+
+@pytest.mark.asyncio
+async def test_the_log_has_the_job_id_the_final_status_and_the_binding(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="finance_context_agent")
+    parser = _parser(**{"book.xlsx": NEW_JOB})
+    parser.upload_status = "queued"
+    parser.status_script = ["running", "succeeded"]
+    model = ScriptedModel().push_text("Здравствуйте.")
+    app, _graph = _app(parser, model, _settings(), MemoryBookRegistry())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        await _send(client, _with_file(MODEL_QUESTION, _part("book.xlsx")), _bearer(KEY_LC))
+    lines = _log_lines(caplog)
+    assert f"intake attachment name='book.xlsx' source=inline size={len(BOOK)}" in lines
+    waited = [line for line in lines if line.startswith("intake wait ")]
+    assert len(waited) == 1
+    assert f"job_id={NEW_JOB} polls=2 status=succeeded seconds=" in waited[0]
+    assert f"intake bind job_id - -> {NEW_JOB} dropped_pending=[]" in lines
+
+
+@pytest.mark.asyncio
+async def test_skipped_attachments_are_logged_with_the_reason(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="finance_context_agent")
+    app, _graph = _app(_parser(), ScriptedModel().push_text("Здравствуйте."), _settings(),
+                       MemoryBookRegistry())
+    broken = {"type": "file", "file": {"filename": "a.xlsx", "file_data": "data:x;base64,!!!"}}
+    text = _tag("f-1", "book.xlsx") + _tag("../x", "bad.xlsx") + _tag("f-2", "scan.pdf")
+    content = [{"type": "text", "text": text + MODEL_QUESTION}, _part("r.pdf"), broken]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        await _send(client, content, _bearer(KEY_LC), job_id=JOB)
+    lines = _log_lines(caplog)
+    assert any("reason=openwebui_tag_from_other_client" in line for line in lines)
+    assert "intake tag skipped reason=not_excel name='scan.pdf'" in lines
+    assert "intake tag skipped reason=bad_file_id name='bad.xlsx'" in lines
+    assert "intake inline file skipped reason=not_excel name='r.pdf'" in lines
+    assert "intake inline file unreadable reason=bad_base64 name='a.xlsx'" in lines
+
+
+@pytest.mark.asyncio
+async def test_the_log_never_holds_file_bytes_base64_or_keys(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    secret = b"SECRET-CELL-CONTENT-0123456789"
+    encoded = base64.b64encode(secret).decode()
+    owui = _OpenWebUI({"f-1": ("alice", secret)})
+    parser = _parser(**{"a.xlsx": "job-a", "book.xlsx": NEW_JOB})
+    model = ScriptedModel().push_text("Здравствуйте.").push_text("Здравствуйте.")
+    app, _graph = _app(parser, model, _owui_settings(), MemoryBookRegistry(), owui.client())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        await _send(client, _with_file(MODEL_QUESTION, _part("a.xlsx", secret)), _bearer(KEY_LC))
+        await _send(
+            client, _tag("f-1", "book.xlsx") + MODEL_QUESTION, _bearer(KEY_OWUI), thread_id="t2"
+        )
+    text = caplog.text
+    assert "intake attachments found" in text
+    for forbidden in (
+        encoded,
+        secret.decode(),
+        encoded[:12],
+        "service-key",
+        KEY_OWUI,
+        KEY_LC,
+        "Bearer",
+    ):
+        assert forbidden not in text, forbidden

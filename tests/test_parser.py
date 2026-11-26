@@ -297,3 +297,18 @@ async def test_get_job_reads_the_status_without_caching() -> None:
     await parser.get_job("abc")
     assert [str(r.url) for r in recorded] == ["http://parser/v1/context-jobs/abc"] * 2
     assert all("if-none-match" not in r.headers for r in recorded)
+
+
+@pytest.mark.asyncio
+async def test_create_job_logs_the_name_size_status_and_job_id_but_no_bytes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger="finance_context_agent.clients.parser")
+    await _upload_client([]).create_job("book.xlsx", b"SECRET-BYTES")
+    with pytest.raises(ParserError):
+        await _upload_client([], status=413).create_job("book.xlsx", b"SECRET-BYTES")
+    lines = [record.getMessage() for record in caplog.records]
+    ok = "parser create_job name='book.xlsx' size=12 status=202 job_id=abc job_status=queued"
+    assert ok in lines
+    assert "parser create_job name='book.xlsx' size=12 status=413 code=file_too_large" in lines
+    assert "SECRET-BYTES" not in caplog.text

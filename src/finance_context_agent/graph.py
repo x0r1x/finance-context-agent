@@ -43,7 +43,6 @@ from finance_context_agent.select import (
 from finance_context_agent.settings import Settings
 from finance_context_agent.text_numbers import NUMBER, fold_decimal
 from finance_context_agent.tools import _periods, _scalar_figures, run_tool, tool_schemas
-from finance_context_agent.upload_link import upload_url
 
 logger = logging.getLogger(__name__)
 
@@ -54,14 +53,7 @@ _TOOL_NAMES = frozenset(
 _BARE_CALL = re.compile(
     r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\)|\{\s*\})$"
 )
-NO_BOOKS = "У вас пока нет книг."
-
-
-def no_books_reply(link: str) -> str:
-    """Ответ пустой полке: как добавить книгу. ``link`` — ссылка на форму или пустая строка."""
-    if link:
-        return f"{NO_BOOKS} Прикрепите файл Excel к сообщению или загрузите его по ссылке: {link}"
-    return f"{NO_BOOKS} Прикрепите файл Excel к сообщению."
+NO_BOOKS = "У вас пока нет книг. Прикрепите файл Excel к сообщению."
 _OFFER = re.compile(r"\s*чем могу помочь[.!?…]*", re.IGNORECASE)
 
 
@@ -101,15 +93,6 @@ def build_graph(
         """Владелец книг из config; без него (тесты, прямой вызов графа) — local:local."""
         configurable = config.get("configurable") or {}
         return owner_key(
-            str(configurable.get("client") or "local"),
-            str(configurable.get("user_id") or "local"),
-        )
-
-    def _upload_link(config: RunnableConfig) -> str:
-        """Ссылка на форму загрузки для владельца из config; без настроек пустая."""
-        configurable = config.get("configurable") or {}
-        return upload_url(
-            settings,
             str(configurable.get("client") or "local"),
             str(configurable.get("user_id") or "local"),
         )
@@ -989,12 +972,11 @@ def build_graph(
             }
         text = _drop_offer(spoken.strip())
         files = _listed_files(turn)
-        no_books = no_books_reply(_upload_link(config))
-        listed = _listed_reply(text, files, state.get("steps") or [], no_books)
+        listed = _listed_reply(text, files, state.get("steps") or [])
         if listed is not None:
             text = listed
         elif not text and files is not None:
-            text = _file_line(files, no_books)
+            text = _file_line(files)
         elif not text and not turn and not state.get("nudged") and not state.get("steps"):
             return {
                 "messages": messages,
@@ -1633,9 +1615,7 @@ def _listed_files(turn: list[dict[str, Any]]) -> list[str] | None:
     return found
 
 
-def _listed_reply(
-    text: str, files: list[str] | None, steps: list[dict[str, Any]], no_books: str
-) -> str | None:
+def _listed_reply(text: str, files: list[str] | None, steps: list[dict[str, Any]]) -> str | None:
     """A table when this turn only listed books and the names are tabular."""
     names = [step.get("name") for step in steps if step.get("kind") == "tool"]
     if files is None or not names or any(name != "list_books" for name in names):
@@ -1644,15 +1624,15 @@ def _listed_reply(
     if table:
         return table
     if not files:
-        return no_books
+        return NO_BOOKS
     if not text:
         return files[0]
     return None
 
 
-def _file_line(names: list[str], no_books: str) -> str:
+def _file_line(names: list[str]) -> str:
     if not names:
-        return no_books
+        return NO_BOOKS
     return ", ".join(names)
 
 

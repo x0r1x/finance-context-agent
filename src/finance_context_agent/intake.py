@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+import logging
 import re
 from dataclasses import dataclass
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # Расширения те же, что принимает парсер (finance_context/api/http.py).
 EXCEL_EXTENSIONS = (".xlsx", ".xlsm", ".xls")
@@ -75,7 +78,11 @@ def attachments_from(content: Any) -> list[Attachment]:
             name = (attrs.get("name") or "").strip()
             # Open WebUI 0.9.5 пишет id файла в атрибут ``url``; в более новых версиях есть ``id``.
             file_id = (attrs.get("id") or attrs.get("url") or "").strip()
-            if _is_excel(name) and _FILE_ID.fullmatch(file_id):
+            if not _is_excel(name):
+                logger.info("intake tag skipped reason=not_excel name=%r", name)
+            elif not _FILE_ID.fullmatch(file_id):
+                logger.warning("intake tag skipped reason=bad_file_id name=%r", name)
+            else:
                 found.append(Attachment(filename=name, file_id=file_id))
     if isinstance(content, list):
         for part in content:
@@ -95,13 +102,16 @@ def _inline(file: Any) -> Attachment | None:
         return None
     name = str(file.get("filename") or "").strip()
     if not _is_excel(name):
+        logger.info("intake inline file skipped reason=not_excel name=%r", name)
         return None
     raw = file.get("file_data")
     header, comma, payload = raw.partition(",") if isinstance(raw, str) else ("", "", "")
     if not comma or not header.startswith("data:") or not header.endswith(";base64"):
+        logger.warning("intake inline file unreadable reason=not_data_url name=%r", name)
         return Attachment(name, problem=f"Не удалось прочитать файл {name}: нет данных base64.")
     try:
         data = base64.b64decode(payload, validate=True)
     except (binascii.Error, ValueError):
+        logger.warning("intake inline file unreadable reason=bad_base64 name=%r", name)
         return Attachment(name, problem=f"Не удалось прочитать файл {name}: неверный base64.")
     return Attachment(name, data=data)

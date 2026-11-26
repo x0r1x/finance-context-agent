@@ -6,6 +6,7 @@ body may be reused only for the same URL that produced it.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from urllib.parse import urlencode
 
@@ -13,6 +14,8 @@ import httpx
 
 from finance_context_agent.catalog import compact_row
 from finance_context_agent.settings import field_default
+
+logger = logging.getLogger(__name__)
 
 _CATALOG_PAGE = 1000
 _CATALOG_PAGES = 50
@@ -69,10 +72,28 @@ class ParserClient:
         response = await self._client.post(
             f"{self._base}/v1/context-jobs", files={"file": (filename, data)}
         )
-        self._raise_for_status(response)
+        try:
+            self._raise_for_status(response)
+        except ParserError as exc:
+            logger.warning(
+                "parser create_job name=%r size=%d status=%s code=%s",
+                filename,
+                len(data),
+                exc.status,
+                exc.code,
+            )
+            raise
         body = response.json()
         if not isinstance(body, dict) or not isinstance(body.get("job_id"), str):
             raise ParserError(502, "bad_job")
+        logger.info(
+            "parser create_job name=%r size=%d status=%s job_id=%s job_status=%s",
+            filename,
+            len(data),
+            response.status_code,
+            body["job_id"],
+            body.get("status"),
+        )
         return body
 
     async def get_job(self, job_id: str) -> dict[str, Any]:

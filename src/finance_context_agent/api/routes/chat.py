@@ -42,7 +42,6 @@ from finance_context_agent.session import (
     render_completion,
 )
 from finance_context_agent.turn import run_config
-from finance_context_agent.upload_link import upload_url
 
 router = APIRouter()
 logger = logging.getLogger("finance_context_agent.api")
@@ -63,15 +62,19 @@ async def chat_completions(
     body: ChatRequest,
     identity: Annotated[Identity, Depends(require_identity)],
 ) -> JSONResponse | StreamingResponse:
+    # Файлы берём только из последнего сообщения и разбираем один раз (разбор пишет в лог).
+    attachments: list[Attachment] = []
     try:
         text = last_user_text(body.messages)
     except ValueError as exc:
         # Сообщение только с Excel-файлом без текста допустимо. Проверка ролей уже пройдена.
-        if str(exc) != "user_message_required" or not _usable(
-            attachments_from(body.messages[-1].content), identity, request
-        ):
+        if str(exc) == "user_message_required":
+            attachments = _usable(attachments_from(body.messages[-1].content), identity, request)
+        if not attachments:
             return error(400, str(exc))
         text = ""
+    else:
+        attachments = _usable(attachments_from(body.messages[-1].content), identity, request)
     job_id = _optional_id(body.job_id or request.headers.get("x-job-id"), _JOB_ID, "bad_job_id")
     if isinstance(job_id, JSONResponse):
         return job_id
@@ -82,8 +85,6 @@ async def chat_completions(
     )
     if isinstance(explicit, JSONResponse):
         return explicit
-    # Файлы берём только из последнего сообщения: ``last_user_text`` выше его уже проверил.
-    attachments = _usable(attachments_from(body.messages[-1].content), identity, request)
     derived = explicit is None
     chat_id = explicit or derived_thread_id(
         first_user_text(body.messages), identity.client, identity.user_id
@@ -138,7 +139,11 @@ async def _run(
             if taken.reply is None and not text.strip():
                 # Вопроса нет: граф не запускаем, спрашиваем, что узнать о книге.
                 taken.reply = f"Книга {taken.book_name} загружена. Что хотите узнать?"
+                taken.kind = "loaded"
             if taken.reply is not None:
+                logger.info(
+                    "intake reply without graph kind=%s job_id=%s", taken.kind, taken.job_id
+                )
                 completion = message_completion(taken.reply, thread_id=chat_id)
                 return _event_stream(completion) if stream else JSONResponse(completion)
         if job_id:
@@ -192,6 +197,8 @@ class _Taken:
     reply: str | None = None
     job_id: str | None = None
     book_name: str = ""
+    # Вид ответа без графа для логов: loaded, building, failed, several, problem.
+    kind: str = ""
 
 
 def _usable(
@@ -201,7 +208,19 @@ def _usable(
     from_openwebui = identity.client == "openwebui" or (
         identity.client == LOCAL and request.app.state.settings.auth_disabled
     )
-    return [item for item in attachments if item.file_id is None or from_openwebui]
+    usable: list[Attachment] = []
+    for item in attachments:
+        if item.file_id is not None and not from_openwebui:
+            logger.info(
+                "intake attachment skipped reason=openwebui_tag_from_other_client "
+                "client=%s name=%r file_id=%s",
+                identity.client,
+                item.filename,
+                item.file_id,
+            )
+            continue
+        usable.append(item)
+    return usable
 
 
 async def _take_files(
@@ -215,17 +234,42 @@ async def _take_files(
     if not attachments:
         return _Taken()
     state = request.app.state
-    link = upload_url(state.settings, identity.client, identity.user_id)
     owner = owner_key(identity.client, identity.user_id)
+    logger.info(
+        "intake attachments found client=%s user=%s count=%d",
+        identity.client,
+        identity.user_id,
+        len(attachments),
+    )
     accepted: list[tuple[str, str, object]] = []
     problems: list[str] = []
     for item in attachments:
-        data, problem = await _bytes_of(request, identity, item, link)
+        if item.data is not None:
+            logger.info(
+                "intake attachment name=%r source=inline size=%d", item.filename, len(item.data)
+            )
+        elif item.file_id is not None:
+            logger.info(
+                "intake attachment name=%r source=openwebui file_id=%s",
+                item.filename,
+                item.file_id,
+            )
+        else:
+            logger.warning(
+                "intake attachment unreadable name=%r problem=%r", item.filename, item.problem
+            )
+        data, problem = await _bytes_of(request, identity, item)
         job: dict[str, Any] = {}
         if data is not None:
             try:
                 job = await state.parser.create_job(item.filename, data)
             except ParserError as exc:
+                logger.warning(
+                    "intake create_job refused name=%r status=%s code=%s",
+                    item.filename,
+                    exc.status,
+                    exc.code,
+                )
                 if exc.status >= 500:
                     raise
                 problem = f"Парсер не принял файл {item.filename}: {exc.code}."
@@ -237,47 +281,61 @@ async def _take_files(
     if len(attachments) > 1:
         names = ", ".join(name for name, _job, _status in accepted)
         listed = [f"Загрузил книги: {names}. Какую открыть?"] if accepted else []
-        return _Taken(reply="\n".join([*listed, *problems]))
+        kind = "several" if accepted else "problem"
+        return _Taken(reply="\n".join([*listed, *problems]), kind=kind)
     if not accepted:
-        return _Taken(reply=problems[0])
+        return _Taken(reply=problems[0], kind="problem")
     name, job_id, status = accepted[0]
     final = await _wait_for_job(state.parser, state.settings, job_id, status)
     if final == "succeeded":
         return _Taken(job_id=job_id, book_name=name)
     if final in _FINAL_STATUSES:
-        return _Taken(reply=f"Парсер не смог разобрать {name}.")
+        return _Taken(reply=f"Парсер не смог разобрать {name}.", kind="failed")
     return _Taken(
         reply=f"Книга {name} собирается. Спросите о ней через минуту.",
         job_id=job_id,
         book_name=name,
+        kind="building",
     )
 
 
 async def _bytes_of(
-    request: Request, identity: Identity, item: Attachment, link: str
+    request: Request, identity: Identity, item: Attachment
 ) -> tuple[bytes | None, str]:
     """Байты файла или текст для пользователя. Сбои самого Open WebUI (5xx, сеть) всплывают."""
-    hint = f" Загрузите файл по ссылке: {link}" if link else ""
     if item.problem:
-        return None, item.problem + hint
+        return None, item.problem
     if item.data is not None:
         return item.data, ""
     openwebui = request.app.state.openwebui
     if openwebui is None or not openwebui.configured:
+        logger.warning("intake openwebui not configured file_id=%s", item.file_id)
         return None, (
             f"Не могу получить файл {item.filename} из Open WebUI: приём файлов не настроен."
-            + hint
         )
     # Один текст на «нет файла», «нет доступа» и «чужой файл»: по ответу не угадать чужой id.
     unavailable = (
         f"Не могу получить файл {item.filename}: он не найден или принадлежит другому "
-        "пользователю." + hint
+        "пользователю."
     )
     file_id = item.file_id or ""
     try:
         # Служебный ключ видит и чужие файлы, поэтому владельца сверяем до скачивания.
-        if await openwebui.file_owner(file_id) != identity.user_id:
+        owner = await openwebui.file_owner(file_id)
+        if owner != identity.user_id:
+            logger.warning(
+                "intake openwebui owner mismatch file_id=%s owner=%s user=%s",
+                file_id,
+                owner,
+                identity.user_id,
+            )
             return None, unavailable
+        logger.info(
+            "intake openwebui owner match file_id=%s owner=%s user=%s",
+            file_id,
+            owner,
+            identity.user_id,
+        )
         return await openwebui.file_content(file_id), ""
     except OpenWebUIError as exc:
         if exc.status in (403, 404):
@@ -287,20 +345,40 @@ async def _bytes_of(
 
 async def _wait_for_job(parser: Any, settings: Any, job_id: str, status: object) -> str | None:
     """Статус джобы к концу ожидания ``INTAKE_WAIT_SEC``; не конечный, если не успела."""
-    deadline = time.monotonic() + settings.intake_wait_sec
+    started = time.monotonic()
+    deadline = started + settings.intake_wait_sec
+    polls = 0
     while status not in _FINAL_STATUSES and time.monotonic() < deadline:
         await asyncio.sleep(settings.intake_poll_sec)
         status = (await parser.get_job(job_id)).get("status")
+        polls += 1
+    logger.info(
+        "intake wait job_id=%s polls=%d status=%s seconds=%.1f",
+        job_id,
+        polls,
+        status,
+        time.monotonic() - started,
+    )
     return status if isinstance(status, str) else None
 
 
 async def _bind_book(graph: Any, config: dict[str, Any], job_id: str, book_name: str) -> None:
-    """Привязать книгу к чату без запуска графа. Чат на паузе или с упавшим ходом не трогаем."""
+    """Привязать книгу к чату без запуска графа и отбросить прерванный ход.
+
+    ``as_node="check"`` закрывает ход: у ``check`` единственное ребро в END, поэтому в снимке
+    не остаётся ``next`` и сообщение идёт как новый ход на новой книге.
+    """
     snapshot = await graph.aget_state(config)
     values = getattr(snapshot, "values", None) or {}
-    if next_nodes(snapshot) or values.get("job_id") == job_id:
+    pending = next_nodes(snapshot)
+    old = values.get("job_id")
+    if not pending and old == job_id:
+        logger.info("intake bind skipped job_id=%s reason=already_bound", job_id)
         return
     await graph.aupdate_state(config, {"job_id": job_id, "book_name": book_name}, as_node="check")
+    logger.info(
+        "intake bind job_id %s -> %s dropped_pending=%s", old or "-", job_id, list(pending)
+    )
 
 
 def _event_stream(completion: dict[str, Any]) -> StreamingResponse:

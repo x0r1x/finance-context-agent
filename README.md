@@ -37,7 +37,7 @@ A row the parser left without a concept is still found by its label. Its `concep
 - `reg:user:{client}:{user_id}` — a ZSET, member `job_id`, score is the unix time of the last use;
 - `reg:entry:{client}:{user_id}:{job_id}` — a HASH with the fields `added_at` (set once) and `last_used_at`.
 
-A book enters the registry when the user sends its `job_id` (body field or `X-Job-Id`) and when `open_book` opens it; a repeat use only refreshes the time. The registry write does not check that the job exists on the parser. `list_books` returns the user's registry intersected with the parser's `succeeded` jobs, last used first; `open_book` looks up the file name only among them. One `user_id` under different clients (`openwebui`, `librechat`, `local`) is a different owner. With no books the reply is `У вас пока нет книг. Прикрепите файл Excel к сообщению.` (with the upload form link when it is configured). An unreachable Redis on the registry write is 503 `upstream_unavailable`.
+A book enters the registry when the user sends its `job_id` (body field or `X-Job-Id`) and when `open_book` opens it; a repeat use only refreshes the time. The registry write does not check that the job exists on the parser. `list_books` returns the user's registry intersected with the parser's `succeeded` jobs, last used first; `open_book` looks up the file name only among them. One `user_id` under different clients (`openwebui`, `librechat`, `local`) is a different owner. With no books the reply is `У вас пока нет книг. Прикрепите файл Excel к сообщению.`. An unreachable Redis on the registry write is 503 `upstream_unavailable`.
 
 ### Files attached in the chat
 
@@ -50,8 +50,6 @@ The user attaches an Excel file to a message. The agent uploads it to the parser
 - **Parser errors.** A parser 4xx (`unsupported_media_type`, `empty_file`, `file_too_large`, …) gives `Парсер не принял файл {name}: {code}.` A 5xx or a network failure is 503 `upstream_unavailable`.
 
 The parser's `job_id` is a content hash: uploading the same file again gives the same book.
-
-**Fallback upload form.** With `AGENT_PUBLIC_URL` and `UPLOAD_LINK_SECRET` set, the agent gives the user a link `{AGENT_PUBLIC_URL}/upload?token=…` and appends it to the "no books" reply and to the "could not take the file from the chat" replies. The token is `base64url(JSON {"c": client, "u": user, "exp": unix time})`, a dot, and the hex HMAC-SHA256 of the first part with `UPLOAD_LINK_SECRET`; it lives `UPLOAD_LINK_TTL_MINUTES`. `GET /upload` serves an HTML page with a form (no external scripts or styles); `POST /upload` uploads the file to the parser and registers the book for the owner in the token. The routes need no client key: the token grants access. An expired or forged token gets a 403 page. Without `AGENT_PUBLIC_URL` or `UPLOAD_LINK_SECRET` the route answers 404, no link is shown, and the "no books" reply is `У вас пока нет книг. Прикрепите файл Excel к сообщению.`
 
 ## Requirements
 
@@ -84,9 +82,6 @@ The parser's `job_id` is a content hash: uploading the same file again gives the
 | `OPENWEBUI_API_KEY` | empty | Open WebUI service key (`Authorization: Bearer …`). Empty: Open WebUI files are not taken |
 | `INTAKE_WAIT_SEC` | `60` | How long to wait for an uploaded book to become ready, seconds. At least 0 |
 | `INTAKE_POLL_SEC` | `2` | How often to ask the parser for a waiting job's status, seconds. Greater than 0 |
-| `AGENT_PUBLIC_URL` | empty | Public address of the agent for the upload form link. Empty: no form |
-| `UPLOAD_LINK_SECRET` | empty | Secret that signs the form link. Empty: no form |
-| `UPLOAD_LINK_TTL_MINUTES` | `60` | Lifetime of the form link, at least 1 minute |
 | `REDIS_URL` | `redis://localhost:6379/0` | Dialog checkpoints. An unset value in Compose is `redis://:devpassword@agent-redis:6379/0`; the shell variable `REDIS_PASSWORD` changes that password |
 | `HOST` | `0.0.0.0` | Bind address of the process. Compose always sets `0.0.0.0` |
 | `PORT` | `8090` | Bind port of the process |

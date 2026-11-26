@@ -56,9 +56,6 @@ _KEYS = (
     "OPENWEBUI_API_KEY",
     "INTAKE_WAIT_SEC",
     "INTAKE_POLL_SEC",
-    "AGENT_PUBLIC_URL",
-    "UPLOAD_LINK_SECRET",
-    "UPLOAD_LINK_TTL_MINUTES",
 )
 
 
@@ -106,9 +103,6 @@ def test_defaults_match_today(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.openwebui_api_key == ""
     assert settings.intake_wait_sec == 60
     assert settings.intake_poll_sec == 2
-    assert settings.agent_public_url == ""
-    assert settings.upload_link_secret == ""
-    assert settings.upload_link_ttl_minutes == 60
     assert settings.saver_ttl() == {"default_ttl": 1440, "refresh_on_read": True}
     assert os.environ["LANGGRAPH_STRICT_MSGPACK"] == "true"
     assert field_default("parser_timeout_sec") == 15
@@ -298,24 +292,14 @@ def test_intake_settings_come_from_the_environment_and_blank_keeps_the_defaults(
     monkeypatch.setenv("OPENWEBUI_BASE_URL", "http://owui:8080")
     monkeypatch.setenv("OPENWEBUI_API_KEY", "k")
     monkeypatch.setenv("INTAKE_WAIT_SEC", "5")
-    monkeypatch.setenv("AGENT_PUBLIC_URL", "http://agent")
-    monkeypatch.setenv("UPLOAD_LINK_SECRET", "s")
-    monkeypatch.setenv("UPLOAD_LINK_TTL_MINUTES", "10")
     settings = Settings(_env_file=None)
     assert settings.openwebui_base_url == "http://owui:8080"
     assert settings.openwebui_api_key == "k"
     assert settings.intake_wait_sec == 5
-    assert settings.agent_public_url == "http://agent"
-    assert settings.upload_link_secret == "s"
-    assert settings.upload_link_ttl_minutes == 10
-    for key in ("INTAKE_WAIT_SEC", "INTAKE_POLL_SEC", "UPLOAD_LINK_TTL_MINUTES"):
+    for key in ("INTAKE_WAIT_SEC", "INTAKE_POLL_SEC"):
         monkeypatch.setenv(key, " ")
     blank = Settings(_env_file=None)
     assert (blank.intake_wait_sec, blank.intake_poll_sec) == (60, 2)
-    assert blank.upload_link_ttl_minutes == 60
-    monkeypatch.setenv("UPLOAD_LINK_TTL_MINUTES", "0")
-    with pytest.raises(ValidationError):
-        Settings(_env_file=None)
 
 
 def test_open_webui_loopback_becomes_the_docker_host_inside_a_container(

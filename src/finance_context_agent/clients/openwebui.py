@@ -6,12 +6,15 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
 from finance_context_agent.settings import field_default
+
+logger = logging.getLogger(__name__)
 
 
 class OpenWebUIError(Exception):
@@ -59,6 +62,17 @@ class OpenWebUIClient:
     async def _get(self, file_id: str, suffix: str) -> httpx.Response:
         url = f"{self._base}/api/v1/files/{quote(file_id, safe='')}{suffix}"
         response = await self._client.get(url, headers={"Authorization": f"Bearer {self._key}"})
+        what = "content" if suffix else "meta"
         if response.status_code >= 400:
+            logger.warning(
+                "openwebui file %s file_id=%s status=%s", what, file_id, response.status_code
+            )
             raise OpenWebUIError(response.status_code)
+        logger.info(
+            "openwebui file %s file_id=%s status=%s size=%d",
+            what,
+            file_id,
+            response.status_code,
+            len(response.content),
+        )
         return response

@@ -114,7 +114,17 @@ def main() -> None:
     ranker_log.propagate = False
     llm_log = logging.getLogger("finance_context_agent.clients.llm")
     graph_log = logging.getLogger("finance_context_agent.graph")
-    for item in (llm_log, graph_log):
+    # Приём файлов: чат, Open WebUI, разбор вложений и загрузка в парсер.
+    intake_logs = [
+        logging.getLogger(name)
+        for name in (
+            "finance_context_agent.api",
+            "finance_context_agent.intake",
+            "finance_context_agent.clients.openwebui",
+            "finance_context_agent.clients.parser",
+        )
+    ]
+    for item in (llm_log, graph_log, *intake_logs):
         item.setLevel(logging.INFO)
         if not item.handlers:
             handler = logging.StreamHandler()
