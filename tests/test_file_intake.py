@@ -613,3 +613,42 @@ async def test_the_log_never_holds_file_bytes_base64_or_keys(
         "Bearer",
     ):
         assert forbidden not in text, forbidden
+
+
+RAG_BLOCK = (
+    "### Task:\nRespond to the user query using the provided context.\n"
+    '<context>\n<source id="1" name="book.xlsx" resource-type="file">Лист1 Выручка 100</source>\n'
+    "</context>\n"
+)
+
+
+@pytest.mark.asyncio
+async def test_the_log_shows_the_question_size_and_a_rag_block_from_the_client(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="finance_context_agent")
+    model = ScriptedModel().push_text("Здравствуйте.")
+    app, _graph = _app(_parser(), model, _settings(), MemoryBookRegistry())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        await _send(client, RAG_BLOCK + MODEL_QUESTION, _bearer(KEY_LC))
+    [line] = [item for item in _log_lines(caplog) if item.startswith("chat question ")]
+    assert "client=librechat user=alice" in line
+    assert f"chars={len(RAG_BLOCK + MODEL_QUESTION)}" in line
+    assert "context_block=True sources=1 attached_files=False" in line
+    assert "preview='### Task:" in line
+    # Превью короткое: весь текст источника в лог не уходит.
+    assert "Выручка 100" not in line
+
+
+@pytest.mark.asyncio
+async def test_the_log_of_a_plain_question_has_no_rag_block(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="finance_context_agent")
+    model = ScriptedModel().push_text("Здравствуйте.")
+    app, _graph = _app(_parser(), model, _settings(), MemoryBookRegistry())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        await _send(client, _tag("f-1", "book.xlsx") + MODEL_QUESTION, _bearer(KEY_LC))
+    [line] = [item for item in _log_lines(caplog) if item.startswith("chat question ")]
+    assert "context_block=False sources=0 attached_files=True" in line
+    assert f"chars={len(MODEL_QUESTION)}" in line

@@ -29,7 +29,7 @@ from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.openwebui import OpenWebUIError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
-from finance_context_agent.intake import Attachment, attachments_from
+from finance_context_agent.intake import Attachment, attachments_from, text_of
 from finance_context_agent.session import (
     JobMismatchError,
     decide_input,
@@ -75,6 +75,7 @@ async def chat_completions(
         text = ""
     else:
         attachments = _usable(attachments_from(body.messages[-1].content), identity, request)
+    _log_question(identity, text, text_of(body.messages[-1].content))
     job_id = _optional_id(body.job_id or request.headers.get("x-job-id"), _JOB_ID, "bad_job_id")
     if isinstance(job_id, JSONResponse):
         return job_id
@@ -188,6 +189,30 @@ async def _run(
     if stream:
         return _event_stream(completion)
     return JSONResponse(completion)
+
+
+# Сколько символов вопроса показывать в логе: хватает, чтобы узнать шаблон клиента.
+_PREVIEW_CHARS = 60
+
+
+def _log_question(identity: Identity, text: str, raw: str) -> None:
+    """Размер вопроса и следы обёртки клиента, без полного текста.
+
+    Open WebUI по умолчанию ставит перед вопросом RAG-шаблон и текст файла в
+    ``<context><source …>`` (``RAG_SYSTEM_CONTEXT=False``). По этой строке на месте видно,
+    пришёл ли такой блок в вопрос.
+    """
+    logger.info(
+        "chat question client=%s user=%s chars=%d context_block=%s sources=%d "
+        "attached_files=%s preview=%r",
+        identity.client,
+        identity.user_id,
+        len(text),
+        "<context>" in raw,
+        raw.count("<source"),
+        "<attached_files>" in raw,
+        text[:_PREVIEW_CHARS],
+    )
 
 
 @dataclass
