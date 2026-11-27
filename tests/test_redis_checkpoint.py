@@ -10,6 +10,7 @@ import pytest
 import redis.asyncio as aioredis
 
 from finance_context_agent.clients.lock import RedisThreadLock
+from finance_context_agent.clients.registry import MemoryBookRegistry
 from finance_context_agent.graph import build_graph
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
@@ -97,7 +98,9 @@ async def test_live_redis_keeps_the_book_and_the_lock(redis_url: str) -> None:
 
     async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
         await saver.asetup()
-        graph = build_graph(parser, model, saver, Settings(_env_file=None))
+        graph = build_graph(
+            parser, model, saver, Settings(_env_file=None), registry=MemoryBookRegistry()
+        )
         await graph.ainvoke(
             new_turn_input("Какой DSCR в 2030?", "job-1"), config, durability="sync"
         )
@@ -107,7 +110,9 @@ async def test_live_redis_keeps_the_book_and_the_lock(redis_url: str) -> None:
 
     async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
         await saver.asetup()
-        graph = build_graph(parser, model, saver, Settings(_env_file=None))
+        graph = build_graph(
+            parser, model, saver, Settings(_env_file=None), registry=MemoryBookRegistry()
+        )
         await graph.ainvoke(
             new_turn_input("А это та же книга?", "job-1"),
             config,

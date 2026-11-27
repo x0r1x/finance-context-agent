@@ -8,12 +8,14 @@ import logging
 import re
 from typing import Any, TypedDict
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
 from finance_context_agent.citations import direct_precedents, ground_reply, wants_influence
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserClient, ParserError
 from finance_context_agent.clients.ranker import decide_margin
+from finance_context_agent.clients.registry import owner_key
 from finance_context_agent.periods import (
     calendar_years_in_question,
     periods_named_in_question,
@@ -51,6 +53,7 @@ _TOOL_NAMES = frozenset(
 _BARE_CALL = re.compile(
     r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\)|\{\s*\})$"
 )
+NO_BOOKS = "У вас пока нет книг."
 _OFFER = re.compile(r"\s*чем могу помочь[.!?…]*", re.IGNORECASE)
 
 
@@ -81,9 +84,18 @@ def build_graph(
     checkpointer: Any,
     settings: Settings | None = None,
     *,
+    registry: Any,
     ranker: Any = None,
 ) -> Any:
     settings = settings or Settings()
+
+    def _owner(config: RunnableConfig) -> str:
+        """Владелец книг из config; без него (тесты, прямой вызов графа) — local:local."""
+        configurable = config.get("configurable") or {}
+        return owner_key(
+            str(configurable.get("client") or "local"),
+            str(configurable.get("user_id") or "local"),
+        )
 
     def _system(book_name: str, job_id: str, prior_user: str, prior_answer: str) -> dict[str, str]:
         return {
@@ -120,11 +132,14 @@ def build_graph(
         evidence: list[dict[str, Any]],
         steps: list[dict[str, Any]],
         choose_file: bool,
+        owner: str,
     ) -> dict[str, Any]:
         outcome = await run_tool(
             "open_book",
             {"filename": filename},
             parser=parser,
+            registry=registry,
+            owner=owner,
             job_id=job_id,
             evidence=evidence,
             settings=settings,
@@ -149,6 +164,7 @@ def build_graph(
                     evidence=evidence,
                     steps=steps,
                     choose_file=False,
+                    owner=owner,
                 )
         reply = ", ".join(names) if names else "Книга не найдена."
         return {"reply": reply, "steps": steps, "job_id": job_id, "book_name": book_name}
@@ -191,6 +207,7 @@ def build_graph(
         book_name: str,
         prior_user: str,
         prior_answer: str,
+        owner: str,
     ) -> dict[str, Any] | None:
         if not is_summary(question):
             return None
@@ -209,6 +226,7 @@ def build_graph(
                 evidence=evidence,
                 steps=steps,
                 choose_file=True,
+                owner=owner,
             )
             if opened.get("reply"):
                 return _spoken(
@@ -227,6 +245,8 @@ def build_graph(
             "book_brief",
             {},
             parser=parser,
+            registry=registry,
+            owner=owner,
             job_id=job_id,
             evidence=evidence,
             settings=settings,
@@ -526,6 +546,7 @@ def build_graph(
         question: str,
         job_id: str,
         book_name: str,
+        owner: str,
         catalog: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         if is_greeting(question) or is_summary(question) or is_book_list(question):
@@ -544,6 +565,7 @@ def build_graph(
                 evidence=evidence,
                 steps=steps,
                 choose_file=False,
+                owner=owner,
             )
             if opened.get("reply"):
                 return _spoken(
@@ -817,7 +839,8 @@ def build_graph(
             step=_influence_step(depth, stopped, origin, walked["rows"], labels),
         )
 
-    async def model_node(state: dict[str, Any]) -> dict[str, Any]:
+    async def model_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+        owner = _owner(config)
         messages = list(state.get("messages") or [])
         question = str(state.get("question") or "")
         turn = list(state.get("turn_messages") or [])
@@ -884,6 +907,7 @@ def build_graph(
                 book_name=book_name,
                 prior_user=prior_user,
                 prior_answer=prior_answer,
+                owner=owner,
             )
             if summary is not None:
                 return summary
@@ -894,6 +918,7 @@ def build_graph(
                 job_id=job_id,
                 book_name=book_name,
                 catalog=catalog,
+                owner=owner,
             )
             if picked is not None:
                 return picked
@@ -998,7 +1023,8 @@ def build_graph(
             "nudge_now": False,
         }
 
-    async def tools_node(state: dict[str, Any]) -> dict[str, Any]:
+    async def tools_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+        owner = _owner(config)
         turn = list(state.get("turn_messages") or [])
         evidence = list(state.get("evidence") or [])
         calculations = list(state.get("calculations") or [])
@@ -1016,6 +1042,8 @@ def build_graph(
                     name,
                     call.get("arguments"),
                     parser=parser,
+                    registry=registry,
+                    owner=owner,
                     job_id=job_id,
                     evidence=evidence,
                     settings=settings,
@@ -1596,7 +1624,7 @@ def _listed_reply(text: str, files: list[str] | None, steps: list[dict[str, Any]
     if table:
         return table
     if not files:
-        return "Готовых книг нет."
+        return NO_BOOKS
     if not text:
         return files[0]
     return None
@@ -1604,7 +1632,7 @@ def _listed_reply(text: str, files: list[str] | None, steps: list[dict[str, Any]
 
 def _file_line(names: list[str]) -> str:
     if not names:
-        return "Готовых книг нет."
+        return NO_BOOKS
     return ", ".join(names)
 
 

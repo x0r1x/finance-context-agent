@@ -30,6 +30,15 @@ Excel is parsed by finance-context-builder. Upload stays on the parser, `POST /v
 
 A row the parser left without a concept is still found by its label. Its `concept_id` stays empty.
 
+### The user's book registry
+
+`list_books` and `open_book` show a user only that user's own books; another user's book is never shown. The agent keeps the ownership in its own Redis (database 0, no TTL):
+
+- `reg:user:{client}:{user_id}` — a ZSET, member `job_id`, score is the unix time of the last use;
+- `reg:entry:{client}:{user_id}:{job_id}` — a HASH with the fields `added_at` (set once) and `last_used_at`.
+
+A book enters the registry when the user sends its `job_id` (body field or `X-Job-Id`) and when `open_book` opens it; a repeat use only refreshes the time. The registry write does not check that the job exists on the parser. `list_books` returns the user's registry intersected with the parser's `succeeded` jobs, last used first; `open_book` looks up the file name only among them. One `user_id` under different clients (`openwebui`, `librechat`, `local`) is a different owner. With no books the reply is `У вас пока нет книг.` An unreachable Redis on the registry write is 503 `upstream_unavailable`.
+
 ## Requirements
 
 - Python 3.12+ and [uv](https://docs.astral.sh/uv/), or Docker.
@@ -179,14 +188,7 @@ curl -sS http://127.0.0.1:8090/v1/chat/completions \
   }'
 ```
 
-`job_id` matches `^[A-Za-z0-9._-]{1,128}$`. `thread_id` matches `^[A-Za-z0-9_-]{1,255}$`. Omit `thread_id` and the agent derives a stable id from the client, the user id and the first user message: `c` plus 32 hex characters of SHA-256. The same opening from the same client and user returns the same id. The response `thread_id` is always the chat id the client sent or the derived one. Inside, a dialog (its lock and its checkpoints) lives under a key built from the client, the user and that chat id, so two users with the same chat id never share a dialog. A later request that includes the assistant reply continues that dialog. Open WebUI sends its chat id in the `X-Thread-Id` header, so a new chat does not share that dialog. A derived id repeats an open pause only when the same question arrives again with no assistant reply. Omit `job_id` and a question that needs a book lists succeeded books by file name and waits:
-
-```text
-Какую книгу открыть?
-- model.xlsx
-```
-
-Send the next user message on the same `thread_id` with the file name. A name it cannot match is asked once more: `Не нашёл такую книгу. Назовите файл ещё раз.`
+`job_id` matches `^[A-Za-z0-9._-]{1,128}$`. `thread_id` matches `^[A-Za-z0-9_-]{1,255}$`. Omit `thread_id` and the agent derives a stable id from the client, the user id and the first user message: `c` plus 32 hex characters of SHA-256. The same opening from the same client and user returns the same id. The response `thread_id` is always the chat id the client sent or the derived one. Inside, a dialog (its lock and its checkpoints) lives under a key built from the client, the user and that chat id, so two users with the same chat id never share a dialog. A later request that includes the assistant reply continues that dialog. Open WebUI sends its chat id in the `X-Thread-Id` header, so a new chat does not share that dialog. A derived id repeats an open pause only when the same question arrives again with no assistant reply. Omit `job_id` and the graph starts with the state "Книга не открыта." (no book open); the model decides whether to call `list_books` or `open_book`. When the question names an `.xlsx` file, code opens it through `open_book`, searching only the books of that user (see "The user's book registry"): one match opens the book, several are answered as their names separated by commas, none is `Книга не найдена.` The agent does not pause or ask for the name again: the next message on the same `thread_id` is an ordinary new turn.
 
 A finished completion looks like this. `id` and `created` vary.
 
@@ -251,7 +253,7 @@ An error body is always `{"error": "<code>"}`.
 
 The last message must be `user`. `content` is a string, or a list of parts whose `text` fields are joined.
 
-A book that is still building is a normal 200. The assistant text is `Книга ещё собирается.` and `satisfactory` is false. An unknown job id is `Книга не найдена.`, also 200. There is no succeeded book to choose from: `Готовых книг нет.` A network error, a timeout, or an HTTP 5xx from the parser or the model is 503 `upstream_unavailable`. The parser client waits 15 seconds (`PARSER_TIMEOUT_SEC`). The model client waits 60 seconds (`LLM_TIMEOUT_SEC`).
+A book that is still building is a normal 200. The assistant text is `Книга ещё собирается.` and `satisfactory` is false. An unknown job id is `Книга не найдена.`, also 200. The user has no book to choose from: `У вас пока нет книг.` A network error, a timeout, or an HTTP 5xx from the parser or the model is 503 `upstream_unavailable`. The parser client waits 15 seconds (`PARSER_TIMEOUT_SEC`). The model client waits 60 seconds (`LLM_TIMEOUT_SEC`).
 
 `gaps` names what failed. Examples: `report_not_ready`, `not_found`, `number:…`, `cell:…`, `scale:…`, `precedent`, `compare_sides`, `schema`, `clarify`. A citation carries `row_key`, `period_id`, `cell`, and when present `value` and `value_status` (`cached`, `empty`, `zero_explicit`, `not_applicable`). `steps` records the search and the observation calls of the turn.
 

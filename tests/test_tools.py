@@ -1,8 +1,11 @@
 import pytest
 
+from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.settings import Settings
 from finance_context_agent.tools import run_tool
 from tests.fakes import FakeParser, catalog_row, observation, page, year_axes
+
+OWNER = owner_key("local", "local")
 
 
 @pytest.mark.asyncio
@@ -13,6 +16,8 @@ async def test_search_falls_back_to_words_in_loaded_labels() -> None:
         "search_rows",
         {"query": "DSCR"},
         parser=parser,
+        registry=MemoryBookRegistry(),
+        owner=OWNER,
         job_id="job-1",
         evidence=[],
         settings=Settings(_env_file=None),
@@ -30,6 +35,8 @@ async def test_empty_search_says_it_did_not_find_a_row() -> None:
         "search_rows",
         {"query": "неттакой"},
         parser=parser,
+        registry=MemoryBookRegistry(),
+        owner=OWNER,
         job_id="job-1",
         evidence=[],
         settings=Settings(_env_file=None),
@@ -48,6 +55,8 @@ async def test_open_book_returns_both_names() -> None:
         "open_book",
         {"filename": "project-finance"},
         parser=parser,
+        registry=MemoryBookRegistry({OWNER: ["a", "b"]}),
+        owner=OWNER,
         job_id="",
         evidence=[],
         settings=Settings(_env_file=None),
@@ -71,6 +80,8 @@ async def test_read_cells_resolves_the_first_operating_year() -> None:
         "read_cells",
         {"row_keys": ["row"], "periods": ["первый операционный год"]},
         parser=parser,
+        registry=MemoryBookRegistry(),
+        owner=OWNER,
         job_id="job-1",
         evidence=[],
         settings=Settings(_env_file=None),
@@ -96,6 +107,8 @@ async def test_empty_periods_do_not_read_every_year() -> None:
         "read_cells",
         {"row_keys": ["row"], "periods": []},
         parser=parser,
+        registry=MemoryBookRegistry(),
+        owner=OWNER,
         job_id="job-1",
         evidence=[],
         settings=settings,
@@ -106,6 +119,8 @@ async def test_empty_periods_do_not_read_every_year() -> None:
         "read_cells",
         {"row_keys": ["row"], "periods": ["Y2"]},
         parser=parser,
+        registry=MemoryBookRegistry(),
+        owner=OWNER,
         job_id="job-1",
         evidence=[],
         settings=settings,
@@ -121,6 +136,8 @@ async def test_empty_periods_do_not_read_every_year() -> None:
         "read_cells",
         {"row_keys": ["row"], "periods": ["Y5"]},
         parser=bare,
+        registry=MemoryBookRegistry(),
+        owner=OWNER,
         job_id="job-1",
         evidence=[],
         settings=settings,
@@ -131,6 +148,8 @@ async def test_empty_periods_do_not_read_every_year() -> None:
         "read_cells",
         {"row_keys": ["row"], "periods": ["первый операционный год"]},
         parser=parser,
+        registry=MemoryBookRegistry(),
+        owner=OWNER,
         job_id="job-1",
         evidence=[],
         settings=settings,
@@ -146,6 +165,8 @@ async def test_calculate_refuses_a_cell_that_was_not_read() -> None:
         "calculate",
         {"expression": "a/b", "bindings": {"a": {"row_key": "a", "period_id": "Y1"}}},
         parser=FakeParser(),
+        registry=MemoryBookRegistry(),
+        owner=OWNER,
         job_id="job-1",
         evidence=[],
         settings=Settings(_env_file=None),
@@ -185,6 +206,8 @@ async def test_book_brief_keeps_raw_endpoints() -> None:
         "book_brief",
         {},
         parser=parser,
+        registry=MemoryBookRegistry(),
+        owner=OWNER,
         job_id="job-1",
         evidence=[],
         settings=Settings(_env_file=None),
@@ -231,6 +254,8 @@ async def test_book_brief_keeps_a_fact_without_a_mapped_disposition() -> None:
         "book_brief",
         {},
         parser=parser,
+        registry=MemoryBookRegistry(),
+        owner=OWNER,
         job_id="job-1",
         evidence=[],
         settings=Settings(_env_file=None),
@@ -279,6 +304,8 @@ async def test_book_brief_shows_a_percent_stored_beside_the_periods() -> None:
         "book_brief",
         {},
         parser=parser,
+        registry=MemoryBookRegistry(),
+        owner=OWNER,
         job_id="job-1",
         evidence=[],
         settings=Settings(_env_file=None),
@@ -319,6 +346,8 @@ async def test_book_brief_ignores_a_summary_that_has_no_endpoint() -> None:
         "book_brief",
         {},
         parser=parser,
+        registry=MemoryBookRegistry(),
+        owner=OWNER,
         job_id="job-1",
         evidence=[],
         settings=Settings(_env_file=None),
@@ -349,6 +378,8 @@ async def test_data_quality_names_the_exclusion_and_the_warning() -> None:
         "data_quality",
         {},
         parser=parser,
+        registry=MemoryBookRegistry(),
+        owner=OWNER,
         job_id="job-1",
         evidence=[],
         settings=Settings(_env_file=None),
@@ -356,3 +387,88 @@ async def test_data_quality_names_the_exclusion_and_the_warning() -> None:
     assert found["result"]["warnings"] == ["cache gap"]
     assert found["result"]["excluded"] == ["Spare"]
     assert found["result"]["checks"] == ["Check row"]
+
+
+def _shelf() -> FakeParser:
+    """Парсер с тремя джобами: две готовые, одна ещё собирается."""
+    parser = FakeParser()
+    parser.jobs = [
+        {"job_id": "a", "source_filename": "alpha.xlsx"},
+        {"job_id": "b", "source_filename": "beta.xlsx"},
+        {"job_id": "c", "source_filename": "gamma.xlsx"},
+    ]
+    return parser
+
+
+@pytest.mark.asyncio
+async def test_list_books_shows_only_own_books_in_registry_order() -> None:
+    parser = _shelf()
+    registry = MemoryBookRegistry({OWNER: ["c", "a"], "openwebui:u2": ["b"]})
+    found = await run_tool(
+        "list_books",
+        {},
+        parser=parser,
+        registry=registry,
+        owner=OWNER,
+        job_id="",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+    assert [item["job_id"] for item in found["result"]["books"]] == ["c", "a"]
+
+
+@pytest.mark.asyncio
+async def test_list_books_skips_registered_jobs_the_parser_has_not_finished() -> None:
+    parser = _shelf()
+    parser.jobs = [job for job in parser.jobs if job["job_id"] != "b"]
+    registry = MemoryBookRegistry({OWNER: ["b", "a"]})
+    found = await run_tool(
+        "list_books",
+        {},
+        parser=parser,
+        registry=registry,
+        owner=OWNER,
+        job_id="",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+    assert [item["job_id"] for item in found["result"]["books"]] == ["a"]
+    assert parser.list_calls == [{"status": "succeeded", "q": None}]
+
+
+@pytest.mark.asyncio
+async def test_open_book_ignores_another_owners_book() -> None:
+    parser = _shelf()
+    registry = MemoryBookRegistry({"openwebui:u2": ["b"]})
+    found = await run_tool(
+        "open_book",
+        {"filename": "beta.xlsx"},
+        parser=parser,
+        registry=registry,
+        owner=OWNER,
+        job_id="",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+    assert found["result"] == {"matches": []}
+    assert "job_id" not in found
+
+
+@pytest.mark.asyncio
+async def test_open_book_lifts_the_book_in_the_registry() -> None:
+    parser = _shelf()
+    parser.summary = {"sheets": []}
+    parser.axes = year_axes()
+    registry = MemoryBookRegistry({OWNER: ["b", "a"]})
+    found = await run_tool(
+        "open_book",
+        {"filename": "alpha.xlsx"},
+        parser=parser,
+        registry=registry,
+        owner=OWNER,
+        job_id="",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+    assert found["job_id"] == "a"
+    assert await registry.jobs(OWNER) == ["a", "b"]
