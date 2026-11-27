@@ -201,7 +201,10 @@ class FakeParser:
     ) -> list[dict[str, Any]]:
         self._raise()
         self.list_calls.append({"status": status, "q": q})
-        return list(self.jobs)
+        if status is None:
+            return list(self.jobs)
+        # Джоба без поля status считается готовой.
+        return [job for job in self.jobs if job.get("status", "succeeded") == status]
 
     async def create_job(self, filename: str, data: bytes) -> dict[str, Any]:
         if self.upload_error is not None:

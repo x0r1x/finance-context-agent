@@ -17,6 +17,8 @@ from finance_context_agent.text_numbers import display_cached, fold_decimal
 _WORD = re.compile(r"[0-9A-Za-zА-Яа-яЁё]+")
 _LIVE = frozenset({"mapped", "abstained"})
 _QUALITY_CAP = 24
+# Джоба парсера в работе — то же правило, что у самого парсера (routes/jobs.py, queued/running).
+_BUILDING = frozenset({"queued", "running"})
 
 
 def tool_schemas() -> list[dict[str, Any]]:
@@ -186,6 +188,9 @@ async def _books(parser: Any, registry: Any, owner: str) -> list[dict[str, str]]
 async def _open(parser: Any, registry: Any, owner: str, filename: str) -> dict[str, Any]:
     jobs = await _own_jobs(parser, registry, owner)
     hits = _match_jobs(filename, jobs)
+    if not hits and await _building_match(parser, registry, owner, filename):
+        # Своя книга с таким именем есть, но ещё собирается: то же, что 409 от парсера.
+        return {"result": {"error": "report_not_ready", "text": "Книга ещё собирается."}}
     if len(hits) != 1:
         return {"result": {"matches": [item["source_filename"] for item in hits]}}
     job = hits[0]
@@ -202,6 +207,19 @@ async def _open(parser: Any, registry: Any, owner: str, filename: str) -> dict[s
         },
         "job_id": job_id,
     }
+
+
+async def _building_match(parser: Any, registry: Any, owner: str, filename: str) -> bool:
+    """Есть ли среди джоб владельца в работе (queued, running) одна с таким именем."""
+    own = set(await registry.jobs(owner))
+    building = [
+        job
+        for job in await parser.list_jobs()
+        if isinstance(job, dict)
+        and str(job.get("job_id")) in own
+        and job.get("status") in _BUILDING
+    ]
+    return bool(_match_jobs(filename, building))
 
 
 def _match_jobs(filename: str, jobs: list[dict[str, Any]]) -> list[dict[str, str]]:
