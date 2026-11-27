@@ -254,7 +254,10 @@ async def _take_files(
     """Загрузить файлы в парсер и записать в реестр владельца.
 
     Один файл: чат переходит на эту книгу, ход идёт дальше после ожидания готовности.
-    Несколько файлов: чат не переключается, пользователь выбирает книгу сам.
+    Несколько файлов: чат не переключается, пользователь выбирает книгу сам. Все принятые джобы
+    ждём параллельно, до ``INTAKE_WAIT_SEC`` на всех. В ответе готовые книги перечислены вместе
+    (одна готовая — своей фразой), затем по строке на каждую неготовую («собирается») и на
+    каждую, которую парсер не разобрал, затем отказы приёма. Все принятые джобы остаются в реестре.
     """
     if not attachments:
         return _Taken()
@@ -304,10 +307,31 @@ async def _take_files(
         await state.registry.add(owner, str(job["job_id"]))
         accepted.append((item.filename, str(job["job_id"]), job.get("status")))
     if len(attachments) > 1:
-        names = ", ".join(name for name, _job, _status in accepted)
-        listed = [f"Загрузил книги: {names}. Какую открыть?"] if accepted else []
+        # Ждём все джобы параллельно: общее ожидание не больше INTAKE_WAIT_SEC, а не N раз по нему.
+        finals = await asyncio.gather(
+            *(
+                _wait_for_job(state.parser, state.settings, job_id, status)
+                for _name, job_id, status in accepted
+            )
+        )
+        outcomes = [
+            (name, final) for (name, _job, _status), final in zip(accepted, finals, strict=True)
+        ]
+        ready = [name for name, final in outcomes if final == "succeeded"]
+        lines: list[str] = []
+        if len(ready) > 1:
+            lines.append(f"Загрузил книги: {', '.join(ready)}. Какую открыть?")
+        elif ready:
+            lines.append(f"Загрузил книгу {ready[0]}. Чтобы открыть её, напишите её имя.")
+        for name, final in outcomes:
+            if final == "succeeded":
+                continue
+            if final in _FINAL_STATUSES:
+                lines.append(f"Парсер не смог разобрать {name}.")
+            else:
+                lines.append(f"Книга {name} собирается. Спросите о ней через минуту.")
         kind = "several" if accepted else "problem"
-        return _Taken(reply="\n".join([*listed, *problems]), kind=kind)
+        return _Taken(reply="\n".join([*lines, *problems]), kind=kind)
     if not accepted:
         return _Taken(reply=problems[0], kind="problem")
     name, job_id, status = accepted[0]

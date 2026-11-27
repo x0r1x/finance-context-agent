@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import re
+import time
 
 import httpx
 import pytest
@@ -175,6 +176,8 @@ async def test_a_book_the_parser_could_not_build_is_reported(final: str) -> None
 @pytest.mark.asyncio
 async def test_several_files_are_registered_and_the_chat_is_not_switched() -> None:
     parser = _parser(**{"a.xlsx": "job-a", "b.xlsx": "job-b"})
+    parser.upload_status = "queued"
+    parser.status_scripts = {"job-a": ["running", "succeeded"], "job-b": ["succeeded"]}
     registry = MemoryBookRegistry()
     model = ScriptedModel()
     app, graph = _app(parser, model, _settings(), registry)
@@ -186,8 +189,49 @@ async def test_several_files_are_registered_and_the_chat_is_not_switched() -> No
     assert parser.uploads == [("a.xlsx", b"aaa"), ("b.xlsx", b"bbb")]
     assert set(await registry.jobs(owner_key("librechat", "alice"))) == {"job-a", "job-b"}
     assert not (await _state(graph, "librechat", "alice")).get("job_id")
-    assert parser.status_calls == []
+    assert {"job-a", "job-b"} <= set(parser.status_calls)
     assert model.seen == []
+
+
+@pytest.mark.asyncio
+async def test_several_files_with_a_mixed_outcome_get_a_line_per_file() -> None:
+    parser = _parser(**{"a.xlsx": "job-a", "b.xlsx": "job-b", "c.xlsx": "job-c"})
+    parser.upload_status = "queued"
+    parser.status_scripts = {
+        "job-a": ["succeeded"],
+        "job-b": ["running"],
+        "job-c": ["failed"],
+    }
+    app, _graph = _app(parser, ScriptedModel(), _settings(), MemoryBookRegistry())
+    content = _with_file(
+        MODEL_QUESTION, _part("a.xlsx"), _part("b.xlsx"), _part("c.xlsx")
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await _send(client, content, _bearer(KEY_LC))
+    assert _reply(response).split("\n") == [
+        "Загрузил книгу a.xlsx. Чтобы открыть её, напишите её имя.",
+        "Книга b.xlsx собирается. Спросите о ней через минуту.",
+        "Парсер не смог разобрать c.xlsx.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_several_files_are_awaited_in_parallel() -> None:
+    parser = _parser(**{"a.xlsx": "job-a", "b.xlsx": "job-b"})
+    parser.upload_status = "queued"
+    parser.status_scripts = {"job-a": ["running"], "job-b": ["running"]}
+    settings = _settings(intake_wait_sec=0.2, intake_poll_sec=0.01)
+    app, _graph = _app(parser, ScriptedModel(), settings, MemoryBookRegistry())
+    content = _with_file(MODEL_QUESTION, _part("a.xlsx"), _part("b.xlsx"))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        started = time.monotonic()
+        response = await _send(client, content, _bearer(KEY_LC))
+        elapsed = time.monotonic() - started
+    assert _reply(response).split("\n") == [
+        "Книга a.xlsx собирается. Спросите о ней через минуту.",
+        "Книга b.xlsx собирается. Спросите о ней через минуту.",
+    ]
+    assert elapsed < 0.35
 
 
 @pytest.mark.asyncio

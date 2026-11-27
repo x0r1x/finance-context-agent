@@ -192,6 +192,8 @@ class FakeParser:
         self.upload_error: ParserError | None = None
         # Статусы, которые get_job отдаёт по очереди; последний повторяется.
         self.status_script: list[str] = ["succeeded"]
+        # Сценарии по job_id: счёт по вызовам этой джобы; без записи действует status_script.
+        self.status_scripts: dict[str, list[str]] = {}
         self.status_calls: list[str] = []
 
     async def list_jobs(
@@ -211,8 +213,12 @@ class FakeParser:
     async def get_job(self, job_id: str) -> dict[str, Any]:
         self._raise()
         self.status_calls.append(job_id)
-        step = min(len(self.status_calls), len(self.status_script)) - 1
-        return {"job_id": job_id, "status": self.status_script[step]}
+        script = self.status_scripts.get(job_id)
+        if script is None:
+            step = min(len(self.status_calls), len(self.status_script)) - 1
+            return {"job_id": job_id, "status": self.status_script[step]}
+        step = min(self.status_calls.count(job_id), len(script)) - 1
+        return {"job_id": job_id, "status": script[step]}
 
     async def get_summary(self, job_id: str) -> tuple[dict[str, Any], str]:
         self._raise()
