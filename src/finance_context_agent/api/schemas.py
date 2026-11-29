@@ -6,6 +6,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
+from finance_context_agent.intake import strip_attached_files, text_of
+
 
 class ChatMessage(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -26,12 +28,14 @@ class ChatRequest(BaseModel):
 
 
 def first_user_text(messages: list[ChatMessage]) -> str:
+    """Текст первого сообщения пользователя, даже если он пустой (сообщение только с файлом).
+
+    Из него вычисляется id чата: пустое сообщение не пропускаем, иначе id сменится, когда в
+    той же истории появится вопрос.
+    """
     for message in messages:
-        if message.role != "user":
-            continue
-        text = _content_text(message.content).strip()
-        if text:
-            return text
+        if message.role == "user":
+            return _content_text(message.content).strip()
     return ""
 
 
@@ -65,14 +69,5 @@ def last_user_text(messages: list[ChatMessage]) -> str:
 
 
 def _content_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for part in content:
-            if isinstance(part, str):
-                parts.append(part)
-            elif isinstance(part, dict):
-                parts.append(str(part.get("text") or ""))
-        return "".join(parts)
-    return ""
+    """Текст сообщения без тега вложений: он не должен попадать в вопрос и в историю."""
+    return strip_attached_files(text_of(content))

@@ -3525,3 +3525,23 @@ async def test_a_named_file_outside_the_owners_registry_is_not_found() -> None:
     assert snap.values["draft"] == "Книга не найдена."
     assert not snap.values.get("job_id")
     assert not any(step.get("name") == "book_brief" for step in snap.values["steps"])
+
+
+@pytest.mark.asyncio
+async def test_a_named_own_book_that_is_still_building_gets_the_building_reply() -> None:
+    parser = _brief_parser()
+    parser.jobs = [
+        {"job_id": "job-1", "source_filename": "packt-project-finance.xlsx", "status": "running"}
+    ]
+    model = ScriptedModel()
+    registry = MemoryBookRegistry({"local:local": ["job-1"]})
+    snap = await _turn(
+        _graph(parser, model, registry=registry),
+        "дай саммари packt-project-finance.xlsx",
+        job=None,
+    )
+    assert snap.values["draft"] == "Книга ещё собирается."
+    assert snap.values["gaps"] == ["report_not_ready"]
+    assert not snap.values.get("job_id")
+    assert model.seen == []
+    assert not any(step.get("name") == "book_brief" for step in snap.values["steps"])

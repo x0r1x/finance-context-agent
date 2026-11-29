@@ -472,3 +472,72 @@ async def test_open_book_lifts_the_book_in_the_registry() -> None:
     )
     assert found["job_id"] == "a"
     assert await registry.jobs(OWNER) == ["a", "b"]
+
+
+def _building_shelf() -> FakeParser:
+    parser = FakeParser()
+    parser.jobs = [
+        {"job_id": "a", "source_filename": "alpha.xlsx"},
+        {"job_id": "r", "source_filename": "run.xlsx", "status": "running"},
+        {"job_id": "q", "source_filename": "queue.xlsx", "status": "queued"},
+        {"job_id": "f", "source_filename": "broken.xlsx", "status": "failed"},
+        {"job_id": "d1", "source_filename": "same.xlsx", "status": "running"},
+        {"job_id": "d2", "source_filename": "same.xlsx"},
+    ]
+    return parser
+
+
+async def _open_named(parser: FakeParser, registry: MemoryBookRegistry, filename: str) -> dict:
+    return await run_tool(
+        "open_book",
+        {"filename": filename},
+        parser=parser,
+        registry=registry,
+        owner=OWNER,
+        job_id="",
+        evidence=[],
+        settings=Settings(_env_file=None),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["run.xlsx", "queue.xlsx"])
+async def test_open_book_of_an_own_book_that_is_still_building_is_not_ready(name: str) -> None:
+    registry = MemoryBookRegistry({OWNER: ["a", "r", "q"]})
+    found = await _open_named(_building_shelf(), registry, name)
+    assert found == {"result": {"error": "report_not_ready", "text": "Книга ещё собирается."}}
+
+
+@pytest.mark.asyncio
+async def test_open_book_of_another_owners_building_book_is_not_found() -> None:
+    registry = MemoryBookRegistry({OWNER: ["a"], "openwebui:u2": ["r"]})
+    found = await _open_named(_building_shelf(), registry, "run.xlsx")
+    assert found["result"] == {"matches": []}
+
+
+@pytest.mark.asyncio
+async def test_open_book_of_a_failed_book_is_not_found() -> None:
+    registry = MemoryBookRegistry({OWNER: ["f"]})
+    found = await _open_named(_building_shelf(), registry, "broken.xlsx")
+    assert found["result"] == {"matches": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [None, "needs_input"])
+async def test_open_book_of_a_book_with_another_status_is_not_called_building(status) -> None:
+    # «В работе» — только queued и running, как у самого парсера; иное не выдаём за сборку.
+    parser = FakeParser()
+    parser.jobs = [{"job_id": "x", "source_filename": "odd.xlsx", "status": status}]
+    registry = MemoryBookRegistry({OWNER: ["x"]})
+    found = await _open_named(parser, registry, "odd.xlsx")
+    assert found["result"] == {"matches": []}
+
+
+@pytest.mark.asyncio
+async def test_open_book_prefers_the_ready_book_over_a_building_one_of_the_same_name() -> None:
+    parser = _building_shelf()
+    parser.summary = {"sheets": []}
+    parser.axes = year_axes()
+    registry = MemoryBookRegistry({OWNER: ["d1", "d2"]})
+    found = await _open_named(parser, registry, "same.xlsx")
+    assert found["job_id"] == "d2"

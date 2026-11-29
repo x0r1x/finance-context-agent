@@ -5,8 +5,17 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from finance_context_agent.intake import EXCEL_EXTENSIONS
+
 _SUMMARY_WORDS = ("саммари", "обзор", "пересказ")
-_XLSX = re.compile(r"\S+\.xlsx\b", re.IGNORECASE)
+# Одно правило имени книги для поиска в вопросе и для is_book_list. Расширения те же, что берёт
+# приём файлов. Длинное раньше короткого: иначе ``.xls`` обрежет ``.xlsx``.
+_EXCEL_NAME = re.compile(
+    r"\S+(?:"
+    + "|".join(re.escape(ext) for ext in sorted(EXCEL_EXTENSIONS, key=len, reverse=True))
+    + r")\b",
+    re.IGNORECASE,
+)
 _GREETINGS = (
     "привет",
     "здравствуйте",
@@ -29,7 +38,7 @@ def is_summary(question: str) -> bool:
 
 
 def first_xlsx(question: str) -> str:
-    found = _XLSX.search(question)
+    found = _EXCEL_NAME.search(question)
     return found.group(0) if found else ""
 
 
@@ -45,7 +54,7 @@ def is_greeting(question: str) -> bool:
 
 def is_book_list(question: str) -> bool:
     folded = question.casefold()
-    if ".xlsx" in folded:
+    if _EXCEL_NAME.search(folded):
         return False
     if not any(word in folded for word in _LIST_WORDS):
         return False

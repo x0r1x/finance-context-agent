@@ -6,6 +6,7 @@ body may be reused only for the same URL that produced it.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from urllib.parse import urlencode
 
@@ -13,6 +14,8 @@ import httpx
 
 from finance_context_agent.catalog import compact_row
 from finance_context_agent.settings import field_default
+
+logger = logging.getLogger(__name__)
 
 _CATALOG_PAGE = 1000
 _CATALOG_PAGES = 50
@@ -62,6 +65,44 @@ class ParserClient:
         body, _etag = await self._get("/v1/context-jobs", params)
         if not isinstance(body, list):
             raise ParserError(502, "bad_jobs")
+        return body
+
+    async def create_job(self, filename: str, data: bytes) -> dict[str, Any]:
+        """Загрузить книгу: ``POST /v1/context-jobs``. Повтор того же файла даёт тот же job_id."""
+        response = await self._client.post(
+            f"{self._base}/v1/context-jobs", files={"file": (filename, data)}
+        )
+        try:
+            self._raise_for_status(response)
+        except ParserError as exc:
+            logger.warning(
+                "parser create_job name=%r size=%d status=%s code=%s",
+                filename,
+                len(data),
+                exc.status,
+                exc.code,
+            )
+            raise
+        body = response.json()
+        if not isinstance(body, dict) or not isinstance(body.get("job_id"), str):
+            raise ParserError(502, "bad_job")
+        logger.info(
+            "parser create_job name=%r size=%d status=%s job_id=%s job_status=%s",
+            filename,
+            len(data),
+            response.status_code,
+            body["job_id"],
+            body.get("status"),
+        )
+        return body
+
+    async def get_job(self, job_id: str) -> dict[str, Any]:
+        """Статус одной джобы. Не кешируется: статус меняется."""
+        response = await self._client.get(f"{self._base}/v1/context-jobs/{job_id}")
+        self._raise_for_status(response)
+        body = response.json()
+        if not isinstance(body, dict):
+            raise ParserError(502, "bad_job")
         return body
 
     async def get_summary(self, job_id: str) -> tuple[dict[str, Any], str]:

@@ -252,3 +252,63 @@ async def test_head_does_not_send_a_cached_etag() -> None:
     assert "if-none-match" not in {key.lower() for key in script.calls[-1].headers}
     assert not parser.remembers("/v1/context-jobs/job-1/context.json", [])
     await parser.aclose()
+
+
+def _upload_client(recorded: list[httpx.Request], status: int = 202, body=None) -> ParserClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded.append(request)
+        if request.method == "POST":
+            if status >= 400:
+                return httpx.Response(status, json={"error": "file_too_large"})
+            return httpx.Response(status, json=body or {"job_id": "abc", "status": "queued"})
+        return httpx.Response(200, json={"job_id": "abc", "status": "running"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return ParserClient("http://parser", client=http)
+
+
+@pytest.mark.asyncio
+async def test_create_job_posts_the_file_as_multipart_field_file() -> None:
+    recorded: list[httpx.Request] = []
+    job = await _upload_client(recorded).create_job("book.xlsx", b"PK-bytes")
+    assert job == {"job_id": "abc", "status": "queued"}
+    request = recorded[0]
+    assert (request.method, str(request.url)) == ("POST", "http://parser/v1/context-jobs")
+    assert request.headers["content-type"].startswith("multipart/form-data")
+    assert b'name="file"; filename="book.xlsx"' in request.content
+    assert b"PK-bytes" in request.content
+
+
+@pytest.mark.asyncio
+async def test_create_job_raises_the_parser_error_code_and_rejects_a_bad_body() -> None:
+    with pytest.raises(ParserError) as refused:
+        await _upload_client([], status=413).create_job("book.xlsx", b"x")
+    assert (refused.value.status, refused.value.code) == (413, "file_too_large")
+    with pytest.raises(ParserError) as bad:
+        await _upload_client([], body={"status": "queued"}).create_job("book.xlsx", b"x")
+    assert bad.value.code == "bad_job"
+
+
+@pytest.mark.asyncio
+async def test_get_job_reads_the_status_without_caching() -> None:
+    recorded: list[httpx.Request] = []
+    parser = _upload_client(recorded)
+    assert (await parser.get_job("abc"))["status"] == "running"
+    await parser.get_job("abc")
+    assert [str(r.url) for r in recorded] == ["http://parser/v1/context-jobs/abc"] * 2
+    assert all("if-none-match" not in r.headers for r in recorded)
+
+
+@pytest.mark.asyncio
+async def test_create_job_logs_the_name_size_status_and_job_id_but_no_bytes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger="finance_context_agent.clients.parser")
+    await _upload_client([]).create_job("book.xlsx", b"SECRET-BYTES")
+    with pytest.raises(ParserError):
+        await _upload_client([], status=413).create_job("book.xlsx", b"SECRET-BYTES")
+    lines = [record.getMessage() for record in caplog.records]
+    ok = "parser create_job name='book.xlsx' size=12 status=202 job_id=abc job_status=queued"
+    assert ok in lines
+    assert "parser create_job name='book.xlsx' size=12 status=413 code=file_too_large" in lines
+    assert "SECRET-BYTES" not in caplog.text

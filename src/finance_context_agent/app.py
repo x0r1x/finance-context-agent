@@ -15,6 +15,7 @@ from finance_context_agent.api import router
 from finance_context_agent.api.auth import ApiError, api_error_handler
 from finance_context_agent.clients.llm import OpenAIChat
 from finance_context_agent.clients.lock import RedisThreadLock
+from finance_context_agent.clients.openwebui import OpenWebUIClient
 from finance_context_agent.clients.parser import ParserClient
 from finance_context_agent.clients.ranker import RankerClient
 from finance_context_agent.clients.registry import RedisBookRegistry
@@ -26,6 +27,11 @@ from finance_context_agent.settings import Settings
 async def lifespan(app: FastAPI):
     settings: Settings = app.state.settings
     parser = ParserClient(settings.resolved_parser_base_url(), timeout=settings.parser_timeout_sec)
+    openwebui = OpenWebUIClient(
+        settings.resolved_openwebui_base_url(),
+        settings.openwebui_api_key,
+        timeout=settings.parser_timeout_sec,
+    )
     model = OpenAIChat(
         settings.resolved_llm_base_url(),
         settings.llm_api_key,
@@ -58,11 +64,13 @@ async def lifespan(app: FastAPI):
         app.state.redis = redis
         app.state.lock = RedisThreadLock(redis, ttl_seconds=settings.lock_ttl_sec)
         app.state.parser = parser
+        app.state.openwebui = openwebui
         app.state.model = model
         try:
             yield
         finally:
             await parser.aclose()
+            await openwebui.aclose()
             await model.aclose()
             await ranker.aclose()
             await redis.aclose()
@@ -76,6 +84,7 @@ def create_app(
     registry: Any = None,
     parser: Any = None,
     redis: Any = None,
+    openwebui: Any = None,
 ) -> FastAPI:
     app = FastAPI(lifespan=lifespan if graph is None else None)
     app.state.settings = settings or Settings()
@@ -85,6 +94,7 @@ def create_app(
         app.state.registry = registry
         app.state.parser = parser
         app.state.redis = redis
+        app.state.openwebui = openwebui
     app.add_exception_handler(ApiError, api_error_handler)  # type: ignore[arg-type]
     app.include_router(router)
     return app
@@ -104,7 +114,17 @@ def main() -> None:
     ranker_log.propagate = False
     llm_log = logging.getLogger("finance_context_agent.clients.llm")
     graph_log = logging.getLogger("finance_context_agent.graph")
-    for item in (llm_log, graph_log):
+    # Приём файлов: чат, Open WebUI, разбор вложений и загрузка в парсер.
+    intake_logs = [
+        logging.getLogger(name)
+        for name in (
+            "finance_context_agent.api",
+            "finance_context_agent.intake",
+            "finance_context_agent.clients.openwebui",
+            "finance_context_agent.clients.parser",
+        )
+    ]
+    for item in (llm_log, graph_log, *intake_logs):
         item.setLevel(logging.INFO)
         if not item.handlers:
             handler = logging.StreamHandler()

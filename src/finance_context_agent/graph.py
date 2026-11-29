@@ -53,7 +53,7 @@ _TOOL_NAMES = frozenset(
 _BARE_CALL = re.compile(
     r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\)|\{\s*\})$"
 )
-NO_BOOKS = "У вас пока нет книг."
+NO_BOOKS = "У вас пока нет книг. Прикрепите файл Excel к сообщению."
 _OFFER = re.compile(r"\s*чем могу помочь[.!?…]*", re.IGNORECASE)
 
 
@@ -166,6 +166,14 @@ def build_graph(
                     choose_file=False,
                     owner=owner,
                 )
+        if result.get("error") == "report_not_ready":
+            return {
+                "reply": "Книга ещё собирается.",
+                "gaps": ["report_not_ready"],
+                "steps": steps,
+                "job_id": job_id,
+                "book_name": book_name,
+            }
         reply = ", ".join(names) if names else "Книга не найдена."
         return {"reply": reply, "steps": steps, "job_id": job_id, "book_name": book_name}
 
@@ -235,6 +243,7 @@ def build_graph(
                     steps=list(opened.get("steps") or steps),
                     job_id=str(opened.get("job_id") or job_id),
                     book_name=str(opened.get("book_name") or book_name),
+                    gaps=opened.get("gaps"),
                 )
             job_id = str(opened["job_id"])
             book_name = str(opened["book_name"])
@@ -575,6 +584,7 @@ def build_graph(
                     job_id=str(opened.get("job_id") or job_id),
                     book_name=str(opened.get("book_name") or book_name),
                     evidence=evidence,
+                    gaps=opened.get("gaps"),
                 )
             job_id = str(opened["job_id"])
             book_name = str(opened["book_name"])
