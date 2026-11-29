@@ -28,12 +28,14 @@ class ChatRequest(BaseModel):
 
 
 def first_user_text(messages: list[ChatMessage]) -> str:
+    """Текст первого сообщения пользователя, даже если он пустой (сообщение только с файлом).
+
+    Из него вычисляется id чата: пустое сообщение не пропускаем, иначе id сменится, когда в
+    той же истории появится вопрос.
+    """
     for message in messages:
-        if message.role != "user":
-            continue
-        text = _content_text(message.content).strip()
-        if text:
-            return text
+        if message.role == "user":
+            return _content_text(message.content).strip()
     return ""
 
 

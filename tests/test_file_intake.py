@@ -219,6 +219,37 @@ async def test_a_book_with_an_xlsm_name_is_opened_by_name_among_several_files() 
 
 
 @pytest.mark.asyncio
+async def test_a_file_only_first_message_does_not_change_the_derived_chat_id() -> None:
+    parser = _parser(**{"book.xlsx": NEW_JOB})
+    model = ScriptedModel().push_text("Здравствуйте.")
+    app, graph = _app(parser, model, _settings(), MemoryBookRegistry())
+    headers = _bearer(KEY_LC)
+    file_only = [_part("book.xlsx")]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        first = await client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": file_only}]},
+            headers=headers,
+        )
+        again = await client.post(
+            "/v1/chat/completions",
+            json={
+                "messages": [
+                    {"role": "user", "content": file_only},
+                    {"role": "assistant", "content": LOADED},
+                    {"role": "user", "content": MODEL_QUESTION},
+                ]
+            },
+            headers=headers,
+        )
+    assert first.status_code == again.status_code == 200
+    chat = first.json()["thread_id"]
+    assert again.json()["thread_id"] == chat
+    values = await _state(graph, "librechat", "alice", chat)
+    assert values["job_id"] == NEW_JOB
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("final", ["failed", "degraded"])
 async def test_a_book_the_parser_could_not_build_is_reported(final: str) -> None:
     parser = _parser(**{"book.xlsx": NEW_JOB})
