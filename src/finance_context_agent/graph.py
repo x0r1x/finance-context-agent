@@ -86,6 +86,7 @@ def build_graph(
     *,
     registry: Any,
     ranker: Any = None,
+    fas: Any = None,
 ) -> Any:
     settings = settings or Settings()
 

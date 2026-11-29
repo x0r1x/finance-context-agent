@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from finance_context_agent.clients.fas import FasError, FasPending
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.ranker import Choice
@@ -400,6 +401,77 @@ class FakeRanker:
             sheets=sheets if ask_act else None,
             hold=hold if ask_hold else None,
         )
+
+
+class FakeFas:
+    """Сервис анализа: заданные ответы и запись вызовов.
+
+    ``pending`` — сколько первых вызовов ``ratios``/``questions`` ответят ``FasPending``.
+    ``error`` — исключение для всех вызовов (например, ``FasError(409, "...")``).
+    """
+
+    def __init__(self) -> None:
+        self.metrics: dict[str, dict[str, Any]] = {}
+        self.analyses: dict[str, dict[str, Any]] = {}
+        self.question_list: list[dict[str, Any]] = []
+        self.pending = 0
+        self.error: FasError | None = None
+        self.decision_error: FasError | None = None
+        self.metric_ids_calls: list[str] = []
+        self.ratio_calls: list[dict[str, Any]] = []
+        self.question_calls: list[dict[str, Any]] = []
+        self.decisions: list[dict[str, Any]] = []
+
+    def add_metric(self, metric_id: str, definition: str = "") -> FakeFas:
+        self.metrics[metric_id] = {"id": metric_id, "definition": definition or metric_id}
+        return self
+
+    def _check(self) -> None:
+        if self.error is not None:
+            raise self.error
+        if self.pending > 0:
+            self.pending -= 1
+            raise FasPending(504, "deadline_exceeded")
+
+    async def metric_ids(self, user: str) -> list[str]:
+        self.metric_ids_calls.append(user)
+        if self.error is not None:
+            raise self.error
+        return list(self.metrics)
+
+    async def metric(self, user: str, metric_id: str) -> dict[str, Any]:
+        if self.error is not None:
+            raise self.error
+        return dict(self.metrics[metric_id])
+
+    async def ratios(self, user: str, job_id: str, metrics: list[str]) -> dict[str, Any]:
+        self.ratio_calls.append({"user": user, "job_id": job_id, "metrics": list(metrics)})
+        self._check()
+        analysis = self.analyses.get(metrics[0]) if metrics else None
+        if analysis is None:
+            return {
+                "analysis_id": "a-empty",
+                "result_data": {"ratios": []},
+                "citations": [],
+                "needs_input": [],
+            }
+        return analysis
+
+    async def questions(self, user: str, job_id: str) -> list[dict[str, Any]]:
+        self.question_calls.append({"user": user, "job_id": job_id})
+        self._check()
+        return list(self.question_list)
+
+    async def submit_decisions(
+        self, user: str, job_id: str, decisions: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        if self.decision_error is not None:
+            raise self.decision_error
+        self.decisions.append({"user": user, "job_id": job_id, "decisions": list(decisions)})
+        return {
+            "results": [{"index": i, "status": "accepted"} for i, _ in enumerate(decisions)],
+            "records": [],
+        }
 
 
 class ScriptedModel:

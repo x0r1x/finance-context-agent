@@ -65,6 +65,9 @@ The parser's `job_id` is a content hash: uploading the same file again gives the
 | --- | --- | --- |
 | `PARSER_BASE_URL` | `http://127.0.0.1:8080` | Parser. Inside the container a loopback host is rewritten to `host.docker.internal`. The base does not gain `/v1` |
 | `PARSER_TIMEOUT_SEC` | `15` | Parser HTTP timeout, seconds. Greater than 0 |
+| `FAS_BASE_URL` | empty | Analysis service. Empty turns it off: the agent answers from the book rows only. Inside the container a loopback host is rewritten to `host.docker.internal`. The base does not gain `/v1` |
+| `FAS_TIMEOUT_SEC` | `30` | One HTTP request to the analysis service, seconds. Greater than 0. Keep it above 20: the service holds a request that long while it loads a book |
+| `FAS_WAIT_SEC` | `60` | Whole call with retries (the service is still loading the book), seconds. Greater than 0 |
 | `LLM_BASE_URL` | `http://127.0.0.1:1234/v1` | Model. Inside the container a loopback host is rewritten to `host.docker.internal` |
 | `LLM_API_KEY` | empty | Sent as `Authorization: Bearer …` when set |
 | `LLM_MODEL` | `local` | Model name sent to the LLM server |

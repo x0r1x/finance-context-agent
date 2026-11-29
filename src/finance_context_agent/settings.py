@@ -27,6 +27,8 @@ _BLANK_INTS = (
 )
 _BLANK_FLOATS = (
     "parser_timeout_sec",
+    "fas_timeout_sec",
+    "fas_wait_sec",
     "llm_timeout_sec",
     "llm_temperature",
     "ranker_timeout_sec",
@@ -37,6 +39,7 @@ _BLANK_BOOLS = ("checkpoint_refresh_on_read", "langgraph_strict_msgpack", "auth_
 _BLANK_STRINGS = (
     "redis_url",
     "parser_base_url",
+    "fas_base_url",
     "llm_base_url",
     "llm_model",
     "host",
@@ -109,6 +112,14 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     parser_base_url: str = "http://127.0.0.1:8080"
     parser_timeout_sec: float = Field(default=15, gt=0)
+    # Сервис анализа. Пустой адрес: сервис выключен, агент отвечает только по строкам книги.
+    fas_base_url: str = ""
+    # Один HTTP-запрос и общий срок вызова с повторами (ожидание загрузки книги), секунды.
+    # Сервис держит запрос до 10 с (SYNC_DEADLINE_MS), а анализ до 20 с (LOAD_SYNC_SEC):
+    # таймаут запроса должен быть больше, иначе httpx оборвёт ожидание раньше ответа 504.
+    # Загрузка большой книги занимала больше 38 с, поэтому общий срок 60 с, как INTAKE_WAIT_SEC.
+    fas_timeout_sec: float = Field(default=30, gt=0)
+    fas_wait_sec: float = Field(default=60, gt=0)
     llm_base_url: str = "http://127.0.0.1:1234/v1"
     llm_api_key: str = ""
     llm_model: str = "local"
@@ -175,6 +186,10 @@ class Settings(BaseSettings):
     def resolved_parser_base_url(self) -> str:
         rewrite = "host.docker.internal" if Path("/.dockerenv").exists() else None
         return rewrite_loopback_host(self.parser_base_url, rewrite_loopback_to=rewrite)
+
+    def resolved_fas_base_url(self) -> str:
+        rewrite = "host.docker.internal" if Path("/.dockerenv").exists() else None
+        return rewrite_loopback_host(self.fas_base_url, rewrite_loopback_to=rewrite)
 
     def resolved_ranker_base_url(self) -> str:
         rewrite = "host.docker.internal" if Path("/.dockerenv").exists() else None

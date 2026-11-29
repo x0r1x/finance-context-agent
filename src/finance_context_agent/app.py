@@ -13,6 +13,7 @@ from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 
 from finance_context_agent.api import router
 from finance_context_agent.api.auth import ApiError, api_error_handler
+from finance_context_agent.clients.fas import FasClient
 from finance_context_agent.clients.llm import OpenAIChat
 from finance_context_agent.clients.lock import RedisThreadLock
 from finance_context_agent.clients.openwebui import OpenWebUIClient
@@ -45,6 +46,15 @@ async def lifespan(app: FastAPI):
         settings.ranker_model,
         timeout=settings.ranker_timeout_sec,
     )
+    fas = (
+        FasClient(
+            settings.resolved_fas_base_url(),
+            timeout=settings.fas_timeout_sec,
+            wait=settings.fas_wait_sec,
+        )
+        if settings.fas_base_url
+        else None
+    )
     redis = aioredis.from_url(settings.redis_url, decode_responses=True)
     async with AsyncRedisSaver.from_conn_string(
         settings.redis_url, ttl=settings.saver_ttl()
@@ -58,9 +68,11 @@ async def lifespan(app: FastAPI):
             settings,
             registry=registry,
             ranker=ranker,
+            fas=fas,
         )
         app.state.registry = registry
         app.state.ranker = ranker
+        app.state.fas = fas
         app.state.redis = redis
         app.state.lock = RedisThreadLock(redis, ttl_seconds=settings.lock_ttl_sec)
         app.state.parser = parser
@@ -73,6 +85,8 @@ async def lifespan(app: FastAPI):
             await openwebui.aclose()
             await model.aclose()
             await ranker.aclose()
+            if fas is not None:
+                await fas.aclose()
             await redis.aclose()
 
 
@@ -122,6 +136,7 @@ def main() -> None:
             "finance_context_agent.intake",
             "finance_context_agent.clients.openwebui",
             "finance_context_agent.clients.parser",
+            "finance_context_agent.clients.fas",
         )
     ]
     for item in (llm_log, graph_log, *intake_logs):

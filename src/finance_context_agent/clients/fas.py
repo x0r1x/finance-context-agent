@@ -1,0 +1,260 @@
+"""Клиент сервиса анализа (finance-analysis-service): метрики, вопросы, решения.
+
+Сервис отвечает problem+json. Книгу, которую он ещё не загрузил, он грузит сам и пока
+отвечает 504 ``deadline_exceeded`` с ``retryable``. Клиент ждёт и повторяет запрос
+в пределах общего срока вызова; срок вышел — ``FasPending``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+from finance_context_agent.settings import field_default
+
+logger = logging.getLogger(__name__)
+
+CLIENT_ID = "finance-context-agent"
+_MIN_RETRY_SEC = 0.5
+_MAX_RETRY_SEC = 5.0
+_OPERATION_WAIT_MS = 5000
+_DONE = ("succeeded", "failed", "cancelled")
+
+
+class FasError(Exception):
+    """Ошибка сервиса анализа. ``unavailable``: 5xx или сеть, а не отказ по запросу."""
+
+    def __init__(self, status: int, code: str, *, unavailable: bool = False) -> None:
+        self.status = status
+        self.code = code
+        self.unavailable = unavailable
+        super().__init__(f"{status} {code}")
+
+
+class FasPending(FasError):
+    """Срок вызова вышел, а сервис ещё грузит книгу или считает."""
+
+
+def _problem_code(response: httpx.Response) -> tuple[str, bool, float | None]:
+    """``code``, ``retryable`` и ``retry_after`` из тела ошибки."""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return f"http_{response.status_code}", False, None
+    code = body.get("code")
+    retry_after = body.get("retry_after")
+    return (
+        code if isinstance(code, str) and code else f"http_{response.status_code}",
+        body.get("retryable") is True,
+        float(retry_after)
+        if isinstance(retry_after, int | float) and not isinstance(retry_after, bool)
+        else None,
+    )
+
+
+class FasClient:
+    def __init__(
+        self,
+        base_url: str,
+        client: httpx.AsyncClient | None = None,
+        *,
+        timeout: float | None = None,
+        wait: float | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._base = base_url.rstrip("/")
+        seconds = field_default("fas_timeout_sec") if timeout is None else timeout
+        self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(float(seconds)))
+        self._owns_client = client is None
+        self._wait = float(field_default("fas_wait_sec") if wait is None else wait)
+        self._sleep = sleep
+        self._metric_ids: list[str] | None = None
+        self._metrics: dict[str, dict[str, Any]] = {}
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def metric_ids(self, user: str) -> list[str]:
+        """Id метрик из ``/v1/capabilities``. Каталог не меняется за жизнь процесса."""
+        if self._metric_ids is None:
+            body = await self._call("GET", "/v1/capabilities", user)
+            items = body.get("metrics") if isinstance(body, dict) else None
+            if not isinstance(items, list):
+                raise FasError(502, "bad_capabilities")
+            self._metric_ids = [item for item in items if isinstance(item, str) and item]
+        return list(self._metric_ids)
+
+    async def metric(self, user: str, metric_id: str) -> dict[str, Any]:
+        """Описание одной метрики: ``definition``, ``inputs``, ``input_concepts``…"""
+        if metric_id not in self._metrics:
+            body = await self._call("GET", f"/v1/metrics/{quote(metric_id, safe='')}", user)
+            if not isinstance(body, dict):
+                raise FasError(502, "bad_metric")
+            self._metrics[metric_id] = body
+        return self._metrics[metric_id]
+
+    async def ratios(self, user: str, job_id: str, metrics: list[str]) -> dict[str, Any]:
+        """Анализ ``ratios`` по книге. 202 с операцией ждём до результата."""
+        deadline = time.monotonic() + self._wait
+        key = uuid.uuid4().hex
+        path = f"/v1/books/{quote(job_id, safe='')}/analyses"
+        response = await self._send(
+            "POST",
+            path,
+            user,
+            deadline,
+            json_body={"type": "ratios", "metrics": metrics},
+            key=key,
+        )
+        body = self._json(response)
+        if response.status_code != 202:
+            return body
+        operation_id = body.get("id")
+        if not isinstance(operation_id, str) or not operation_id:
+            raise FasError(502, "bad_operation")
+        analysis_id = await self._operation(user, operation_id, deadline)
+        return await self._json_call("GET", f"{path}/{quote(analysis_id, safe='')}", user, deadline)
+
+    async def questions(self, user: str, job_id: str) -> list[dict[str, Any]]:
+        body = await self._call("GET", f"/v1/books/{quote(job_id, safe='')}/questions", user)
+        items = body.get("questions") if isinstance(body, dict) else None
+        if not isinstance(items, list):
+            raise FasError(502, "bad_questions")
+        return [item for item in items if isinstance(item, dict)]
+
+    async def submit_decisions(
+        self, user: str, job_id: str, decisions: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Решения по книге. Они действуют на всю книгу, а не на одного пользователя."""
+        return await self._call(
+            "POST",
+            f"/v1/books/{quote(job_id, safe='')}/decisions",
+            user,
+            json_body={"decisions": decisions},
+        )
+
+    async def _operation(self, user: str, operation_id: str, deadline: float) -> str:
+        path = f"/v1/operations/{quote(operation_id, safe='')}"
+        last = "operation_running"
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise FasPending(504, last)
+            wait_ms = min(_OPERATION_WAIT_MS, int(remaining * 1000))
+            body = await self._json_call(
+                "GET", path, user, deadline, params={"wait_ms": str(wait_ms)}
+            )
+            status = body.get("status")
+            if status == "succeeded":
+                result = body.get("result")
+                analysis_id = result.get("analysis_id") if isinstance(result, dict) else None
+                if not isinstance(analysis_id, str) or not analysis_id:
+                    raise FasError(502, "bad_operation")
+                return analysis_id
+            if status in _DONE:
+                raise FasError(502, f"operation_{status}")
+
+    async def _call(
+        self,
+        method: str,
+        path: str,
+        user: str,
+        *,
+        json_body: Any = None,
+    ) -> Any:
+        deadline = time.monotonic() + self._wait
+        key = uuid.uuid4().hex if method == "POST" else None
+        response = await self._send(method, path, user, deadline, json_body=json_body, key=key)
+        return self._json(response)
+
+    async def _json_call(
+        self,
+        method: str,
+        path: str,
+        user: str,
+        deadline: float,
+        *,
+        params: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        response = await self._send(method, path, user, deadline, params=params)
+        return self._json(response)
+
+    @staticmethod
+    def _json(response: httpx.Response) -> Any:
+        try:
+            return response.json()
+        except ValueError:
+            raise FasError(502, "bad_json") from None
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        user: str,
+        deadline: float,
+        *,
+        params: dict[str, str] | None = None,
+        json_body: Any = None,
+        key: str | None = None,
+    ) -> httpx.Response:
+        headers = {"X-User-Id": user, "X-Client-Id": CLIENT_ID}
+        if key is not None:
+            headers["Idempotency-Key"] = key
+        content = None
+        if json_body is not None:
+            content = json.dumps(json_body, separators=(",", ":"), ensure_ascii=False).encode()
+            headers["Content-Type"] = "application/json"
+        attempt = 0
+        while True:
+            attempt += 1
+            started = time.monotonic()
+            try:
+                response = await self._client.request(
+                    method, f"{self._base}{path}", headers=headers, params=params, content=content
+                )
+            except httpx.TimeoutException as exc:
+                # Сервис держит запрос, пока грузит книгу: таймаут — «ещё занят», а не «недоступен».
+                self._log(method, path, "timeout", started, attempt)
+                if time.monotonic() >= deadline:
+                    raise FasPending(504, "timeout") from exc
+                continue
+            except httpx.HTTPError as exc:
+                self._log(method, path, "error", started, attempt)
+                raise FasError(503, "unavailable", unavailable=True) from exc
+            self._log(method, path, response.status_code, started, attempt)
+            if response.status_code < 400:
+                return response
+            code, retryable, retry_after = _problem_code(response)
+            waiting = retryable and (
+                response.status_code == 504
+                or (response.status_code == 409 and code == "request_in_progress")
+            )
+            if waiting:
+                delay = min(max(retry_after or 0.0, _MIN_RETRY_SEC), _MAX_RETRY_SEC)
+                if time.monotonic() + delay > deadline:
+                    raise FasPending(response.status_code, code)
+                await self._sleep(delay)
+                continue
+            raise FasError(response.status_code, code, unavailable=response.status_code >= 500)
+
+    @staticmethod
+    def _log(method: str, path: str, status: object, started: float, attempt: int) -> None:
+        logger.info(
+            "fas call method=%s path=%s status=%s ms=%d attempt=%d",
+            method,
+            path,
+            status,
+            int((time.monotonic() - started) * 1000),
+            attempt,
+        )
