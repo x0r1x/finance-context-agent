@@ -57,7 +57,7 @@
    - Готовность: `GET /v1/books/{job_id}`, поле `loaded: true`.
    - 409 `unsupported_builder_shape` (книга незнакомой формы): говорим, что метрики для книги недоступны, и отвечаем по строкам через парсер. Решение 25.11: эту строгость сервиса принимаем.
 3. **Список метрик.** `GET /v1/capabilities`: поле `metrics` и карточка `tools[]`. Определение метрики — `GET /v1/metrics/{metric_id}` (`definition`, `input_concepts`, `formula`, `variants`).
-   - `GET /v1/metrics` (весь каталог) сейчас всегда отвечает 503 `dependency_unavailable`: роут ждёт `await` от обычного словаря (`route/metrics_catalog.py:12`). Сообщить авторам сервиса анализа. До исправления берём список из `capabilities`.
+   - `GET /v1/metrics` (весь каталог) сейчас всегда отвечает 503 `dependency_unavailable`: роут ждёт `await` от обычного словаря (`route/metrics_catalog.py:13`), issue x0r1x/finance-analysis-service#151. До исправления берём список из `capabilities`.
 4. **Значение метрики.** `POST /v1/books/{job_id}/analyses` с `{"type": "ratios", "metrics": ["dscr"]}`.
    - Ответ — 200 или 202 с операцией. Результат операции — `{analysis_id, resource}`, дальше `GET /v1/books/{job_id}/analyses/{analysis_id}`.
    - В анализе есть `result_data` (`ratios`, `findings`, `series`, `metrics`), `citations`, `needs_input`, `warnings`.
