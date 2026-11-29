@@ -198,6 +198,9 @@ _PREVIEW_CHARS = 60
 def _log_question(identity: Identity, text: str, raw: str) -> None:
     """Размер вопроса и следы обёртки клиента, без полного текста.
 
+    Начало вопроса (``preview``) пишем только при блоке ``<context>``: по нему узнаётся шаблон
+    клиента. Обычный вопрос пользователя в лог не попадает, ``preview`` пустой.
+
     Open WebUI по умолчанию ставит перед вопросом RAG-шаблон и текст файла в
     ``<context><source …>`` (``RAG_SYSTEM_CONTEXT=False``). По этой строке на месте видно,
     пришёл ли такой блок в вопрос.
@@ -211,7 +214,7 @@ def _log_question(identity: Identity, text: str, raw: str) -> None:
         "<context>" in raw,
         raw.count("<source"),
         "<attached_files>" in raw,
-        text[:_PREVIEW_CHARS],
+        text[:_PREVIEW_CHARS] if "<context>" in raw else "",
     )
 
 

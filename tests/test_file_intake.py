@@ -760,3 +760,6 @@ async def test_the_log_of_a_plain_question_has_no_rag_block(
     [line] = [item for item in _log_lines(caplog) if item.startswith("chat question ")]
     assert "context_block=False sources=0 attached_files=True" in line
     assert f"chars={len(MODEL_QUESTION)}" in line
+    # Без блока контекста начало вопроса в лог не попадает.
+    assert "preview=''" in line
+    assert MODEL_QUESTION not in line
