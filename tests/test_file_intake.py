@@ -155,6 +155,29 @@ async def test_a_book_that_is_not_ready_in_time_is_reported_and_stays_bound() ->
 
 
 @pytest.mark.asyncio
+async def test_a_book_with_an_xlsm_name_is_opened_by_name_among_several_files() -> None:
+    parser = _parser(**{"a.xlsm": "job-a", "b.xlsx": "job-b"})
+    parser.jobs = [
+        {"job_id": "job-a", "source_filename": "a.xlsm"},
+        {"job_id": "job-b", "source_filename": "b.xlsx"},
+    ]
+    parser.upload_status = "queued"
+    parser.status_scripts = {"job-a": ["succeeded"], "job-b": ["succeeded"]}
+    parser.summary = {"marker": "passport", "coverage": {"mapped": 1}}
+    registry = MemoryBookRegistry()
+    model = ScriptedModel().push_text("Саммари книги.")
+    app, graph = _app(parser, model, _settings(), registry)
+    content = _with_file(MODEL_QUESTION, _part("a.xlsm"), _part("b.xlsx"))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        first = await _send(client, content, _bearer(KEY_LC))
+        await _send(client, "саммари a.xlsm", _bearer(KEY_LC))
+    assert _reply(first) == "Загрузил книги: a.xlsm, b.xlsx. Какую открыть?"
+    values = await _state(graph, "librechat", "alice")
+    assert values["job_id"] == "job-a"
+    assert values["book_name"] == "a.xlsm"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("final", ["failed", "degraded"])
 async def test_a_book_the_parser_could_not_build_is_reported(final: str) -> None:
     parser = _parser(**{"book.xlsx": NEW_JOB})
