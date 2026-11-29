@@ -97,6 +97,19 @@ async def _turn(graph, question: str = QUESTION):
     return await graph.aget_state(run_config("t"))
 
 
+async def test_an_input_is_shown_by_its_normalized_value() -> None:
+    # Сервис анализа отдаёт сырое значение с хвостом float и нормализованное рядом.
+    raw = _citation("Outputs!U14", "18659504.899999999")
+    raw["normalized_value"] = "18659504.9"
+    analysis = _analysis([_ratio("2015", 1.8829626812)])
+    analysis["citations"] = [raw, _citation("Outputs!U22", "64")]
+    snap = await _turn(_graph(_fas(analysis), _ranker()), "Какой DSCR?")
+    text = snap.values["draft"]
+    assert "Outputs!U14 = 18659504.9;" in text
+    assert "18659504.899999999" not in text
+    assert snap.values["satisfactory"] is True
+
+
 async def test_a_picked_metric_gives_a_table_with_citations() -> None:
     fas = _fas(_analysis([_ratio("2015", 1.8829626812), _ratio("2016", 2.0)]))
     snap = await _turn(_graph(fas, _ranker()), "Какой DSCR?")
@@ -165,7 +178,7 @@ async def test_the_ranker_sees_every_metric_and_the_none_option() -> None:
     await _turn(_graph(fas, ranker), "Какой DSCR?")
     criteria = ranker.calls[1]["criteria"]
     assert list(criteria) == ["dscr", "icr", "none"]
-    assert criteria["dscr"] == "Коэффициент покрытия обслуживания долга"
+    assert criteria["dscr"] == "DSCR: Коэффициент покрытия обслуживания долга"
 
 
 async def test_a_metric_card_that_fails_is_left_out() -> None:

@@ -242,6 +242,7 @@ def build_graph(
             return payload
 
         criteria: dict[str, str] = {}
+        definitions: dict[str, str] = {}
         try:
             metric_ids = await fas.metric_ids(owner)
         except FasError as exc:
@@ -255,10 +256,12 @@ def build_graph(
                 continue
             definition = str(card.get("definition") or "").strip()
             if definition:
-                criteria[metric_id] = definition
+                definitions[metric_id] = definition
+                # Имя метрики — в тексте варианта: CLM может не видеть ключей (эмулятор
+                # показывает модели только буквы и тексты), а в определении имени нет.
+                criteria[metric_id] = f"{metric_id.upper()}: {definition}"
         if not criteria:
             return None
-        definitions = dict(criteria)
         criteria[_NO_METRIC] = "вопрос не про финансовый показатель книги"
         try:
             choice = await ranker.choose(question, criteria)
@@ -1730,10 +1733,12 @@ def _metric_table(
         for raw_cell in row.get("cell_ids") or []:
             cell_id = str(raw_cell)
             item = by_cell.get(cell_id)
-            if item is None or item.get("value") in (None, ""):
+            shown_input = (item or {}).get("normalized_value") or (item or {}).get("value")
+            if item is None or shown_input in (None, ""):
                 inputs.append(cell_id)
                 continue
-            inputs.append(f"{cell_id} = {item['value']}")
+            # normalized_value без хвоста float («18659504.9», а не «18659504.899999999»).
+            inputs.append(f"{cell_id} = {shown_input}")
             if cell_id not in seen:
                 seen.add(cell_id)
                 cited.append(_metric_observation(item))
