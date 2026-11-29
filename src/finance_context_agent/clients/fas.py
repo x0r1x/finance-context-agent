@@ -136,12 +136,18 @@ class FasClient:
     async def submit_decisions(
         self, user: str, job_id: str, decisions: list[dict[str, Any]]
     ) -> dict[str, Any]:
-        """Решения по книге. Они действуют на всю книгу, а не на одного пользователя."""
+        """Решения по книге. Они действуют на всю книгу, а не на одного пользователя.
+
+        Без повторов: 504 приходит, когда решение уже записано и сервис пересчитывает книгу,
+        а повтор с тем же ключом до конца пересчёта получает только 409 ``request_in_progress``
+        (проверено вживую). Такой ответ — сразу ``FasPending``.
+        """
         return await self._call(
             "POST",
             f"/v1/books/{quote(job_id, safe='')}/decisions",
             user,
             json_body={"decisions": decisions},
+            retry=False,
         )
 
     async def _operation(self, user: str, operation_id: str, deadline: float) -> str:
@@ -172,10 +178,13 @@ class FasClient:
         user: str,
         *,
         json_body: Any = None,
+        retry: bool = True,
     ) -> Any:
         deadline = time.monotonic() + self._wait
         key = uuid.uuid4().hex if method == "POST" else None
-        response = await self._send(method, path, user, deadline, json_body=json_body, key=key)
+        response = await self._send(
+            method, path, user, deadline, json_body=json_body, key=key, retry=retry
+        )
         return self._json(response)
 
     async def _json_call(
@@ -207,6 +216,7 @@ class FasClient:
         params: dict[str, str] | None = None,
         json_body: Any = None,
         key: str | None = None,
+        retry: bool = True,
     ) -> httpx.Response:
         headers = {"X-User-Id": user, "X-Client-Id": CLIENT_ID}
         if key is not None:
@@ -226,7 +236,7 @@ class FasClient:
             except httpx.TimeoutException as exc:
                 # Сервис держит запрос, пока грузит книгу: таймаут — «ещё занят», а не «недоступен».
                 self._log(method, path, "timeout", started, attempt)
-                if time.monotonic() >= deadline:
+                if not retry or time.monotonic() >= deadline:
                     raise FasPending(504, "timeout") from exc
                 continue
             except httpx.HTTPError as exc:
@@ -242,7 +252,7 @@ class FasClient:
             )
             if waiting:
                 delay = min(max(retry_after or 0.0, _MIN_RETRY_SEC), _MAX_RETRY_SEC)
-                if time.monotonic() + delay > deadline:
+                if not retry or time.monotonic() + delay > deadline:
                     raise FasPending(response.status_code, code)
                 await self._sleep(delay)
                 continue

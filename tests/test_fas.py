@@ -105,16 +105,38 @@ async def test_retries_504_with_the_same_key_and_waits_retry_after() -> None:
 async def test_retries_409_request_in_progress() -> None:
     script = _Script().push(
         "POST",
-        "/v1/books/job-1/decisions",
+        _ANALYSES,
         _problem(409, "request_in_progress", retryable=True, retry_after=None),
-        httpx.Response(200, json={"results": [{"index": 0, "status": "accepted"}]}),
+        httpx.Response(200, json=_ANALYSIS),
     )
     fas, sleeps = _client(script)
-    result = await fas.submit_decisions("u", "job-1", [{"kind": "concept.absent"}])
-    assert result["results"][0]["status"] == "accepted"
+    await fas.ratios("u", "job-1", ["dscr"])
     assert script.calls[0].headers["idempotency-key"] == script.calls[1].headers["idempotency-key"]
     # retry_after нет: ждём нижнюю границу
     assert sleeps == [0.5]
+
+
+_DECISIONS = "/v1/books/job-1/decisions"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _problem(504, "deadline_exceeded", retryable=True, retry_after=1),
+        _problem(409, "request_in_progress", retryable=True, retry_after=1),
+        httpx.ReadTimeout("slow"),
+    ],
+    ids=["504", "409", "timeout"],
+)
+async def test_a_decision_is_not_repeated_while_the_service_recounts(answer: Any) -> None:
+    # Проверено вживую: 504 на /decisions приходит, когда решение уже записано и сервис
+    # пересчитывает книгу; повтор с тем же ключом только получает 409 до конца срока.
+    script = _Script().push("POST", _DECISIONS, answer)
+    fas, sleeps = _client(script)
+    with pytest.raises(FasPending):
+        await fas.submit_decisions("u", "job-1", [{"kind": "concept.absent"}])
+    assert len(script.calls) == 1
+    assert sleeps == []
 
 
 async def test_wait_is_clamped_to_five_seconds() -> None:
