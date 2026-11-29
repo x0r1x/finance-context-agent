@@ -134,7 +134,7 @@ async def test_a_file_in_the_chat_switches_the_open_book_instead_of_409() -> Non
 
 
 @pytest.mark.asyncio
-async def test_a_book_that_is_not_ready_in_time_is_reported_and_stays_bound() -> None:
+async def test_a_book_that_is_not_ready_in_time_is_reported_and_is_not_bound_to_the_chat() -> None:
     parser = _parser(**{"book.xlsx": NEW_JOB})
     parser.upload_status = "queued"
     parser.status_script = ["running"]
@@ -151,7 +151,48 @@ async def test_a_book_that_is_not_ready_in_time_is_reported_and_stays_bound() ->
     assert model.seen == []
     assert len(parser.status_calls) >= 2
     assert await registry.jobs(owner_key("librechat", "alice")) == [NEW_JOB]
-    assert (await _state(graph, "librechat", "alice"))["job_id"] == NEW_JOB
+    assert not (await _state(graph, "librechat", "alice")).get("job_id")
+
+
+def _old_book_and_a_slow_new_one() -> tuple[FakeParser, MemoryBookRegistry]:
+    """Готовая old.xlsx (JOB) в реестре владельца и new.xlsx, которая не успела собраться."""
+    parser = _parser(**{"new.xlsx": NEW_JOB})
+    parser.jobs = [
+        {"job_id": JOB, "source_filename": "old.xlsx"},
+        {"job_id": NEW_JOB, "source_filename": "new.xlsx", "status": "running"},
+    ]
+    parser.upload_status = "queued"
+    parser.status_script = ["running"]
+    registry = MemoryBookRegistry({owner_key("librechat", "alice"): [JOB]})
+    return parser, registry
+
+
+@pytest.mark.asyncio
+async def test_a_ready_book_can_be_named_after_a_file_that_did_not_finish() -> None:
+    parser, registry = _old_book_and_a_slow_new_one()
+    model = ScriptedModel().push_text("DSCR в 2030 равен 1.25.")
+    app, graph = _app(parser, model, _settings(), registry)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        first = await _send(client, _with_file(MODEL_QUESTION, _part("new.xlsx")), _bearer(KEY_LC))
+        second = await _send(client, "Какой DSCR в old.xlsx", _bearer(KEY_LC))
+    assert _reply(first) == "Книга new.xlsx собирается. Спросите о ней через минуту."
+    assert _reply(second) != "Книга ещё собирается."
+    values = await _state(graph, "librechat", "alice")
+    assert values["job_id"] == JOB
+    assert values["book_name"] == "old.xlsx"
+
+
+@pytest.mark.asyncio
+async def test_a_book_that_is_still_building_is_reported_when_it_is_named_later() -> None:
+    parser, registry = _old_book_and_a_slow_new_one()
+    model = ScriptedModel()
+    app, graph = _app(parser, model, _settings(), registry)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        await _send(client, _with_file(MODEL_QUESTION, _part("new.xlsx")), _bearer(KEY_LC))
+        second = await _send(client, "Какой DSCR в new.xlsx", _bearer(KEY_LC))
+    assert _reply(second) == "Книга ещё собирается."
+    assert model.seen == []
+    assert not (await _state(graph, "librechat", "alice")).get("job_id")
 
 
 @pytest.mark.asyncio

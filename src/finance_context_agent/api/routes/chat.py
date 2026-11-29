@@ -134,7 +134,7 @@ async def _run(
     try:
         if attachments:
             taken = await _take_files(request, identity, attachments)
-            if taken.job_id:
+            if taken.ready and taken.job_id:
                 await _bind_book(graph, config, taken.job_id, taken.book_name)
                 job_id = taken.job_id
             if taken.reply is None and not text.strip():
@@ -217,11 +217,16 @@ def _log_question(identity: Identity, text: str, raw: str) -> None:
 
 @dataclass
 class _Taken:
-    """Итог приёма файлов. ``reply`` — ответ без запуска графа, ``job_id`` — книга для чата."""
+    """Итог приёма файлов. ``reply`` — ответ без запуска графа, ``job_id`` — принятая книга.
+
+    К чату привязываем только готовую книгу (``ready``). У неготовой ``job_id`` нужен для лога,
+    а в реестре владельца она уже записана.
+    """
 
     reply: str | None = None
     job_id: str | None = None
     book_name: str = ""
+    ready: bool = False
     # Вид ответа без графа для логов: loaded, building, failed, several, problem.
     kind: str = ""
 
@@ -337,7 +342,7 @@ async def _take_files(
     name, job_id, status = accepted[0]
     final = await _wait_for_job(state.parser, state.settings, job_id, status)
     if final == "succeeded":
-        return _Taken(job_id=job_id, book_name=name)
+        return _Taken(job_id=job_id, book_name=name, ready=True)
     if final in _FINAL_STATUSES:
         return _Taken(reply=f"Парсер не смог разобрать {name}.", kind="failed")
     return _Taken(
