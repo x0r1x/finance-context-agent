@@ -421,6 +421,8 @@ class FakeFas:
         self.ratio_calls: list[dict[str, Any]] = []
         self.question_calls: list[dict[str, Any]] = []
         self.decisions: list[dict[str, Any]] = []
+        # Анализы, которые появляются после принятого решения (по метрике).
+        self.after_decision: dict[str, dict[str, Any]] = {}
 
     def add_metric(self, metric_id: str, definition: str = "") -> FakeFas:
         self.metrics[metric_id] = {"id": metric_id, "definition": definition or metric_id}
@@ -468,6 +470,7 @@ class FakeFas:
         if self.decision_error is not None:
             raise self.decision_error
         self.decisions.append({"user": user, "job_id": job_id, "decisions": list(decisions)})
+        self.analyses.update(self.after_decision)
         return {
             "results": [{"index": i, "status": "accepted"} for i, _ in enumerate(decisions)],
             "records": [],

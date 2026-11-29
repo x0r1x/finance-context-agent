@@ -25,6 +25,9 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
         "nudge_now": False,
         "summary_nudged": False,
         "outside": False,
+        "ask": {},
+        "user_question": "",
+        "asked_questions": [],
     }
     if job_id:
         payload["job_id"] = job_id

@@ -11,12 +11,13 @@ from typing import Any, TypedDict
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
 
 from finance_context_agent.citations import direct_precedents, ground_reply, wants_influence
 from finance_context_agent.clients.fas import FasError, FasPending
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserClient, ParserError
-from finance_context_agent.clients.ranker import decide_margin
+from finance_context_agent.clients.ranker import MENU_CAP, decide_margin
 from finance_context_agent.clients.registry import owner_key
 from finance_context_agent.periods import (
     calendar_years_in_question,
@@ -45,6 +46,7 @@ from finance_context_agent.select import (
 from finance_context_agent.settings import Settings
 from finance_context_agent.text_numbers import NUMBER, fold_decimal
 from finance_context_agent.tools import _periods, _scalar_figures, run_tool, tool_schemas
+from finance_context_agent.turn import new_turn_input
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +80,9 @@ class AgentState(TypedDict, total=False):
     nudge_now: bool
     summary_nudged: bool
     outside: bool
+    user_question: str
+    ask: dict[str, Any]
+    asked_questions: list[str]
 
 
 def build_graph(
@@ -271,6 +276,44 @@ def build_graph(
         metric = str(decision.get("key") or "")
         if decision.get("act") != "take" or not metric or metric == _NO_METRIC:
             return None
+        return await _metric_reply(
+            state,
+            messages,
+            question=question,
+            job_id=job_id,
+            book_name=book_name,
+            owner=owner,
+            metric=metric,
+            definition=definitions[metric],
+        )
+
+    async def _metric_reply(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+        owner: str,
+        metric: str,
+        definition: str,
+    ) -> dict[str, Any]:
+        """Значения метрики или вопрос пользователю, если сервису не хватает понятия."""
+        steps = list(state.get("steps") or [])
+        evidence = list(state.get("evidence") or [])
+
+        def spoken(text: str, **extra: Any) -> dict[str, Any]:
+            payload = _spoken(
+                messages,
+                text,
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+            )
+            payload.update(extra)
+            return payload
+
         try:
             analysis = await fas.ratios(owner, job_id, [metric])
         except FasPending:
@@ -286,11 +329,36 @@ def build_graph(
         computed = [row for row in rows if row.get("status") == "computed" and _has_value(row)]
         if not computed:
             steps.append({"kind": "metric", "metric": metric, "periods": []})
-            return spoken(_metric_gap(metric, rows, analysis.get("needs_input")))
+            asked = list(state.get("asked_questions") or [])
+            needs = analysis.get("needs_input")
+            ask = await _concept_ask(owner, job_id, metric, rows, needs, asked)
+            if ask is None:
+                return spoken(_metric_gap(metric, rows, analysis.get("needs_input")))
+            logger.info(
+                "fas ask job_id=%s question_id=%s subject=%s options=%d",
+                job_id,
+                ask["question_id"],
+                ask["subject"],
+                len(ask["options"]),
+            )
+            return {
+                "messages": messages,
+                "turn_messages": [],
+                "pending_tools": [],
+                "draft": "",
+                "steps": steps,
+                "job_id": job_id,
+                "book_name": book_name,
+                "evidence": evidence,
+                "user_question": _ask_text(ask),
+                "ask": ask,
+                "asked_questions": [*asked, ask["question_id"]],
+                "nudge_now": False,
+            }
         named = _periods_in_question(question, computed)
         shown = [row for row in computed if str(row.get("period_id")) in named] or computed
         text, cited, calculations = _metric_table(
-            metric, definitions[metric], shown, analysis.get("citations")
+            metric, definition, shown, analysis.get("citations")
         )
         steps.append(
             {
@@ -301,6 +369,144 @@ def build_graph(
         )
         evidence = [*evidence, *cited]
         return spoken(text, calculations=[*list(state.get("calculations") or []), *calculations])
+
+    async def _concept_ask(
+        owner: str,
+        job_id: str,
+        metric: str,
+        rows: list[dict[str, Any]],
+        needs_input: Any,
+        asked: list[str],
+    ) -> dict[str, Any] | None:
+        """Вопрос сервиса анализа про недостающее понятие или ``None``, если спрашивать нечего."""
+        subjects = _missing_subjects(needs_input)
+        if not subjects and not any(row.get("status") == "input_absent" for row in rows):
+            return None
+        try:
+            questions = await fas.questions(owner, job_id)
+        except FasError as exc:
+            logger.warning("fas questions unavailable status=%s code=%s", exc.status, exc.code)
+            return None
+        for item in questions:
+            question_id = str(item.get("question_id") or "")
+            subject = str(item.get("subject") or "")
+            if item.get("kind") != "concept" or not question_id or question_id in asked:
+                continue
+            needed = metric in (item.get("needed_by") or [])
+            if not needed or (subjects and subject not in subjects):
+                continue
+            options = _ask_options(item.get("candidates"))
+            if not options:
+                continue
+            periods = list(dict.fromkeys(str(row.get("period_id") or "") for row in rows))
+            return {
+                "kind": "concept_pick",
+                "source": "fas",
+                "question_id": question_id,
+                "subject": subject,
+                "metric": metric,
+                "periods": [period for period in periods if period],
+                "options": options,
+                "allow_none": True,
+            }
+        return None
+
+    async def ask_user(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+        # interrupt() первой строкой: LangGraph повторяет узел с начала при продолжении.
+        reply = interrupt(state.get("user_question") or "")
+        owner = _owner(config)
+        text = str(reply or "").strip()
+        ask = dict(state.get("ask") or {})
+        messages = [
+            *list(state.get("messages") or []),
+            {"role": "assistant", "content": str(state.get("user_question") or "")},
+        ]
+        picked = _parse_pick(text, ask) if fas is not None else None
+        if picked is None:
+            # Не ответ на вопрос: пауза закрыта, текст идёт обычным новым вопросом.
+            return {
+                **new_turn_input(text),
+                "messages": messages,
+                "ask": {},
+                "user_question": "",
+                "asked_questions": [],
+            }
+        messages.append({"role": "user", "content": text})
+        job_id = str(state.get("job_id") or "")
+        book_name = str(state.get("book_name") or "")
+        metric = str(ask.get("metric") or "")
+        subject = str(ask.get("subject") or "")
+        question_id = str(ask.get("question_id") or "")
+        done = {"ask": {}, "user_question": ""}
+
+        def closed(reply_text: str) -> dict[str, Any]:
+            return {
+                **done,
+                **_spoken(
+                    messages,
+                    reply_text,
+                    steps=list(state.get("steps") or []),
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=list(state.get("evidence") or []),
+                ),
+            }
+
+        if len(owner) > _ACTOR_LIMIT:
+            logger.warning("fas decision skipped job_id=%s reason=user_id_too_long", job_id)
+            return closed(
+                "Не могу записать решение в сервис анализа: слишком длинный id пользователя."
+            )
+        if job_id not in await registry.jobs(owner):
+            logger.warning("fas decision skipped job_id=%s reason=book_not_in_registry", job_id)
+            return closed("Не могу записать решение в сервис анализа: этой книги нет среди ваших.")
+        if picked["kind"] == "set":
+            option = picked["option"]
+            decision = {
+                "kind": "concept.set",
+                "target": option["binding_key"],
+                "value": subject,
+                "question_id": question_id,
+            }
+        else:
+            decision = {"kind": "concept.absent", "target": "book", "value": subject}
+        logger.info(
+            "fas decision job_id=%s question_id=%s kind=%s binding_key=%s",
+            job_id,
+            question_id,
+            decision["kind"],
+            decision["target"] if picked["kind"] == "set" else "-",
+        )
+        try:
+            await fas.submit_decisions(owner, job_id, [decision])
+        except FasPending:
+            logger.warning(
+                "fas decision pending job_id=%s question_id=%s", job_id, question_id
+            )
+            return closed(
+                "Решение отправлено, сервис анализа ещё пересчитывает книгу. "
+                f"Спросите о {metric} через минуту."
+            )
+        try:
+            definition = str((await fas.metric(owner, metric)).get("definition") or "")
+        except FasError:
+            definition = ""
+        try:
+            payload = await _metric_reply(
+                state,
+                messages,
+                question=str(state.get("question") or ""),
+                job_id=job_id,
+                book_name=book_name,
+                owner=owner,
+                metric=metric,
+                definition=definition,
+            )
+        except FasPending:
+            return closed(
+                f"Сервис анализа ещё загружает книгу. Спросите о {metric} через минуту."
+            )
+        return {**done, **payload}
 
     async def _summary_turn(
         state: dict[str, Any],
@@ -1255,21 +1461,35 @@ def build_graph(
         }
 
     def route_model(state: dict[str, Any]) -> str:
+        if state.get("ask"):
+            return "ask_user"
         if state.get("pending_tools"):
             return "tools"
         if state.get("nudge_now"):
             return "model"
         return "check"
 
+    def route_ask(state: dict[str, Any]) -> str:
+        if state.get("ask"):
+            return "ask_user"
+        # Текст не был ответом: draft пуст, ход идёт заново через модель.
+        return "check" if state.get("draft") else "model"
+
     builder = StateGraph(AgentState)
     builder.add_node("model", model_node)
     builder.add_node("tools", tools_node)
     builder.add_node("check", check)
+    builder.add_node("ask_user", ask_user)
     builder.add_edge(START, "model")
     builder.add_conditional_edges(
         "model",
         route_model,
-        {"tools": "tools", "model": "model", "check": "check"},
+        {"tools": "tools", "model": "model", "check": "check", "ask_user": "ask_user"},
+    )
+    builder.add_conditional_edges(
+        "ask_user",
+        route_ask,
+        {"ask_user": "ask_user", "model": "model", "check": "check"},
     )
     builder.add_edge("tools", "model")
     builder.add_edge("check", END)
@@ -1362,6 +1582,81 @@ def _section_name(row: dict[str, Any]) -> str:
 
 
 _NO_METRIC = "none"
+
+# Предел длины X-User-Id у сервиса анализа.
+_ACTOR_LIMIT = 128
+_NO_ROW_WORDS = frozenset({"0", "ни одна", "нет такой"})
+
+
+def _missing_subjects(needs_input: Any) -> list[str]:
+    """Понятия, которых сервису анализа не хватило (``needs_input`` вида ``concept``)."""
+    return list(
+        dict.fromkeys(
+            str(item.get("subject"))
+            for item in (needs_input if isinstance(needs_input, list) else [])
+            if isinstance(item, dict) and item.get("kind") == "concept" and item.get("subject")
+        )
+    )
+
+
+def _ask_options(candidates: Any) -> list[dict[str, Any]]:
+    """Варианты ответа: подпись строки, её ``row_ref`` и ``binding_key`` для решения."""
+    options: list[dict[str, Any]] = []
+    for item in candidates if isinstance(candidates, list) else []:
+        if not isinstance(item, dict) or not item.get("binding_key"):
+            continue
+        options.append(
+            {
+                "n": len(options) + 1,
+                "label": str(item.get("label") or "").strip(),
+                "row_ref": str(item.get("row_ref") or ""),
+                "binding_key": str(item["binding_key"]),
+            }
+        )
+        if len(options) >= MENU_CAP:
+            break
+    return options
+
+
+def _option_line(option: dict[str, Any]) -> str:
+    label = str(option.get("label") or "")
+    row_ref = str(option.get("row_ref") or "")
+    if not label:
+        return f"{option['n']}. {row_ref}"
+    sheet = row_ref.split("|", 1)[0]
+    return f"{option['n']}. {label} ({sheet})" if sheet else f"{option['n']}. {label}"
+
+
+def _ask_text(ask: dict[str, Any]) -> str:
+    lines = "\n".join(_option_line(option) for option in ask["options"])
+    return (
+        f"Чтобы посчитать {ask['metric']}, нужна строка для «{ask['subject']}». "
+        f"Какая это строка?\n\n{lines}\n\n"
+        "0 — ни одна. Напишите номер или название строки."
+    )
+
+
+def _fold(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def _parse_pick(text: str, ask: dict[str, Any]) -> dict[str, Any] | None:
+    """Ответ на вопрос: ``set`` с вариантом, ``absent`` или ``None``, если это не ответ."""
+    options = [item for item in ask.get("options") or [] if isinstance(item, dict)]
+    folded = _fold(text).rstrip(".!")
+    if not folded or not options:
+        return None
+    if ask.get("allow_none") and folded in _NO_ROW_WORDS:
+        return {"kind": "absent"}
+    if folded.isdigit():
+        number = int(folded)
+        for option in options:
+            if option.get("n") == number:
+                return {"kind": "set", "option": option}
+        return None
+    named = [item for item in options if item.get("label") and _fold(str(item["label"])) == folded]
+    return {"kind": "set", "option": named[0]} if len(named) == 1 else None
+
 
 
 def _metric_rows(analysis: dict[str, Any], metric: str) -> list[dict[str, Any]]:
