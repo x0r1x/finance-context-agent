@@ -25,6 +25,7 @@ from finance_context_agent.api.schemas import (
     last_user_text,
     prior_dialogue,
 )
+from finance_context_agent.clients.fas import FasError
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.openwebui import OpenWebUIError
 from finance_context_agent.clients.parser import ParserError
@@ -176,6 +177,7 @@ async def _run(
     except (
         ModelError,
         ParserError,
+        FasError,
         OpenWebUIError,
         httpx.HTTPError,
         RedisError,

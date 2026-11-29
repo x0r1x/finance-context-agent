@@ -1,0 +1,322 @@
+"""Ход метрики: значения из сервиса анализа, таблица, цитаты, отказы."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from langgraph.checkpoint.memory import InMemorySaver
+
+from finance_context_agent.app import create_app
+from finance_context_agent.clients.fas import FasError
+from finance_context_agent.clients.lock import MemoryThreadLock
+from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
+from finance_context_agent.graph import build_graph
+from finance_context_agent.settings import Settings
+from finance_context_agent.turn import new_turn_input, run_config
+from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel
+
+JOB = "job-1"
+QUESTION = "Какой DSCR в 2015?"
+BOOKS = {"books": 0.95, "other": 0.01}
+
+
+def _citation(cell: str, value: str, period: str = "2015") -> dict[str, Any]:
+    sheet, address = cell.split("!")
+    return {
+        "cell_id": cell,
+        "sheet": sheet,
+        "cell": address,
+        "row_key": f"row-{address}",
+        "axis_id": "forecast",
+        "period_id": period,
+        "label": f"Вход {address}",
+        "value": value,
+        "value_status": "cached",
+        "scale_factor": None,
+        "normalized_value": value,
+        "binding_key": f"bk-{address}",
+    }
+
+
+def _ratio(period: str, value: float, **extra: Any) -> dict[str, Any]:
+    return {
+        "metric": "dscr",
+        "axis_id": "forecast",
+        "period_id": period,
+        "value_f": value,
+        "status": "computed",
+        "cell_ids": ["Outputs!U14", "Outputs!U22"],
+        **extra,
+    }
+
+
+def _analysis(ratios: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+    return {
+        "analysis_id": "a1",
+        "result_data": {"ratios": ratios},
+        "citations": [_citation("Outputs!U14", "120.5"), _citation("Outputs!U22", "64")],
+        "needs_input": [],
+        **extra,
+    }
+
+
+def _fas(analysis: dict[str, Any] | None = None) -> FakeFas:
+    fas = (
+        FakeFas()
+        .add_metric("dscr", "Коэффициент покрытия обслуживания долга")
+        .add_metric("icr", "Коэффициент покрытия процентов")
+    )
+    if analysis is not None:
+        fas.analyses["dscr"] = analysis
+    return fas
+
+
+def _ranker(metric: str = "dscr", probs: dict[str, float] | None = None) -> FakeRanker:
+    probs = probs or {"dscr": 0.90, "icr": 0.05, "none": 0.02}
+    return FakeRanker().push("books", BOOKS).push(metric, probs)
+
+
+def _graph(fas: FakeFas | None, ranker: FakeRanker | None, model: ScriptedModel | None = None):
+    registry = MemoryBookRegistry({owner_key("local", "local"): [JOB]})
+    return build_graph(
+        FakeParser(),
+        model or ScriptedModel(),
+        InMemorySaver(),
+        Settings(_env_file=None),
+        registry=registry,
+        ranker=ranker,
+        fas=fas,
+    )
+
+
+async def _turn(graph, question: str = QUESTION):
+    await graph.ainvoke(new_turn_input(question, JOB), run_config("t"), durability="sync")
+    return await graph.aget_state(run_config("t"))
+
+
+async def test_a_picked_metric_gives_a_table_with_citations() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.8829626812), _ratio("2016", 2.0)]))
+    snap = await _turn(_graph(fas, _ranker()), "Какой DSCR?")
+    text = snap.values["draft"]
+    assert text.startswith("dscr — Коэффициент покрытия обслуживания долга")
+    assert "| Период | Значение | Ячейки входов |" in text
+    assert "| 2015 | 1.88 | Outputs!U14 = 120.5; Outputs!U22 = 64 |" in text
+    assert "| 2016 | 2.00 |" in text
+    assert snap.values["satisfactory"] is True
+    assert {item["cell"] for item in snap.values["citations"]} == {"U14", "U22"}
+    assert {"kind": "metric", "metric": "dscr", "periods": ["2015", "2016"]} in snap.values["steps"]
+    assert fas.ratio_calls == [{"user": "local:local", "job_id": JOB, "metrics": ["dscr"]}]
+    results = {item["result"] for item in snap.values["calculations"]}
+    assert {"1.88", "1.8829626812", "2.00", "2.0"} <= results
+
+
+async def test_a_period_named_in_the_question_narrows_the_table() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.8829626812), _ratio("2016", 2.0)]))
+    snap = await _turn(_graph(fas, _ranker()), QUESTION)
+    text = snap.values["draft"]
+    assert "| 2015 |" in text
+    assert "2016" not in text
+    assert {"kind": "metric", "metric": "dscr", "periods": ["2015"]} in snap.values["steps"]
+
+
+async def test_a_small_value_keeps_four_significant_digits() -> None:
+    fas = _fas(_analysis([_ratio("2015", 0.001234567), _ratio("2016", 0.0)]))
+    snap = await _turn(_graph(fas, _ranker()), "Какой DSCR?")
+    text = snap.values["draft"]
+    assert "| 2015 | 0.001235 |" in text
+    assert "| 2016 | 0.00 |" in text
+    assert snap.values["satisfactory"] is True
+
+
+async def test_the_none_choice_goes_on_to_the_row_turn() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    ranker = _ranker("none", {"none": 0.90, "dscr": 0.05})
+    model = ScriptedModel().push_text("Привет.")
+    snap = await _turn(_graph(fas, ranker, model), "Привет")
+    assert fas.ratio_calls == []
+    assert snap.values["draft"] == "Привет."
+    assert len(model.seen) == 1
+
+
+async def test_no_leader_goes_on_to_the_row_turn() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    ranker = _ranker("dscr", {"dscr": 0.40, "icr": 0.38, "none": 0.10})
+    model = ScriptedModel().push_text("Привет.")
+    await _turn(_graph(fas, ranker, model), "Привет")
+    assert fas.ratio_calls == []
+    assert len(model.seen) == 1
+
+
+async def test_a_ranker_failure_goes_on_to_the_row_turn() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    ranker = FakeRanker().push("books", BOOKS).fail()
+    model = ScriptedModel().push_text("Привет.")
+    await _turn(_graph(fas, ranker, model), "Привет")
+    assert fas.ratio_calls == []
+    assert len(model.seen) == 1
+
+
+async def test_the_ranker_sees_every_metric_and_the_none_option() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    ranker = _ranker()
+    await _turn(_graph(fas, ranker), "Какой DSCR?")
+    criteria = ranker.calls[1]["criteria"]
+    assert list(criteria) == ["dscr", "icr", "none"]
+    assert criteria["dscr"] == "Коэффициент покрытия обслуживания долга"
+
+
+async def test_a_metric_card_that_fails_is_left_out() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    original = fas.metric
+
+    async def metric(user: str, metric_id: str) -> dict[str, Any]:
+        if metric_id == "icr":
+            raise FasError(500, "boom", unavailable=True)
+        return await original(user, metric_id)
+
+    fas.metric = metric  # type: ignore[method-assign]
+    ranker = _ranker()
+    snap = await _turn(_graph(fas, ranker), "Какой DSCR?")
+    assert list(ranker.calls[1]["criteria"]) == ["dscr", "none"]
+    assert "| 2015 |" in snap.values["draft"]
+
+
+async def test_the_pick_is_logged_without_the_question(caplog: pytest.LogCaptureFixture) -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _turn(_graph(fas, _ranker()), "Какой DSCR?")
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("metric pick"))
+    assert line == "metric pick choice=dscr act=take top=0.90 second=0.05"
+    assert "DSCR?" not in line
+
+
+async def test_an_absent_input_names_what_is_missing() -> None:
+    analysis = _analysis(
+        [{"metric": "dscr", "period_id": "2015", "status": "input_absent", "cell_ids": []}],
+        needs_input=[{"kind": "concept", "reason": "concept_unknown", "subject": "cfads"}],
+    )
+    snap = await _turn(_graph(_fas(analysis), _ranker()), QUESTION)
+    assert snap.values["draft"] == "Чтобы посчитать dscr, сервису анализа не хватает: cfads."
+    assert snap.values["satisfactory"] is True
+
+
+async def test_not_computed_gives_the_reason() -> None:
+    analysis = _analysis(
+        [
+            {
+                "metric": "dscr",
+                "period_id": "2015",
+                "status": "not_computed",
+                "reason": "grain_unknown",
+            }
+        ]
+    )
+    snap = await _turn(_graph(_fas(analysis), _ranker()), QUESTION)
+    assert snap.values["draft"] == "dscr не посчитан: grain_unknown."
+
+
+async def test_an_empty_analysis_is_not_an_error() -> None:
+    snap = await _turn(_graph(_fas(_analysis([])), _ranker()), QUESTION)
+    assert snap.values["draft"] == "Сервис анализа не посчитал dscr по этой книге."
+
+
+async def test_pending_asks_to_come_back() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    fas.pending = 1
+    snap = await _turn(_graph(fas, _ranker()), QUESTION)
+    assert snap.values["draft"] == (
+        "Сервис анализа ещё загружает книгу. Спросите о dscr через минуту."
+    )
+
+
+async def test_an_unsupported_shape_says_so() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+
+    async def ratios(user: str, job_id: str, metrics: list[str]) -> dict[str, Any]:
+        raise FasError(409, "unsupported_builder_shape")
+
+    fas.ratios = ratios  # type: ignore[method-assign]
+    snap = await _turn(_graph(fas, _ranker()), QUESTION)
+    assert snap.values["draft"] == (
+        "Метрики для этой книги недоступны: сервис анализа не принял её форму. "
+        "По строкам книги отвечаю как обычно."
+    )
+
+
+def _failing_ratios(fas: FakeFas) -> None:
+    async def ratios(user: str, job_id: str, metrics: list[str]) -> dict[str, Any]:
+        raise FasError(503, "unavailable", unavailable=True)
+
+    fas.ratios = ratios  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("failure", ["error", "pending"])
+async def test_an_unavailable_catalog_does_not_break_the_row_answer(
+    failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    if failure == "error":
+        fas.error = FasError(503, "unavailable", unavailable=True)
+    else:
+        fas.pending = 1
+
+        async def metric_ids(user: str) -> list[str]:
+            fas._check()
+            return ["dscr"]
+
+        fas.metric_ids = metric_ids  # type: ignore[method-assign]
+    model = ScriptedModel().push_text("Привет.")
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(fas, FakeRanker().push("books", BOOKS), model), "Привет")
+    assert snap.values["draft"] == "Привет."
+    assert len(model.seen) == 1
+    assert any(
+        r.getMessage().startswith("metric catalog unavailable status=") for r in caplog.records
+    )
+
+
+async def test_another_fas_error_is_raised() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    _failing_ratios(fas)
+    graph = _graph(fas, _ranker())
+    with pytest.raises(FasError):
+        await graph.ainvoke(new_turn_input(QUESTION, JOB), run_config("t"), durability="sync")
+
+
+async def test_without_fas_the_ranker_is_not_asked_for_a_metric() -> None:
+    ranker = FakeRanker().push("books", BOOKS)
+    model = ScriptedModel().push_text("Привет.")
+    await _turn(_graph(None, ranker, model), "Привет")
+    assert len(ranker.calls) == 1
+
+
+async def test_a_fas_failure_is_a_503() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    _failing_ratios(fas)
+    settings = Settings(_env_file=None, auth_disabled=True)
+    registry = MemoryBookRegistry({owner_key("local", "local"): [JOB]})
+    graph = build_graph(
+        FakeParser(),
+        ScriptedModel(),
+        InMemorySaver(),
+        settings,
+        registry=registry,
+        ranker=_ranker(),
+        fas=fas,
+    )
+    app = create_app(
+        settings, graph=graph, lock=MemoryThreadLock(), registry=registry, parser=FakeParser()
+    )
+    body = {
+        "model": "finance-context-agent",
+        "messages": [{"role": "user", "content": QUESTION}],
+        "thread_id": "thread-1",
+        "job_id": JOB,
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 503
+    assert response.json() == {"error": "upstream_unavailable"}

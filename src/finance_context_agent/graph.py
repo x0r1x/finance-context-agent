@@ -6,12 +6,14 @@ import heapq
 import json
 import logging
 import re
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, TypedDict
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
 from finance_context_agent.citations import direct_precedents, ground_reply, wants_influence
+from finance_context_agent.clients.fas import FasError, FasPending
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserClient, ParserError
 from finance_context_agent.clients.ranker import decide_margin
@@ -206,6 +208,99 @@ def build_graph(
         if gaps:
             payload["gaps"] = gaps
         return payload
+
+    async def _metric_turn(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+        owner: str,
+    ) -> dict[str, Any] | None:
+        """Метрика из сервиса анализа: метрику выбирает CLM, значения строит код."""
+        if fas is None or ranker is None or not job_id:
+            return None
+        steps = list(state.get("steps") or [])
+        evidence = list(state.get("evidence") or [])
+
+        def spoken(text: str, **extra: Any) -> dict[str, Any]:
+            payload = _spoken(
+                messages,
+                text,
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+            )
+            payload.update(extra)
+            return payload
+
+        criteria: dict[str, str] = {}
+        try:
+            metric_ids = await fas.metric_ids(owner)
+        except FasError as exc:
+            # Сервис анализа не должен ломать ответы по строкам книги.
+            logger.warning("metric catalog unavailable status=%s code=%s", exc.status, exc.code)
+            return None
+        for metric_id in metric_ids:
+            try:
+                card = await fas.metric(owner, metric_id)
+            except FasError:
+                continue
+            definition = str(card.get("definition") or "").strip()
+            if definition:
+                criteria[metric_id] = definition
+        if not criteria:
+            return None
+        definitions = dict(criteria)
+        criteria[_NO_METRIC] = "вопрос не про финансовый показатель книги"
+        try:
+            choice = await ranker.choose(question, criteria)
+        except ModelError:
+            return None
+        decision = decide_margin(choice.probabilities, set(criteria), menu_open=False)
+        scores = sorted(choice.probabilities.values(), reverse=True)
+        logger.info(
+            "metric pick choice=%s act=%s top=%.2f second=%.2f",
+            choice.key,
+            decision.get("act"),
+            scores[0] if scores else 0.0,
+            scores[1] if len(scores) > 1 else 0.0,
+        )
+        metric = str(decision.get("key") or "")
+        if decision.get("act") != "take" or not metric or metric == _NO_METRIC:
+            return None
+        try:
+            analysis = await fas.ratios(owner, job_id, [metric])
+        except FasPending:
+            return spoken(f"Сервис анализа ещё загружает книгу. Спросите о {metric} через минуту.")
+        except FasError as exc:
+            if exc.status == 409 and exc.code == "unsupported_builder_shape":
+                return spoken(
+                    "Метрики для этой книги недоступны: сервис анализа не принял её форму. "
+                    "По строкам книги отвечаю как обычно."
+                )
+            raise
+        rows = _metric_rows(analysis, metric)
+        computed = [row for row in rows if row.get("status") == "computed" and _has_value(row)]
+        if not computed:
+            steps.append({"kind": "metric", "metric": metric, "periods": []})
+            return spoken(_metric_gap(metric, rows, analysis.get("needs_input")))
+        named = _periods_in_question(question, computed)
+        shown = [row for row in computed if str(row.get("period_id")) in named] or computed
+        text, cited, calculations = _metric_table(
+            metric, definitions[metric], shown, analysis.get("citations")
+        )
+        steps.append(
+            {
+                "kind": "metric",
+                "metric": metric,
+                "periods": [str(row.get("period_id") or "") for row in shown],
+            }
+        )
+        evidence = [*evidence, *cited]
+        return spoken(text, calculations=[*list(state.get("calculations") or []), *calculations])
 
     async def _summary_turn(
         state: dict[str, Any],
@@ -922,6 +1017,16 @@ def build_graph(
             )
             if summary is not None:
                 return summary
+            metric_reply = await _metric_turn(
+                state,
+                messages,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                owner=owner,
+            )
+            if metric_reply is not None:
+                return metric_reply
             picked = await _row_turn(
                 state,
                 messages,
@@ -1254,6 +1359,135 @@ def _section_name(row: dict[str, Any]) -> str:
     if parts[-1].casefold() == label:
         return parts[-2] if len(parts) > 1 else ""
     return parts[-1]
+
+
+_NO_METRIC = "none"
+
+
+def _metric_rows(analysis: dict[str, Any], metric: str) -> list[dict[str, Any]]:
+    data = analysis.get("result_data")
+    items = data.get("ratios") if isinstance(data, dict) else None
+    return [
+        item
+        for item in (items if isinstance(items, list) else [])
+        if isinstance(item, dict) and item.get("metric") == metric
+    ]
+
+
+def _has_value(row: dict[str, Any]) -> bool:
+    return _full_value(row.get("value_f")) is not None
+
+
+def _periods_in_question(question: str, rows: list[dict[str, Any]]) -> set[str]:
+    """Периоды ответа, названные в вопросе целым токеном."""
+    tokens = {token.casefold() for token in re.findall(r"\w+(?:[.\-]\w+)*", question)}
+    return {
+        str(row.get("period_id"))
+        for row in rows
+        if str(row.get("period_id") or "").casefold() in tokens
+    }
+
+
+def _full_value(raw: Any) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = Decimal(repr(raw) if isinstance(raw, float) else str(raw))
+    except InvalidOperation:
+        return None
+    return format(value, "f") if value.is_finite() else None
+
+
+def _rounded_value(full: str) -> str:
+    """Два знака; малое ненулевое значение: четыре значимые цифры, чтобы не вышло «0.00»."""
+    value = Decimal(full)
+    if value != 0 and abs(value) < Decimal("0.01"):
+        step = Decimal(1).scaleb(value.adjusted() - 3)
+    else:
+        step = Decimal("0.01")
+    return format(value.quantize(step, rounding=ROUND_HALF_UP), "f")
+
+
+def _metric_table(
+    metric: str,
+    definition: str,
+    rows: list[dict[str, Any]],
+    citations: Any,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Таблица значений метрики, ячейки входов как наблюдения парсера и числа для проверки."""
+    by_cell = {
+        str(item.get("cell_id")): item
+        for item in (citations if isinstance(citations, list) else [])
+        if isinstance(item, dict) and item.get("cell_id")
+    }
+    records: list[dict[str, Any]] = []
+    cited: list[dict[str, Any]] = []
+    calculations: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        full = _full_value(row.get("value_f"))
+        if full is None:
+            continue
+        rounded = _rounded_value(full)
+        for shown in dict.fromkeys((rounded, full)):
+            calculations.append({"ok": True, "result": shown, "literals": []})
+        inputs: list[str] = []
+        for raw_cell in row.get("cell_ids") or []:
+            cell_id = str(raw_cell)
+            item = by_cell.get(cell_id)
+            if item is None or item.get("value") in (None, ""):
+                inputs.append(cell_id)
+                continue
+            inputs.append(f"{cell_id} = {item['value']}")
+            if cell_id not in seen:
+                seen.add(cell_id)
+                cited.append(_metric_observation(item))
+        records.append(
+            {
+                "Период": str(row.get("period_id") or ""),
+                "Значение": rounded,
+                "Ячейки входов": "; ".join(inputs),
+            }
+        )
+    header = f"{metric} — {definition}"
+    table = markdown_table(records, order=["Период", "Значение", "Ячейки входов"])
+    return (f"{header}\n\n{table}" if table else header), cited, calculations
+
+
+def _metric_observation(item: dict[str, Any]) -> dict[str, Any]:
+    """Цитата сервиса анализа в форме наблюдения парсера."""
+    cell = str(item.get("cell") or "")
+    return {
+        "row_key": item.get("row_key"),
+        "period_id": item.get("period_id") or "",
+        "label": item.get("label") or "",
+        "value": item.get("value"),
+        "normalized_value": item.get("normalized_value"),
+        "value_status": item.get("value_status"),
+        "scale_factor": item.get("scale_factor"),
+        "sheet": item.get("sheet") or "",
+        "cell": cell,
+        "source": {"cell": cell},
+    }
+
+
+def _metric_gap(metric: str, rows: list[dict[str, Any]], needs_input: Any) -> str:
+    subjects = [
+        str(item.get("subject"))
+        for item in (needs_input if isinstance(needs_input, list) else [])
+        if isinstance(item, dict) and item.get("kind") == "concept" and item.get("subject")
+    ]
+    if subjects or any(row.get("status") == "input_absent" for row in rows):
+        what = ", ".join(dict.fromkeys(subjects)) or "входных данных"
+        return f"Чтобы посчитать {metric}, сервису анализа не хватает: {what}."
+    reasons = [
+        str(row.get("reason"))
+        for row in rows
+        if row.get("status") == "not_computed" and row.get("reason")
+    ]
+    if reasons:
+        return f"{metric} не посчитан: {', '.join(dict.fromkeys(reasons))}."
+    return f"Сервис анализа не посчитал {metric} по этой книге."
 
 
 def _values_table(observations: list[dict[str, Any]]) -> str:
