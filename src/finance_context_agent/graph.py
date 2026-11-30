@@ -250,26 +250,35 @@ def build_graph(
                 criteria[metric_id] = _named_definition(metric_id, definition)
         if not criteria:
             return None
-        criteria[_NO_METRIC] = "вопрос не про финансовый показатель книги"
+        # Два вопроса одним вызовом: про показатель или нет, и какой именно. Варианта
+        # «нет» среди метрик не держим: он размазывает вероятность между похожими метриками.
         try:
-            choice = await ranker.choose(question, criteria)
+            answers = await ranker.choose_many(
+                question,
+                {
+                    "kind": (_KIND_INSTRUCTIONS, _KIND_CRITERIA),
+                    "metric": (_METRIC_INSTRUCTIONS, criteria),
+                },
+            )
         except ModelError:
             return None
+        kind, choice = answers["kind"], answers["metric"]
+        kind_decision = decide_margin(kind.probabilities, set(_KIND_CRITERIA), menu_open=False)
         decision = decide_margin(choice.probabilities, set(criteria), menu_open=False)
         scores = sorted(choice.probabilities.values(), reverse=True)
         logger.info(
-            "metric pick choice=%s act=%s top=%.2f second=%.2f",
+            "metric pick kind=%s kind_top=%.2f choice=%s act=%s top=%.2f second=%.2f",
+            kind.key,
+            max(kind.probabilities.values(), default=0.0),
             choice.key,
             decision.get("act"),
             scores[0] if scores else 0.0,
             scores[1] if len(scores) > 1 else 0.0,
         )
+        if kind_decision.get("act") != "take" or kind_decision.get("key") != "metric":
+            return None
         if decision.get("act") == "menu":
-            menu = [
-                key
-                for key in decision.get("keys") or []
-                if key != _NO_METRIC and key in definitions
-            ]
+            menu = [key for key in decision.get("keys") or [] if key in definitions]
             if not menu:
                 return None
             ask = {
@@ -297,7 +306,7 @@ def build_graph(
                 "nudge_now": False,
             }
         metric = str(decision.get("key") or "")
-        if decision.get("act") != "take" or not metric or metric == _NO_METRIC:
+        if decision.get("act") != "take" or not metric:
             return None
         return await _metric_reply(
             state,
@@ -1632,7 +1641,12 @@ def _section_name(row: dict[str, Any]) -> str:
     return parts[-1]
 
 
-_NO_METRIC = "none"
+_KIND_INSTRUCTIONS = "О чём вопрос?"
+_KIND_CRITERIA = {
+    "metric": "значение финансового показателя (коэффициента) книги",
+    "other": "строка, лист, книга или другое",
+}
+_METRIC_INSTRUCTIONS = "Какой показатель?"
 
 # Предел длины X-User-Id у сервиса анализа.
 _ACTOR_LIMIT = 128

@@ -108,3 +108,82 @@ async def test_more_than_26_options_are_not_sent(count: int, sent: bool) -> None
         with pytest.raises(ModelError):
             await ranker.choose("вопрос", criteria)
     assert bool(calls) is sent
+
+
+async def test_choose_many_sends_every_question_in_one_request() -> None:
+    import json
+
+    import httpx
+
+    from finance_context_agent.clients.ranker import RankerClient
+
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "kind": {"choice": "metric", "probabilities": {"metric": 0.8, "other": 0.2}},
+                    "metric": {"choice": "dscr", "probabilities": {"dscr": 0.6, "icr": 0.4}},
+                }
+            },
+        )
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    answers = await ranker.choose_many(
+        "вопрос",
+        {
+            "kind": ("О чём вопрос?", {"metric": "показатель", "other": "другое"}),
+            "metric": ("Какой показатель?", {"dscr": "DSCR", "icr": "ICR"}),
+        },
+    )
+    assert len(calls) == 1
+    sent = json.loads(calls[0].content)
+    assert sent["state"] == "вопрос"
+    assert sent["questions"]["kind"] == {
+        "type": "choice",
+        "instructions": "О чём вопрос?",
+        "criteria": {"metric": "показатель", "other": "другое"},
+    }
+    assert list(sent["questions"]) == ["kind", "metric"]
+    assert answers["kind"].key == "metric"
+    assert answers["metric"].probabilities == {"dscr": 0.6, "icr": 0.4}
+
+
+async def test_choose_many_refuses_a_question_with_more_than_26_options() -> None:
+    import httpx
+
+    from finance_context_agent.clients.ranker import RankerClient
+
+    calls: list[httpx.Request] = []
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: calls.append(request) or httpx.Response(500))
+    )
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    many = {f"o{i}": "x" for i in range(27)}
+    with pytest.raises(ModelError):
+        await ranker.choose_many("в", {"kind": ("?", {"a": "a"}), "metric": ("?", many)})
+    assert calls == []
+
+
+async def test_choose_many_rejects_a_missing_answer() -> None:
+    import httpx
+
+    from finance_context_agent.clients.ranker import RankerClient
+
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"answers": {"kind": _PICK_KIND}})
+        )
+    )
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    with pytest.raises(ModelError, match="ranker schema"):
+        await ranker.choose_many(
+            "в", {"kind": ("?", {"metric": "m", "other": "o"}), "metric": ("?", {"dscr": "d"})}
+        )
+
+
+_PICK_KIND = {"choice": "metric", "probabilities": {"metric": 0.8, "other": 0.2}}

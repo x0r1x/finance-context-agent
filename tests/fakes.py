@@ -366,6 +366,45 @@ class FakeRanker:
         self._queue.append("boom")
         return self
 
+    def push_metric(
+        self,
+        metric: str,
+        probabilities: dict[str, float],
+        *,
+        kind: str = "metric",
+        kind_probabilities: dict[str, float] | None = None,
+    ) -> FakeRanker:
+        """Ответ на два вопроса хода метрики: ``kind`` (metric/other) и ``metric``."""
+        kind_probabilities = kind_probabilities or (
+            {"metric": 0.90, "other": 0.05} if kind == "metric" else {"metric": 0.05, "other": 0.90}
+        )
+        self._queue.append(
+            {"kind": (kind, kind_probabilities), "metric": (metric, probabilities)}
+        )
+        return self
+
+    async def choose_many(
+        self, state: str, questions: dict[str, tuple[str, dict[str, str]]]
+    ) -> dict[str, Choice]:
+        self.calls.append(
+            {
+                "state": state,
+                "questions": {name: dict(item[1]) for name, item in questions.items()},
+                # Варианты метрик: так же, как у обычного вызова, их читают тесты.
+                "criteria": dict(questions.get("metric", ("", {}))[1]),
+            }
+        )
+        if not self._queue:
+            return {
+                name: Choice(next(iter(criteria), ""), {key: 0.01 for key in criteria})
+                for name, (_text, criteria) in questions.items()
+            }
+        item = self._queue.pop(0)
+        if item == "boom":
+            raise ModelError("boom")
+        assert isinstance(item, dict), "в очереди ответ на choose, а вызван choose_many"
+        return {name: Choice(key, dict(probs)) for name, (key, probs) in item.items()}
+
     async def choose(
         self,
         state: str,

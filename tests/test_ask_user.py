@@ -22,8 +22,7 @@ from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel
 JOB = "job-1"
 QUESTION = "Какой DSCR в 2015?"
 BOOKS = {"books": 0.95, "other": 0.01}
-DSCR = {"dscr": 0.90, "icr": 0.05, "none": 0.02}
-NONE = {"none": 0.90, "dscr": 0.05}
+DSCR = {"dscr": 0.90, "icr": 0.05}
 
 
 def _missing() -> dict[str, Any]:
@@ -128,7 +127,7 @@ async def _reply(graph, text: str, config=None):
 
 
 def _ranker() -> FakeRanker:
-    return FakeRanker().push("books", BOOKS).push("dscr", DSCR)
+    return FakeRanker().push("books", BOOKS).push_metric("dscr", DSCR)
 
 
 async def test_missing_concept_pauses_with_a_numbered_question() -> None:
@@ -207,7 +206,7 @@ async def test_the_exact_label_picks_the_option() -> None:
 
 async def test_another_text_becomes_a_new_question() -> None:
     fas = _fas()
-    ranker = _ranker().push("books", BOOKS).push("none", NONE)
+    ranker = _ranker().push("books", BOOKS).push_metric("dscr", DSCR, kind="other")
     model = ScriptedModel().push_text("Привет.")
     graph = _graph(fas, ranker, model)
     await _ask(graph)
@@ -221,7 +220,7 @@ async def test_another_text_becomes_a_new_question() -> None:
 
 async def test_a_number_out_of_range_is_a_new_question() -> None:
     fas = _fas()
-    ranker = _ranker().push("books", BOOKS).push("none", NONE)
+    ranker = _ranker().push("books", BOOKS).push_metric("dscr", DSCR, kind="other")
     model = ScriptedModel().push_text("Не понял.")
     graph = _graph(fas, ranker, model)
     await _ask(graph)
@@ -330,11 +329,11 @@ def _menu_fas() -> FakeFas:
     return fas
 
 
-MENU = {"dscr": 0.40, "icr": 0.30, "adscr": 0.26, "none": 0.04}
+MENU = {"dscr": 0.40, "icr": 0.30, "adscr": 0.26}
 
 
 def _menu_ranker() -> FakeRanker:
-    return FakeRanker().push("books", BOOKS).push("dscr", MENU)
+    return FakeRanker().push("books", BOOKS).push_metric("dscr", MENU)
 
 
 async def test_a_number_picks_the_metric_from_the_menu() -> None:
@@ -389,7 +388,7 @@ async def test_none_runs_the_row_turn_with_the_original_question(word: str) -> N
 
 async def test_another_text_after_the_menu_is_a_new_question() -> None:
     fas = _menu_fas()
-    ranker = _menu_ranker().push("books", BOOKS).push("none", NONE)
+    ranker = _menu_ranker().push("books", BOOKS).push_metric("dscr", DSCR, kind="other")
     model = ScriptedModel().push_text("Привет.")
     graph = _graph(fas, ranker, model)
     await _ask(graph)
@@ -399,7 +398,7 @@ async def test_another_text_after_the_menu_is_a_new_question() -> None:
 
 
 def _confirm_ranker() -> FakeRanker:
-    return FakeRanker().push("books", BOOKS).push("dscr", {"dscr": 0.38, "icr": 0.10, "none": 0.05})
+    return FakeRanker().push("books", BOOKS).push_metric("dscr", {"dscr": 0.38, "icr": 0.10})
 
 
 @pytest.mark.parametrize("word", ["да", "Да.", "1", "DSCR"])
@@ -429,7 +428,7 @@ async def test_no_runs_the_row_turn_with_the_original_question(word: str) -> Non
 
 async def test_another_text_after_a_confirmation_is_a_new_question() -> None:
     fas = _menu_fas()
-    ranker = _confirm_ranker().push("books", BOOKS).push("none", NONE)
+    ranker = _confirm_ranker().push("books", BOOKS).push_metric("dscr", DSCR, kind="other")
     model = ScriptedModel().push_text("Привет.")
     graph = _graph(fas, ranker, model)
     await _ask(graph)

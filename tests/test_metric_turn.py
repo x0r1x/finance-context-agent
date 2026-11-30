@@ -74,9 +74,11 @@ def _fas(analysis: dict[str, Any] | None = None) -> FakeFas:
     return fas
 
 
-def _ranker(metric: str = "dscr", probs: dict[str, float] | None = None) -> FakeRanker:
-    probs = probs or {"dscr": 0.90, "icr": 0.05, "none": 0.02}
-    return FakeRanker().push("books", BOOKS).push(metric, probs)
+def _ranker(
+    metric: str = "dscr", probs: dict[str, float] | None = None, kind: str = "metric"
+) -> FakeRanker:
+    probs = probs or {"dscr": 0.90, "icr": 0.05}
+    return FakeRanker().push("books", BOOKS).push_metric(metric, probs, kind=kind)
 
 
 def _graph(fas: FakeFas | None, ranker: FakeRanker | None, model: ScriptedModel | None = None):
@@ -144,9 +146,9 @@ async def test_a_small_value_keeps_four_significant_digits() -> None:
     assert snap.values["satisfactory"] is True
 
 
-async def test_the_none_choice_goes_on_to_the_row_turn() -> None:
+async def test_kind_other_goes_on_to_the_row_turn() -> None:
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
-    ranker = _ranker("none", {"none": 0.90, "dscr": 0.05})
+    ranker = _ranker("dscr", {"dscr": 0.90, "icr": 0.05}, kind="other")
     model = ScriptedModel().push_text("Привет.")
     snap = await _turn(_graph(fas, ranker, model), "Привет")
     assert fas.ratio_calls == []
@@ -154,9 +156,9 @@ async def test_the_none_choice_goes_on_to_the_row_turn() -> None:
     assert len(model.seen) == 1
 
 
-async def test_a_menu_of_only_none_goes_on_to_the_row_turn() -> None:
+async def test_a_smeared_metric_goes_on_to_the_row_turn() -> None:
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
-    ranker = _ranker("none", {"none": 0.40, "dscr": 0.10, "icr": 0.10})
+    ranker = _ranker("dscr", {"dscr": 0.16, "icr": 0.15})
     model = ScriptedModel().push_text("Привет.")
     snap = await _turn(_graph(fas, ranker, model), "Привет")
     assert fas.ratio_calls == []
@@ -168,7 +170,7 @@ async def test_no_leader_among_metrics_asks_which_one(caplog: pytest.LogCaptureF
     fas = _fas(_analysis([_ratio("2015", 1.5)])).add_metric(
         "adscr", "Среднегодовой DSCR. Подробности после точки"
     )
-    ranker = _ranker("dscr", {"dscr": 0.40, "icr": 0.30, "adscr": 0.26, "none": 0.30})
+    ranker = _ranker("dscr", {"dscr": 0.40, "icr": 0.30, "adscr": 0.26})
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _turn(_graph(fas, ranker), QUESTION)
     assert snap.next == ("ask_user",)
@@ -197,12 +199,14 @@ async def test_a_ranker_failure_goes_on_to_the_row_turn() -> None:
     assert len(model.seen) == 1
 
 
-async def test_the_ranker_sees_every_metric_and_the_none_option() -> None:
+async def test_the_ranker_gets_kind_and_metric_in_one_call() -> None:
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
     ranker = _ranker()
     await _turn(_graph(fas, ranker), "Какой DSCR?")
     criteria = ranker.calls[1]["criteria"]
-    assert list(criteria) == ["dscr", "icr", "none"]
+    assert list(criteria) == ["dscr", "icr"]
+    kinds = ranker.calls[1]["questions"]["kind"]
+    assert list(kinds) == ["metric", "other"]
     assert criteria["dscr"] == "DSCR: Коэффициент покрытия обслуживания долга"
 
 
@@ -218,7 +222,7 @@ async def test_a_metric_card_that_fails_is_left_out() -> None:
     fas.metric = metric  # type: ignore[method-assign]
     ranker = _ranker()
     snap = await _turn(_graph(fas, ranker), "Какой DSCR?")
-    assert list(ranker.calls[1]["criteria"]) == ["dscr", "none"]
+    assert list(ranker.calls[1]["criteria"]) == ["dscr"]
     assert "| 2015 |" in snap.values["draft"]
 
 
@@ -227,7 +231,7 @@ async def test_the_pick_is_logged_without_the_question(caplog: pytest.LogCapture
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         await _turn(_graph(fas, _ranker()), "Какой DSCR?")
     line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("metric pick"))
-    assert line == "metric pick choice=dscr act=take top=0.90 second=0.05"
+    assert line == "metric pick kind=metric kind_top=0.90 choice=dscr act=take top=0.90 second=0.05"
     assert "DSCR?" not in line
 
 
@@ -362,7 +366,7 @@ async def test_a_fas_failure_is_a_503() -> None:
 
 async def test_one_metric_in_the_menu_asks_for_a_confirmation() -> None:
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
-    ranker = _ranker("dscr", {"dscr": 0.38, "icr": 0.10, "none": 0.05})
+    ranker = _ranker("dscr", {"dscr": 0.38, "icr": 0.10})
     snap = await _turn(_graph(fas, ranker), QUESTION)
     assert snap.next == ("ask_user",)
     assert snap.values["user_question"] == (
@@ -377,7 +381,7 @@ async def test_a_definition_that_starts_with_the_name_is_not_prefixed_twice() ->
     fas = _fas(_analysis([_ratio("2015", 1.5)])).add_metric(
         "icr", "ICR: EBITDA или EBIT к процентам. Подробности"
     )
-    ranker = _ranker("dscr", {"dscr": 0.40, "icr": 0.30, "none": 0.05})
+    ranker = _ranker("dscr", {"dscr": 0.40, "icr": 0.30})
     snap = await _turn(_graph(fas, ranker), QUESTION)
     assert ranker.calls[1]["criteria"]["icr"] == "ICR: EBITDA или EBIT к процентам. Подробности"
     assert ranker.calls[1]["criteria"]["dscr"].startswith("DSCR: Коэффициент")
