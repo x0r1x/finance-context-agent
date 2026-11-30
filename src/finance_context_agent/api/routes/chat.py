@@ -38,6 +38,7 @@ from finance_context_agent.session import (
     derived_thread_id,
     dialog_key,
     ensure_same_job,
+    input_kind,
     interrupts_of,
     message_completion,
     next_nodes,
@@ -173,6 +174,7 @@ async def _run(
                     )
                     logger.info("turn abandoned: new question replaces the unfinished one")
                 payload = decide_input(snapshot, text, job_id, history)
+                logger.info("turn input kind=%s", input_kind(payload))
                 try:
                     await graph.ainvoke(payload, config, durability="sync")
                 except GraphInterrupt:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import re
+import time
 from decimal import Decimal
 from typing import Any
 
@@ -13,6 +15,8 @@ from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.periods import periods_from_question, resolve_periods
 from finance_context_agent.settings import Settings
 from finance_context_agent.text_numbers import display_cached, fold_decimal
+
+logger = logging.getLogger(__name__)
 
 _WORD = re.compile(r"[0-9A-Za-zА-Яа-яЁё]+")
 _LIVE = frozenset({"mapped", "abstained"})
@@ -108,49 +112,86 @@ async def run_tool(
     settings: Settings,
 ) -> dict[str, Any]:
     """Run one tool. A parser failure is a result, not the end of the turn."""
-    args = arguments or {}
+    started = time.monotonic()
     try:
-        if name == "list_books":
-            return {"result": {"books": await _books(parser, registry, owner)}}
-        if name == "open_book":
-            return await _open(parser, registry, owner, str(args.get("filename") or ""))
-        if name == "search_rows":
-            if not job_id:
-                return {"result": {"error": "книга не открыта"}}
-            return {
-                "result": await _search(
-                    parser,
-                    job_id,
-                    str(args.get("query") or ""),
-                    str(args.get("sheet") or ""),
-                    str(args.get("section") or ""),
-                    settings.catalog_search_limit,
-                )
-            }
-        if name == "read_cells":
-            if not job_id:
-                return {"result": {"error": "книга не открыта"}}
-            keys = [str(item) for item in (args.get("row_keys") or []) if str(item).strip()]
-            periods = [str(item) for item in (args.get("periods") or []) if str(item).strip()]
-            found = await _read(parser, job_id, keys, periods, settings)
-            return {"result": found, "observations": list(found.get("observations") or [])}
-        if name == "book_brief":
-            if not job_id:
-                return {"result": {"error": "книга не открыта"}}
-            brief = _brief(await parser.get_context(job_id))
-            return {"result": brief, "brief_values": _brief_numbers(brief)}
-        if name == "data_quality":
-            if not job_id:
-                return {"result": {"error": "книга не открыта"}}
-            return {"result": _quality(await parser.get_context(job_id))}
-        if name == "calculate":
-            done = _calculate(str(args.get("expression") or ""), args.get("bindings"), evidence)
-            patch: dict[str, Any] = {"result": done}
-            if done.get("ok"):
-                patch["calculation"] = done
-            return patch
+        outcome = await _dispatch(
+            name,
+            arguments or {},
+            parser=parser,
+            registry=registry,
+            owner=owner,
+            job_id=job_id,
+            evidence=evidence,
+            settings=settings,
+        )
+        result = outcome.get("result")
+        failed = isinstance(result, dict) and (
+            bool(result.get("error")) or result.get("ok") is False
+        )
+        verdict = "error" if failed else "ok"
     except ParserError as exc:
-        return {"result": _parser_failure(exc)}
+        logger.warning("tool parser failure name=%s status=%s code=%s", name, exc.status, exc.code)
+        outcome = {"result": _parser_failure(exc)}
+        verdict = "parser_failure"
+    # Без аргументов: в них бывает текст запроса пользователя (search_rows.query).
+    logger.info(
+        "tool run name=%s outcome=%s ms=%d", name, verdict, int((time.monotonic() - started) * 1000)
+    )
+    return outcome
+
+
+async def _dispatch(
+    name: str,
+    args: dict[str, Any],
+    *,
+    parser: Any,
+    registry: Any,
+    owner: str,
+    job_id: str,
+    evidence: list[dict[str, Any]],
+    settings: Settings,
+) -> dict[str, Any]:
+    if name == "list_books":
+        return {"result": {"books": await _books(parser, registry, owner)}}
+    if name == "open_book":
+        return await _open(parser, registry, owner, str(args.get("filename") or ""))
+    if name == "search_rows":
+        if not job_id:
+            return {"result": {"error": "книга не открыта"}}
+        return {
+            "result": await _search(
+                parser,
+                job_id,
+                str(args.get("query") or ""),
+                str(args.get("sheet") or ""),
+                str(args.get("section") or ""),
+                settings.catalog_search_limit,
+            )
+        }
+    if name == "read_cells":
+        if not job_id:
+            return {"result": {"error": "книга не открыта"}}
+        keys = [str(item) for item in (args.get("row_keys") or []) if str(item).strip()]
+        periods = [str(item) for item in (args.get("periods") or []) if str(item).strip()]
+        found = await _read(parser, job_id, keys, periods, settings)
+        return {"result": found, "observations": list(found.get("observations") or [])}
+    if name == "book_brief":
+        if not job_id:
+            return {"result": {"error": "книга не открыта"}}
+        brief = _brief(await parser.get_context(job_id))
+        return {"result": brief, "brief_values": _brief_numbers(brief)}
+    if name == "data_quality":
+        if not job_id:
+            return {"result": {"error": "книга не открыта"}}
+        return {"result": _quality(await parser.get_context(job_id))}
+    if name == "calculate":
+        done = _calculate(str(args.get("expression") or ""), args.get("bindings"), evidence)
+        patch: dict[str, Any] = {"result": done}
+        if done.get("ok"):
+            patch["calculation"] = done
+        else:
+            logger.warning("tool calculate failed reason=%s", done.get("reason"))
+        return patch
     return {"result": {"error": "неизвестный инструмент"}}
 
 
@@ -162,11 +203,14 @@ def _parser_failure(exc: ParserError) -> dict[str, Any]:
     return {"error": exc.code, "status": exc.status}
 
 
-async def _own_jobs(parser: Any, registry: Any, owner: str) -> list[dict[str, Any]]:
+async def _own_jobs(
+    parser: Any, registry: Any, owner: str, event: str = "listed"
+) -> list[dict[str, Any]]:
     """Готовые джобы парсера из реестра владельца, последняя использованная первой."""
     order = {job_id: place for place, job_id in enumerate(await registry.jobs(owner))}
     ready = await parser.list_jobs(status="succeeded")
     own = [job for job in ready if isinstance(job, dict) and str(job.get("job_id")) in order]
+    logger.info("books %s owner=%s ready=%d own=%d", event, owner, len(ready), len(own))
     return sorted(own, key=lambda job: order[str(job.get("job_id"))])
 
 
@@ -186,15 +230,23 @@ async def _books(parser: Any, registry: Any, owner: str) -> list[dict[str, str]]
 
 
 async def _open(parser: Any, registry: Any, owner: str, filename: str) -> dict[str, Any]:
-    jobs = await _own_jobs(parser, registry, owner)
+    jobs = await _own_jobs(parser, registry, owner, "searched")
     hits = _match_jobs(filename, jobs)
     if not hits and await _building_match(parser, registry, owner, filename):
         # Своя книга с таким именем есть, но ещё собирается: то же, что 409 от парсера.
+        logger.info("book open owner=%s outcome=building matches=0", owner)
         return {"result": {"error": "report_not_ready", "text": "Книга ещё собирается."}}
     if len(hits) != 1:
+        logger.info(
+            "book open owner=%s outcome=%s matches=%d",
+            owner,
+            "several" if hits else "not_found",
+            len(hits),
+        )
         return {"result": {"matches": [item["source_filename"] for item in hits]}}
     job = hits[0]
     job_id = job["job_id"]
+    logger.info("book open owner=%s outcome=opened matches=1 job_id=%s", owner, job_id)
     summary, _etag = await parser.get_summary(job_id)
     catalog, _book = await parser.get_axes(job_id)
     await registry.add(owner, job_id)
@@ -219,7 +271,14 @@ async def _building_match(parser: Any, registry: Any, owner: str, filename: str)
         and str(job.get("job_id")) in own
         and job.get("status") in _BUILDING
     ]
-    return bool(_match_jobs(filename, building))
+    found = _match_jobs(filename, building)
+    logger.info(
+        "book building match owner=%s found=%s count=%d",
+        owner,
+        str(bool(found)).lower(),
+        len(found),
+    )
+    return bool(found)
 
 
 def _match_jobs(filename: str, jobs: list[dict[str, Any]]) -> list[dict[str, str]]:

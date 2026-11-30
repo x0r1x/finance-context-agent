@@ -97,6 +97,15 @@ def decide_input(
     return payload
 
 
+def input_kind(payload: Any) -> str:
+    """Что решил ``decide_input``: для лога (текст пользователя не нужен)."""
+    if isinstance(payload, Command):
+        return "resume_pause"
+    if payload is None:
+        return "continue_unfinished"
+    return "new_turn_with_history" if payload.get("messages") else "new_turn"
+
+
 def public_citations(citations: list[dict[str, Any]]) -> list[dict[str, Any]]:
     public: list[dict[str, Any]] = []
     for item in citations:

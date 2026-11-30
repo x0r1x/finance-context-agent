@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import re
 from dataclasses import dataclass
 
@@ -14,6 +15,8 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from finance_context_agent.settings import Settings
+
+logger = logging.getLogger(__name__)
 
 LOCAL = "local"
 _USER_ID = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
@@ -60,8 +63,15 @@ def require_client(request: Request) -> str:
     settings: Settings = request.app.state.settings
     if settings.auth_disabled:
         return LOCAL
-    client = _match_client(settings, _bearer(request))
+    token = _bearer(request)
+    client = _match_client(settings, token)
     if client is None:
+        # Ключ и его части в лог не пишем.
+        logger.warning(
+            "auth rejected status=401 reason=%s path=%s",
+            "wrong_key" if token else "no_key",
+            request.url.path,
+        )
         raise ApiError(401, "unauthorized")
     return client
 
@@ -74,7 +84,20 @@ def require_identity(request: Request) -> Identity:
     if not raw:
         if settings.auth_disabled:
             return Identity(client, LOCAL)
+        logger.warning(
+            "auth rejected status=400 reason=user_required client=%s path=%s",
+            client,
+            request.url.path,
+        )
         raise ApiError(400, "user_required")
     if _USER_ID.fullmatch(raw) is None:
+        # Сам id не пишем: только длину.
+        logger.warning(
+            "auth rejected status=400 reason=bad_user_id client=%s path=%s len=%d",
+            client,
+            request.url.path,
+            len(raw),
+        )
         raise ApiError(400, "bad_user_id")
+    logger.info("auth ok client=%s user=%s path=%s", client, raw, request.url.path)
     return Identity(client, raw)

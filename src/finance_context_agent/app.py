@@ -23,10 +23,19 @@ from finance_context_agent.clients.registry import RedisBookRegistry
 from finance_context_agent.graph import build_graph
 from finance_context_agent.settings import Settings
 
+logger = logging.getLogger(__name__)
+
+
+def log_auth_mode(settings: Settings) -> None:
+    """Один раз при старте: без проверки ключей любой запрос идёт как local/local."""
+    if settings.auth_disabled:
+        logger.warning("auth disabled: every request runs as client=local user=local")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings: Settings = app.state.settings
+    log_auth_mode(settings)
     parser = ParserClient(settings.resolved_parser_base_url(), timeout=settings.parser_timeout_sec)
     openwebui = OpenWebUIClient(
         settings.resolved_openwebui_base_url(),
@@ -117,35 +126,38 @@ def create_app(
 app = create_app()
 
 
-def main() -> None:
-    settings = Settings()
-    ranker_log = logging.getLogger("finance_context_agent.clients.ranker")
-    ranker_log.setLevel(logging.INFO)
-    if not ranker_log.handlers:
-        handler = logging.StreamHandler()
-        handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
-        ranker_log.addHandler(handler)
-    ranker_log.propagate = False
-    llm_log = logging.getLogger("finance_context_agent.clients.llm")
-    graph_log = logging.getLogger("finance_context_agent.graph")
-    # Приём файлов: чат, Open WebUI, разбор вложений и загрузка в парсер.
-    intake_logs = [
-        logging.getLogger(name)
-        for name in (
-            "finance_context_agent.api",
-            "finance_context_agent.intake",
-            "finance_context_agent.clients.openwebui",
-            "finance_context_agent.clients.parser",
-            "finance_context_agent.clients.fas",
-        )
-    ]
-    for item in (llm_log, graph_log, *intake_logs):
+# Логгеры, которые main() выводит в консоль на уровне INFO.
+_LOGGER_NAMES = (
+    "finance_context_agent.clients.ranker",
+    "finance_context_agent.clients.llm",
+    "finance_context_agent.graph",
+    # Приём файлов: чат и авторизация (api, api.auth), Open WebUI, разбор вложений, парсер.
+    "finance_context_agent.api",
+    "finance_context_agent.intake",
+    "finance_context_agent.clients.openwebui",
+    "finance_context_agent.clients.parser",
+    "finance_context_agent.clients.fas",
+    "finance_context_agent.clients.registry",
+    "finance_context_agent.tools",
+    "finance_context_agent.session",
+    "finance_context_agent.app",
+)
+
+
+def configure_logging() -> None:
+    for name in _LOGGER_NAMES:
+        item = logging.getLogger(name)
         item.setLevel(logging.INFO)
         if not item.handlers:
             handler = logging.StreamHandler()
             handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
             item.addHandler(handler)
         item.propagate = False
+
+
+def main() -> None:
+    settings = Settings()
+    configure_logging()
     uvicorn.run(
         "finance_context_agent.app:app",
         host=settings.host,

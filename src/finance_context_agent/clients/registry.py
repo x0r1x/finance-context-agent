@@ -7,9 +7,12 @@
 
 from __future__ import annotations
 
+import logging
 import time
 
 import redis.asyncio as aioredis
+
+logger = logging.getLogger(__name__)
 
 
 def owner_key(client: str, user_id: str) -> str:
@@ -34,10 +37,13 @@ class MemoryBookRegistry:
         self._used.setdefault(owner, {})[job_id] = self._tick
 
     async def add(self, owner: str, job_id: str) -> None:
+        new = job_id not in self._used.get(owner, {})
         self._record(owner, job_id)
+        logger.info("registry add owner=%s job_id=%s new=%s", owner, job_id, str(new).lower())
 
     async def jobs(self, owner: str) -> list[str]:
         used = self._used.get(owner, {})
+        logger.info("registry jobs owner=%s count=%d", owner, len(used))
         return sorted(used, key=lambda job_id: used[job_id], reverse=True)
 
 
@@ -51,10 +57,19 @@ class RedisBookRegistry:
             pipe.zadd(self._user_key(owner), {job_id: now})
             pipe.hsetnx(self._entry_key(owner, job_id), "added_at", now)
             pipe.hset(self._entry_key(owner, job_id), "last_used_at", now)
-            await pipe.execute()
+            results = await pipe.execute()
+        # HSETNX отвечает 1, если запись о книге создана впервые.
+        new = bool(results[1]) if len(results) > 1 else None
+        logger.info(
+            "registry add owner=%s job_id=%s%s",
+            owner,
+            job_id,
+            "" if new is None else f" new={str(new).lower()}",
+        )
 
     async def jobs(self, owner: str) -> list[str]:
         found = await self._redis.zrevrange(self._user_key(owner), 0, -1)
+        logger.info("registry jobs owner=%s count=%d", owner, len(found))
         return [str(item) for item in found]
 
     @staticmethod
