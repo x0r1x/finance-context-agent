@@ -396,3 +396,43 @@ async def test_another_text_after_the_menu_is_a_new_question() -> None:
     snap = await _reply(graph, "Привет")
     assert snap.values["question"] == "Привет"
     assert fas.ratio_calls == []
+
+
+def _confirm_ranker() -> FakeRanker:
+    return FakeRanker().push("books", BOOKS).push("dscr", {"dscr": 0.38, "icr": 0.10, "none": 0.05})
+
+
+@pytest.mark.parametrize("word", ["да", "Да.", "1", "DSCR"])
+async def test_yes_confirms_the_single_metric(word: str) -> None:
+    fas = _menu_fas()
+    fas.analyses["dscr"] = _computed()
+    graph = _graph(fas, _confirm_ranker())
+    snap = await _ask(graph)
+    assert snap.values["ask"]["kind"] == "metric_confirm"
+    snap = await _reply(graph, word)
+    assert fas.ratio_calls[0]["metrics"] == ["dscr"]
+    assert "| 2015 | 1.88 |" in snap.values["draft"]
+
+
+@pytest.mark.parametrize("word", ["нет", "0", "ни один"])
+async def test_no_runs_the_row_turn_with_the_original_question(word: str) -> None:
+    fas = _menu_fas()
+    ranker = _confirm_ranker().push("books", BOOKS)
+    model = ScriptedModel().push_text("Ответ по строкам.")
+    graph = _graph(fas, ranker, model)
+    await _ask(graph)
+    snap = await _reply(graph, word)
+    assert snap.values["question"] == QUESTION
+    assert snap.values["draft"] == "Ответ по строкам."
+    assert fas.ratio_calls == []
+
+
+async def test_another_text_after_a_confirmation_is_a_new_question() -> None:
+    fas = _menu_fas()
+    ranker = _confirm_ranker().push("books", BOOKS).push("none", NONE)
+    model = ScriptedModel().push_text("Привет.")
+    graph = _graph(fas, ranker, model)
+    await _ask(graph)
+    snap = await _reply(graph, "Привет")
+    assert snap.values["question"] == "Привет"
+    assert fas.ratio_calls == []

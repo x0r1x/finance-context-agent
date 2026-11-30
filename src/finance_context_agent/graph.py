@@ -247,7 +247,7 @@ def build_graph(
                 definitions[metric_id] = definition
                 # Имя метрики — в тексте варианта: CLM может не видеть ключей (эмулятор
                 # показывает модели только буквы и тексты), а в определении имени нет.
-                criteria[metric_id] = f"{metric_id.upper()}: {definition}"
+                criteria[metric_id] = _named_definition(metric_id, definition)
         if not criteria:
             return None
         criteria[_NO_METRIC] = "вопрос не про финансовый показатель книги"
@@ -273,7 +273,8 @@ def build_graph(
             if not menu:
                 return None
             ask = {
-                "kind": "metric_pick",
+                # Один вариант: вопрос-подтверждение, а не меню из одного пункта.
+                "kind": "metric_confirm" if len(menu) == 1 else "metric_pick",
                 "source": "clm",
                 "options": [
                     {"n": number, "metric": key, "label": _metric_label(key, definitions[key])}
@@ -444,7 +445,7 @@ def build_graph(
             {"role": "assistant", "content": str(state.get("user_question") or "")},
         ]
         picked = _parse_pick(text, ask) if fas is not None else None
-        if picked is not None and ask.get("kind") == "metric_pick":
+        if picked is not None and ask.get("kind") in _METRIC_ASKS:
             if picked["kind"] == "absent":
                 # Метрика не нужна: ход строки с исходным вопросом, а не с «0».
                 return {
@@ -1677,13 +1678,28 @@ def _option_line(option: dict[str, Any]) -> str:
     return f"{option['n']}. {label} ({sheet})" if sheet else f"{option['n']}. {label}"
 
 
+_METRIC_ASKS = ("metric_pick", "metric_confirm")
+_YES_WORDS = frozenset({"да", "yes"})
+_NO_WORDS = frozenset({"нет", "no"})
+
+
+def _named_definition(metric: str, definition: str) -> str:
+    """Имя метрики и определение. Имя не дублируется, если определение им уже начинается."""
+    text = definition.strip()
+    if re.match(rf"{re.escape(metric)}\b\s*:?", text, re.IGNORECASE):
+        return text
+    return f"{metric.upper()}: {text}"
+
+
 def _metric_label(metric: str, definition: str) -> str:
-    """Подпись метрики в меню: имя и определение до первой точки, не длиннее 80 знаков."""
+    """Подпись метрики в меню: определение до первой точки, не длиннее 80 знаков."""
     short = definition.split(".", 1)[0].strip()[:80].rstrip()
-    return f"{metric.upper()}: {short}"
+    return _named_definition(metric, short)
 
 
 def _metric_ask_text(ask: dict[str, Any]) -> str:
+    if ask["kind"] == "metric_confirm":
+        return f"Вы про {ask['options'][0]['label']}? Ответьте «да» или «нет»."
     lines = "\n".join(f"{item['n']}. {item['label']}" for item in ask["options"])
     return (
         f"Какой показатель вы имеете в виду?\n\n{lines}\n\n"
@@ -1710,6 +1726,11 @@ def _parse_pick(text: str, ask: dict[str, Any]) -> dict[str, Any] | None:
     folded = _fold(text).rstrip(".!")
     if not folded or not options:
         return None
+    if ask.get("kind") == "metric_confirm":
+        if folded in _YES_WORDS:
+            return {"kind": "set", "option": options[0]}
+        if folded in _NO_WORDS:
+            return {"kind": "absent"}
     if ask.get("allow_none") and folded in _NO_ROW_WORDS:
         return {"kind": "absent"}
     if folded.isdigit():

@@ -358,3 +358,27 @@ async def test_a_fas_failure_is_a_503() -> None:
         response = await client.post("/v1/chat/completions", json=body)
     assert response.status_code == 503
     assert response.json() == {"error": "upstream_unavailable"}
+
+
+async def test_one_metric_in_the_menu_asks_for_a_confirmation() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    ranker = _ranker("dscr", {"dscr": 0.38, "icr": 0.10, "none": 0.05})
+    snap = await _turn(_graph(fas, ranker), QUESTION)
+    assert snap.next == ("ask_user",)
+    assert snap.values["user_question"] == (
+        "Вы про DSCR: Коэффициент покрытия обслуживания долга? Ответьте «да» или «нет»."
+    )
+    assert snap.values["ask"]["kind"] == "metric_confirm"
+    assert len(snap.values["ask"]["options"]) == 1
+    assert fas.ratio_calls == []
+
+
+async def test_a_definition_that_starts_with_the_name_is_not_prefixed_twice() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)])).add_metric(
+        "icr", "ICR: EBITDA или EBIT к процентам. Подробности"
+    )
+    ranker = _ranker("dscr", {"dscr": 0.40, "icr": 0.30, "none": 0.05})
+    snap = await _turn(_graph(fas, ranker), QUESTION)
+    assert ranker.calls[1]["criteria"]["icr"] == "ICR: EBITDA или EBIT к процентам. Подробности"
+    assert ranker.calls[1]["criteria"]["dscr"].startswith("DSCR: Коэффициент")
+    assert "2. ICR: EBITDA или EBIT к процентам\n" in snap.values["user_question"]
