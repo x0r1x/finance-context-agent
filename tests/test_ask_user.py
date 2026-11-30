@@ -17,7 +17,7 @@ from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
-from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel
+from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel, catalog_row
 
 JOB = "job-1"
 QUESTION = "Какой DSCR в 2015?"
@@ -99,8 +99,11 @@ def _graph(
     saver: Any = None,
     registry: MemoryBookRegistry | None = None,
 ):
+    parser = FakeParser()
+    # Строки с таким названием в вопросах нет: ход строки её не найдёт (меню метрик).
+    parser.rows[JOB] = [catalog_row("traffic", "Traffic Evolution")]
     return build_graph(
-        FakeParser(),
+        parser,
         model or ScriptedModel(),
         saver or InMemorySaver(),
         Settings(_env_file=None),
@@ -322,6 +325,14 @@ async def test_the_same_question_during_a_pause_shows_it_again() -> None:
     assert fas.decisions == []
 
 
+_UNCLEAR = "Не понял, какую строку, лист или заголовок вы имеете в виду. Напишите ещё раз."
+
+
+def _row_miss() -> ScriptedModel:
+    """Модель для хода строки, который строки не нашёл: один перевод вопроса."""
+    return ScriptedModel().push_text("перевод")
+
+
 def _menu_fas() -> FakeFas:
     fas = _fas()
     fas.add_metric("icr", "Коэффициент покрытия процентов")
@@ -339,7 +350,7 @@ def _menu_ranker() -> FakeRanker:
 async def test_a_number_picks_the_metric_from_the_menu() -> None:
     fas = _menu_fas()
     fas.analyses["dscr"] = _computed()
-    graph = _graph(fas, _menu_ranker())
+    graph = _graph(fas, _menu_ranker(), _row_miss())
     snap = await _ask(graph)
     assert snap.next == ("ask_user",)
     snap = await _reply(graph, "1")
@@ -352,7 +363,7 @@ async def test_a_number_picks_the_metric_from_the_menu() -> None:
 async def test_a_metric_name_picks_it_without_case() -> None:
     fas = _menu_fas()
     fas.analyses["icr"] = _computed()
-    graph = _graph(fas, _menu_ranker())
+    graph = _graph(fas, _menu_ranker(), _row_miss())
     await _ask(graph)
     await _reply(graph, "Icr")
     assert fas.ratio_calls[0]["metrics"] == ["icr"]
@@ -360,7 +371,7 @@ async def test_a_metric_name_picks_it_without_case() -> None:
 
 async def test_a_picked_metric_that_misses_a_concept_asks_the_service_question() -> None:
     fas = _menu_fas()
-    graph = _graph(fas, _menu_ranker())
+    graph = _graph(fas, _menu_ranker(), _row_miss())
     await _ask(graph)
     snap = await _reply(graph, "1")
     assert snap.next == ("ask_user",)
@@ -374,22 +385,24 @@ async def test_a_picked_metric_that_misses_a_concept_asks_the_service_question()
 async def test_none_runs_the_row_turn_with_the_original_question(word: str) -> None:
     fas = _menu_fas()
     ranker = _menu_ranker().push("books", BOOKS)
-    model = ScriptedModel().push_text("Ответ по строкам.")
+    model = _row_miss().push_text("перевод")
     graph = _graph(fas, ranker, model)
     await _ask(graph)
     snap = await _reply(graph, word)
     assert snap.values["question"] == QUESTION
-    assert snap.values["draft"] == "Ответ по строкам."
+    # Пользователь отказался от метрики: меню не повторяется, ход строки отвечает как есть.
+    assert snap.values["draft"] == _UNCLEAR
+    assert snap.next == ()
     assert fas.ratio_calls == []
     # После отказа CLM про метрику второй раз не спрашивают: только проверка темы.
     assert len(ranker.calls) == 3
-    assert model.seen[0]["messages"][-1]["content"] == QUESTION
+    assert model.seen[-1]["messages"][-1]["content"] == QUESTION
 
 
 async def test_another_text_after_the_menu_is_a_new_question() -> None:
     fas = _menu_fas()
     ranker = _menu_ranker().push("books", BOOKS).push_metric("dscr", DSCR, kind="other")
-    model = ScriptedModel().push_text("Привет.")
+    model = _row_miss().push_text("Привет.")
     graph = _graph(fas, ranker, model)
     await _ask(graph)
     snap = await _reply(graph, "Привет")
@@ -405,7 +418,7 @@ def _confirm_ranker() -> FakeRanker:
 async def test_yes_confirms_the_single_metric(word: str) -> None:
     fas = _menu_fas()
     fas.analyses["dscr"] = _computed()
-    graph = _graph(fas, _confirm_ranker())
+    graph = _graph(fas, _confirm_ranker(), _row_miss())
     snap = await _ask(graph)
     assert snap.values["ask"]["kind"] == "metric_confirm"
     snap = await _reply(graph, word)
@@ -417,19 +430,21 @@ async def test_yes_confirms_the_single_metric(word: str) -> None:
 async def test_no_runs_the_row_turn_with_the_original_question(word: str) -> None:
     fas = _menu_fas()
     ranker = _confirm_ranker().push("books", BOOKS)
-    model = ScriptedModel().push_text("Ответ по строкам.")
+    model = _row_miss().push_text("перевод")
     graph = _graph(fas, ranker, model)
     await _ask(graph)
     snap = await _reply(graph, word)
     assert snap.values["question"] == QUESTION
-    assert snap.values["draft"] == "Ответ по строкам."
+    # Пользователь отказался от метрики: меню не повторяется, ход строки отвечает как есть.
+    assert snap.values["draft"] == _UNCLEAR
+    assert snap.next == ()
     assert fas.ratio_calls == []
 
 
 async def test_another_text_after_a_confirmation_is_a_new_question() -> None:
     fas = _menu_fas()
     ranker = _confirm_ranker().push("books", BOOKS).push_metric("dscr", DSCR, kind="other")
-    model = ScriptedModel().push_text("Привет.")
+    model = _row_miss().push_text("Привет.")
     graph = _graph(fas, ranker, model)
     await _ask(graph)
     snap = await _reply(graph, "Привет")

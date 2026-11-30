@@ -16,7 +16,7 @@ from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
-from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel
+from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel, catalog_row, observation
 
 JOB = "job-1"
 QUESTION = "Какой DSCR в 2015?"
@@ -81,10 +81,22 @@ def _ranker(
     return FakeRanker().push("books", BOOKS).push_metric(metric, probs, kind=kind)
 
 
-def _graph(fas: FakeFas | None, ranker: FakeRanker | None, model: ScriptedModel | None = None):
+def _book() -> FakeParser:
+    """Книга с одной строкой, которой нет в вопросах про метрику: ход строки её не найдёт."""
+    parser = FakeParser()
+    parser.rows[JOB] = [catalog_row("traffic", "Traffic Evolution")]
+    return parser
+
+
+def _graph(
+    fas: FakeFas | None,
+    ranker: FakeRanker | None,
+    model: ScriptedModel | None = None,
+    parser: FakeParser | None = None,
+):
     registry = MemoryBookRegistry({owner_key("local", "local"): [JOB]})
     return build_graph(
-        FakeParser(),
+        parser or FakeParser(),
         model or ScriptedModel(),
         InMemorySaver(),
         Settings(_env_file=None),
@@ -171,8 +183,9 @@ async def test_no_leader_among_metrics_asks_which_one(caplog: pytest.LogCaptureF
         "adscr", "Среднегодовой DSCR. Подробности после точки"
     )
     ranker = _ranker("dscr", {"dscr": 0.40, "icr": 0.30, "adscr": 0.26})
+    model = ScriptedModel().push_text("перевод")
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
-        snap = await _turn(_graph(fas, ranker), QUESTION)
+        snap = await _turn(_graph(fas, ranker, model, _book()), QUESTION)
     assert snap.next == ("ask_user",)
     assert snap.values["user_question"] == (
         "Какой показатель вы имеете в виду?\n\n"
@@ -186,7 +199,8 @@ async def test_no_leader_among_metrics_asks_which_one(caplog: pytest.LogCaptureF
     assert [item["metric"] for item in ask["options"]] == ["dscr", "icr", "adscr"]
     assert fas.ratio_calls == []
     lines = [r.getMessage() for r in caplog.records]
-    assert "metric ask options=3" in lines
+    assert "metric ask deferred options=3" in lines
+    assert "metric ask options=3 reason=row_not_found" in lines
     assert not any("DSCR в 2015" in line for line in lines)
 
 
@@ -367,7 +381,8 @@ async def test_a_fas_failure_is_a_503() -> None:
 async def test_one_metric_in_the_menu_asks_for_a_confirmation() -> None:
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
     ranker = _ranker("dscr", {"dscr": 0.38, "icr": 0.10})
-    snap = await _turn(_graph(fas, ranker), QUESTION)
+    model = ScriptedModel().push_text("перевод")
+    snap = await _turn(_graph(fas, ranker, model, _book()), QUESTION)
     assert snap.next == ("ask_user",)
     assert snap.values["user_question"] == (
         "Вы про DSCR: Коэффициент покрытия обслуживания долга? Ответьте «да» или «нет»."
@@ -382,7 +397,53 @@ async def test_a_definition_that_starts_with_the_name_is_not_prefixed_twice() ->
         "icr", "ICR: EBITDA или EBIT к процентам. Подробности"
     )
     ranker = _ranker("dscr", {"dscr": 0.40, "icr": 0.30})
-    snap = await _turn(_graph(fas, ranker), QUESTION)
+    model = ScriptedModel().push_text("перевод")
+    snap = await _turn(_graph(fas, ranker, model, _book()), QUESTION)
     assert ranker.calls[1]["criteria"]["icr"] == "ICR: EBITDA или EBIT к процентам. Подробности"
     assert ranker.calls[1]["criteria"]["dscr"].startswith("DSCR: Коэффициент")
     assert "2. ICR: EBITDA или EBIT к процентам\n" in snap.values["user_question"]
+
+
+async def test_a_weak_metric_gives_way_to_a_row_that_exists() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    parser = FakeParser()
+    parser.rows[JOB] = [catalog_row("ebitda", "EBITDA")]
+    parser.axes = [{"id": "forecast", "periods": [{"period_key": "Y1"}]}]
+    parser.observations[(JOB, "ebitda")] = [
+        observation("ebitda", "Y1", "10", "C1", label="EBITDA")
+    ]
+    ranker = _ranker("dscr", {"dscr": 0.40, "icr": 0.30})
+    snap = await _turn(_graph(fas, ranker, ScriptedModel(), parser), "Какой EBITDA?")
+    assert snap.next == ()
+    assert snap.values["ask"] == {}
+    assert any(step.get("name") == "read_cells" for step in snap.values["steps"])
+    assert "10" in snap.values["draft"]
+    assert fas.ratio_calls == []
+
+
+async def test_a_weak_metric_without_a_row_asks_instead_of_not_understood() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    ranker = _ranker("dscr", {"dscr": 0.40, "icr": 0.30})
+    model = ScriptedModel().push_text("перевод")
+    snap = await _turn(_graph(fas, ranker, model, _book()), QUESTION)
+    assert snap.next == ("ask_user",)
+    assert snap.values["user_question"].startswith("Какой показатель вы имеете в виду?")
+    assert "Не понял" not in snap.values["user_question"]
+
+
+async def test_a_confident_metric_does_not_call_the_row_turn() -> None:
+    parser = _book()
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), parser), "Какой DSCR?")
+    assert parser.list_row_calls == []
+    assert "| 2015 |" in snap.values["draft"]
+
+
+async def test_no_deferred_menu_when_the_row_turn_is_not_for_the_question() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    ranker = _ranker("dscr", {"dscr": 0.40, "icr": 0.30})
+    model = ScriptedModel().push_text("Привет.")
+    snap = await _turn(_graph(fas, ranker, model, _book()), "Привет")
+    assert snap.next == ()
+    assert snap.values["ask"] == {}
+    assert snap.values["draft"] == "Привет."

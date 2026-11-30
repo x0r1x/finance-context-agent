@@ -291,8 +291,10 @@ def build_graph(
                 ],
                 "allow_none": True,
             }
-            logger.info("metric ask options=%d", len(menu))
+            logger.info("metric ask deferred options=%d", len(menu))
+            # Вопрос откладывается: model_node покажет его, только если ход строки строку не найдёт.
             return {
+                "deferred_ask": True,
                 "messages": messages,
                 "turn_messages": [],
                 "pending_tools": [],
@@ -1003,7 +1005,7 @@ def build_graph(
                 if not matched:
                     matched = _named_section_children(translated, catalog)
             if not matched:
-                return _spoken(
+                unclear = _spoken(
                     messages,
                     _UNCLEAR,
                     steps=steps,
@@ -1011,6 +1013,9 @@ def build_graph(
                     book_name=book_name,
                     evidence=evidence,
                 )
+                # Явный признак «строку не нашли»: по нему, а не по тексту, решается меню метрик.
+                unclear["row_not_found"] = True
+                return unclear
         if not matched:
             return None
         aspect = await _aspect(question)
@@ -1291,8 +1296,11 @@ def build_graph(
                 book_name=book_name,
                 owner=owner,
             )
+            deferred: dict[str, Any] | None = None
             if metric_reply is not None:
-                return metric_reply
+                if not metric_reply.pop("deferred_ask", False):
+                    return metric_reply
+                deferred = metric_reply
             picked = await _row_turn(
                 state,
                 messages,
@@ -1303,6 +1311,11 @@ def build_graph(
                 owner=owner,
             )
             if picked is not None:
+                if picked.pop("row_not_found", False) and deferred is not None:
+                    shown = len(deferred["ask"]["options"])
+                    logger.info("metric ask options=%d reason=row_not_found", shown)
+                    return deferred
+                picked.pop("row_not_found", None)
                 return picked
         result = await model.complete(
             messages=[
