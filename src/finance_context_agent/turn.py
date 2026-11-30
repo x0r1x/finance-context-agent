@@ -28,6 +28,7 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
         "ask": {},
         "user_question": "",
         "asked_questions": [],
+        "metric_declined": False,
     }
     if job_id:
         payload["job_id"] = job_id

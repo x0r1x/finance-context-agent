@@ -83,6 +83,7 @@ class AgentState(TypedDict, total=False):
     user_question: str
     ask: dict[str, Any]
     asked_questions: list[str]
+    metric_declined: bool
 
 
 def build_graph(
@@ -224,23 +225,10 @@ def build_graph(
         owner: str,
     ) -> dict[str, Any] | None:
         """Метрика из сервиса анализа: метрику выбирает CLM, значения строит код."""
-        if fas is None or ranker is None or not job_id:
+        if fas is None or ranker is None or not job_id or state.get("metric_declined"):
             return None
         steps = list(state.get("steps") or [])
         evidence = list(state.get("evidence") or [])
-
-        def spoken(text: str, **extra: Any) -> dict[str, Any]:
-            payload = _spoken(
-                messages,
-                text,
-                steps=steps,
-                job_id=job_id,
-                book_name=book_name,
-                evidence=evidence,
-            )
-            payload.update(extra)
-            return payload
-
         criteria: dict[str, str] = {}
         definitions: dict[str, str] = {}
         try:
@@ -276,6 +264,37 @@ def build_graph(
             scores[0] if scores else 0.0,
             scores[1] if len(scores) > 1 else 0.0,
         )
+        if decision.get("act") == "menu":
+            menu = [
+                key
+                for key in decision.get("keys") or []
+                if key != _NO_METRIC and key in definitions
+            ]
+            if not menu:
+                return None
+            ask = {
+                "kind": "metric_pick",
+                "source": "clm",
+                "options": [
+                    {"n": number, "metric": key, "label": _metric_label(key, definitions[key])}
+                    for number, key in enumerate(menu, start=1)
+                ],
+                "allow_none": True,
+            }
+            logger.info("metric ask options=%d", len(menu))
+            return {
+                "messages": messages,
+                "turn_messages": [],
+                "pending_tools": [],
+                "draft": "",
+                "steps": steps,
+                "job_id": job_id,
+                "book_name": book_name,
+                "evidence": evidence,
+                "user_question": _metric_ask_text(ask),
+                "ask": ask,
+                "nudge_now": False,
+            }
         metric = str(decision.get("key") or "")
         if decision.get("act") != "take" or not metric or metric == _NO_METRIC:
             return None
@@ -425,6 +444,34 @@ def build_graph(
             {"role": "assistant", "content": str(state.get("user_question") or "")},
         ]
         picked = _parse_pick(text, ask) if fas is not None else None
+        if picked is not None and ask.get("kind") == "metric_pick":
+            if picked["kind"] == "absent":
+                # Метрика не нужна: ход строки с исходным вопросом, а не с «0».
+                return {
+                    **new_turn_input(str(state.get("question") or "")),
+                    "messages": messages,
+                    "ask": {},
+                    "user_question": "",
+                    "asked_questions": [],
+                    "metric_declined": True,
+                }
+            metric = str(picked["option"]["metric"])
+            try:
+                definition = str((await fas.metric(owner, metric)).get("definition") or "")
+            except FasError:
+                definition = ""
+            messages.append({"role": "user", "content": text})
+            payload = await _metric_reply(
+                state,
+                messages,
+                question=str(state.get("question") or ""),
+                job_id=str(state.get("job_id") or ""),
+                book_name=str(state.get("book_name") or ""),
+                owner=owner,
+                metric=metric,
+                definition=definition,
+            )
+            return {"ask": {}, "user_question": "", **payload}
         if picked is None:
             # Не ответ на вопрос: пауза закрыта, текст идёт обычным новым вопросом.
             return {
@@ -1588,7 +1635,7 @@ _NO_METRIC = "none"
 
 # Предел длины X-User-Id у сервиса анализа.
 _ACTOR_LIMIT = 128
-_NO_ROW_WORDS = frozenset({"0", "ни одна", "нет такой"})
+_NO_ROW_WORDS = frozenset({"0", "ни одна", "ни один", "нет такой"})
 
 
 def _missing_subjects(needs_input: Any) -> list[str]:
@@ -1630,6 +1677,20 @@ def _option_line(option: dict[str, Any]) -> str:
     return f"{option['n']}. {label} ({sheet})" if sheet else f"{option['n']}. {label}"
 
 
+def _metric_label(metric: str, definition: str) -> str:
+    """Подпись метрики в меню: имя и определение до первой точки, не длиннее 80 знаков."""
+    short = definition.split(".", 1)[0].strip()[:80].rstrip()
+    return f"{metric.upper()}: {short}"
+
+
+def _metric_ask_text(ask: dict[str, Any]) -> str:
+    lines = "\n".join(f"{item['n']}. {item['label']}" for item in ask["options"])
+    return (
+        f"Какой показатель вы имеете в виду?\n\n{lines}\n\n"
+        "0 — ни один. Напишите номер или название показателя."
+    )
+
+
 def _ask_text(ask: dict[str, Any]) -> str:
     lines = "\n".join(_option_line(option) for option in ask["options"])
     return (
@@ -1657,7 +1718,12 @@ def _parse_pick(text: str, ask: dict[str, Any]) -> dict[str, Any] | None:
             if option.get("n") == number:
                 return {"kind": "set", "option": option}
         return None
-    named = [item for item in options if item.get("label") and _fold(str(item["label"])) == folded]
+    named = [
+        item
+        for item in options
+        if folded in {_fold(str(item.get("label") or "")), _fold(str(item.get("metric") or ""))}
+        and folded
+    ]
     return {"kind": "set", "option": named[0]} if len(named) == 1 else None
 
 

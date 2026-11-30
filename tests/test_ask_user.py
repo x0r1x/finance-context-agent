@@ -321,3 +321,78 @@ async def test_the_same_question_during_a_pause_shows_it_again() -> None:
     assert again["awaiting_user"] is True
     assert again["choices"][0]["message"]["content"] == first["choices"][0]["message"]["content"]
     assert fas.decisions == []
+
+
+def _menu_fas() -> FakeFas:
+    fas = _fas()
+    fas.add_metric("icr", "Коэффициент покрытия процентов")
+    fas.add_metric("adscr", "Среднегодовой DSCR")
+    return fas
+
+
+MENU = {"dscr": 0.40, "icr": 0.30, "adscr": 0.26, "none": 0.04}
+
+
+def _menu_ranker() -> FakeRanker:
+    return FakeRanker().push("books", BOOKS).push("dscr", MENU)
+
+
+async def test_a_number_picks_the_metric_from_the_menu() -> None:
+    fas = _menu_fas()
+    fas.analyses["dscr"] = _computed()
+    graph = _graph(fas, _menu_ranker())
+    snap = await _ask(graph)
+    assert snap.next == ("ask_user",)
+    snap = await _reply(graph, "1")
+    assert fas.ratio_calls[0]["metrics"] == ["dscr"]
+    assert "| 2015 | 1.88 |" in snap.values["draft"]
+    assert snap.values["ask"] == {}
+    assert snap.next == ()
+
+
+async def test_a_metric_name_picks_it_without_case() -> None:
+    fas = _menu_fas()
+    fas.analyses["icr"] = _computed()
+    graph = _graph(fas, _menu_ranker())
+    await _ask(graph)
+    await _reply(graph, "Icr")
+    assert fas.ratio_calls[0]["metrics"] == ["icr"]
+
+
+async def test_a_picked_metric_that_misses_a_concept_asks_the_service_question() -> None:
+    fas = _menu_fas()
+    graph = _graph(fas, _menu_ranker())
+    await _ask(graph)
+    snap = await _reply(graph, "1")
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["kind"] == "concept_pick"
+    snap = await _reply(graph, "2")
+    assert fas.decisions[0]["decisions"][0]["target"] == "bk2"
+    assert "| 2015 | 1.88 |" in snap.values["draft"]
+
+
+@pytest.mark.parametrize("word", ["0", "ни один", "Ни одна"])
+async def test_none_runs_the_row_turn_with_the_original_question(word: str) -> None:
+    fas = _menu_fas()
+    ranker = _menu_ranker().push("books", BOOKS)
+    model = ScriptedModel().push_text("Ответ по строкам.")
+    graph = _graph(fas, ranker, model)
+    await _ask(graph)
+    snap = await _reply(graph, word)
+    assert snap.values["question"] == QUESTION
+    assert snap.values["draft"] == "Ответ по строкам."
+    assert fas.ratio_calls == []
+    # После отказа CLM про метрику второй раз не спрашивают: только проверка темы.
+    assert len(ranker.calls) == 3
+    assert model.seen[0]["messages"][-1]["content"] == QUESTION
+
+
+async def test_another_text_after_the_menu_is_a_new_question() -> None:
+    fas = _menu_fas()
+    ranker = _menu_ranker().push("books", BOOKS).push("none", NONE)
+    model = ScriptedModel().push_text("Привет.")
+    graph = _graph(fas, ranker, model)
+    await _ask(graph)
+    snap = await _reply(graph, "Привет")
+    assert snap.values["question"] == "Привет"
+    assert fas.ratio_calls == []

@@ -154,13 +154,38 @@ async def test_the_none_choice_goes_on_to_the_row_turn() -> None:
     assert len(model.seen) == 1
 
 
-async def test_no_leader_goes_on_to_the_row_turn() -> None:
+async def test_a_menu_of_only_none_goes_on_to_the_row_turn() -> None:
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
-    ranker = _ranker("dscr", {"dscr": 0.40, "icr": 0.38, "none": 0.10})
+    ranker = _ranker("none", {"none": 0.40, "dscr": 0.10, "icr": 0.10})
     model = ScriptedModel().push_text("Привет.")
-    await _turn(_graph(fas, ranker, model), "Привет")
+    snap = await _turn(_graph(fas, ranker, model), "Привет")
     assert fas.ratio_calls == []
     assert len(model.seen) == 1
+    assert snap.next == ()
+
+
+async def test_no_leader_among_metrics_asks_which_one(caplog: pytest.LogCaptureFixture) -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)])).add_metric(
+        "adscr", "Среднегодовой DSCR. Подробности после точки"
+    )
+    ranker = _ranker("dscr", {"dscr": 0.40, "icr": 0.30, "adscr": 0.26, "none": 0.30})
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(fas, ranker), QUESTION)
+    assert snap.next == ("ask_user",)
+    assert snap.values["user_question"] == (
+        "Какой показатель вы имеете в виду?\n\n"
+        "1. DSCR: Коэффициент покрытия обслуживания долга\n"
+        "2. ICR: Коэффициент покрытия процентов\n"
+        "3. ADSCR: Среднегодовой DSCR\n\n"
+        "0 — ни один. Напишите номер или название показателя."
+    )
+    ask = snap.values["ask"]
+    assert (ask["kind"], ask["source"], ask["allow_none"]) == ("metric_pick", "clm", True)
+    assert [item["metric"] for item in ask["options"]] == ["dscr", "icr", "adscr"]
+    assert fas.ratio_calls == []
+    lines = [r.getMessage() for r in caplog.records]
+    assert "metric ask options=3" in lines
+    assert not any("DSCR в 2015" in line for line in lines)
 
 
 async def test_a_ranker_failure_goes_on_to_the_row_turn() -> None:
