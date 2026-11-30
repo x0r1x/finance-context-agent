@@ -555,3 +555,26 @@ async def test_an_uncomputed_metric_is_shown_when_the_row_turn_is_not_for_the_qu
         snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), FakeParser()), QUESTION)
     assert snap.values["draft"] == "dscr не посчитан: grain_unknown."
     assert "metric reply shown reason=row_none" in [r.getMessage() for r in caplog.records]
+
+
+async def test_a_failing_service_gives_way_to_a_row_that_exists(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    _failing_ratios(fas)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), _row_book()), "Какой EBITDA?")
+    assert snap.next == ()
+    assert "10" in snap.values["draft"]
+    assert "metric ratios unavailable status=503 code=unavailable" in [
+        r.getMessage() for r in caplog.records
+    ]
+
+
+async def test_a_failing_service_without_a_row_is_still_an_error() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    _failing_ratios(fas)
+    model = ScriptedModel().push_text("перевод")
+    graph = _graph(fas, _ranker(), model, _book())
+    with pytest.raises(FasError):
+        await graph.ainvoke(new_turn_input(QUESTION, JOB), run_config("t"), durability="sync")

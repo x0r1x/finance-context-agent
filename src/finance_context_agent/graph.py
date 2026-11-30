@@ -376,6 +376,10 @@ def build_graph(
                         "По строкам книги отвечаю как обычно."
                     ),
                 )
+            if defer:
+                # Сбой сервиса анализа не ломает ответ по строке: исключение ждёт хода строки.
+                logger.warning("metric ratios unavailable status=%s code=%s", exc.status, exc.code)
+                return deferrable("unavailable", spoken("", deferred_error=exc))
             raise
         rows = _metric_rows(analysis, metric)
         computed = [row for row in rows if row.get("status") == "computed" and _has_value(row)]
@@ -1321,8 +1325,10 @@ def build_graph(
             )
             deferred: dict[str, Any] | None = None
             deferred_kind = ""
+            deferred_error: FasError | None = None
             if metric_reply is not None:
                 deferred_kind = str(metric_reply.pop("deferred_kind", ""))
+                deferred_error = metric_reply.pop("deferred_error", None)
                 if not deferred_kind:
                     return metric_reply
                 deferred = metric_reply
@@ -1337,6 +1343,8 @@ def build_graph(
             )
             if picked is not None:
                 not_found = bool(picked.pop("row_not_found", False))
+                if not_found and deferred_error is not None:
+                    raise deferred_error
                 if not_found and deferred is not None:
                     if deferred_kind == "menu":
                         shown = len(deferred["ask"]["options"])
@@ -1345,6 +1353,8 @@ def build_graph(
                         logger.info("metric reply shown reason=row_not_found")
                     return deferred
                 return picked
+            if deferred_error is not None:
+                raise deferred_error
             if deferred is not None and deferred_kind != "menu":
                 # Ход строки не для этого вопроса, а метрика выбрана уверенно: её исход.
                 logger.info("metric reply shown reason=row_none")

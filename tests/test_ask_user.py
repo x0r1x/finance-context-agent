@@ -473,3 +473,18 @@ async def test_an_explicit_metric_choice_shows_its_outcome_at_once() -> None:
     await _ask(graph)
     snap = await _reply(graph, "1")
     assert snap.values["draft"] == "dscr не посчитан: grain_unknown."
+
+
+async def test_an_explicit_metric_choice_with_a_failing_service_raises() -> None:
+    from finance_context_agent.clients.fas import FasError
+
+    fas = _menu_fas()
+
+    async def ratios(user: str, job_id: str, metrics: list[str]) -> dict[str, Any]:
+        raise FasError(503, "unavailable", unavailable=True)
+
+    fas.ratios = ratios  # type: ignore[method-assign]
+    graph = _graph(fas, _menu_ranker(), _row_miss())
+    await _ask(graph)
+    with pytest.raises(FasError):
+        await _reply(graph, "1")
