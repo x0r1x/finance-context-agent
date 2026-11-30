@@ -44,13 +44,15 @@ class FasPending(FasError):
 
 
 def _problem_code(response: httpx.Response) -> tuple[str, bool, float | None]:
-    """``code``, ``retryable`` и ``retry_after`` из тела ошибки."""
+    """``code``, ``retryable`` и ``retry_after`` из тела ошибки (или заголовка Retry-After)."""
     try:
         body = response.json()
     except ValueError:
         body = None
+    header = response.headers.get("retry-after", "")
+    fallback = float(header) if header.replace(".", "", 1).isdigit() else None
     if not isinstance(body, dict):
-        return f"http_{response.status_code}", False, None
+        return f"http_{response.status_code}", False, fallback
     code = body.get("code")
     retry_after = body.get("retry_after")
     return (
@@ -58,7 +60,7 @@ def _problem_code(response: httpx.Response) -> tuple[str, bool, float | None]:
         body.get("retryable") is True,
         float(retry_after)
         if isinstance(retry_after, int | float) and not isinstance(retry_after, bool)
-        else None,
+        else fallback,
     )
 
 
@@ -242,29 +244,51 @@ class FasClient:
             except httpx.HTTPError as exc:
                 self._log(method, path, "error", started, attempt)
                 raise FasError(503, "unavailable", unavailable=True) from exc
-            self._log(method, path, response.status_code, started, attempt)
             if response.status_code < 400:
+                self._log(method, path, response.status_code, started, attempt)
                 return response
             code, retryable, retry_after = _problem_code(response)
-            waiting = retryable and (
-                response.status_code == 504
-                or (response.status_code == 409 and code == "request_in_progress")
+            # 429: сервис отказал до записи, поэтому повтор безопасен и для /decisions.
+            limited = response.status_code == 429
+            waiting = limited or (
+                retryable
+                and (
+                    response.status_code == 504
+                    or (response.status_code == 409 and code == "request_in_progress")
+                )
+            )
+            delay = min(max(retry_after or 0.0, _MIN_RETRY_SEC), _MAX_RETRY_SEC)
+            self._log(
+                method,
+                path,
+                response.status_code,
+                started,
+                attempt,
+                retry_in=delay if waiting and (retry or limited) else None,
             )
             if waiting:
-                delay = min(max(retry_after or 0.0, _MIN_RETRY_SEC), _MAX_RETRY_SEC)
-                if not retry or time.monotonic() + delay > deadline:
+                if not (retry or limited) or time.monotonic() + delay > deadline:
                     raise FasPending(response.status_code, code)
                 await self._sleep(delay)
                 continue
             raise FasError(response.status_code, code, unavailable=response.status_code >= 500)
 
     @staticmethod
-    def _log(method: str, path: str, status: object, started: float, attempt: int) -> None:
+    def _log(
+        method: str,
+        path: str,
+        status: object,
+        started: float,
+        attempt: int,
+        *,
+        retry_in: float | None = None,
+    ) -> None:
         logger.info(
-            "fas call method=%s path=%s status=%s ms=%d attempt=%d",
+            "fas call method=%s path=%s status=%s ms=%d attempt=%d%s",
             method,
             path,
             status,
             int((time.monotonic() - started) * 1000),
             attempt,
+            "" if retry_in is None else f" retry_in={retry_in}",
         )

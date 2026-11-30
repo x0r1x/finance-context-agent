@@ -341,3 +341,68 @@ def test_settings_defaults_switch_the_service_off() -> None:
     assert settings.fas_base_url == ""
     assert settings.fas_timeout_sec == 30
     assert settings.fas_wait_sec == 60
+
+
+async def test_429_is_retried_by_the_body_retry_after() -> None:
+    script = _Script().push(
+        "GET",
+        "/v1/metrics/dscr",
+        _problem(429, "rate_limited", retryable=True, retry_after=2),
+        httpx.Response(200, json={"id": "dscr", "definition": "d"}),
+    )
+    fas, sleeps = _client(script)
+    assert (await fas.metric("u", "dscr"))["definition"] == "d"
+    assert sleeps == [2.0]
+
+
+async def test_429_falls_back_to_the_retry_after_header() -> None:
+    limited = httpx.Response(
+        429,
+        json={"code": "too_many_inflight", "retryable": True},
+        headers={"Retry-After": "3"},
+    )
+    script = _Script().push(
+        "GET", "/v1/metrics/dscr", limited, httpx.Response(200, json={"definition": "d"})
+    )
+    fas, sleeps = _client(script)
+    await fas.metric("u", "dscr")
+    assert sleeps == [3.0]
+
+
+async def test_429_until_the_deadline_is_pending() -> None:
+    script = _Script().push(
+        "GET", "/v1/metrics/dscr", _problem(429, "rate_limited", retryable=True, retry_after=1)
+    )
+    fas, _ = _client(script, wait=0.6)
+    with pytest.raises(FasPending) as info:
+        await fas.metric("u", "dscr")
+    assert (info.value.status, info.value.code) == (429, "rate_limited")
+
+
+async def test_429_on_decisions_is_retried_with_the_same_key() -> None:
+    script = _Script().push(
+        "POST",
+        "/v1/books/job-1/decisions",
+        _problem(429, "book_busy", retryable=True, retry_after=1),
+        httpx.Response(200, json={"results": []}),
+    )
+    fas, sleeps = _client(script)
+    await fas.submit_decisions("u", "job-1", [{"kind": "concept.absent"}])
+    assert len(script.calls) == 2
+    assert script.calls[0].headers["idempotency-key"] == script.calls[1].headers["idempotency-key"]
+    assert sleeps == [1.0]
+
+
+async def test_the_wait_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    script = _Script().push(
+        "GET",
+        "/v1/metrics/dscr",
+        _problem(429, "rate_limited", retryable=True, retry_after=2),
+        httpx.Response(200, json={"definition": "d"}),
+    )
+    fas, _ = _client(script)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.clients.fas"):
+        await fas.metric("u", "dscr")
+    lines = [r.getMessage() for r in caplog.records]
+    assert any("status=429" in line and "retry_in=2.0" in line for line in lines)
+    assert not any("retry_in" in line for line in lines if "status=200" in line)
