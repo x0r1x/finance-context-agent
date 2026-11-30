@@ -158,6 +158,7 @@ class FasClient:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                self._log_pending("GET", path, deadline, f"504:{last}")
                 raise FasPending(504, last)
             wait_ms = min(_OPERATION_WAIT_MS, int(remaining * 1000))
             body = await self._json_call(
@@ -171,6 +172,7 @@ class FasClient:
                     raise FasError(502, "bad_operation")
                 return analysis_id
             if status in _DONE:
+                logger.warning("fas operation ended id=%s status=%s", operation_id, status)
                 raise FasError(502, f"operation_{status}")
 
     async def _call(
@@ -239,10 +241,17 @@ class FasClient:
                 # Сервис держит запрос, пока грузит книгу: таймаут — «ещё занят», а не «недоступен».
                 self._log(method, path, "timeout", started, attempt)
                 if not retry or time.monotonic() >= deadline:
+                    self._log_pending(method, path, deadline, "504:timeout")
                     raise FasPending(504, "timeout") from exc
                 continue
             except httpx.HTTPError as exc:
                 self._log(method, path, "error", started, attempt)
+                logger.warning(
+                    "fas unavailable method=%s path=%s reason=%s",
+                    method,
+                    path,
+                    type(exc).__name__,
+                )
                 raise FasError(503, "unavailable", unavailable=True) from exc
             if response.status_code < 400:
                 self._log(method, path, response.status_code, started, attempt)
@@ -268,10 +277,31 @@ class FasClient:
             )
             if waiting:
                 if not (retry or limited) or time.monotonic() + delay > deadline:
+                    self._log_pending(method, path, deadline, f"{response.status_code}:{code}")
                     raise FasPending(response.status_code, code)
                 await self._sleep(delay)
                 continue
-            raise FasError(response.status_code, code, unavailable=response.status_code >= 500)
+            unavailable = response.status_code >= 500
+            logger.warning(
+                "fas %s method=%s path=%s status=%s code=%s",
+                "unavailable" if unavailable else "refused",
+                method,
+                path,
+                response.status_code,
+                code,
+            )
+            raise FasError(response.status_code, code, unavailable=unavailable)
+
+    def _log_pending(self, method: str, path: str, deadline: float, last: str) -> None:
+        """Итог ожидания: срок вызова вышел, а сервис ещё занят."""
+        waited = time.monotonic() - (deadline - self._wait)
+        logger.warning(
+            "fas pending method=%s path=%s waited_ms=%d last=%s",
+            method,
+            path,
+            max(int(waited * 1000), 0),
+            last,
+        )
 
     @staticmethod
     def _log(

@@ -225,7 +225,19 @@ def build_graph(
         owner: str,
     ) -> dict[str, Any] | None:
         """Метрика из сервиса анализа: метрику выбирает CLM, значения строит код."""
-        if fas is None or ranker is None or not job_id or state.get("metric_declined"):
+        skip = (
+            "no_fas"
+            if fas is None
+            else "no_ranker"
+            if ranker is None
+            else "no_book"
+            if not job_id
+            else "declined"
+            if state.get("metric_declined")
+            else ""
+        )
+        if skip:
+            logger.info("metric skip reason=%s", skip)
             return None
         steps = list(state.get("steps") or [])
         evidence = list(state.get("evidence") or [])
@@ -240,15 +252,24 @@ def build_graph(
         for metric_id in metric_ids:
             try:
                 card = await fas.metric(owner, metric_id)
-            except FasError:
+            except FasError as exc:
+                logger.warning(
+                    "metric card skipped metric=%s status=%s code=%s",
+                    metric_id,
+                    exc.status,
+                    exc.code,
+                )
                 continue
             definition = str(card.get("definition") or "").strip()
-            if definition:
-                definitions[metric_id] = definition
-                # Имя метрики — в тексте варианта: CLM может не видеть ключей (эмулятор
-                # показывает модели только буквы и тексты), а в определении имени нет.
-                criteria[metric_id] = _named_definition(metric_id, definition)
+            if not definition:
+                logger.warning("metric card skipped metric=%s reason=no_definition", metric_id)
+                continue
+            definitions[metric_id] = definition
+            # Имя метрики — в тексте варианта: CLM может не видеть ключей (эмулятор
+            # показывает модели только буквы и тексты), а в определении имени нет.
+            criteria[metric_id] = _named_definition(metric_id, definition)
         if not criteria:
+            logger.warning("metric skip reason=empty_catalog")
             return None
         # Два вопроса одним вызовом: про показатель или нет, и какой именно. Варианта
         # «нет» среди метрик не держим: он размазывает вероятность между похожими метриками.
@@ -260,7 +281,11 @@ def build_graph(
                     "metric": (_METRIC_INSTRUCTIONS, criteria),
                 },
             )
-        except ModelError:
+        except ModelError as exc:
+            # Текст ошибки может нести тело ответа CLM, но не вопрос пользователя.
+            logger.warning(
+                "metric clm failed error=%s:%s", type(exc).__name__, str(exc)[:120]
+            )
             return None
         kind, choice = answers["kind"], answers["metric"]
         kind_decision = decide_margin(kind.probabilities, set(_KIND_CRITERIA), menu_open=False)
@@ -276,10 +301,12 @@ def build_graph(
             scores[1] if len(scores) > 1 else 0.0,
         )
         if kind_decision.get("act") != "take" or kind_decision.get("key") != "metric":
+            logger.info("metric not_chosen reason=kind_not_metric")
             return None
         if decision.get("act") == "menu":
             menu = [key for key in decision.get("keys") or [] if key in definitions]
             if not menu:
+                logger.info("metric not_chosen reason=empty_menu")
                 return None
             ask = {
                 # Один вариант: вопрос-подтверждение, а не меню из одного пункта.
@@ -309,6 +336,7 @@ def build_graph(
             }
         metric = str(decision.get("key") or "")
         if decision.get("act") != "take" or not metric:
+            logger.info("metric not_chosen reason=no_leader")
             return None
         return await _metric_reply(
             state,
@@ -358,17 +386,21 @@ def build_graph(
             if defer:
                 logger.info("metric reply deferred kind=%s", kind)
                 payload["deferred_kind"] = kind
+            else:
+                logger.info("metric reply kind=%s", kind)
             return payload
 
         try:
             analysis = await fas.ratios(owner, job_id, [metric])
-        except FasPending:
+        except FasPending as exc:
+            logger.warning("metric ratios pending code=%s", exc.code)
             return deferrable(
                 "pending",
                 spoken(f"Сервис анализа ещё загружает книгу. Спросите о {metric} через минуту."),
             )
         except FasError as exc:
             if exc.status == 409 and exc.code == "unsupported_builder_shape":
+                logger.warning("metric ratios shape_rejected code=%s", exc.code)
                 return deferrable(
                     "shape",
                     spoken(
@@ -380,6 +412,7 @@ def build_graph(
                 # Сбой сервиса анализа не ломает ответ по строке: исключение ждёт хода строки.
                 logger.warning("metric ratios unavailable status=%s code=%s", exc.status, exc.code)
                 return deferrable("unavailable", spoken("", deferred_error=exc))
+            logger.warning("metric ratios failed status=%s code=%s", exc.status, exc.code)
             raise
         rows = _metric_rows(analysis, metric)
         computed = [row for row in rows if row.get("status") == "computed" and _has_value(row)]
@@ -429,6 +462,7 @@ def build_graph(
             }
         )
         evidence = [*evidence, *cited]
+        logger.info("metric reply values metric=%s periods=%d", metric, len(shown))
         return spoken(text, calculations=[*list(state.get("calculations") or []), *calculations])
 
     async def _concept_ask(
@@ -442,6 +476,7 @@ def build_graph(
         """Вопрос сервиса анализа про недостающее понятие или ``None``, если спрашивать нечего."""
         subjects = _missing_subjects(needs_input)
         if not subjects and not any(row.get("status") == "input_absent" for row in rows):
+            logger.info("fas ask skipped metric=%s reason=no_missing_input", metric)
             return None
         try:
             questions = await fas.questions(owner, job_id)
@@ -470,6 +505,12 @@ def build_graph(
                 "options": options,
                 "allow_none": True,
             }
+        logger.info(
+            "fas ask none metric=%s subjects=%s questions=%d",
+            metric,
+            ",".join(subjects) or "-",
+            len(questions),
+        )
         return None
 
     async def ask_user(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
@@ -483,8 +524,12 @@ def build_graph(
             {"role": "assistant", "content": str(state.get("user_question") or "")},
         ]
         picked = _parse_pick(text, ask) if fas is not None else None
+        ask_kind = str(ask.get("kind") or "-")
+        if picked is not None:
+            logger.info("ask answered kind=%s choice=%s", ask_kind, picked["kind"])
         if picked is not None and ask.get("kind") in _METRIC_ASKS:
             if picked["kind"] == "absent":
+                logger.info("ask closed reason=declined kind=%s", ask_kind)
                 # Метрика не нужна: ход строки с исходным вопросом, а не с «0».
                 return {
                     **new_turn_input(str(state.get("question") or "")),
@@ -497,7 +542,13 @@ def build_graph(
             metric = str(picked["option"]["metric"])
             try:
                 definition = str((await fas.metric(owner, metric)).get("definition") or "")
-            except FasError:
+            except FasError as exc:
+                logger.warning(
+                    "metric card skipped metric=%s status=%s code=%s",
+                    metric,
+                    exc.status,
+                    exc.code,
+                )
                 definition = ""
             messages.append({"role": "user", "content": text})
             payload = await _metric_reply(
@@ -513,6 +564,8 @@ def build_graph(
             return {"ask": {}, "user_question": "", **payload}
         if picked is None:
             # Не ответ на вопрос: пауза закрыта, текст идёт обычным новым вопросом.
+            closed_reason = "no_fas" if fas is None else "not_a_choice"
+            logger.info("ask closed reason=%s kind=%s", closed_reason, ask_kind)
             return {
                 **new_turn_input(text),
                 "messages": messages,
@@ -1345,6 +1398,11 @@ def build_graph(
                 not_found = bool(picked.pop("row_not_found", False))
                 if not_found and deferred_error is not None:
                     raise deferred_error
+                if deferred is not None and not not_found:
+                    if deferred_kind == "menu":
+                        logger.info("metric ask dropped reason=row_found")
+                    else:
+                        logger.info("metric reply dropped reason=row_found kind=%s", deferred_kind)
                 if not_found and deferred is not None:
                     if deferred_kind == "menu":
                         shown = len(deferred["ask"]["options"])
@@ -1359,6 +1417,8 @@ def build_graph(
                 # Ход строки не для этого вопроса, а метрика выбрана уверенно: её исход.
                 logger.info("metric reply shown reason=row_none")
                 return deferred
+            if deferred is not None:
+                logger.info("metric ask dropped reason=row_none")
         result = await model.complete(
             messages=[
                 _system(book_name, job_id, prior_user, prior_answer),

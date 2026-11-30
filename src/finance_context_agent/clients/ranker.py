@@ -119,16 +119,23 @@ class RankerClient:
                     MAX_OPTIONS,
                 )
                 raise ModelError("too_many_options")
-        body = await self._post(
-            state,
-            {
-                name: {"type": "choice", "instructions": instructions, "criteria": criteria}
-                for name, (instructions, criteria) in questions.items()
-            },
-        )
-        answers = {
-            name: _choice(body, criteria, name) for name, (_text, criteria) in questions.items()
-        }
+        try:
+            body = await self._post(
+                state,
+                {
+                    name: {"type": "choice", "instructions": instructions, "criteria": criteria}
+                    for name, (instructions, criteria) in questions.items()
+                },
+            )
+            answers = {
+                name: _choice(body, criteria, name)
+                for name, (_text, criteria) in questions.items()
+            }
+        except ModelError as exc:
+            logger.warning(
+                "ranker choose_many failed questions=%s error=%s", "+".join(questions), exc
+            )
+            raise
         logger.info("ranker post %s %s", self._url, "+".join(questions))
         return answers
 
