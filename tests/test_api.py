@@ -275,12 +275,31 @@ async def test_a_failed_model_call_is_continued() -> None:
         failed = await client.post("/v1/chat/completions", json=_payload(MODEL_QUESTION))
         assert failed.status_code == 503
         assert failed.json()["error"] == "upstream_unavailable"
-        continued = await client.post("/v1/chat/completions", json=_payload("другой вопрос"))
+        continued = await client.post("/v1/chat/completions", json=_payload(MODEL_QUESTION))
     assert continued.status_code == 200
     assert continued.json()["choices"][0]["message"]["content"] == "Продолжаю."
     snap = await graph.aget_state(_local_config(THREAD))
     assert snap.values["question"] == MODEL_QUESTION
     _assert_reached_model(model, calls=2)
+
+
+@pytest.mark.asyncio
+async def test_another_question_after_a_failed_turn_gets_its_own_answer() -> None:
+    parser = FakeParser()
+    _ready(parser)
+    model = ScriptedModel().fail().push_text("Ответ на новый вопрос.")
+    app, graph = _app(parser, model)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        failed = await client.post("/v1/chat/completions", json=_payload(MODEL_QUESTION))
+        assert failed.status_code == 503
+        fresh = await client.post("/v1/chat/completions", json=_payload("Здравствуйте"))
+    assert fresh.status_code == 200
+    assert fresh.json()["choices"][0]["message"]["content"] == "Ответ на новый вопрос."
+    snap = await graph.aget_state(_local_config(THREAD))
+    assert snap.values["question"] == "Здравствуйте"
+    assert snap.next == ()
+    last = model.seen[-1]["messages"][-1]
+    assert (last["role"], last["content"]) == ("user", "Здравствуйте")
 
 
 @pytest.mark.asyncio

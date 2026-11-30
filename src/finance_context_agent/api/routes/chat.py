@@ -33,6 +33,7 @@ from finance_context_agent.clients.registry import owner_key
 from finance_context_agent.intake import Attachment, attachments_from, text_of
 from finance_context_agent.session import (
     JobMismatchError,
+    abandoned_turn,
     decide_input,
     derived_thread_id,
     dialog_key,
@@ -165,6 +166,12 @@ async def _run(
             if repeat_pause:
                 ensure_same_job(snapshot, job_id)
             else:
+                if abandoned_turn(snapshot, text):
+                    # Оборванный ход закрываем, как при привязке книги: у check одно ребро в END.
+                    await graph.aupdate_state(
+                        config, {"ask": {}, "user_question": ""}, as_node="check"
+                    )
+                    logger.info("turn abandoned: new question replaces the unfinished one")
                 payload = decide_input(snapshot, text, job_id, history)
                 try:
                     await graph.ainvoke(payload, config, durability="sync")
