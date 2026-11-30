@@ -294,7 +294,7 @@ def build_graph(
             logger.info("metric ask deferred options=%d", len(menu))
             # Вопрос откладывается: model_node покажет его, только если ход строки строку не найдёт.
             return {
-                "deferred_ask": True,
+                "deferred_kind": "menu",
                 "messages": messages,
                 "turn_messages": [],
                 "pending_tools": [],
@@ -319,6 +319,7 @@ def build_graph(
             owner=owner,
             metric=metric,
             definition=definitions[metric],
+            defer=True,
         )
 
     async def _metric_reply(
@@ -331,8 +332,13 @@ def build_graph(
         owner: str,
         metric: str,
         definition: str,
+        defer: bool = False,
     ) -> dict[str, Any]:
-        """Значения метрики или вопрос пользователю, если сервису не хватает понятия."""
+        """Значения метрики или вопрос пользователю, если сервису не хватает понятия.
+
+        ``defer``: любой исход, кроме посчитанных значений, помечается ``deferred_kind``.
+        Его покажет ``model_node``, если ход строки строку не найдёт.
+        """
         steps = list(state.get("steps") or [])
         evidence = list(state.get("evidence") or [])
 
@@ -348,15 +354,27 @@ def build_graph(
             payload.update(extra)
             return payload
 
+        def deferrable(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if defer:
+                logger.info("metric reply deferred kind=%s", kind)
+                payload["deferred_kind"] = kind
+            return payload
+
         try:
             analysis = await fas.ratios(owner, job_id, [metric])
         except FasPending:
-            return spoken(f"Сервис анализа ещё загружает книгу. Спросите о {metric} через минуту.")
+            return deferrable(
+                "pending",
+                spoken(f"Сервис анализа ещё загружает книгу. Спросите о {metric} через минуту."),
+            )
         except FasError as exc:
             if exc.status == 409 and exc.code == "unsupported_builder_shape":
-                return spoken(
-                    "Метрики для этой книги недоступны: сервис анализа не принял её форму. "
-                    "По строкам книги отвечаю как обычно."
+                return deferrable(
+                    "shape",
+                    spoken(
+                        "Метрики для этой книги недоступны: сервис анализа не принял её форму. "
+                        "По строкам книги отвечаю как обычно."
+                    ),
                 )
             raise
         rows = _metric_rows(analysis, metric)
@@ -367,7 +385,9 @@ def build_graph(
             needs = analysis.get("needs_input")
             ask = await _concept_ask(owner, job_id, metric, rows, needs, asked)
             if ask is None:
-                return spoken(_metric_gap(metric, rows, analysis.get("needs_input")))
+                return deferrable(
+                    "gap", spoken(_metric_gap(metric, rows, analysis.get("needs_input")))
+                )
             logger.info(
                 "fas ask job_id=%s question_id=%s subject=%s options=%d",
                 job_id,
@@ -375,20 +395,23 @@ def build_graph(
                 ask["subject"],
                 len(ask["options"]),
             )
-            return {
-                "messages": messages,
-                "turn_messages": [],
-                "pending_tools": [],
-                "draft": "",
-                "steps": steps,
-                "job_id": job_id,
-                "book_name": book_name,
-                "evidence": evidence,
-                "user_question": _ask_text(ask),
-                "ask": ask,
-                "asked_questions": [*asked, ask["question_id"]],
-                "nudge_now": False,
-            }
+            return deferrable(
+                "concept_ask",
+                {
+                    "messages": messages,
+                    "turn_messages": [],
+                    "pending_tools": [],
+                    "draft": "",
+                    "steps": steps,
+                    "job_id": job_id,
+                    "book_name": book_name,
+                    "evidence": evidence,
+                    "user_question": _ask_text(ask),
+                    "ask": ask,
+                    "asked_questions": [*asked, ask["question_id"]],
+                    "nudge_now": False,
+                },
+            )
         named = _periods_in_question(question, computed)
         shown = [row for row in computed if str(row.get("period_id")) in named] or computed
         text, cited, calculations = _metric_table(
@@ -1297,8 +1320,10 @@ def build_graph(
                 owner=owner,
             )
             deferred: dict[str, Any] | None = None
+            deferred_kind = ""
             if metric_reply is not None:
-                if not metric_reply.pop("deferred_ask", False):
+                deferred_kind = str(metric_reply.pop("deferred_kind", ""))
+                if not deferred_kind:
                     return metric_reply
                 deferred = metric_reply
             picked = await _row_turn(
@@ -1311,12 +1336,19 @@ def build_graph(
                 owner=owner,
             )
             if picked is not None:
-                if picked.pop("row_not_found", False) and deferred is not None:
-                    shown = len(deferred["ask"]["options"])
-                    logger.info("metric ask options=%d reason=row_not_found", shown)
+                not_found = bool(picked.pop("row_not_found", False))
+                if not_found and deferred is not None:
+                    if deferred_kind == "menu":
+                        shown = len(deferred["ask"]["options"])
+                        logger.info("metric ask options=%d reason=row_not_found", shown)
+                    else:
+                        logger.info("metric reply shown reason=row_not_found")
                     return deferred
-                picked.pop("row_not_found", None)
                 return picked
+            if deferred is not None and deferred_kind != "menu":
+                # Ход строки не для этого вопроса, а метрика выбрана уверенно: её исход.
+                logger.info("metric reply shown reason=row_none")
+                return deferred
         result = await model.complete(
             messages=[
                 _system(book_name, job_id, prior_user, prior_answer),

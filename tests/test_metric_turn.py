@@ -409,9 +409,7 @@ async def test_a_weak_metric_gives_way_to_a_row_that_exists() -> None:
     parser = FakeParser()
     parser.rows[JOB] = [catalog_row("ebitda", "EBITDA")]
     parser.axes = [{"id": "forecast", "periods": [{"period_key": "Y1"}]}]
-    parser.observations[(JOB, "ebitda")] = [
-        observation("ebitda", "Y1", "10", "C1", label="EBITDA")
-    ]
+    parser.observations[(JOB, "ebitda")] = [observation("ebitda", "Y1", "10", "C1", label="EBITDA")]
     ranker = _ranker("dscr", {"dscr": 0.40, "icr": 0.30})
     snap = await _turn(_graph(fas, ranker, ScriptedModel(), parser), "Какой EBITDA?")
     assert snap.next == ()
@@ -447,3 +445,113 @@ async def test_no_deferred_menu_when_the_row_turn_is_not_for_the_question() -> N
     assert snap.next == ()
     assert snap.values["ask"] == {}
     assert snap.values["draft"] == "Привет."
+
+
+def _row_book() -> FakeParser:
+    """Книга со строкой EBITDA: ход строки на вопрос «Какой EBITDA?» отвечает по ней."""
+    parser = FakeParser()
+    parser.rows[JOB] = [catalog_row("ebitda", "EBITDA")]
+    parser.axes = [{"id": "forecast", "periods": [{"period_key": "Y1"}]}]
+    parser.observations[(JOB, "ebitda")] = [observation("ebitda", "Y1", "10", "C1", label="EBITDA")]
+    return parser
+
+
+_ABSENT = {"metric": "dscr", "period_id": "2015", "status": "input_absent", "cell_ids": []}
+_NOT_COMPUTED = {
+    "metric": "dscr",
+    "period_id": "2015",
+    "status": "not_computed",
+    "reason": "grain_unknown",
+}
+
+
+def _concept_question() -> dict[str, Any]:
+    return {
+        "question_id": "q1",
+        "kind": "concept",
+        "subject": "cfads",
+        "needed_by": ["dscr"],
+        "candidates": [{"binding_key": "bk1", "row_ref": "DCF|10|DCF!r3", "label": "CFADS"}],
+    }
+
+
+@pytest.mark.parametrize(
+    "analysis",
+    [
+        _analysis([_NOT_COMPUTED]),
+        _analysis([]),
+        _analysis([_ABSENT], needs_input=[{"kind": "concept", "subject": "cfads"}]),
+    ],
+)
+async def test_an_uncomputed_metric_gives_way_to_a_row_that_exists(
+    analysis: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    fas = _fas(analysis)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), _row_book()), "Какой EBITDA?")
+    assert snap.next == ()
+    assert "10" in snap.values["draft"]
+    assert "dscr" not in snap.values["draft"]
+    assert any(r.getMessage() == "metric reply deferred kind=gap" for r in caplog.records) or any(
+        r.getMessage() == "metric reply deferred kind=concept_ask" for r in caplog.records
+    )
+
+
+async def test_an_uncomputed_metric_without_a_row_says_so(caplog: pytest.LogCaptureFixture) -> None:
+    fas = _fas(_analysis([_NOT_COMPUTED]))
+    model = ScriptedModel().push_text("перевод")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(fas, _ranker(), model, _book()), QUESTION)
+    assert snap.values["draft"] == "dscr не посчитан: grain_unknown."
+    lines = [r.getMessage() for r in caplog.records]
+    assert "metric reply deferred kind=gap" in lines
+    assert "metric reply shown reason=row_not_found" in lines
+
+
+async def test_a_service_question_gives_way_to_a_row_that_exists() -> None:
+    fas = _fas(_analysis([_ABSENT], needs_input=[{"kind": "concept", "subject": "cfads"}]))
+    fas.question_list = [_concept_question()]
+    snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), _row_book()), "Какой EBITDA?")
+    assert snap.next == ()
+    assert snap.values["ask"] == {}
+    assert "10" in snap.values["draft"]
+
+
+async def test_a_service_question_without_a_row_pauses(caplog: pytest.LogCaptureFixture) -> None:
+    fas = _fas(_analysis([_ABSENT], needs_input=[{"kind": "concept", "subject": "cfads"}]))
+    fas.question_list = [_concept_question()]
+    model = ScriptedModel().push_text("перевод")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(fas, _ranker(), model, _book()), QUESTION)
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["kind"] == "concept_pick"
+    assert "metric reply deferred kind=concept_ask" in [r.getMessage() for r in caplog.records]
+
+
+async def test_a_loading_book_gives_way_to_a_row_that_exists() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    fas.pending = 1
+    snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), _row_book()), "Какой EBITDA?")
+    assert "10" in snap.values["draft"]
+
+
+async def test_a_rejected_shape_gives_way_to_a_row_that_exists() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+
+    async def ratios(user: str, job_id: str, metrics: list[str]) -> dict[str, Any]:
+        raise FasError(409, "unsupported_builder_shape")
+
+    fas.ratios = ratios  # type: ignore[method-assign]
+    snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), _row_book()), "Какой EBITDA?")
+    assert "10" in snap.values["draft"]
+    assert "не принял" not in snap.values["draft"]
+
+
+async def test_an_uncomputed_metric_is_shown_when_the_row_turn_is_not_for_the_question(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas(_analysis([_NOT_COMPUTED]))
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), FakeParser()), QUESTION)
+    assert snap.values["draft"] == "dscr не посчитан: grain_unknown."
+    assert "metric reply shown reason=row_none" in [r.getMessage() for r in caplog.records]

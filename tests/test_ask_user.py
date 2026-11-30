@@ -104,7 +104,7 @@ def _graph(
     parser.rows[JOB] = [catalog_row("traffic", "Traffic Evolution")]
     return build_graph(
         parser,
-        model or ScriptedModel(),
+        model or _row_miss(),
         saver or InMemorySaver(),
         Settings(_env_file=None),
         registry=registry or MemoryBookRegistry({owner_key("librechat", "alice"): [JOB]}),
@@ -210,7 +210,7 @@ async def test_the_exact_label_picks_the_option() -> None:
 async def test_another_text_becomes_a_new_question() -> None:
     fas = _fas()
     ranker = _ranker().push("books", BOOKS).push_metric("dscr", DSCR, kind="other")
-    model = ScriptedModel().push_text("Привет.")
+    model = _row_miss().push_text("Привет.")
     graph = _graph(fas, ranker, model)
     await _ask(graph)
     snap = await _reply(graph, "Привет")
@@ -224,7 +224,7 @@ async def test_another_text_becomes_a_new_question() -> None:
 async def test_a_number_out_of_range_is_a_new_question() -> None:
     fas = _fas()
     ranker = _ranker().push("books", BOOKS).push_metric("dscr", DSCR, kind="other")
-    model = ScriptedModel().push_text("Не понял.")
+    model = _row_miss().push_text("Не понял.")
     graph = _graph(fas, ranker, model)
     await _ask(graph)
     await _reply(graph, "9")
@@ -450,3 +450,26 @@ async def test_another_text_after_a_confirmation_is_a_new_question() -> None:
     snap = await _reply(graph, "Привет")
     assert snap.values["question"] == "Привет"
     assert fas.ratio_calls == []
+
+
+async def test_an_explicit_metric_choice_shows_its_outcome_at_once() -> None:
+    fas = _menu_fas()
+    fas.analyses["dscr"] = {
+        "analysis_id": "a2",
+        "result_data": {
+            "ratios": [
+                {
+                    "metric": "dscr",
+                    "period_id": "2015",
+                    "status": "not_computed",
+                    "reason": "grain_unknown",
+                }
+            ]
+        },
+        "citations": [],
+        "needs_input": [],
+    }
+    graph = _graph(fas, _menu_ranker(), _row_miss())
+    await _ask(graph)
+    snap = await _reply(graph, "1")
+    assert snap.values["draft"] == "dscr не посчитан: grain_unknown."
