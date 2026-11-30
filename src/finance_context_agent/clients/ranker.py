@@ -16,6 +16,8 @@ PICK_FLOOR = 0.55
 PICK_GAP = 0.15
 MENU_FLOOR = 0.25
 MENU_CAP = 8
+# Не больше вариантов в одном вопросе-выборе протокола /v1/systemone.
+MAX_OPTIONS = 26
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +68,11 @@ class RankerClient:
     async def choose(
         self, state: str, criteria: dict[str, str], *, ask_act: bool = False, ask_hold: bool = False
     ) -> Choice:
+        if len(criteria) > MAX_OPTIONS:
+            # Протокол /v1/systemone (vLLM structured decisions) подписывает варианты буквами A–Z
+            # и отвечает 400 на большее число. Не шлём заведомо отклонённый запрос.
+            logger.warning("ranker too many options count=%d limit=%d", len(criteria), MAX_OPTIONS)
+            raise ModelError("too_many_options")
         questions: dict[str, Any] = {
             "pick": {
                 "type": "choice",

@@ -81,3 +81,30 @@ def test_questions_key_wins_for_the_hold_too() -> None:
 def test_a_pick_without_a_hold_is_rejected_by_the_hold_reader() -> None:
     with pytest.raises(ModelError, match="ranker schema"):
         _hold({"questions": {"pick": _PICK}})
+
+
+# Протокол /v1/systemone (vLLM structured decisions): не больше 26 вариантов на вопрос,
+# варианты подписываются буквами A–Z. Больше — сервер отвечает 400.
+@pytest.mark.parametrize(("count", "sent"), [(26, True), (27, False)])
+async def test_more_than_26_options_are_not_sent(count: int, sent: bool) -> None:
+    import httpx
+
+    from finance_context_agent.clients.ranker import RankerClient
+
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200, json={"answers": {"pick": {"choice": "o0", "probabilities": {"o0": 1.0}}}}
+        )
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    criteria = {f"o{i}": f"вариант {i}" for i in range(count)}
+    if sent:
+        assert (await ranker.choose("вопрос", criteria)).key == "o0"
+    else:
+        with pytest.raises(ModelError):
+            await ranker.choose("вопрос", criteria)
+    assert bool(calls) is sent
