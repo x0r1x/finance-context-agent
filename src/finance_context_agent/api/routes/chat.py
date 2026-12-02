@@ -55,6 +55,11 @@ _JOB_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _FINAL_STATUSES = {"succeeded", "degraded", "failed"}
 
 
+def _building_text(name: str) -> str:
+    """Ответ про книгу, которая не успела собраться; срок не обещаем меньше реального."""
+    return f"Книга {name} собирается. Большие книги собираются до 40 минут — спросите о ней позже."
+
+
 def error(status: int, code: str) -> JSONResponse:
     return JSONResponse({"error": code}, status_code=status)
 
@@ -348,7 +353,7 @@ async def _take_files(
             if final in _FINAL_STATUSES:
                 lines.append(f"Парсер не смог разобрать {name}.")
             else:
-                lines.append(f"Книга {name} собирается. Спросите о ней через минуту.")
+                lines.append(_building_text(name))
         kind = "several" if accepted else "problem"
         return _Taken(reply="\n".join([*lines, *problems]), kind=kind)
     if not accepted:
@@ -360,7 +365,7 @@ async def _take_files(
     if final in _FINAL_STATUSES:
         return _Taken(reply=f"Парсер не смог разобрать {name}.", kind="failed")
     return _Taken(
-        reply=f"Книга {name} собирается. Спросите о ней через минуту.",
+        reply=_building_text(name),
         job_id=job_id,
         book_name=name,
         kind="building",

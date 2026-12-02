@@ -146,7 +146,9 @@ async def test_a_book_that_is_not_ready_in_time_is_reported_and_is_not_bound_to_
             client, _with_file(MODEL_QUESTION, _part("book.xlsx")), _bearer(KEY_LC)
         )
     assert response.status_code == 200
-    assert _reply(response) == "Книга book.xlsx собирается. Спросите о ней через минуту."
+    assert _reply(response) == (
+        "Книга book.xlsx собирается. Большие книги собираются до 40 минут — спросите о ней позже."
+    )
     assert response.json()["thread_id"] == THREAD
     assert model.seen == []
     assert len(parser.status_calls) >= 2
@@ -175,7 +177,9 @@ async def test_a_ready_book_can_be_named_after_a_file_that_did_not_finish() -> N
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
         first = await _send(client, _with_file(MODEL_QUESTION, _part("new.xlsx")), _bearer(KEY_LC))
         second = await _send(client, "Какой DSCR в old.xlsx", _bearer(KEY_LC))
-    assert _reply(first) == "Книга new.xlsx собирается. Спросите о ней через минуту."
+    assert _reply(first) == (
+        "Книга new.xlsx собирается. Большие книги собираются до 40 минут — спросите о ней позже."
+    )
     assert _reply(second) != "Книга ещё собирается."
     values = await _state(graph, "librechat", "alice")
     assert values["job_id"] == JOB
@@ -305,7 +309,7 @@ async def test_several_files_with_a_mixed_outcome_get_a_line_per_file() -> None:
         response = await _send(client, content, _bearer(KEY_LC))
     assert _reply(response).split("\n") == [
         "Загрузил книгу a.xlsx. Чтобы открыть её, напишите её имя.",
-        "Книга b.xlsx собирается. Спросите о ней через минуту.",
+        "Книга b.xlsx собирается. Большие книги собираются до 40 минут — спросите о ней позже.",
         "Парсер не смог разобрать c.xlsx.",
     ]
 
@@ -323,8 +327,8 @@ async def test_several_files_are_awaited_in_parallel() -> None:
         response = await _send(client, content, _bearer(KEY_LC))
         elapsed = time.monotonic() - started
     assert _reply(response).split("\n") == [
-        "Книга a.xlsx собирается. Спросите о ней через минуту.",
-        "Книга b.xlsx собирается. Спросите о ней через минуту.",
+        "Книга a.xlsx собирается. Большие книги собираются до 40 минут — спросите о ней позже.",
+        "Книга b.xlsx собирается. Большие книги собираются до 40 минут — спросите о ней позже.",
     ]
     assert elapsed < 0.35
 

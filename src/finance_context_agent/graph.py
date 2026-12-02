@@ -405,7 +405,11 @@ def build_graph(
             logger.warning("metric ratios pending code=%s", exc.code)
             return deferrable(
                 "pending",
-                spoken(f"Сервис анализа ещё загружает книгу. Спросите о {metric} через минуту."),
+                spoken(
+                    f"Сервис анализа ещё загружает книгу, посчитать {metric} пока нельзя. "
+                    "Спросите о нём позже.",
+                    gaps=[f"fas_pending:{metric}"],
+                ),
             )
         except FasError as exc:
             if exc.status == 409 and exc.code == "unsupported_builder_shape":
@@ -420,7 +424,8 @@ def build_graph(
                     "shape",
                     spoken(
                         "Метрики для этой книги недоступны: сервис анализа не принял её форму. "
-                        "По строкам книги отвечаю как обычно."
+                        "По строкам книги отвечаю как обычно.",
+                        gaps=[f"fas_shape_rejected:{metric}"],
                     ),
                 )
             if defer:
@@ -459,7 +464,8 @@ def build_graph(
                 return deferrable(
                     "foreign_ask",
                     spoken(
-                        asked_about + "Этой книги нет среди ваших, поэтому выбрать строку нельзя."
+                        asked_about + "Этой книги нет среди ваших, поэтому выбрать строку нельзя.",
+                        gaps=[f"book_not_in_registry:{metric}"],
                     ),
                 )
             if await registry.claim_owner(job_id, owner) != owner:
@@ -475,7 +481,8 @@ def build_graph(
                     "foreign_ask",
                     spoken(
                         asked_about + "Разметку этой книги ведёт другой пользователь, "
-                        "поэтому выбрать строку вы не можете."
+                        "поэтому выбрать строку вы не можете.",
+                        gaps=[f"not_owner:{metric}"],
                     ),
                 )
             logger.info(
@@ -793,7 +800,7 @@ def build_graph(
             )
         if outcome.status == "busy":
             return kept_open(
-                "Сервис анализа занят, выбор не записан. Ответьте ещё раз через минуту.",
+                "Сервис анализа занят, выбор не записан. Ответьте ещё раз чуть позже.",
                 outcome.status,
                 outcome.code,
             )

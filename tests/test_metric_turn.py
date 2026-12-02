@@ -293,8 +293,11 @@ async def test_pending_asks_to_come_back() -> None:
     fas.pending = 1
     snap = await _turn(_graph(fas, _ranker()), QUESTION)
     assert snap.values["draft"] == (
-        "Сервис анализа ещё загружает книгу. Спросите о dscr через минуту."
+        "Сервис анализа ещё загружает книгу, посчитать dscr пока нельзя. Спросите о нём позже."
     )
+    assert "через минуту" not in snap.values["draft"]
+    assert snap.values["satisfactory"] is False
+    assert snap.values["gaps"] == ["fas_pending:dscr"]
 
 
 async def test_an_unsupported_shape_says_so() -> None:
@@ -309,6 +312,8 @@ async def test_an_unsupported_shape_says_so() -> None:
         "Метрики для этой книги недоступны: сервис анализа не принял её форму. "
         "По строкам книги отвечаю как обычно."
     )
+    assert snap.values["satisfactory"] is False
+    assert snap.values["gaps"] == ["fas_shape_rejected:dscr"]
 
 
 def _failing_ratios(fas: FakeFas) -> None:

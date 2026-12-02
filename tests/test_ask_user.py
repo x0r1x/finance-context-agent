@@ -246,6 +246,8 @@ async def test_a_book_outside_the_registry_gets_a_note_and_no_owner(
     assert snap.values["ask"] == {}
     assert "«cfads»" in snap.values["draft"]
     assert "нет среди ваших" in snap.values["draft"]
+    assert snap.values["satisfactory"] is False
+    assert snap.values["gaps"] == ["book_not_in_registry:dscr"]
     assert fas.decisions == []
     assert await registry.claim_owner(JOB, "librechat:someone") == "librechat:someone"
     lines = [r.getMessage() for r in caplog.records]
@@ -501,7 +503,7 @@ _NOT_RECORDED = [
     ),
     (
         DecisionOutcome("busy", "book_busy"),
-        "Сервис анализа занят, выбор не записан. Ответьте ещё раз через минуту.",
+        "Сервис анализа занят, выбор не записан. Ответьте ещё раз чуть позже.",
     ),
     (DecisionOutcome("not_written", "timeout"), "Выбор не записан. Ответьте ещё раз."),
     (
@@ -753,6 +755,8 @@ async def test_the_second_user_gets_no_pause_and_no_decision(
     assert snap.values["ask"] == {}
     assert snap.values["asked_questions"] == []
     assert "Разметку этой книги ведёт другой пользователь" in snap.values["draft"]
+    assert snap.values["satisfactory"] is False
+    assert snap.values["gaps"] == ["not_owner:dscr"]
     assert fas.decisions == []
     lines = [r.getMessage() for r in caplog.records]
     assert "fas ask skipped job_id=job-1 reason=not_owner" in lines
