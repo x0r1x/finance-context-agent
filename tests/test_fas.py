@@ -1314,3 +1314,25 @@ async def test_cards_in_flight_are_limited_to_eight() -> None:
     catalog = await fas.metric_catalog("u")
     assert len(catalog) == 20
     assert state["max"] == 8
+
+
+async def test_a_catalog_that_always_answers_503_is_asked_once_and_the_cards_follow() -> None:
+    # Сервис без исправления отвечает на GET /v1/metrics 503 retryable на каждый запрос.
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        asked.append(path)
+        if path == "/v1/metrics":
+            return _problem(503, "dependency_unavailable", retryable=True, retry_after=1)
+        if path == "/v1/capabilities":
+            return httpx.Response(200, json={"metrics": ["dscr", "icr"]})
+        return httpx.Response(200, json=_indicator(path.rsplit("/", 1)[-1], "Определение"))
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    fas = FasClient("http://fas", client=http, wait=3.0)
+    started = time.monotonic()
+    catalog = await fas.metric_catalog("u")
+    assert asked.count("/v1/metrics") == 1
+    assert set(catalog) == {"dscr", "icr"}
+    assert time.monotonic() - started < 1.0

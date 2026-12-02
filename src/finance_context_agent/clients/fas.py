@@ -213,8 +213,11 @@ class FasClient:
         complete = True
         missing = total = 0
         try:
+            # Основной запрос: одна попытка и не больше трети срока. Старые сборки сервиса
+            # отвечают 503 на каждый запрос, повторы съели бы время карточек запасного пути.
             body = await asyncio.wait_for(
-                self._call("GET", "/v1/metrics", user), deadline - time.monotonic()
+                self._call("GET", "/v1/metrics", user, retry=False),
+                (deadline - started) / 3,
             )
             catalog, dropped = _catalog_definitions(body)
             source = "catalog"
@@ -665,10 +668,12 @@ class FasClient:
         method: str,
         path: str,
         user: str,
+        *,
+        retry: bool = True,
     ) -> Any:
         """GET без тела и без ключа. POST с ключом идут через ``_send``: ключ задаёт вызывающий."""
         deadline = time.monotonic() + self._wait
-        response = await self._send(method, path, user, deadline)
+        response = await self._send(method, path, user, deadline, retry=retry)
         return self._json(response)
 
     async def _json_call(
@@ -702,9 +707,14 @@ class FasClient:
         json_body: Any = None,
         key: str | None = None,
         reserve: float = 0.0,
+        retry: bool = True,
     ) -> httpx.Response:
-        """Один запрос с повторами до ``deadline - reserve``. ``reserve`` — запас на журнал."""
-        limit = deadline - reserve
+        """Один запрос с повторами до ``deadline - reserve``. ``reserve`` — запас на журнал.
+
+        ``retry=False``: одна попытка. Срок для повторов считается уже вышедшим, поэтому
+        любой ответ «подождите» (429, 503, 504) и таймаут чтения сразу становятся ошибкой.
+        """
+        limit = deadline - reserve if retry else time.monotonic()
         idem = None if key is None else key[:8]
         headers = {"X-User-Id": user, "X-Client-Id": CLIENT_ID}
         rid = current_request_id()

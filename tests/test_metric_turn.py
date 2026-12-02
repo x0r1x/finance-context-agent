@@ -694,6 +694,37 @@ async def test_too_many_winners_is_an_agent_error_not_a_clm_failure(
     assert not any("metric clm failed" in r.getMessage() for r in caplog.records)
 
 
+async def test_a_service_with_a_failing_catalog_still_gives_the_metric() -> None:
+    import httpx
+
+    from finance_context_agent.clients.fas import FasClient
+
+    analysis = _analysis([_ratio("2015", 1.5)])
+
+    catalog_asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/metrics":
+            catalog_asked.append(path)
+            body ={"code": "dependency_unavailable", "retryable": True, "retry_after": 1}
+            return httpx.Response(503, json=body)
+        if path == "/v1/capabilities":
+            return httpx.Response(200, json={"metrics": ["dscr", "icr"]})
+        if path.startswith("/v1/metrics/"):
+            metric_id = path.rsplit("/", 1)[-1]
+            card = {"id": metric_id, "definition": f"Показатель {metric_id}", "status": "active"}
+            return httpx.Response(200, json=card)
+        return httpx.Response(200, json=analysis)
+
+    fas = FasClient(
+        "http://fas", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)), wait=3.0
+    )
+    snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), _book()), QUESTION)  # type: ignore[arg-type]
+    assert "| 2015 | 1.50 |" in snap.values["draft"]
+    assert len(catalog_asked) == 1
+
+
 async def test_a_model_error_with_the_same_text_is_still_a_clm_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
