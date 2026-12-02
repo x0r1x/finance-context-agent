@@ -191,3 +191,22 @@ async def test_choose_many_rejects_a_missing_answer() -> None:
 
 
 _PICK_KIND = {"choice": "metric", "probabilities": {"metric": 0.8, "other": 0.2}}
+
+
+@pytest.mark.parametrize("many", [False, True])
+async def test_a_body_that_is_not_json_is_a_model_error(many: bool) -> None:
+    import httpx
+
+    from finance_context_agent.clients.ranker import RankerClient
+
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, text="<html>oops</html>"))
+    )
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    with pytest.raises(ModelError, match="ranker bad json") as caught:
+        if many:
+            await ranker.choose_many("в", {"kind": ("?", {"a": "a"})})
+        else:
+            await ranker.choose("в", {"a": "a"})
+    assert caught.value.status == 200
+    assert "oops" in caught.value.body

@@ -156,7 +156,14 @@ class RankerClient:
                 status=response.status_code,
                 body=response.text[:300],
             )
-        return response.json()
+        try:
+            return response.json()
+        except ValueError as exc:
+            # Тело не JSON (страница прокси, обрезанный ответ): это сбой CLM, а не ошибка агента.
+            logger.warning("ranker bad json status=%d", response.status_code)
+            raise ModelError(
+                "ranker bad json", status=response.status_code, body=response.text[:300]
+            ) from exc
 
 
 def decide_margin(
