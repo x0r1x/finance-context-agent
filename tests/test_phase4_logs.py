@@ -162,7 +162,7 @@ async def test_a_service_failure_that_is_raised_is_logged(caplog: pytest.LogCapt
     await metric._turn(graph, "Какой DSCR?")
     ask_graph = graph
 
-    async def ratios(user: str, job_id: str, metrics: list[str]) -> dict[str, Any]:
+    async def ratios(user: str, job_id: str, metrics: list[str], *, key: str) -> dict[str, Any]:
         raise FasError(500, "boom", unavailable=True)
 
     fas.ratios = ratios  # type: ignore[method-assign]
@@ -283,7 +283,7 @@ async def test_the_fas_client_logs_a_refusal(caplog: pytest.LogCaptureFixture) -
         lambda request: httpx.Response(409, json={"code": "unsupported_builder_shape"})
     )
     with pytest.raises(FasError):
-        await fas.ratios("u", "job-1", ["dscr"])
+        await fas.ratios("u", "job-1", ["dscr"], key="k-1")
     assert any(
         line.startswith("fas refused method=POST")
         and "status=409" in line
@@ -300,7 +300,7 @@ async def test_a_failed_operation_is_logged(caplog: pytest.LogCaptureFixture) ->
 
     fas = _fas_client(handler)
     with pytest.raises(FasError):
-        await fas.ratios("u", "job-1", ["dscr"])
+        await fas.ratios("u", "job-1", ["dscr"], key="k-1")
     assert "fas operation ended id=op1 status=failed" in _lines(caplog)
 
 

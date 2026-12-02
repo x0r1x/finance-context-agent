@@ -135,7 +135,10 @@ async def test_a_picked_metric_gives_a_table_with_citations() -> None:
     assert snap.values["satisfactory"] is True
     assert {item["cell"] for item in snap.values["citations"]} == {"U14", "U22"}
     assert {"kind": "metric", "metric": "dscr", "periods": ["2015", "2016"]} in snap.values["steps"]
-    assert fas.ratio_calls == [{"user": "local:local", "job_id": JOB, "metrics": ["dscr"]}]
+    assert len(fas.ratio_calls) == 1
+    call = fas.ratio_calls[0]
+    assert (call["user"], call["job_id"], call["metrics"]) == ("local:local", JOB, ["dscr"])
+    assert len(call["key"]) == 64
     results = {item["result"] for item in snap.values["calculations"]}
     assert {"1.88", "1.8829626812", "2.00", "2.0"} <= results
 
@@ -291,7 +294,7 @@ async def test_pending_asks_to_come_back() -> None:
 async def test_an_unsupported_shape_says_so() -> None:
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
 
-    async def ratios(user: str, job_id: str, metrics: list[str]) -> dict[str, Any]:
+    async def ratios(user: str, job_id: str, metrics: list[str], *, key: str) -> dict[str, Any]:
         raise FasError(409, "unsupported_builder_shape")
 
     fas.ratios = ratios  # type: ignore[method-assign]
@@ -303,7 +306,7 @@ async def test_an_unsupported_shape_says_so() -> None:
 
 
 def _failing_ratios(fas: FakeFas) -> None:
-    async def ratios(user: str, job_id: str, metrics: list[str]) -> dict[str, Any]:
+    async def ratios(user: str, job_id: str, metrics: list[str], *, key: str) -> dict[str, Any]:
         raise FasError(503, "unavailable", unavailable=True)
 
     fas.ratios = ratios  # type: ignore[method-assign]
@@ -538,7 +541,7 @@ async def test_a_loading_book_gives_way_to_a_row_that_exists() -> None:
 async def test_a_rejected_shape_gives_way_to_a_row_that_exists() -> None:
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
 
-    async def ratios(user: str, job_id: str, metrics: list[str]) -> dict[str, Any]:
+    async def ratios(user: str, job_id: str, metrics: list[str], *, key: str) -> dict[str, Any]:
         raise FasError(409, "unsupported_builder_shape")
 
     fas.ratios = ratios  # type: ignore[method-assign]

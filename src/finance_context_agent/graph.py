@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 import json
 import logging
@@ -223,6 +224,7 @@ def build_graph(
         job_id: str,
         book_name: str,
         owner: str,
+        config: RunnableConfig,
     ) -> dict[str, Any] | None:
         """Метрика из сервиса анализа: метрику выбирает CLM, значения строит код."""
         skip = (
@@ -347,6 +349,7 @@ def build_graph(
             owner=owner,
             metric=metric,
             definition=definitions[metric],
+            config=config,
             defer=True,
         )
 
@@ -360,12 +363,16 @@ def build_graph(
         owner: str,
         metric: str,
         definition: str,
+        config: RunnableConfig,
         defer: bool = False,
+        after_decision: bool = False,
     ) -> dict[str, Any]:
         """Значения метрики или вопрос пользователю, если сервису не хватает понятия.
 
         ``defer``: любой исход, кроме посчитанных значений, помечается ``deferred_kind``.
         Его покажет ``model_node``, если ход строки строку не найдёт.
+        ``after_decision``: пересчёт после записанного решения. Любой сбой сервиса, в том числе
+        «ещё считает», уходит вызывающему: он скажет, что выбор записан, а пересчёта нет.
         """
         steps = list(state.get("steps") or [])
         evidence = list(state.get("evidence") or [])
@@ -391,8 +398,15 @@ def build_graph(
             return payload
 
         try:
-            analysis = await fas.ratios(owner, job_id, [metric])
+            analysis = await fas.ratios(
+                owner,
+                job_id,
+                [metric],
+                key=_action_key(config, messages, f"ratios:{metric}", job_id=job_id),
+            )
         except FasPending as exc:
+            if after_decision:
+                raise
             logger.warning("metric ratios pending code=%s", exc.code)
             return deferrable(
                 "pending",
@@ -401,6 +415,12 @@ def build_graph(
         except FasError as exc:
             if exc.status == 409 and exc.code == "unsupported_builder_shape":
                 logger.warning("metric ratios shape_rejected code=%s", exc.code)
+                if after_decision:
+                    raise _NotRecomputed(
+                        "Метрики для этой книги недоступны: сервис анализа не принял её форму.",
+                        [f"recompute_failed:{metric}"],
+                        exc.code,
+                    ) from exc
                 return deferrable(
                     "shape",
                     spoken(
@@ -422,8 +442,38 @@ def build_graph(
             needs = analysis.get("needs_input")
             ask = await _concept_ask(owner, job_id, metric, rows, needs, asked)
             if ask is None:
+                gap = _metric_gap(metric, rows, analysis.get("needs_input"))
+                if after_decision:
+                    raise _NotRecomputed(gap, [f"not_computed:{metric}"], "not_computed")
+                return deferrable("gap", spoken(gap))
+            asked_about = (
+                "Сервис анализа спрашивает, какая строка книги соответствует понятию "
+                f"«{ask['subject']}» (нужно для {metric}). "
+            )
+            if job_id not in await registry.jobs(owner):
+                # Книги нет среди своих: владельцем её не делаем, выбрать строку нельзя.
+                logger.info("fas ask skipped job_id=%s reason=book_not_in_registry", job_id)
                 return deferrable(
-                    "gap", spoken(_metric_gap(metric, rows, analysis.get("needs_input")))
+                    "foreign_ask",
+                    spoken(
+                        asked_about + "Этой книги нет среди ваших, поэтому выбрать строку нельзя."
+                    ),
+                )
+            if await registry.claim_owner(job_id, owner) != owner:
+                # Решения по книге шлёт её владелец (§2): остальным вопрос сервиса — как справка.
+                logger.info("fas ask skipped job_id=%s reason=not_owner", job_id)
+                if after_decision:
+                    raise _NotRecomputed(
+                        asked_about + "Разметку этой книги ведёт другой пользователь.",
+                        [f"recompute_failed:{metric}"],
+                        "not_owner",
+                    )
+                return deferrable(
+                    "foreign_ask",
+                    spoken(
+                        asked_about + "Разметку этой книги ведёт другой пользователь, "
+                        "поэтому выбрать строку вы не можете."
+                    ),
                 )
             logger.info(
                 "fas ask job_id=%s question_id=%s subject=%s options=%d",
@@ -560,6 +610,7 @@ def build_graph(
                 owner=owner,
                 metric=metric,
                 definition=definition,
+                config=config,
             )
             return {"ask": {}, "user_question": "", **payload}
         if picked is None:
@@ -581,7 +632,7 @@ def build_graph(
         question_id = str(ask.get("question_id") or "")
         done = {"ask": {}, "user_question": ""}
 
-        def closed(reply_text: str) -> dict[str, Any]:
+        def closed(reply_text: str, gaps: list[str] | None = None) -> dict[str, Any]:
             return {
                 **done,
                 **_spoken(
@@ -591,7 +642,24 @@ def build_graph(
                     job_id=job_id,
                     book_name=book_name,
                     evidence=list(state.get("evidence") or []),
+                    gaps=gaps,
                 ),
+            }
+
+        def kept_open(reason: str, status: str, code: str | None) -> dict[str, Any]:
+            """Решение не записано: вопрос тот же, ответ на него можно дать ещё раз."""
+            logger.warning(
+                "fas decision kept open job_id=%s question_id=%s status=%s code=%s",
+                job_id,
+                question_id,
+                status,
+                code or "-",
+            )
+            # messages несёт ответ человека: следующее действие получит новый ключ идемпотентности.
+            return {
+                "ask": ask,
+                "user_question": f"{reason}\n\n{_ask_text(ask)}",
+                "messages": messages,
             }
 
         if len(owner) > _ACTOR_LIMIT:
@@ -602,6 +670,9 @@ def build_graph(
         if job_id not in await registry.jobs(owner):
             logger.warning("fas decision skipped job_id=%s reason=book_not_in_registry", job_id)
             return closed("Не могу записать решение в сервис анализа: этой книги нет среди ваших.")
+        if await registry.claim_owner(job_id, owner) != owner:
+            logger.warning("fas decision skipped job_id=%s reason=not_owner", job_id)
+            return closed("Разметку этой книги ведёт другой пользователь, ваш выбор не записан.")
         if picked["kind"] == "set":
             option = picked["option"]
             decision = {
@@ -619,19 +690,95 @@ def build_graph(
             decision["kind"],
             decision["target"] if picked["kind"] == "set" else "-",
         )
+        action = f"decision:{question_id}:{decision['target']}:{decision['value']}"
         try:
-            await fas.submit_decisions(owner, job_id, [decision])
-        except FasPending:
-            logger.warning(
-                "fas decision pending job_id=%s question_id=%s", job_id, question_id
+            outcome = await fas.submit_decisions(
+                owner,
+                job_id,
+                [decision],
+                key=_action_key(config, messages, action, job_id=job_id),
             )
-            return closed(
-                "Решение отправлено, сервис анализа ещё пересчитывает книгу. "
-                f"Спросите о {metric} через минуту."
+        except FasError as exc:
+            if exc.status == 409 and exc.code == "binding_conflict":
+                logger.warning(
+                    "fas decision conflict job_id=%s question_id=%s", job_id, question_id
+                )
+                return closed("Выбор для этой строки уже сделан.")
+            if exc.status not in _PROVEN_REFUSALS:
+                # 5xx и прочее: записано ли решение, неизвестно. Пауза остаётся.
+                logger.warning(
+                    "fas decision failed job_id=%s question_id=%s status=%s code=%s",
+                    job_id,
+                    question_id,
+                    exc.status,
+                    exc.code,
+                )
+                return kept_open(
+                    f"Не удалось записать выбор ({exc.code}). Ответьте ещё раз.",
+                    f"error_{exc.status}",
+                    exc.code,
+                )
+            logger.log(
+                logging.ERROR if exc.code in _AGENT_FAULT_CODES else logging.WARNING,
+                "fas decision refused job_id=%s question_id=%s status=%s code=%s",
+                job_id,
+                question_id,
+                exc.status,
+                exc.code,
+            )
+            return closed(f"Сервис анализа отказал ({exc.code}).")
+        if outcome.status == "rejected":
+            if outcome.code in _AGENT_FAULT_CODES:
+                logger.error(
+                    "fas decision rejected by contract job_id=%s question_id=%s code=%s",
+                    job_id,
+                    question_id,
+                    outcome.code,
+                )
+            if outcome.code == "supersede_required":
+                return kept_open(
+                    "Это понятие уже привязано к другой строке, выбор не записан.",
+                    outcome.status,
+                    outcome.code,
+                )
+            return kept_open(
+                f"Сервис анализа не принял выбор ({outcome.code}).", outcome.status, outcome.code
+            )
+        if outcome.status == "not_loaded":
+            return kept_open(
+                "Сервис анализа ещё загружает книгу, выбор не записан. Ответьте ещё раз позже.",
+                outcome.status,
+                outcome.code,
+            )
+        if outcome.status == "busy":
+            return kept_open(
+                "Сервис анализа занят, выбор не записан. Ответьте ещё раз через минуту.",
+                outcome.status,
+                outcome.code,
+            )
+        if outcome.status == "not_written":
+            return kept_open("Выбор не записан. Ответьте ещё раз.", outcome.status, outcome.code)
+        if outcome.status == "unknown":
+            return kept_open(
+                "Не удалось проверить, записан ли выбор. "
+                "Ответьте ещё раз: повтор не задвоит решение.",
+                outcome.status,
+                outcome.code,
+            )
+        if outcome.status != "accepted":
+            # Новый исход, которого здесь не знают, записью не считаем.
+            logger.error("fas decision unknown outcome job_id=%s status=%s", job_id, outcome.status)
+            return kept_open(
+                f"Не удалось записать выбор ({outcome.status}). Ответьте ещё раз.",
+                outcome.status,
+                outcome.code,
             )
         try:
             definition = str((await fas.metric(owner, metric)).get("definition") or "")
-        except FasError:
+        except FasError as exc:
+            logger.warning(
+                "metric card skipped metric=%s status=%s code=%s", metric, exc.status, exc.code
+            )
             definition = ""
         try:
             payload = await _metric_reply(
@@ -643,10 +790,28 @@ def build_graph(
                 owner=owner,
                 metric=metric,
                 definition=definition,
+                config=config,
+                after_decision=True,
             )
-        except FasPending:
+        except _NotRecomputed as exc:
+            logger.warning(
+                "fas recompute failed after decision job_id=%s metric=%s code=%s",
+                job_id,
+                metric,
+                exc.code,
+            )
+            return closed(f"Выбор записан. {exc.text}", gaps=exc.gaps)
+        except FasError as exc:
+            # Решение уже записано: второй раз его не шлём, пауза закрыта.
+            logger.warning(
+                "fas recompute failed after decision job_id=%s metric=%s code=%s",
+                job_id,
+                metric,
+                exc.code,
+            )
             return closed(
-                f"Сервис анализа ещё загружает книгу. Спросите о {metric} через минуту."
+                f"Выбор записан. Пересчитать {metric} не удалось — спросите о ней ещё раз.",
+                gaps=[f"recompute_failed:{metric}"],
             )
         return {**done, **payload}
 
@@ -1375,6 +1540,7 @@ def build_graph(
                 job_id=job_id,
                 book_name=book_name,
                 owner=owner,
+                config=config,
             )
             deferred: dict[str, Any] | None = None
             deferred_kind = ""
@@ -1711,6 +1877,7 @@ def _kept_observations(
 ) -> tuple[list[dict[str, Any]], bool]:
     raw = [item for item in (document.get("observations") or []) if isinstance(item, dict)]
     cut = bool(document.get("truncated")) or len(raw) > limit
+
     kept = [
         {key: value for key, value in item.items() if key != "concept_id"}
         for item in raw[:limit]
@@ -1765,6 +1932,47 @@ _METRIC_INSTRUCTIONS = "Какой показатель?"
 
 # Предел длины X-User-Id у сервиса анализа.
 _ACTOR_LIMIT = 128
+# Статусы, которыми сервис доказанно отказал до записи: только они закрывают паузу.
+_PROVEN_REFUSALS = frozenset({400, 404, 422})
+# Коды отказа, которые значат ошибку самого агента, а не обстоятельства: про них — ERROR в лог.
+_AGENT_FAULT_CODES = frozenset(
+    {
+        "invalid_argument",
+        "invalid_id",
+        "idempotency_key_reused",
+        "schema_invalid",
+        "unexpected_needs_confirm",
+    }
+)
+
+
+class _NotRecomputed(Exception):
+    """После записанного решения метрика не посчитана: ``text`` — ответ, ``gaps`` — причина."""
+
+    def __init__(self, text: str, gaps: list[str], code: str) -> None:
+        super().__init__(text)
+        self.text = text
+        self.gaps = gaps
+        self.code = code
+
+
+def _action_key(
+    config: RunnableConfig, messages: list[dict[str, Any]], action: str, *, job_id: str
+) -> str:
+    """Ключ идемпотентности одного действия человека (architecture.md §7).
+
+    Ключ — sha256 от чата, книги, числа сообщений на момент действия и самого действия. Новый ответ
+    человека добавляет сообщение и даёт новый ключ; повторы одного вызова (504, 429, таймаут)
+    идут с тем же ключом, и сервис не считает второй раз.
+    """
+    thread_id = str((config.get("configurable") or {}).get("thread_id") or "")
+    if not thread_id:
+        # Без чата ключи разных людей совпадут по числу сообщений: не падаем, но пишем в лог.
+        logger.warning("action key without thread_id action=%s", action)
+    raw = f"{thread_id}\n{job_id}\n{len(messages)}\n{action}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 _NO_ROW_WORDS = frozenset({"0", "ни одна", "ни один", "нет такой"})
 
 
@@ -1875,7 +2083,6 @@ def _parse_pick(text: str, ask: dict[str, Any]) -> dict[str, Any] | None:
         and folded
     ]
     return {"kind": "set", "option": named[0]} if len(named) == 1 else None
-
 
 
 def _metric_rows(analysis: dict[str, Any], metric: str) -> list[dict[str, Any]]:

@@ -11,10 +11,10 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from finance_context_agent.app import create_app
-from finance_context_agent.clients.fas import FasPending
+from finance_context_agent.clients.fas import DecisionOutcome, FasError, FasPending
 from finance_context_agent.clients.lock import MemoryThreadLock
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
-from finance_context_agent.graph import build_graph
+from finance_context_agent.graph import _action_key, build_graph
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
 from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel, catalog_row
@@ -113,8 +113,8 @@ def _graph(
     )
 
 
-def _config(user: str = "alice") -> dict[str, Any]:
-    return run_config("t", client="librechat", user_id=user)
+def _config(user: str = "alice", thread: str = "t") -> dict[str, Any]:
+    return run_config(thread, client="librechat", user_id=user)
 
 
 async def _ask(graph, config=None, question: str = QUESTION):
@@ -196,7 +196,9 @@ async def test_zero_says_the_row_is_absent() -> None:
     ]
     # Тот же вопрос второй раз не задаём, даже если сервис его ещё держит.
     assert snap.next == ()
+    assert snap.values["draft"].startswith("Выбор записан. ")
     assert "не хватает: cfads" in snap.values["draft"]
+    assert snap.values["gaps"] == ["not_computed:dscr"]
 
 
 async def test_the_exact_label_picks_the_option() -> None:
@@ -231,13 +233,23 @@ async def test_a_number_out_of_range_is_a_new_question() -> None:
     assert fas.decisions == []
 
 
-async def test_a_book_outside_the_registry_gets_no_decision() -> None:
+async def test_a_book_outside_the_registry_gets_a_note_and_no_owner(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     fas = _fas()
-    graph = _graph(fas, _ranker(), registry=MemoryBookRegistry())
-    await _ask(graph)
-    snap = await _reply(graph, "1")
+    registry = MemoryBookRegistry()
+    graph = _graph(fas, _ranker(), registry=registry)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(graph)
+    # Пауза не открыта, решения нет, а владельцем книга не стала.
+    assert snap.next == ()
+    assert snap.values["ask"] == {}
+    assert "«cfads»" in snap.values["draft"]
+    assert "нет среди ваших" in snap.values["draft"]
     assert fas.decisions == []
-    assert snap.values["draft"].startswith("Не могу записать решение в сервис анализа")
+    assert await registry.claim_owner(JOB, "librechat:someone") == "librechat:someone"
+    lines = [r.getMessage() for r in caplog.records]
+    assert "fas ask skipped job_id=job-1 reason=book_not_in_registry" in lines
 
 
 async def test_a_long_user_id_gets_no_decision(caplog: pytest.LogCaptureFixture) -> None:
@@ -254,22 +266,6 @@ async def test_a_long_user_id_gets_no_decision(caplog: pytest.LogCaptureFixture)
         "Не могу записать решение в сервис анализа: слишком длинный id пользователя."
     )
     assert any("fas decision skipped" in r.getMessage() for r in caplog.records)
-
-
-async def test_a_pending_decision_is_not_reported_as_lost(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    fas = _fas()
-    graph = _graph(fas, _ranker())
-    await _ask(graph)
-    fas.decision_error = FasPending(504, "deadline_exceeded")
-    with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
-        snap = await _reply(graph, "1")
-    assert snap.values["draft"] == (
-        "Решение отправлено, сервис анализа ещё пересчитывает книгу. Спросите о dscr через минуту."
-    )
-    assert len(fas.ratio_calls) == 1
-    assert any(r.getMessage().startswith("fas decision pending job_id=") for r in caplog.records)
 
 
 async def test_the_pause_survives_a_new_graph_on_the_same_checkpointer() -> None:
@@ -480,7 +476,7 @@ async def test_an_explicit_metric_choice_with_a_failing_service_raises() -> None
 
     fas = _menu_fas()
 
-    async def ratios(user: str, job_id: str, metrics: list[str]) -> dict[str, Any]:
+    async def ratios(user: str, job_id: str, metrics: list[str], *, key: str) -> dict[str, Any]:
         raise FasError(503, "unavailable", unavailable=True)
 
     fas.ratios = ratios  # type: ignore[method-assign]
@@ -488,3 +484,392 @@ async def test_an_explicit_metric_choice_with_a_failing_service_raises() -> None
     await _ask(graph)
     with pytest.raises(FasError):
         await _reply(graph, "1")
+
+
+_NOT_RECORDED = [
+    (
+        DecisionOutcome("rejected", "supersede_required"),
+        "Это понятие уже привязано к другой строке, выбор не записан.",
+    ),
+    (
+        DecisionOutcome("rejected", "unexpected_needs_confirm"),
+        "Сервис анализа не принял выбор (unexpected_needs_confirm).",
+    ),
+    (
+        DecisionOutcome("not_loaded", "operation_running"),
+        "Сервис анализа ещё загружает книгу, выбор не записан. Ответьте ещё раз позже.",
+    ),
+    (
+        DecisionOutcome("busy", "book_busy"),
+        "Сервис анализа занят, выбор не записан. Ответьте ещё раз через минуту.",
+    ),
+    (DecisionOutcome("not_written", "timeout"), "Выбор не записан. Ответьте ещё раз."),
+    (
+        DecisionOutcome("unknown", "down"),
+        "Не удалось проверить, записан ли выбор. Ответьте ещё раз: повтор не задвоит решение.",
+    ),
+    (
+        DecisionOutcome("unknown", "older_record"),
+        "Не удалось проверить, записан ли выбор. Ответьте ещё раз: повтор не задвоит решение.",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reason"),
+    _NOT_RECORDED,
+    ids=[f"{item[0].status}-{item[0].code}" for item in _NOT_RECORDED],
+)
+async def test_a_decision_that_is_not_recorded_keeps_the_question_open(
+    outcome: DecisionOutcome, reason: str
+) -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    first = await _ask(graph)
+    question = first.values["user_question"]
+    fas.decision_outcome = outcome
+    snap = await _reply(graph, "1")
+    assert snap.next == ("ask_user",)
+    assert snap.values["user_question"] == f"{reason}\n\n{question}"
+    assert "отправлено" not in snap.values["user_question"]
+    assert snap.values["ask"]["question_id"] == "q1"
+    assert len(fas.decisions) == 1
+    # Метрика не пересчитана: считали только один раз, до вопроса.
+    assert len(fas.ratio_calls) == 1
+    # Тот же вопрос, тот же список: «2» снова шлёт решение, на этот раз принятое.
+    fas.decision_outcome = None
+    snap = await _reply(graph, "2")
+    assert [d["decisions"][0]["target"] for d in fas.decisions] == ["bk1", "bk2"]
+    assert fas.decision_keys[0] != fas.decision_keys[1]
+    assert len(fas.ratio_calls) == 2
+    assert snap.next == ()
+    assert "| 2015 | 1.88 |" in snap.values["draft"]
+
+
+async def test_two_failed_answers_do_not_stack_the_reasons() -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    first = await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("busy", "book_busy")
+    await _reply(graph, "1")
+    fas.decision_outcome = DecisionOutcome("not_written", "timeout")
+    snap = await _reply(graph, "1")
+    assert snap.values["user_question"] == (
+        f"Выбор не записан. Ответьте ещё раз.\n\n{first.values['user_question']}"
+    )
+    assert len(set(fas.decision_keys)) == 2
+
+
+async def test_a_kept_open_question_is_logged_without_the_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("busy", "book_busy")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _reply(graph, "cfads итого")
+    lines = [r.getMessage() for r in caplog.records]
+    assert "fas decision kept open job_id=job-1 question_id=q1 status=busy code=book_busy" in lines
+    assert not any("итого" in line for line in lines)
+
+
+async def test_a_binding_conflict_closes_the_pause_and_is_not_sent_again() -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_error = FasError(409, "binding_conflict")
+    snap = await _reply(graph, "1")
+    assert snap.next == ()
+    assert snap.values["ask"] == {}
+    assert snap.values["draft"] == "Выбор для этой строки уже сделан."
+    assert fas.decisions == []
+    assert len(fas.ratio_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "level"),
+    [
+        (FasError(400, "invalid_argument"), logging.ERROR),
+        (FasError(400, "invalid_id"), logging.ERROR),
+        (FasError(422, "idempotency_key_reused"), logging.ERROR),
+        (FasError(404, "not_found"), logging.WARNING),
+        (FasError(422, "unprocessable"), logging.WARNING),
+    ],
+    ids=["invalid_argument", "invalid_id", "key_reused", "not_found", "unprocessable"],
+)
+async def test_another_service_error_closes_the_pause_with_its_code(
+    error: FasError, level: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_error = error
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "1")
+    assert snap.next == ()
+    assert snap.values["ask"] == {}
+    assert snap.values["draft"] == f"Сервис анализа отказал ({error.code})."
+    refused = [r for r in caplog.records if r.getMessage().startswith("fas decision refused")]
+    assert [r.levelno for r in refused] == [level]
+    assert f"code={error.code}" in refused[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [FasError(503, "unavailable", unavailable=True), FasPending(504, "deadline_exceeded")],
+    ids=["unavailable", "pending"],
+)
+async def test_a_failed_recount_after_a_recorded_decision_closes_the_pause(
+    error: FasError, caplog: pytest.LogCaptureFixture
+) -> None:
+    fas = _fas()
+    ranker = _ranker().push("books", BOOKS).push_metric("dscr", DSCR, kind="other")
+    model = _row_miss().push_text("Не понял.")
+    graph = _graph(fas, ranker, model)
+    await _ask(graph)
+    fas.ratio_error_after_decision = error
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "1")
+    assert snap.next == ()
+    assert snap.values["ask"] == {}
+    assert snap.values["draft"] == (
+        "Выбор записан. Пересчитать dscr не удалось — спросите о ней ещё раз."
+    )
+    assert snap.values["gaps"] == ["recompute_failed:dscr"]
+    assert len(fas.decisions) == 1
+    lines = [r.getMessage() for r in caplog.records]
+    expected = f"fas recompute failed after decision job_id=job-1 metric=dscr code={error.code}"
+    assert expected in lines
+    # Повтор «1» после закрытой паузы — новый вопрос, а не второе решение.
+    await _ask(graph, question="1")
+    assert len(fas.decisions) == 1
+
+
+async def test_a_missing_metric_card_after_a_decision_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+
+    async def metric(user: str, metric_id: str) -> dict[str, Any]:
+        raise FasError(404, "not_found")
+
+    fas.metric = metric  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "1")
+    assert "| 2015 | 1.88 |" in snap.values["draft"]
+    lines = [r.getMessage() for r in caplog.records]
+    assert "metric card skipped metric=dscr status=404 code=not_found" in lines
+
+
+async def test_the_recount_and_the_decision_get_their_own_keys() -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    await _reply(graph, "1")
+    keys = [call["key"] for call in fas.ratio_calls] + fas.decision_keys
+    assert len(keys) == 3
+    assert len(set(keys)) == 3
+    assert all(len(key) == 64 for key in keys)
+
+
+def test_the_action_key_depends_on_thread_book_message_count_and_action() -> None:
+    config = _config()
+    two = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]
+    three = [*two, {"role": "user", "content": "c"}]
+    base = _action_key(config, two, "ratios:dscr", job_id=JOB)
+    assert base == _action_key(config, [dict(m) for m in two], "ratios:dscr", job_id=JOB)
+    assert base != _action_key(config, three, "ratios:dscr", job_id=JOB)
+    assert base != _action_key(config, two, "ratios:icr", job_id=JOB)
+    assert base != _action_key(config, two, "ratios:dscr", job_id="job-2")
+    assert base != _action_key(_config(thread="other"), two, "ratios:dscr", job_id=JOB)
+    assert len(base) == 64
+
+
+def test_an_action_key_without_a_thread_is_logged_and_still_made(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
+        key = _action_key({"configurable": {}}, [], "ratios:dscr", job_id=JOB)
+    assert len(key) == 64
+    assert "action key without thread_id action=ratios:dscr" in [
+        r.getMessage() for r in caplog.records
+    ]
+
+
+async def test_needs_confirm_from_the_service_is_an_error_in_the_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("rejected", "unexpected_needs_confirm")
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
+        await _reply(graph, "1")
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert any("code=unexpected_needs_confirm" in r.getMessage() for r in errors)
+
+
+# Владелец решений: первый, кто записал книгу в реестр.
+
+
+def _two_users() -> MemoryBookRegistry:
+    return MemoryBookRegistry(
+        {owner_key("librechat", "alice"): [JOB], owner_key("librechat", "bob"): [JOB]}
+    )
+
+
+async def test_the_second_user_gets_the_question_as_text_after_the_owner_decided() -> None:
+    fas = _fas()
+    registry = _two_users()
+    graph = _graph(fas, _ranker(), registry=registry)
+    await _ask(graph, _config("alice"))
+    await _reply(graph, "2", _config("alice"))
+    assert len(fas.decisions) == 1
+    # Сервис снова спрашивает про cfads: у него одна привязка на книгу.
+    fas.analyses["dscr"] = _missing()
+    ranker = FakeRanker().push("books", BOOKS).push_metric("dscr", DSCR)
+    other = _graph(fas, ranker, registry=registry)
+    snap = await _ask(other, _config("bob", "t-bob"))
+    assert snap.next == ()
+    assert snap.values["ask"] == {}
+    draft = snap.values["draft"]
+    assert "cfads" in draft
+    assert "dscr" in draft
+    assert "другой пользователь" in draft
+    assert len(fas.decisions) == 1
+
+
+async def test_the_second_user_gets_no_pause_and_no_decision(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker(), registry=_two_users())
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(graph, _config("bob", "t-bob"))
+    assert snap.next == ()
+    assert snap.values["ask"] == {}
+    assert snap.values["asked_questions"] == []
+    assert "Разметку этой книги ведёт другой пользователь" in snap.values["draft"]
+    assert fas.decisions == []
+    lines = [r.getMessage() for r in caplog.records]
+    assert "fas ask skipped job_id=job-1 reason=not_owner" in lines
+
+
+async def test_the_owner_of_a_book_without_one_becomes_the_first_asked() -> None:
+    # Книга попала в реестр до правила о владельце: им становится тот, кто первым дошёл до вопроса.
+    fas = _fas()
+    registry = MemoryBookRegistry({owner_key("librechat", "alice"): [JOB]})
+    registry._owners.clear()
+    graph = _graph(fas, _ranker(), registry=registry)
+    snap = await _ask(graph, _config("alice"))
+    assert snap.next == ("ask_user",)
+    assert await registry.claim_owner(JOB, owner_key("librechat", "bob")) == "librechat:alice"
+
+
+async def test_a_user_who_lost_the_book_before_answering_sends_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    registry = _two_users()
+    graph = _graph(fas, _ranker(), registry=registry)
+    await _ask(graph, _config("alice"))
+    # Владельца сменили после того, как пауза открылась (книга закреплена за другим).
+    registry._owners[JOB] = owner_key("librechat", "bob")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "1", _config("alice"))
+    assert fas.decisions == []
+    assert snap.next == ()
+    assert snap.values["ask"] == {}
+    assert snap.values["draft"] == (
+        "Разметку этой книги ведёт другой пользователь, ваш выбор не записан."
+    )
+    assert "fas decision skipped job_id=job-1 reason=not_owner" in [
+        r.getMessage() for r in caplog.records
+    ]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        FasError(503, "unavailable", unavailable=True),
+        FasError(502, "bad_gateway", unavailable=True),
+        FasError(409, "something_else"),
+    ],
+    ids=["503", "502", "409"],
+)
+async def test_an_error_that_is_not_a_proven_refusal_keeps_the_question_open(
+    error: FasError,
+) -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    first = await _ask(graph)
+    fas.decision_error = error
+    snap = await _reply(graph, "1")
+    assert snap.next == ("ask_user",)
+    assert snap.values["user_question"] == (
+        f"Не удалось записать выбор ({error.code}). Ответьте ещё раз.\n\n"
+        f"{first.values['user_question']}"
+    )
+    assert snap.values["ask"]["question_id"] == "q1"
+    fas.decision_error = None
+    snap = await _reply(graph, "1")
+    assert snap.next == ()
+    assert len(fas.decisions) == 1
+
+
+async def test_an_unknown_outcome_status_keeps_the_question_open(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("brand_new")
+    with caplog.at_level(logging.ERROR, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "1")
+    assert snap.next == ("ask_user",)
+    assert snap.values["user_question"].startswith(
+        "Не удалось записать выбор (brand_new). Ответьте ещё раз."
+    )
+    assert any("fas decision unknown outcome" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_shape_the_service_rejects_after_a_recorded_decision_says_it_was_recorded() -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.ratio_error_after_decision = FasError(409, "unsupported_builder_shape")
+    snap = await _reply(graph, "1")
+    assert snap.next == ()
+    assert snap.values["draft"].startswith("Выбор записан. ")
+    assert "не принял её форму" in snap.values["draft"]
+    assert snap.values["gaps"] == ["recompute_failed:dscr"]
+    assert snap.values["satisfactory"] is False
+    assert len(fas.decisions) == 1
+
+
+async def test_a_metric_that_is_not_computed_after_a_decision_says_it_was_recorded() -> None:
+    fas = _fas()
+    fas.after_decision["dscr"] = {
+        "analysis_id": "a2",
+        "result_data": {
+            "ratios": [
+                {
+                    "metric": "dscr",
+                    "period_id": "2015",
+                    "status": "not_computed",
+                    "reason": "grain_unknown",
+                }
+            ]
+        },
+        "citations": [],
+        "needs_input": [],
+    }
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    snap = await _reply(graph, "1")
+    assert snap.values["draft"] == "Выбор записан. dscr не посчитан: grain_unknown."
+    assert snap.values["gaps"] == ["not_computed:dscr"]
+    assert snap.next == ()

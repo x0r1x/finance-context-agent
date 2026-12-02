@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Any
 
 import httpx
 import pytest
 
-from finance_context_agent.clients.fas import FasClient, FasError, FasPending
+from finance_context_agent.clients.fas import DecisionOutcome, FasClient, FasError, FasPending
 from finance_context_agent.settings import Settings
 
 
@@ -68,7 +69,7 @@ _QUESTIONS = "/v1/books/job-1/questions"
 async def test_actor_headers_and_idempotency_key_on_post() -> None:
     script = _Script().push("POST", _ANALYSES, httpx.Response(200, json=_ANALYSIS))
     fas, _ = _client(script)
-    body = await fas.ratios("librechat:alice", "job-1", ["dscr"])
+    body = await fas.ratios("librechat:alice", "job-1", ["dscr"], key="k-actor")
     assert body["analysis_id"] == "a1"
     request = script.calls[0]
     assert request.headers["x-user-id"] == "librechat:alice"
@@ -96,7 +97,7 @@ async def test_retries_504_with_the_same_key_and_waits_retry_after() -> None:
         httpx.Response(200, json=_ANALYSIS),
     )
     fas, sleeps = _client(script)
-    await fas.ratios("u", "job-1", ["dscr"])
+    await fas.ratios("u", "job-1", ["dscr"], key="k-1")
     assert len(script.calls) == 2
     assert script.calls[0].headers["idempotency-key"] == script.calls[1].headers["idempotency-key"]
     assert sleeps == [1.0]
@@ -110,33 +111,13 @@ async def test_retries_409_request_in_progress() -> None:
         httpx.Response(200, json=_ANALYSIS),
     )
     fas, sleeps = _client(script)
-    await fas.ratios("u", "job-1", ["dscr"])
+    await fas.ratios("u", "job-1", ["dscr"], key="k-1")
     assert script.calls[0].headers["idempotency-key"] == script.calls[1].headers["idempotency-key"]
     # retry_after нет: ждём нижнюю границу
     assert sleeps == [0.5]
 
 
 _DECISIONS = "/v1/books/job-1/decisions"
-
-
-@pytest.mark.parametrize(
-    "answer",
-    [
-        _problem(504, "deadline_exceeded", retryable=True, retry_after=1),
-        _problem(409, "request_in_progress", retryable=True, retry_after=1),
-        httpx.ReadTimeout("slow"),
-    ],
-    ids=["504", "409", "timeout"],
-)
-async def test_a_decision_is_not_repeated_while_the_service_recounts(answer: Any) -> None:
-    # Проверено вживую: 504 на /decisions приходит, когда решение уже записано и сервис
-    # пересчитывает книгу; повтор с тем же ключом только получает 409 до конца срока.
-    script = _Script().push("POST", _DECISIONS, answer)
-    fas, sleeps = _client(script)
-    with pytest.raises(FasPending):
-        await fas.submit_decisions("u", "job-1", [{"kind": "concept.absent"}])
-    assert len(script.calls) == 1
-    assert sleeps == []
 
 
 async def test_wait_is_clamped_to_five_seconds() -> None:
@@ -151,12 +132,13 @@ async def test_wait_is_clamped_to_five_seconds() -> None:
     assert sleeps == [5.0]
 
 
-async def test_each_call_gets_its_own_key() -> None:
+async def test_the_key_comes_from_the_caller_and_is_not_made_up() -> None:
     script = _Script().push("POST", _ANALYSES, httpx.Response(200, json=_ANALYSIS))
     fas, _ = _client(script)
-    await fas.ratios("u", "job-1", ["dscr"])
-    await fas.ratios("u", "job-1", ["dscr"])
-    assert script.calls[0].headers["idempotency-key"] != script.calls[1].headers["idempotency-key"]
+    await fas.ratios("u", "job-1", ["dscr"], key="action-a")
+    await fas.ratios("u", "job-1", ["dscr"], key="action-b")
+    keys = [call.headers["idempotency-key"] for call in script.calls]
+    assert keys == ["action-a", "action-b"]
 
 
 async def test_deadline_gives_pending_with_the_last_code() -> None:
@@ -213,7 +195,7 @@ async def test_accepted_analysis_waits_for_the_operation() -> None:
         )
     )
     fas, _ = _client(script)
-    body = await fas.ratios("u", "job-1", ["dscr"])
+    body = await fas.ratios("u", "job-1", ["dscr"], key="k-1")
     assert body["analysis_id"] == "a7"
     operation_calls = [c for c in script.calls if c.url.path == "/v1/operations/op1"]
     assert len(operation_calls) == 2
@@ -230,7 +212,7 @@ async def test_failed_operation_is_an_error(final: str) -> None:
     )
     fas, _ = _client(script)
     with pytest.raises(FasError) as info:
-        await fas.ratios("u", "job-1", ["dscr"])
+        await fas.ratios("u", "job-1", ["dscr"], key="k-1")
     assert info.value.code == f"operation_{final}"
 
 
@@ -242,14 +224,14 @@ async def test_operation_that_never_finishes_is_pending() -> None:
     )
     fas, _ = _client(script, wait=0.0)
     with pytest.raises(FasPending):
-        await fas.ratios("u", "job-1", ["dscr"])
+        await fas.ratios("u", "job-1", ["dscr"], key="k-1")
 
 
 async def test_4xx_is_an_error_with_the_code() -> None:
     script = _Script().push("POST", _ANALYSES, _problem(409, "unsupported_builder_shape"))
     fas, _ = _client(script)
     with pytest.raises(FasError) as info:
-        await fas.ratios("u", "job-1", ["dscr"])
+        await fas.ratios("u", "job-1", ["dscr"], key="k-1")
     assert (info.value.status, info.value.code) == (409, "unsupported_builder_shape")
     assert not info.value.unavailable
     assert len(script.calls) == 1
@@ -280,7 +262,7 @@ async def test_timeout_is_retried_with_the_same_key() -> None:
         httpx.Response(200, json=_ANALYSIS),
     )
     fas, _ = _client(script)
-    body = await fas.ratios("u", "job-1", ["dscr"])
+    body = await fas.ratios("u", "job-1", ["dscr"], key="k-1")
     assert body["analysis_id"] == "a1"
     assert len(script.calls) == 2
     assert script.calls[0].headers["idempotency-key"] == script.calls[1].headers["idempotency-key"]
@@ -382,14 +364,16 @@ async def test_429_until_the_deadline_is_pending() -> None:
 async def test_429_on_decisions_is_retried_with_the_same_key() -> None:
     script = _Script().push(
         "POST",
-        "/v1/books/job-1/decisions",
+        _DECISIONS,
         _problem(429, "book_busy", retryable=True, retry_after=1),
-        httpx.Response(200, json={"results": []}),
+        _ok(_accepted()),
     )
     fas, sleeps = _client(script)
-    await fas.submit_decisions("u", "job-1", [{"kind": "concept.absent"}])
-    assert len(script.calls) == 2
-    assert script.calls[0].headers["idempotency-key"] == script.calls[1].headers["idempotency-key"]
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "accepted"
+    posts = _posts(script)
+    assert len(posts) == 2
+    assert posts[0].headers["idempotency-key"] == posts[1].headers["idempotency-key"]
     assert sleeps == [1.0]
 
 
@@ -406,3 +390,725 @@ async def test_the_wait_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     lines = [r.getMessage() for r in caplog.records]
     assert any("status=429" in line and "retry_in=2.0" in line for line in lines)
     assert not any("retry_in" in line for line in lines if "status=200" in line)
+
+
+_DECISION = {
+    "kind": "concept.set",
+    "target": "bk2",
+    "value": "cfads",
+    "question_id": "q1",
+}
+
+
+def _accepted(index: int = 0) -> dict[str, Any]:
+    return {"index": index, "status": "accepted", "duplicate": False, "errors": []}
+
+
+def _ok(*results: dict[str, Any]) -> httpx.Response:
+    return httpx.Response(200, json={"results": list(results), "records": []})
+
+
+def _journal(*events: dict[str, Any], token: str | None = None) -> httpx.Response:
+    return httpx.Response(200, json={"items": list(events), "next_page_token": token})
+
+
+def _posts(script: _Script) -> list[httpx.Request]:
+    return [call for call in script.calls if call.method == "POST"]
+
+
+def _gets(script: _Script) -> list[httpx.Request]:
+    return [call for call in script.calls if call.method == "GET"]
+
+
+def _after_load_key(key: str) -> str:
+    return hashlib.sha256(f"{key}:after-load".encode()).hexdigest()
+
+
+_EVENT = {"seq": 3, "type": "concept.set", "target": "bk2", "value": "cfads", "question_id": "q1"}
+
+
+async def test_a_decision_the_service_accepted() -> None:
+    script = _Script().push("POST", _DECISIONS, _ok(_accepted()))
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert isinstance(outcome, DecisionOutcome)
+    assert (outcome.status, outcome.code) == ("accepted", None)
+    assert outcome.results[0]["status"] == "accepted"
+    assert _posts(script)[0].content == (
+        b'{"decisions":[{"kind":"concept.set","target":"bk2","value":"cfads","question_id":"q1"}]}'
+    )
+
+
+async def test_a_rejected_decision_keeps_the_first_error_code() -> None:
+    rejected = {
+        "index": 0,
+        "status": "rejected",
+        "errors": [{"code": "supersede_required"}, {"code": "other"}],
+    }
+    script = _Script().push("POST", _DECISIONS, _ok(rejected))
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("rejected", "supersede_required")
+
+
+async def test_needs_confirm_is_a_rejection_and_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    item = {"index": 0, "status": "needs_confirm", "errors": [], "warnings": [{"code": "x"}]}
+    script = _Script().push("POST", _DECISIONS, _ok(item))
+    fas, _ = _client(script)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
+        outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("rejected", "unexpected_needs_confirm")
+    assert any("unexpected needs_confirm" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"results": []},
+        {"results": "x"},
+        {},
+        {"results": [{"index": 0, "status": "maybe"}]},
+        {"results": [_accepted(), _accepted(1)]},
+    ],
+    ids=["empty", "not_a_list", "no_results", "unknown_status", "count_differs"],
+)
+async def test_a_body_that_is_not_a_record_goes_to_the_journal(body: dict[str, Any]) -> None:
+    # 200 пришёл, но results нечитаем: записано ли решение, знает только журнал.
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, httpx.Response(200, json=body))
+        .push("GET", _DECISIONS, _journal(), _journal(_EVENT))
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("accepted", "bad_decisions")
+    assert [call.method for call in script.calls] == ["GET", "POST", "GET"]
+
+
+async def test_a_body_that_is_not_a_record_and_an_empty_journal_is_not_written() -> None:
+    script = (
+        _Script().push("POST", _DECISIONS, _ok()).push("GET", _DECISIONS, _journal(), _journal())
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "not_written"
+
+
+async def test_a_body_that_is_not_json_goes_to_the_journal() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, httpx.Response(200, text="<html>"))
+        .push("GET", _DECISIONS, _journal(), _journal(_EVENT))
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("accepted", "bad_json")
+
+
+_LOAD_202 = httpx.Response(
+    202,
+    json={"id": "op9", "status": "running"},
+    headers={"Location": "/v1/operations/op9"},
+)
+
+
+async def test_202_waits_for_the_load_and_sends_the_decision_again_with_a_new_key() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, _LOAD_202, _ok(_accepted()))
+        .push(
+            "GET",
+            "/v1/operations/op9",
+            httpx.Response(200, json={"id": "op9", "status": "running"}),
+            httpx.Response(200, json={"id": "op9", "status": "succeeded", "result": {}}),
+        )
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "accepted"
+    posts = _posts(script)
+    assert [call.headers["idempotency-key"] for call in posts] == [
+        "k-1",
+        _after_load_key("k-1"),
+    ]
+    # Операции загрузки не нужен analysis_id: пустой result — не ошибка.
+
+
+async def test_202_that_never_finishes_loading_is_not_loaded() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, _LOAD_202)
+        .push("GET", "/v1/operations/op9", httpx.Response(200, json={"status": "running"}))
+    )
+    fas, _ = _client(script, wait=0.0)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "not_loaded"
+    assert len([call for call in script.calls if call.method == "POST"]) == 1
+
+
+async def test_a_failed_load_is_not_loaded_and_the_decision_is_not_sent_again() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, _LOAD_202)
+        .push("GET", "/v1/operations/op9", httpx.Response(200, json={"status": "failed"}))
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("not_loaded", "operation_failed")
+    assert len([call for call in script.calls if call.method == "POST"]) == 1
+
+
+async def test_a_broken_operation_poll_is_not_loaded() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, _LOAD_202)
+        .push("GET", "/v1/operations/op9", _problem(500, "boom"))
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("not_loaded", "boom")
+
+
+async def test_a_202_without_an_operation_is_not_loaded() -> None:
+    script = _Script().push("POST", _DECISIONS, httpx.Response(202, json={}))
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("not_loaded", "bad_operation")
+
+
+async def test_a_second_202_after_the_load_is_not_loaded_and_not_a_loop() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, _LOAD_202)
+        .push(
+            "GET",
+            "/v1/operations/op9",
+            httpx.Response(200, json={"status": "succeeded", "result": {}}),
+        )
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "not_loaded"
+    assert len([call for call in script.calls if call.method == "POST"]) == 2
+
+
+async def test_429_until_the_deadline_is_busy() -> None:
+    script = _Script().push(
+        "POST", _DECISIONS, _problem(429, "book_busy", retryable=True, retry_after=1)
+    )
+    fas, _ = _client(script, wait=0.6)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("busy", "book_busy")
+    # Отказ до записи: после снимка журнал не читаем.
+    assert [call.method for call in script.calls][-1] == "POST"
+    assert len(_gets(script)) == 1
+
+
+_UNKNOWN = [
+    _problem(504, "deadline_exceeded", retryable=True, retry_after=1),
+    _problem(409, "request_in_progress", retryable=True, retry_after=1),
+    httpx.ReadTimeout("slow"),
+]
+_UNKNOWN_IDS = ["504", "409", "timeout"]
+
+
+@pytest.mark.parametrize("answer", _UNKNOWN, ids=_UNKNOWN_IDS)
+async def test_an_unknown_outcome_with_the_decision_in_the_journal_is_accepted(
+    answer: Any,
+) -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, answer)
+        .push("GET", _DECISIONS, _journal(), _journal(_EVENT))
+    )
+    fas, _ = _client(script, wait=0.6)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "accepted"
+    journal = _gets(script)
+    assert len(journal) == 2
+    assert journal[1].url.params["page_size"] == "1000"
+
+
+@pytest.mark.parametrize("answer", _UNKNOWN, ids=_UNKNOWN_IDS)
+async def test_an_unknown_outcome_without_the_decision_in_the_journal_is_not_written(
+    answer: Any,
+) -> None:
+    other = {**_EVENT, "target": "bk1"}
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, answer)
+        .push("GET", _DECISIONS, _journal(), _journal(other))
+    )
+    fas, _ = _client(script, wait=0.6)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "not_written"
+
+
+async def test_an_unreadable_journal_is_unknown() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, _problem(504, "deadline_exceeded", retryable=True, retry_after=1))
+        .push("GET", _DECISIONS, _journal(), _problem(503, "down"))
+    )
+    fas, _ = _client(script, wait=0.6)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("unknown", "down")
+
+
+async def test_the_journal_is_read_page_by_page(caplog: pytest.LogCaptureFixture) -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, httpx.ReadTimeout("slow"))
+        .push(
+            "GET",
+            _DECISIONS,
+            _journal(),
+            _journal({"seq": 1, "type": "concept.set", "target": "x", "value": "y"}, token="2"),
+            _journal(_EVENT),
+        )
+    )
+    fas, _ = _client(script, wait=0.0)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.clients.fas"):
+        outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "accepted"
+    pages = [call.url.params.get("page_token") for call in _gets(script)]
+    # Снимок и проверка читают журнал по страницам до конца.
+    assert pages == [None, None, "2"]
+    lines = [r.getMessage() for r in caplog.records]
+    assert "fas decision journal checked job_id=job-1 found=true" in lines
+
+
+async def test_the_journal_match_needs_the_question_id() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, httpx.ReadTimeout("slow"))
+        .push("GET", _DECISIONS, _journal(), _journal({**_EVENT, "question_id": "q-other"}))
+    )
+    fas, _ = _client(script, wait=0.0)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "not_written"
+
+
+async def test_retries_of_a_decision_keep_one_key() -> None:
+    script = _Script().push(
+        "POST",
+        _DECISIONS,
+        _problem(504, "deadline_exceeded", retryable=True, retry_after=1),
+        httpx.ReadTimeout("slow"),
+        _problem(409, "request_in_progress", retryable=True, retry_after=1),
+        _ok(_accepted()),
+    )
+    fas, sleeps = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "accepted"
+    assert [call.headers["idempotency-key"] for call in _posts(script)] == ["k-1"] * 4
+    assert sleeps == [1.0, 1.0]
+
+
+async def test_sending_stops_early_to_leave_time_for_the_journal() -> None:
+    # Срок 1.2 с, запас на журнал четверть: пауза 1 с в срок отправки (0.9 с) не влезает.
+    script = (
+        _Script()
+        .push(
+            "POST",
+            _DECISIONS,
+            _problem(504, "deadline_exceeded", retryable=True, retry_after=1),
+            _ok(_accepted()),
+        )
+        .push("GET", _DECISIONS, _journal(), _journal(_EVENT))
+    )
+    fas, sleeps = _client(script, wait=1.2)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("accepted", "deadline_exceeded")
+    assert sleeps == []
+    assert [call.method for call in script.calls] == ["GET", "POST", "GET"]
+
+
+async def test_a_binding_conflict_is_raised() -> None:
+    script = _Script().push("POST", _DECISIONS, _problem(409, "binding_conflict"))
+    fas, _ = _client(script)
+    with pytest.raises(FasError) as info:
+        await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (info.value.status, info.value.code) == (409, "binding_conflict")
+
+
+async def test_the_call_log_has_the_first_8_chars_of_the_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    script = _Script().push("POST", _DECISIONS, _ok(_accepted()))
+    fas, _ = _client(script)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.clients.fas"):
+        await fas.submit_decisions("u", "job-1", [_DECISION], key="0123456789abcdef")
+    lines = [r.getMessage() for r in caplog.records]
+    assert any(line.startswith("fas call") and line.endswith("idem=01234567") for line in lines)
+    assert not any("0123456789abcdef" in line for line in lines)
+    assert any(line == "fas decision outcome job_id=job-1 status=accepted code=-" for line in lines)
+
+
+async def test_the_after_load_key_differs_in_the_log(caplog: pytest.LogCaptureFixture) -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, _LOAD_202, _ok(_accepted()))
+        .push("GET", "/v1/operations/op9", httpx.Response(200, json={"status": "succeeded"}))
+    )
+    fas, _ = _client(script)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.clients.fas"):
+        await fas.submit_decisions("u", "job-1", [_DECISION], key="0123456789abcdef")
+    posts = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("fas call method=POST")
+    ]
+    first_key = "0123456789abcdef"
+    assert posts[0].endswith("idem=01234567")
+    assert posts[1].endswith(f"idem={_after_load_key(first_key)[:8]}")
+    assert posts[0].split("idem=")[1] != posts[1].split("idem=")[1]
+
+
+# Транспорт: запрос не ушёл (ConnectError) или мог дойти (остальное).
+
+
+@pytest.mark.parametrize(
+    "error",
+    [httpx.ConnectError("refused"), httpx.ConnectTimeout("slow connect")],
+    ids=["connect_error", "connect_timeout"],
+)
+async def test_a_connect_failure_means_the_decision_was_not_sent(error: Exception) -> None:
+    script = _Script().push("POST", _DECISIONS, error)
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("not_written", "connect_failed")
+    # Запрос не дошёл: журнал не читаем, повтора нет.
+    assert [call.method for call in script.calls] == ["GET", "POST"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [httpx.ReadError("reset"), httpx.RemoteProtocolError("cut"), httpx.WriteError("pipe")],
+    ids=["read", "protocol", "write"],
+)
+async def test_another_transport_error_goes_to_the_journal(error: Exception) -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, error)
+        .push("GET", _DECISIONS, _journal(), _journal(_EVENT))
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "accepted"
+    assert [call.method for call in script.calls] == ["GET", "POST", "GET"]
+
+
+async def test_a_get_connect_error_is_still_unavailable() -> None:
+    script = _Script().push("GET", _QUESTIONS, httpx.ReadError("reset"))
+    fas, _ = _client(script)
+    with pytest.raises(FasError) as info:
+        await fas.questions("u", "job-1")
+    assert (info.value.status, info.value.code) == (503, "unavailable")
+
+
+# 503: retryable повторяем, как 504 (§7).
+
+
+async def test_a_retryable_503_is_repeated_with_the_same_key() -> None:
+    script = _Script().push(
+        "POST",
+        _DECISIONS,
+        _problem(503, "overloaded", retryable=True, retry_after=1),
+        _ok(_accepted()),
+    )
+    fas, sleeps = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "accepted"
+    assert sleeps == [1.0]
+    posts = _posts(script)
+    assert posts[0].headers["idempotency-key"] == posts[1].headers["idempotency-key"]
+
+
+async def test_a_retryable_503_until_the_deadline_goes_to_the_journal() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, _problem(503, "overloaded", retryable=True, retry_after=1))
+        .push("GET", _DECISIONS, _journal(), _journal())
+    )
+    fas, _ = _client(script, wait=0.6)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("not_written", "overloaded")
+
+
+async def test_a_retryable_503_on_a_get_is_repeated_and_then_an_error() -> None:
+    script = _Script().push(
+        "GET",
+        _QUESTIONS,
+        _problem(503, "dependency_unavailable", retryable=True, retry_after=1),
+        httpx.Response(200, json={"questions": []}),
+    )
+    fas, sleeps = _client(script)
+    assert await fas.questions("u", "job-1") == []
+    assert sleeps == [1.0]
+    script = _Script().push(
+        "GET", _QUESTIONS, _problem(503, "interrupted", retryable=True, retry_after=1)
+    )
+    fas, _ = _client(script, wait=0.6)
+    with pytest.raises(FasError) as info:
+        await fas.questions("u", "job-1")
+    assert (info.value.status, info.value.code) == (503, "interrupted")
+    assert info.value.unavailable
+    assert not isinstance(info.value, FasPending)
+
+
+async def test_a_500_on_a_decision_goes_to_the_journal() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, _problem(500, "boom"))
+        .push("GET", _DECISIONS, _journal(), _journal(_EVENT))
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("accepted", "boom")
+
+
+@pytest.mark.parametrize("status", [400, 404, 422])
+async def test_a_proven_refusal_is_raised_not_checked(status: int) -> None:
+    script = _Script().push("POST", _DECISIONS, _problem(status, "refused"))
+    fas, _ = _client(script)
+    with pytest.raises(FasError) as info:
+        await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert info.value.status == status
+    assert [call.method for call in script.calls] == ["GET", "POST"]
+
+
+# Журнал: 404 — записи нет, прочее — неизвестно.
+
+
+async def test_a_journal_404_is_not_written() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, _problem(504, "deadline_exceeded", retryable=True, retry_after=1))
+        .push("GET", _DECISIONS, _journal(), _problem(404, "not_found"))
+    )
+    fas, _ = _client(script, wait=0.6)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("not_written", "not_found")
+
+
+async def test_a_journal_that_is_not_a_list_is_unknown() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, httpx.ReadTimeout("slow"))
+        .push("GET", _DECISIONS, _journal(), httpx.Response(200, json={"items": "x"}))
+    )
+    fas, _ = _client(script, wait=0.0)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("unknown", "bad_journal")
+
+
+# Журнал: снимок до отправки; «записано» — запись новее снимка.
+
+
+async def _after_snapshot(
+    decision: dict[str, Any], snapshot: list[dict[str, Any]], after: list[dict[str, Any]]
+) -> DecisionOutcome:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, httpx.ReadTimeout("slow"))
+        .push("GET", _DECISIONS, _journal(*snapshot), _journal(*snapshot, *after))
+    )
+    fas, _ = _client(script, wait=0.0)
+    return await fas.submit_decisions("u", "job-1", [decision], key="k-1")
+
+
+async def test_an_old_identical_record_alone_is_unknown_not_not_written() -> None:
+    # Повтор того же решения сервис считает дублем и новой записи не пишет:
+    # старая такая же запись не доказывает «не записано».
+    old = {**_EVENT, "seq": 3}
+    outcome = await _after_snapshot(_DECISION, [old], [])
+    assert (outcome.status, outcome.code) == ("unknown", "older_record")
+
+
+async def test_no_matching_record_at_all_is_not_written() -> None:
+    other = {**_EVENT, "seq": 3, "target": "bk-other"}
+    outcome = await _after_snapshot(_DECISION, [other], [])
+    assert outcome.status == "not_written"
+
+
+async def test_a_repeating_page_token_in_the_check_is_a_bad_journal(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, httpx.ReadTimeout("slow"))
+        .push(
+            "GET",
+            _DECISIONS,
+            _journal(),
+            _journal(token="2"),
+            _journal(token="2"),
+            _journal(_EVENT),
+        )
+    )
+    fas, _ = _client(script, wait=0.0)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
+        outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("unknown", "bad_journal")
+    assert "fas journal page loop job_id=job-1" in [r.getMessage() for r in caplog.records]
+
+
+async def test_a_repeating_page_token_in_the_snapshot_means_no_snapshot() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, httpx.ReadTimeout("slow"))
+        .push(
+            "GET",
+            _DECISIONS,
+            _journal(token="2"),
+            _journal(token="2"),
+            _journal(),
+        )
+    )
+    fas, _ = _client(script, wait=0.0)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("unknown", "no_snapshot")
+
+
+async def test_a_new_identical_record_is_the_decision() -> None:
+    old = {**_EVENT, "seq": 3}
+    new = {**_EVENT, "seq": 4}
+    outcome = await _after_snapshot(_DECISION, [old], [new])
+    assert outcome.status == "accepted"
+
+
+async def test_a_new_record_of_another_decision_is_not_the_decision() -> None:
+    other = {**_EVENT, "seq": 4, "target": "bk1"}
+    unrelated = {**_EVENT, "seq": 3, "target": "bk-x"}
+    outcome = await _after_snapshot(_DECISION, [unrelated], [other])
+    assert outcome.status == "not_written"
+
+
+async def test_an_empty_journal_snapshot_is_zero() -> None:
+    outcome = await _after_snapshot(_DECISION, [], [{**_EVENT, "seq": 1}])
+    assert outcome.status == "accepted"
+
+
+async def test_the_question_id_must_match_in_a_new_record() -> None:
+    outcome = await _after_snapshot(_DECISION, [], [{**_EVENT, "seq": 1, "question_id": "q-x"}])
+    assert outcome.status == "not_written"
+
+
+async def test_a_snapshot_that_could_not_be_read_makes_the_unknown_outcome_unknown(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, httpx.ReadTimeout("slow"))
+        .push("GET", _DECISIONS, _problem(503, "down"))
+    )
+    fas, _ = _client(script, wait=0.0)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
+        outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("unknown", "no_snapshot")
+    lines = [r.getMessage() for r in caplog.records]
+    prefix = "fas decision journal snapshot failed job_id=job-1"
+    assert any(line.startswith(prefix) for line in lines)
+    # Повторно журнал не читали: без снимка записи не отличить от старых.
+    assert len(_gets(script)) == 1
+
+
+async def test_the_snapshot_reads_every_page() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, httpx.ReadTimeout("slow"))
+        .push(
+            "GET",
+            _DECISIONS,
+            _journal({**_EVENT, "seq": 1}, token="2"),
+            _journal({**_EVENT, "seq": 2}),
+            _journal({**_EVENT, "seq": 1}, token="2"),
+            _journal({**_EVENT, "seq": 2}),
+        )
+    )
+    fas, _ = _client(script, wait=0.0)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    # Обе записи старше отправки: снимок = 2 (с последней страницы), новых нет, а старые
+    # такие же есть: «не записано» не доказано.
+    assert (outcome.status, outcome.code) == ("unknown", "older_record")
+    assert [call.url.params.get("page_token") for call in _gets(script)] == [None, "2", None, "2"]
+
+
+async def test_the_snapshot_is_taken_before_the_first_post() -> None:
+    script = (
+        _Script().push("POST", _DECISIONS, _ok(_accepted())).push("GET", _DECISIONS, _journal())
+    )
+    fas, _ = _client(script)
+    await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert [call.method for call in script.calls] == ["GET", "POST"]
+
+
+# maybe_sent: запрос мог дойти хотя бы раз — отказы «не ушло» и «занят» больше не доказаны.
+
+
+async def test_a_timeout_then_a_connect_error_goes_to_the_journal() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, httpx.ReadTimeout("slow"), httpx.ConnectError("refused"))
+        .push("GET", _DECISIONS, _journal(), _journal(_EVENT))
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("accepted", "connect_failed")
+
+
+async def test_a_503_then_429_until_the_deadline_goes_to_the_journal() -> None:
+    script = (
+        _Script()
+        .push(
+            "POST",
+            _DECISIONS,
+            _problem(503, "overloaded", retryable=True, retry_after=0),
+            _problem(429, "book_busy", retryable=True, retry_after=5),
+        )
+        .push("GET", _DECISIONS, _journal(), _journal(_EVENT))
+    )
+    fas, sleeps = _client(script, wait=2.0)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("accepted", "book_busy")
+    assert sleeps == [0.5]
+
+
+async def test_a_409_in_progress_then_429_goes_to_the_journal() -> None:
+    script = (
+        _Script()
+        .push(
+            "POST",
+            _DECISIONS,
+            _problem(409, "request_in_progress", retryable=True, retry_after=0),
+            _problem(429, "book_busy", retryable=True, retry_after=5),
+        )
+        .push("GET", _DECISIONS, _journal(), _journal())
+    )
+    fas, _ = _client(script, wait=2.0)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "not_written"
+
+
+async def test_a_connect_error_on_the_first_attempt_is_still_not_written() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, httpx.ConnectError("refused"))
+        .push("GET", _DECISIONS, _journal())
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("not_written", "connect_failed")
+    assert len(_gets(script)) == 1
+
+
+async def test_429_alone_is_still_busy() -> None:
+    script = (
+        _Script()
+        .push("POST", _DECISIONS, _problem(429, "book_busy", retryable=True, retry_after=5))
+        .push("GET", _DECISIONS, _journal())
+    )
+    fas, _ = _client(script, wait=2.0)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("busy", "book_busy")

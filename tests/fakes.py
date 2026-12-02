@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from finance_context_agent.clients.fas import FasError, FasPending
+from finance_context_agent.clients.fas import DecisionOutcome, FasError, FasPending
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.ranker import Choice
@@ -447,6 +447,11 @@ class FakeFas:
 
     ``pending`` — сколько первых вызовов ``ratios``/``questions`` ответят ``FasPending``.
     ``error`` — исключение для всех вызовов (например, ``FasError(409, "...")``).
+    ``decision_outcome`` — исход, который вернёт ``submit_decisions`` вместо ``accepted``;
+    ``decision_error`` — исключение вместо исхода. Любое отправленное решение попадает
+    в ``decisions`` (а ключ — в ``decision_keys``), но сервис «принимает» его
+    (``after_decision`` вступает в силу) только при ``accepted``.
+    ``ratio_error_after_decision`` — ошибка пересчёта, которая начинается после принятого решения.
     """
 
     def __init__(self) -> None:
@@ -456,12 +461,16 @@ class FakeFas:
         self.pending = 0
         self.error: FasError | None = None
         self.decision_error: FasError | None = None
+        self.decision_outcome: DecisionOutcome | None = None
+        self.ratio_error_after_decision: FasError | None = None
+        self.decision_keys: list[str] = []
         self.metric_ids_calls: list[str] = []
         self.ratio_calls: list[dict[str, Any]] = []
         self.question_calls: list[dict[str, Any]] = []
         self.decisions: list[dict[str, Any]] = []
         # Анализы, которые появляются после принятого решения (по метрике).
         self.after_decision: dict[str, dict[str, Any]] = {}
+        self._decided = False
 
     def add_metric(self, metric_id: str, definition: str = "") -> FakeFas:
         self.metrics[metric_id] = {"id": metric_id, "definition": definition or metric_id}
@@ -485,9 +494,15 @@ class FakeFas:
             raise self.error
         return dict(self.metrics[metric_id])
 
-    async def ratios(self, user: str, job_id: str, metrics: list[str]) -> dict[str, Any]:
-        self.ratio_calls.append({"user": user, "job_id": job_id, "metrics": list(metrics)})
+    async def ratios(
+        self, user: str, job_id: str, metrics: list[str], *, key: str
+    ) -> dict[str, Any]:
+        self.ratio_calls.append(
+            {"user": user, "job_id": job_id, "metrics": list(metrics), "key": key}
+        )
         self._check()
+        if self._decided and self.ratio_error_after_decision is not None:
+            raise self.ratio_error_after_decision
         analysis = self.analyses.get(metrics[0]) if metrics else None
         if analysis is None:
             return {
@@ -504,16 +519,20 @@ class FakeFas:
         return list(self.question_list)
 
     async def submit_decisions(
-        self, user: str, job_id: str, decisions: list[dict[str, Any]]
-    ) -> dict[str, Any]:
+        self, user: str, job_id: str, decisions: list[dict[str, Any]], *, key: str
+    ) -> DecisionOutcome:
         if self.decision_error is not None:
             raise self.decision_error
         self.decisions.append({"user": user, "job_id": job_id, "decisions": list(decisions)})
+        self.decision_keys.append(key)
+        if self.decision_outcome is not None:
+            return self.decision_outcome
+        self._decided = True
         self.analyses.update(self.after_decision)
-        return {
-            "results": [{"index": i, "status": "accepted"} for i, _ in enumerate(decisions)],
-            "records": [],
-        }
+        return DecisionOutcome(
+            status="accepted",
+            results=tuple({"index": i, "status": "accepted"} for i, _ in enumerate(decisions)),
+        )
 
 
 class ScriptedModel:

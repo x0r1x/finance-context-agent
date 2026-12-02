@@ -122,6 +122,8 @@ class _Pipe:
 
     def hset(self, *args: object) -> None: ...
 
+    def set(self, *args: object, **kwargs: object) -> None: ...
+
     async def execute(self) -> list[int]:
         return self._results
 
@@ -141,7 +143,7 @@ class _Redis:
 async def test_the_redis_registry_logs_whether_the_entry_is_new(
     hsetnx: int, new: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    registry = RedisBookRegistry(_Redis([1, hsetnx, 1]))  # type: ignore[arg-type]
+    registry = RedisBookRegistry(_Redis([1, hsetnx, 1, 1]))  # type: ignore[arg-type]
     await registry.add("o", "job-9")
     await registry.jobs("o")
     lines = _lines(caplog)
