@@ -19,6 +19,8 @@ from urllib.parse import quote
 
 import httpx
 
+from finance_context_agent.request_id import HEADER as REQUEST_ID_HEADER
+from finance_context_agent.request_id import current_request_id
 from finance_context_agent.settings import field_default
 
 logger = logging.getLogger(__name__)
@@ -705,6 +707,9 @@ class FasClient:
         limit = deadline - reserve
         idem = None if key is None else key[:8]
         headers = {"X-User-Id": user, "X-Client-Id": CLIENT_ID}
+        rid = current_request_id()
+        if rid is not None:
+            headers[REQUEST_ID_HEADER] = rid
         if key is not None:
             headers["Idempotency-Key"] = key
         content = None

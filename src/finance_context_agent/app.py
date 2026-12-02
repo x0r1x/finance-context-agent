@@ -8,7 +8,8 @@ from typing import Any
 
 import redis.asyncio as aioredis
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 
 from finance_context_agent.api import router
@@ -21,6 +22,14 @@ from finance_context_agent.clients.parser import ParserClient
 from finance_context_agent.clients.ranker import RankerClient
 from finance_context_agent.clients.registry import RedisBookRegistry
 from finance_context_agent.graph import build_graph
+from finance_context_agent.request_id import (
+    HEADER as REQUEST_ID_HEADER,
+)
+from finance_context_agent.request_id import (
+    RequestIdFilter,
+    bind_request_id,
+    clear_request_id,
+)
 from finance_context_agent.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -120,7 +129,27 @@ def create_app(
         app.state.openwebui = openwebui
     app.add_exception_handler(ApiError, api_error_handler)  # type: ignore[arg-type]
     app.include_router(router)
+    app.middleware("http")(request_id_middleware)
     return app
+
+
+async def request_id_middleware(request: Request, call_next: Any) -> Response:
+    """Id запроса до любых зависимостей и заголовок ``X-Request-Id`` на каждом ответе.
+
+    Непойманное исключение: ERROR с id и типом (текст исключения может нести тело ответа
+    соседа) и ответ 500 ``internal``.
+    """
+    rid = bind_request_id(request.headers.get(REQUEST_ID_HEADER))
+    try:
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            logger.error("request failed rid=%s error=%s", rid, type(exc).__name__)
+            response = JSONResponse({"error": "internal"}, status_code=500)
+        response.headers[REQUEST_ID_HEADER] = rid
+        return response
+    finally:
+        clear_request_id()
 
 
 app = create_app()
@@ -141,6 +170,7 @@ _LOGGER_NAMES = (
     "finance_context_agent.tools",
     "finance_context_agent.session",
     "finance_context_agent.app",
+    "finance_context_agent.request_id",
 )
 
 
@@ -150,7 +180,9 @@ def configure_logging() -> None:
         item.setLevel(logging.INFO)
         if not item.handlers:
             handler = logging.StreamHandler()
-            handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+            # Фильтр на обработчике, а не на логгере: он видит и записи дочерних логгеров.
+            handler.addFilter(RequestIdFilter())
+            handler.setFormatter(logging.Formatter("%(levelname)s rid=%(rid)s %(message)s"))
             item.addHandler(handler)
         item.propagate = False
 
