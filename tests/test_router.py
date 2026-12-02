@@ -207,15 +207,22 @@ async def test_the_books_kind_goes_to_the_model_with_tools(
     assert "router path=books via=llm" in _lines(caplog)
 
 
-async def test_the_compare_kind_goes_to_the_model_until_phase_six(
+async def test_the_compare_kind_goes_to_the_word_rules_until_phase_six(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    ranker = _ranker("compare")
-    model = ScriptedModel().push_text("Сравнить пока не могу.")
+    question = "Сравни DSCR 2015 и 2016"
+    metric = {"dscr": 0.90, "icr": 0.05}
+    # Образец: тот же вопрос при выключенном роутере отвечают правила по словам.
+    reference = FakeRanker().push("books", BOOKS).push_metric("dscr", metric)
+    expected = await _ask(_graph(reference, fas=_fas(), router=False), question)
+    ranker = _ranker("compare").push_metric("dscr", metric)
+    model = ScriptedModel()
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
-        snap = await _ask(_graph(ranker, model=model), "Сравни две книги")
-    assert snap.values["draft"] == "Сравнить пока не могу."
-    assert "router path=compare via=llm reason=not_in_phase5" in _lines(caplog)
+        snap = await _ask(_graph(ranker, model=model, fas=_fas()), question)
+    assert expected.values["draft"].startswith("dscr\n\n| Период | Значение |")
+    assert snap.values["draft"] == expected.values["draft"]
+    assert model.seen == []
+    assert "router path=compare via=rules reason=not_in_phase5" in _lines(caplog)
 
 
 async def test_the_other_kind_goes_to_the_model() -> None:
@@ -378,6 +385,31 @@ async def test_an_unsure_kind_asks_which_path() -> None:
         "2. значение строки\n\n"
         "0 — ничего из этого. Напишите номер или название."
     )
+    assert model.seen == []
+
+
+async def test_a_path_menu_with_one_option_is_not_asked(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    single = {"row": 0.40, "metric": 0.10, "other": 0.05}
+    ranker = _ranker("row", kind_probabilities=single)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_graph(ranker, parser=_traffic_parser()), "Покажи Traffic Evolution")
+    assert snap.next == ()
+    assert "1000" in snap.values["draft"]
+    assert snap.values["ask"] == {}
+    assert "router ask skipped reason=single_option kind=row kind_top=0.40" in _lines(caplog)
+    assert "router ask options=1" not in _lines(caplog)
+
+
+async def test_compare_chosen_from_the_path_menu_goes_to_the_word_rules() -> None:
+    unsure = {"compare": 0.40, "row": 0.35, "other": 0.05}
+    ranker = _ranker("compare", kind_probabilities=unsure).push_metric("dscr", {"dscr": 0.90})
+    model = ScriptedModel()
+    graph = _graph(ranker, model=model, fas=_fas())
+    await _ask(graph, "Сравни DSCR 2015 и 2016")
+    snap = await _reply(graph, "1")
+    assert snap.values["draft"].startswith("dscr\n\n| Период | Значение |")
     assert model.seen == []
 
 
@@ -837,3 +869,45 @@ async def test_the_router_says_why_it_asks_no_metric_question(
                 new_turn_input("Привет", job), run_config(reason), durability="sync"
             )
         assert f"router metrics skipped reason={reason}" in _lines(caplog), reason
+
+
+async def test_compare_chosen_by_a_person_takes_the_same_way_as_compare_from_the_router() -> None:
+    question = "На что влияет EBITDA?"
+    by_router = await _ask(
+        _graph(_ranker("compare"), parser=_influence_parser()), question
+    )
+    unsure = {"compare": 0.40, "row": 0.35, "other": 0.05}
+    graph = _graph(_ranker("compare", kind_probabilities=unsure), parser=_influence_parser())
+    await _ask(graph, question)
+    by_person = await _reply(graph, "1")
+    assert "Прямые зависимости" in by_router.values["draft"]
+    assert by_person.values["draft"] == by_router.values["draft"]
+
+
+async def test_a_single_metric_option_asks_the_metric_menu_like_a_person_choice() -> None:
+    single = {"metric": 0.40, "row": 0.05, "other": 0.05}
+    # Роутер не уверен в показателе (miss): с route вышел бы ход строки, а не меню.
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("metric", kind_probabilities=single, metric="dscr",
+                    metric_probabilities={"dscr": 0.10})
+        .push_metric("dscr", {"dscr": 0.40, "icr": 0.30})
+    )
+    snap = await _ask(_graph(ranker, fas=_fas()), "Какой показатель?")
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["kind"] == "metric_pick"
+
+
+@pytest.mark.parametrize("router", [False, True])
+async def test_empty_rules_are_logged_before_the_model_loop(
+    caplog: pytest.LogCaptureFixture, router: bool
+) -> None:
+    ranker = FakeRanker().push("books", BOOKS)
+    if router:
+        flat = {name: 0.10 for name in ("metric", "why", "compare", "row", "overview", "books")}
+        ranker.push_route("other", kind_probabilities=flat)
+    model = ScriptedModel().push_text("Привет.")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _ask(_graph(ranker, model=model, router=router), "Привет")
+    assert "rules empty fallback=llm" in _lines(caplog)

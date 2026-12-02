@@ -1779,6 +1779,27 @@ def build_graph(
                 catalog=None,
             )
         keys = [key for key in route.kind_decision.get("keys") or [] if key in PATH_LABELS]
+        if act == "menu" and len(keys) == 1:
+            # Выбирать нечего: идём единственным путём, как будто его выбрали в меню.
+            logger.info(
+                "router ask skipped reason=single_option kind=%s kind_top=%.2f",
+                keys[0],
+                route.kind_top,
+            )
+            return await _follow(
+                keys[0],
+                None,
+                state,
+                messages,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                prior_user=prior_user,
+                prior_answer=prior_answer,
+                owner=owner,
+                config=config,
+                catalog=None,
+            )
         if act == "menu" and keys:
             ask = path_menu_ask(keys)
             logger.info("router ask options=%d", len(keys))
@@ -1912,8 +1933,8 @@ def build_graph(
         owner: str,
         config: RunnableConfig,
         catalog: list[dict[str, Any]] | None,
-    ) -> dict[str, Any] | None:
-        """Идёт по выбранному пути. ``None``: цикл модели с инструментами.
+    ) -> Any:
+        """Идёт по выбранному пути: ответ хода, ``None`` (цикл модели) или ``_RULES`` (правила).
 
         ``route`` пуст, когда путь выбрал человек в меню: тогда показатель спрашивает ход метрики.
         """
@@ -1979,9 +2000,10 @@ def build_graph(
             logger.info("router path=books via=llm")
             return None
         if kind == "compare":
-            # Путь сравнения вводит фаза 6: пока вопрос идёт в цикл модели.
-            logger.info("router path=compare via=llm reason=not_in_phase5")
-            return None
+            # Путь сравнения вводит фаза 6: до неё вопрос отвечают правила по словам (§8),
+            # у модели нет данных сервиса анализа, и сверка забраковала бы её числа.
+            logger.info("router path=compare via=rules reason=not_in_phase5")
+            return _RULES
         if kind != "row":
             logger.info("router path=%s via=llm", kind)
             return None
@@ -2002,6 +2024,24 @@ def build_graph(
         picked.pop("row_not_found", None)
         logger.info("router path=row via=code")
         return picked
+
+    async def _rules_prelude(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None]:
+        """Что делать перед правилами по словам, когда путь отдан им (роутером или человеком).
+
+        Вопрос «на что влияет» идёт ходом зависимостей; ответ или ``None`` и каталог строк.
+        """
+        if job_id and wants_influence(question, ""):
+            return await _influence_path(
+                state, messages, question=question, job_id=job_id, book_name=book_name
+            )
+        return None, None
 
     async def model_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
         payload = await _model_step(state, config)
@@ -2049,7 +2089,15 @@ def build_graph(
                     config=config,
                     catalog=None,
                 )
-                if routed is not None:
+                if routed is _RULES:
+                    # Путь, которого в фазе 5 ещё нет (compare): правила по словам.
+                    use_rules = True
+                    done, catalog = await _rules_prelude(
+                        state, messages, question=question, job_id=job_id, book_name=book_name
+                    )
+                    if done is not None:
+                        return done
+                elif routed is not None:
                     return routed
             else:
                 if not router_on and job_id and wants_influence(question, ""):
@@ -2081,16 +2129,11 @@ def build_graph(
                         config=config,
                     )
                     if routed is _RULES:
-                        if job_id and wants_influence(question, ""):
-                            done, catalog = await _influence_path(
-                                state,
-                                messages,
-                                question=question,
-                                job_id=job_id,
-                                book_name=book_name,
-                            )
-                            if done is not None:
-                                return done
+                        done, catalog = await _rules_prelude(
+                            state, messages, question=question, job_id=job_id, book_name=book_name
+                        )
+                        if done is not None:
+                            return done
                     else:
                         use_rules = False
                         if routed is not None:
@@ -2110,6 +2153,7 @@ def build_graph(
                 )
                 if ruled is not None:
                     return ruled
+                logger.info("rules empty fallback=llm")
         result = await model.complete(
             messages=[
                 _system(book_name, job_id, prior_user, prior_answer),
