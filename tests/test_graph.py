@@ -588,7 +588,46 @@ async def test_a_summary_calls_book_brief() -> None:
     assert "Сделаю" not in snap.values["draft"]
     assert "2" in snap.values["draft"]
     assert any(step["name"] == "book_brief" for step in snap.values["steps"])
+    assert "citation:none" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
 
+
+@pytest.mark.asyncio
+async def test_the_verdict_is_logged_without_the_numbers_of_the_answer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    model = ScriptedModel().push_text("EBITDA равен 7777.").push_text("EBITDA равен 7777.")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(FakeParser(), model), "Какой EBITDA?")
+    assert snap.values["satisfactory"] is False
+    assert "check verdict satisfactory=False gaps=1 gap_kinds=number" in caplog.text
+    assert "7777" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_an_outside_turn_drops_the_gaps_of_the_replaced_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    graph = _graph(FakeParser(), ScriptedModel())
+    config = run_config("thread-outside")
+    await graph.aupdate_state(
+        config,
+        {
+            **new_turn_input("Расскажи 2+2", "job-1"),
+            "draft": "Будет 4.",
+            "outside": True,
+            "gaps": ["missing_input:cfads"],
+        },
+        as_node="model",
+    )
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await graph.ainvoke(None, config, durability="sync")
+    snap = await graph.aget_state(config)
+    assert snap.values["draft"] == SCOPE_REPLY
+    assert snap.values["citations"] == []
+    assert snap.values["gaps"] == ["missing_input:cfads"]
+    assert snap.values["satisfactory"] is False
+    assert "check answer replaced reason=outside_with_numbers" in caplog.text
 
 @pytest.mark.asyncio
 async def test_the_next_turn_sees_the_open_book() -> None:

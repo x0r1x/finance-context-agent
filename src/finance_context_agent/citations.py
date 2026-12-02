@@ -114,13 +114,14 @@ def ground_reply(
     if asks_how(question) and _explanation_missing(draft, explained):
         gaps.append("precedent")
     citations = [citation for _observation, citation in cited]
-    has_number = bool(NUMBER.findall(draft))
-    satisfactory = not gaps and not (has_number and not citations)
+    if NUMBER.findall(draft) and not citations:
+        gaps.append("citation:none")
+    # satisfactory выводится из gaps в одном месте: false всегда с причиной.
     return {
         "draft": draft,
         "gaps": gaps,
         "citations": citations,
-        "satisfactory": satisfactory,
+        "satisfactory": not gaps,
     }
 
 

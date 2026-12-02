@@ -412,7 +412,66 @@ def test_a_brief_number_without_a_citation_is_not_satisfactory() -> None:
     )
     assert grounded["draft"] == "Долг 2."
     assert grounded["citations"] == []
+    assert grounded["gaps"] == ["citation:none"]
     assert grounded["satisfactory"] is False
+
+
+def test_a_number_with_a_citation_has_no_gap() -> None:
+    row = observation("debt", "Y1", "2", "C10", label="Долг")
+    grounded = ground_reply(
+        question="Какой долг?",
+        text="Долг: 2.",
+        observations=[row],
+        calculations=[],
+        brief_values=[],
+    )
+    assert grounded["citations"]
+    assert grounded["gaps"] == []
+    assert grounded["satisfactory"] is True
+
+
+def test_a_text_without_numbers_and_citations_has_no_gap() -> None:
+    grounded = ground_reply(
+        question="Привет",
+        text="Здравствуйте.",
+        observations=[],
+        calculations=[],
+        brief_values=[],
+    )
+    assert grounded["gaps"] == []
+    assert grounded["satisfactory"] is True
+
+
+def test_an_unenforced_number_without_a_citation_has_a_reason() -> None:
+    grounded = ground_reply(
+        question="Что там?",
+        text="Там 7.",
+        observations=[],
+        calculations=[],
+        brief_values=[],
+        enforce_numbers=False,
+    )
+    assert grounded["gaps"] == ["citation:none"]
+    assert grounded["satisfactory"] is False
+
+
+def test_satisfactory_always_follows_gaps() -> None:
+    cases = [
+        ("Долг 2.", ["2"], True),
+        ("Долг 9.", ["2"], True),
+        ("Долг 9.", ["2"], False),
+        ("Без чисел.", [], True),
+    ]
+    for text, brief, enforce in cases:
+        grounded = ground_reply(
+            question="Обзор",
+            text=text,
+            observations=[],
+            calculations=[],
+            brief_values=brief,
+            enforce_numbers=enforce,
+        )
+        assert grounded["satisfactory"] is (not grounded["gaps"])
 
 
 def test_thousands_separator_matches() -> None:

@@ -1832,17 +1832,29 @@ def build_graph(
         draft = str(grounded["draft"])
         citations = list(grounded["citations"])
         gaps = [*list(state.get("gaps") or []), *list(grounded["gaps"])]
+        others = [gap for gap in gaps if gap != "citation:none"]
+        if others:
+            # Причина уже названа (unconfirmed:*, missing_input:*): «без цитат» её только дублирует.
+            gaps = others
         appendix = str(state.get("appendix") or "").strip()
         if appendix and not any(str(gap).startswith("number:") for gap in grounded["gaps"]):
             draft = f"{draft}\n\n{appendix}"
         elif appendix:
             logger.warning("appendix dropped reason=answer_replaced")
-        satisfactory = bool(grounded["satisfactory"]) and not state.get("gaps")
         if state.get("outside") and not saw_numbers and NUMBER.findall(draft):
             draft = SCOPE_REPLY
             citations = []
-            gaps = [gap for gap in gaps if not str(gap).startswith("number:")]
-            satisfactory = not state.get("gaps")
+            # Причины сверки (grounded["gaps"]) относились к заменённому тексту.
+            gaps = list(state.get("gaps") or [])
+            logger.info("check answer replaced reason=outside_with_numbers")
+        # satisfactory выводится из итогового списка gaps: false всегда с причиной.
+        satisfactory = not gaps
+        logger.info(
+            "check verdict satisfactory=%s gaps=%d gap_kinds=%s",
+            satisfactory,
+            len(gaps),
+            ",".join(sorted({str(gap).split(":", 1)[0] for gap in gaps})),
+        )
         steps.append({"kind": "verdict", "satisfactory": satisfactory, "gaps": gaps})
         messages = _publish(list(state.get("messages") or []), draft)
         return {
