@@ -8,7 +8,7 @@ from typing import Any
 from finance_context_agent.clients.fas import DecisionOutcome, FasError, FasPending
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
-from finance_context_agent.clients.ranker import Choice
+from finance_context_agent.clients.ranker import MAX_OPTIONS, Choice, TooManyOptionsError
 
 
 def catalog_row(
@@ -383,9 +383,28 @@ class FakeRanker:
         )
         return self
 
+    def push_metric_parts(
+        self,
+        parts: list[tuple[str, dict[str, float]]],
+        winner: tuple[str, dict[str, float]],
+        *,
+        kind: str = "metric",
+    ) -> FakeRanker:
+        """Два запроса хода метрики больше 26 вариантов: ``kind`` + части, затем ``metric``."""
+        first: dict[str, Any] = {"kind": (kind, {"metric": 0.90, "other": 0.05})}
+        for number, part in enumerate(parts, start=1):
+            first[f"metric_{number}"] = part
+        self._queue.append(first)
+        self._queue.append({"metric": winner})
+        return self
+
     async def choose_many(
         self, state: str, questions: dict[str, tuple[str, dict[str, str]]]
     ) -> dict[str, Choice]:
+        for _text, criteria in questions.values():
+            if len(criteria) > MAX_OPTIONS:
+                # Как настоящий клиент: больше вариантов в вопросе протокол не принимает.
+                raise TooManyOptionsError("too_many_options")
         self.calls.append(
             {
                 "state": state,
@@ -465,6 +484,8 @@ class FakeFas:
         self.ratio_error_after_decision: FasError | None = None
         self.decision_keys: list[str] = []
         self.metric_ids_calls: list[str] = []
+        self.metric_calls: list[str] = []
+        self.catalog_calls: list[str] = []
         self.ratio_calls: list[dict[str, Any]] = []
         self.question_calls: list[dict[str, Any]] = []
         self.decisions: list[dict[str, Any]] = []
@@ -489,7 +510,19 @@ class FakeFas:
             raise self.error
         return list(self.metrics)
 
+    async def metric_catalog(self, user: str) -> dict[str, str]:
+        """Определения активных метрик одним вызовом, как ``GET /v1/metrics``."""
+        self.catalog_calls.append(user)
+        if self.error is not None:
+            raise self.error
+        return {
+            metric_id: card["definition"]
+            for metric_id, card in self.metrics.items()
+            if str(card.get("definition") or "").strip()
+        }
+
     async def metric(self, user: str, metric_id: str) -> dict[str, Any]:
+        self.metric_calls.append(metric_id)
         if self.error is not None:
             raise self.error
         return dict(self.metrics[metric_id])

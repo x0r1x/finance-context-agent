@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -1112,3 +1114,203 @@ async def test_429_alone_is_still_busy() -> None:
     fas, _ = _client(script, wait=2.0)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
     assert (outcome.status, outcome.code) == ("busy", "book_busy")
+
+
+def _indicator(metric_id: str, definition: str, status: str = "active") -> dict[str, Any]:
+    return {"id": metric_id, "definition": definition, "status": status, "inputs": []}
+
+
+_CATALOG = {
+    "version": "1",
+    "stamp": "s",
+    "indicators": {
+        "dscr": _indicator("dscr", "Покрытие долга"),
+        "icr": _indicator("icr", "Покрытие процентов"),
+        "old": _indicator("old", "Устаревший", status="deprecated"),
+        "blank": _indicator("blank", "  "),
+    },
+    "row_fallbacks": [],
+}
+
+
+async def test_the_metric_catalog_is_one_request_and_is_cached(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="finance_context_agent.clients.fas")
+    script = _Script().push("GET", "/v1/metrics", httpx.Response(200, json=_CATALOG))
+    fas, _ = _client(script)
+    expected = {"dscr": "Покрытие долга", "icr": "Покрытие процентов"}
+    assert await fas.metric_catalog("u") == expected
+    assert await fas.metric_catalog("u") == expected
+    assert [c.url.path for c in script.calls] == ["/v1/metrics"]
+    lines = [r.getMessage() for r in caplog.records]
+    prefix = (
+        "fas metric catalog metrics=2 source=catalog complete=true "
+        "dropped_inactive=1 dropped_no_definition=1 ms="
+    )
+    assert any(line.startswith(prefix) for line in lines)
+
+
+def _slow_cards(delay: float, seen: list[str]):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        seen.append(path)
+        if path == "/v1/metrics":
+            return httpx.Response(503, json={"code": "dependency_unavailable"})
+        if path == "/v1/capabilities":
+            return httpx.Response(200, json={"metrics": ["dscr", "icr", "adscr"]})
+        await asyncio.sleep(delay)
+        metric_id = path.rsplit("/", 1)[-1]
+        return httpx.Response(200, json=_indicator(metric_id, f"Определение {metric_id}"))
+
+    return handler
+
+
+async def test_a_failed_catalog_falls_back_to_cards_in_parallel(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    seen: list[str] = []
+    http = httpx.AsyncClient(transport=httpx.MockTransport(_slow_cards(0.2, seen)))
+    fas = FasClient("http://fas", client=http, wait=0.6)
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.clients.fas"):
+        catalog = await fas.metric_catalog("u")
+    elapsed = time.monotonic() - started
+    assert set(catalog) == {"dscr", "icr", "adscr"}
+    # Три карточки по 0.2 с идут вместе: последовательно вышло бы 0.6 с.
+    assert elapsed < 0.5
+    lines = [r.getMessage() for r in caplog.records]
+    assert "fas metric catalog fallback code=dependency_unavailable" in lines
+    prefix = (
+        "fas metric catalog metrics=3 source=cards complete=true "
+        "dropped_inactive=0 dropped_no_definition=0 ms="
+    )
+    assert any(line.startswith(prefix) for line in lines)
+    before = len(seen)
+    assert await fas.metric_catalog("u") == catalog
+    assert len(seen) == before
+
+
+async def test_cards_that_miss_the_shared_deadline_are_skipped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/metrics":
+            return httpx.Response(503, json={"code": "dependency_unavailable"})
+        if path == "/v1/capabilities":
+            return httpx.Response(200, json={"metrics": ["dscr", "icr"]})
+        if path.endswith("/icr"):
+            await asyncio.sleep(5)
+        return httpx.Response(200, json=_indicator("dscr", "Покрытие долга"))
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    fas = FasClient("http://fas", client=http, wait=0.3)
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.clients.fas"):
+        catalog = await fas.metric_catalog("u")
+    assert time.monotonic() - started < 1.0
+    assert catalog == {"dscr": "Покрытие долга"}
+    lines = [r.getMessage() for r in caplog.records]
+    assert "fas metric card skipped metric=icr status=504 code=timeout" in lines
+    assert "fas metric catalog partial missing=1 total=2" in lines
+    assert any("complete=false" in line for line in lines)
+    # Каталог неполный: его не запоминаем, недошедшая карточка получит новую попытку.
+    assert fas._catalog is None
+
+
+async def test_a_card_with_429_is_skipped_and_the_rest_stay(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    script = (
+        _Script()
+        .push("GET", "/v1/metrics", _problem(503, "dependency_unavailable"))
+        .push("GET", "/v1/capabilities", httpx.Response(200, json={"metrics": ["dscr", "icr"]}))
+        .push("GET", "/v1/metrics/dscr", httpx.Response(200, json=_indicator("dscr", "Долг")))
+        .push("GET", "/v1/metrics/icr", _problem(429, "rate_limited", retry_after=100))
+    )
+    fas, _ = _client(script, wait=1.0)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
+        catalog = await fas.metric_catalog("u")
+    assert catalog == {"dscr": "Долг"}
+    assert "fas metric card skipped metric=icr status=429 code=rate_limited" in [
+        r.getMessage() for r in caplog.records
+    ]
+
+
+async def test_an_empty_catalog_is_warned_about_and_not_cached(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    empty = {
+        "indicators": {
+            "old": _indicator("old", "Устаревший", status="deprecated"),
+            "blank": _indicator("blank", ""),
+        }
+    }
+    script = _Script().push("GET", "/v1/metrics", httpx.Response(200, json=empty))
+    fas, _ = _client(script)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
+        assert await fas.metric_catalog("u") == {}
+        assert await fas.metric_catalog("u") == {}
+    assert [c.url.path for c in script.calls] == ["/v1/metrics", "/v1/metrics"]
+    expected = (
+        "fas metric catalog empty source=catalog dropped_inactive=1 dropped_no_definition=1"
+    )
+    assert [r.getMessage() for r in caplog.records].count(expected) == 2
+
+
+async def test_the_deadline_is_shared_by_the_catalog_request_and_the_cards() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/metrics":
+            await asyncio.sleep(0.3)
+            return httpx.Response(503, json={"code": "dependency_unavailable"})
+        if path == "/v1/capabilities":
+            return httpx.Response(200, json={"metrics": ["dscr"]})
+        await asyncio.sleep(5)
+        return httpx.Response(200, json=_indicator("dscr", "Долг"))
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    fas = FasClient("http://fas", client=http, wait=0.5)
+    started = time.monotonic()
+    assert await fas.metric_catalog("u") == {}
+    # 0,3 с на каталог + остаток 0,2 с на карточки; раздельные сроки дали бы 0,8 с.
+    assert time.monotonic() - started < 0.7
+
+
+async def test_a_slow_capabilities_call_is_bounded_by_the_same_deadline() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/metrics":
+            return httpx.Response(503, json={"code": "dependency_unavailable"})
+        await asyncio.sleep(5)
+        return httpx.Response(200, json={"metrics": ["dscr"]})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    fas = FasClient("http://fas", client=http, wait=0.3)
+    started = time.monotonic()
+    with pytest.raises(FasPending):
+        await fas.metric_catalog("u")
+    assert time.monotonic() - started < 1.0
+
+
+async def test_cards_in_flight_are_limited_to_eight() -> None:
+    state = {"now": 0, "max": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/metrics":
+            return httpx.Response(503, json={"code": "dependency_unavailable"})
+        if path == "/v1/capabilities":
+            return httpx.Response(200, json={"metrics": [f"m{i}" for i in range(20)]})
+        state["now"] += 1
+        state["max"] = max(state["max"], state["now"])
+        await asyncio.sleep(0.03)
+        state["now"] -= 1
+        metric_id = path.rsplit("/", 1)[-1]
+        return httpx.Response(200, json=_indicator(metric_id, f"Определение {metric_id}"))
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    fas = FasClient("http://fas", client=http, wait=5.0)
+    catalog = await fas.metric_catalog("u")
+    assert len(catalog) == 20
+    assert state["max"] == 8

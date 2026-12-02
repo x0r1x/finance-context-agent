@@ -65,18 +65,15 @@ async def test_skip_reason_with_an_empty_catalog(caplog: pytest.LogCaptureFixtur
     assert "metric skip reason=empty_catalog" in _lines(caplog)
 
 
-async def test_a_card_that_fails_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+async def test_a_failing_catalog_is_logged_and_the_row_turn_goes_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     fas = metric._fas(metric._analysis([metric._ratio("2015", 1.5)]))
-    original = fas.metric
-
-    async def card(user: str, metric_id: str) -> dict[str, Any]:
-        if metric_id == "icr":
-            raise FasError(429, "rate_limited")
-        return await original(user, metric_id)
-
-    fas.metric = card  # type: ignore[method-assign]
-    await metric._turn(metric._graph(fas, metric._ranker()), "Какой DSCR?")
-    assert "metric card skipped metric=icr status=429 code=rate_limited" in _lines(caplog)
+    fas.error = FasError(429, "rate_limited")
+    model = ScriptedModel().push_text("Привет.")
+    ranker = FakeRanker().push("books", metric.BOOKS)
+    await metric._turn(metric._graph(fas, ranker, model), "Привет")
+    assert "metric catalog unavailable status=429 code=rate_limited" in _lines(caplog)
 
 
 async def test_a_card_without_a_definition_is_logged(caplog: pytest.LogCaptureFixture) -> None:

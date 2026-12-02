@@ -1,7 +1,11 @@
 import pytest
 
 from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.clients.ranker import _choice, _hold, _sheets
+from finance_context_agent.clients.ranker import TooManyOptionsError, _choice, _hold, _sheets
+
+
+def test_too_many_options_is_a_model_error_of_its_own_type() -> None:
+    assert issubclass(TooManyOptionsError, ModelError)
 
 _CRITERIA = {"billing": "Charges and invoices", "technical": "Bugs and outages"}
 _PICK = {"choice": "billing", "probabilities": {"billing": 0.9, "technical": 0.1}}
@@ -105,7 +109,7 @@ async def test_more_than_26_options_are_not_sent(count: int, sent: bool) -> None
     if sent:
         assert (await ranker.choose("вопрос", criteria)).key == "o0"
     else:
-        with pytest.raises(ModelError):
+        with pytest.raises(TooManyOptionsError):
             await ranker.choose("вопрос", criteria)
     assert bool(calls) is sent
 
@@ -164,7 +168,7 @@ async def test_choose_many_refuses_a_question_with_more_than_26_options() -> Non
     )
     ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
     many = {f"o{i}": "x" for i in range(27)}
-    with pytest.raises(ModelError):
+    with pytest.raises(TooManyOptionsError):
         await ranker.choose_many("в", {"kind": ("?", {"a": "a"}), "metric": ("?", many)})
     assert calls == []
 

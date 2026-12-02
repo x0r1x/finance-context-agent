@@ -31,6 +31,10 @@ _DONE = ("succeeded", "failed", "cancelled")
 # Запас срока на чтение журнала решений: отправка и ожидание загрузки останавливаются раньше.
 _JOURNAL_RESERVE_SEC = 5.0
 _JOURNAL_PAGE_SIZE = 1000
+# Общий срок на каталог метрик: один запрос или все карточки запасного пути вместе.
+_CATALOG_WAIT_SEC = 15.0
+# Карточек метрик в полёте разом в запасном пути каталога.
+_CARDS_IN_FLIGHT = 8
 
 
 class FasError(Exception):
@@ -75,6 +79,36 @@ def _first_error_code(item: dict[str, Any]) -> str:
             if isinstance(error, dict) and isinstance(error.get("code"), str) and error["code"]:
                 return error["code"]
     return "rejected"
+
+
+def _active_definition(entry: Any, *, strict: bool) -> tuple[str, str]:
+    """``(определение, причина отбраковки)``: причина ``inactive`` / ``no_definition`` или пусто.
+
+    ``strict``: статус обязан быть ``active`` (каталог). Карточка без поля статуса проходит.
+    """
+    if not isinstance(entry, dict):
+        return "", "no_definition"
+    status = entry.get("status")
+    if status != "active" and (strict or status is not None):
+        return "", "inactive"
+    definition = str(entry.get("definition") or "").strip()
+    return (definition, "") if definition else ("", "no_definition")
+
+
+def _catalog_definitions(body: Any) -> tuple[dict[str, str], dict[str, int]]:
+    """Активные метрики ``{id: определение}`` из ``GET /v1/metrics`` и счётчики отброшенных."""
+    indicators = body.get("indicators") if isinstance(body, dict) else None
+    if not isinstance(indicators, dict):
+        raise FasError(502, "bad_catalog")
+    found: dict[str, str] = {}
+    dropped = {"inactive": 0, "no_definition": 0}
+    for metric_id, entry in indicators.items():
+        definition, reason = _active_definition(entry, strict=True)
+        if reason:
+            dropped[reason] += 1
+        elif isinstance(metric_id, str):
+            found[metric_id] = definition
+    return found, dropped
 
 
 def _is_decision(event: Any, decision: dict[str, Any]) -> bool:
@@ -144,6 +178,7 @@ class FasClient:
         self._wait = float(field_default("fas_wait_sec") if wait is None else wait)
         self._sleep = sleep
         self._metric_ids: list[str] | None = None
+        self._catalog: dict[str, str] | None = None
         self._metrics: dict[str, dict[str, Any]] = {}
 
     async def aclose(self) -> None:
@@ -159,6 +194,106 @@ class FasClient:
                 raise FasError(502, "bad_capabilities")
             self._metric_ids = [item for item in items if isinstance(item, str) and item]
         return list(self._metric_ids)
+
+    async def metric_catalog(self, user: str) -> dict[str, str]:
+        """Определения активных метрик (id → текст) одним ``GET /v1/metrics``.
+
+        Каталог не меняется за жизнь процесса. Ответила ошибка (в том числе 503 на старых
+        сборках сервиса) — запасной путь: карточки по одной, но параллельно и под одним
+        общим сроком ``min(FAS_WAIT_SEC, 15 с)`` на всё. Недошедшая карточка пропускается;
+        неполный каталог не запоминаем, чтобы пропущенные получили новую попытку.
+        """
+        if self._catalog is not None:
+            return dict(self._catalog)
+        started = time.monotonic()
+        # Один срок на всё: запрос каталога, capabilities и карточки запасного пути.
+        deadline = started + min(self._wait, _CATALOG_WAIT_SEC)
+        complete = True
+        missing = total = 0
+        try:
+            body = await asyncio.wait_for(
+                self._call("GET", "/v1/metrics", user), deadline - time.monotonic()
+            )
+            catalog, dropped = _catalog_definitions(body)
+            source = "catalog"
+        except (FasError, TimeoutError) as exc:
+            code = exc.code if isinstance(exc, FasError) else "timeout"
+            logger.warning("fas metric catalog fallback code=%s", code)
+            catalog, dropped, missing, total = await self._catalog_from_cards(user, deadline)
+            complete = missing == 0
+            source = "cards"
+        if not complete:
+            logger.warning("fas metric catalog partial missing=%d total=%d", missing, total)
+        if not catalog:
+            # Пустой каталог не запоминаем: сервис мог отдать его по сбою, а не по существу.
+            logger.warning(
+                "fas metric catalog empty source=%s dropped_inactive=%d dropped_no_definition=%d",
+                source,
+                dropped["inactive"],
+                dropped["no_definition"],
+            )
+        elif complete:
+            self._catalog = dict(catalog)
+        logger.info(
+            "fas metric catalog metrics=%d source=%s complete=%s "
+            "dropped_inactive=%d dropped_no_definition=%d ms=%d",
+            len(catalog),
+            source,
+            str(complete).lower(),
+            dropped["inactive"],
+            dropped["no_definition"],
+            int((time.monotonic() - started) * 1000),
+        )
+        return dict(catalog)
+
+    async def _catalog_from_cards(
+        self, user: str, deadline: float
+    ) -> tuple[dict[str, str], dict[str, int], int, int]:
+        """Определения из карточек: параллельно, не больше ``_CARDS_IN_FLIGHT`` разом.
+
+        Возвращает определения, счётчики отброшенных, число не дошедших карточек и общее число.
+        """
+        try:
+            ids = await asyncio.wait_for(self.metric_ids(user), max(deadline - time.monotonic(), 0))
+        except TimeoutError:
+            logger.warning("fas metric catalog capabilities timeout")
+            raise FasPending(504, "timeout") from None
+        gate = asyncio.Semaphore(_CARDS_IN_FLIGHT)
+
+        async def card(metric_id: str) -> dict[str, Any]:
+            async with gate:
+                return await self.metric(user, metric_id)
+
+        # Срок общий: очередь у семафора тоже в него входит.
+        left = max(deadline - time.monotonic(), 0)
+        results = await asyncio.gather(
+            *(asyncio.wait_for(card(metric_id), left) for metric_id in ids),
+            return_exceptions=True,
+        )
+        catalog: dict[str, str] = {}
+        dropped = {"inactive": 0, "no_definition": 0}
+        missing = 0
+        for metric_id, result in zip(ids, results, strict=True):
+            if isinstance(result, FasError | TimeoutError):
+                missing += 1
+                timed_out = not isinstance(result, FasError)
+                status = 504 if timed_out else result.status
+                code = "timeout" if timed_out else result.code
+                logger.warning(
+                    "fas metric card skipped metric=%s status=%s code=%s", metric_id, status, code
+                )
+            elif isinstance(result, BaseException):
+                raise result
+            else:
+                definition, reason = _active_definition(result, strict=False)
+                if reason:
+                    dropped[reason] += 1
+                    logger.warning(
+                        "fas metric card skipped metric=%s reason=%s", metric_id, reason
+                    )
+                else:
+                    catalog[metric_id] = definition
+        return catalog, dropped, missing, len(ids)
 
     async def metric(self, user: str, metric_id: str) -> dict[str, Any]:
         """Описание одной метрики: ``definition``, ``inputs``, ``input_concepts``…"""

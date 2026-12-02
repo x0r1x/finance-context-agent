@@ -18,7 +18,13 @@ from finance_context_agent.citations import direct_precedents, ground_reply, wan
 from finance_context_agent.clients.fas import FasError, FasPending
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserClient, ParserError
-from finance_context_agent.clients.ranker import MENU_CAP, decide_margin
+from finance_context_agent.clients.ranker import (
+    MAX_OPTIONS,
+    MENU_CAP,
+    Choice,
+    TooManyOptionsError,
+    decide_margin,
+)
 from finance_context_agent.clients.registry import owner_key
 from finance_context_agent.periods import (
     calendar_years_in_question,
@@ -248,23 +254,15 @@ def build_graph(
         criteria: dict[str, str] = {}
         definitions: dict[str, str] = {}
         try:
+            # Id — из capabilities, определения — одним запросом каталога, без карточек.
             metric_ids = await fas.metric_ids(owner)
+            catalog = await fas.metric_catalog(owner)
         except FasError as exc:
             # Сервис анализа не должен ломать ответы по строкам книги.
             logger.warning("metric catalog unavailable status=%s code=%s", exc.status, exc.code)
             return None
         for metric_id in metric_ids:
-            try:
-                card = await fas.metric(owner, metric_id)
-            except FasError as exc:
-                logger.warning(
-                    "metric card skipped metric=%s status=%s code=%s",
-                    metric_id,
-                    exc.status,
-                    exc.code,
-                )
-                continue
-            definition = str(card.get("definition") or "").strip()
+            definition = catalog.get(metric_id, "")
             if not definition:
                 logger.warning("metric card skipped metric=%s reason=no_definition", metric_id)
                 continue
@@ -275,23 +273,18 @@ def build_graph(
         if not criteria:
             logger.warning("metric skip reason=empty_catalog")
             return None
-        # Два вопроса одним вызовом: про показатель или нет, и какой именно. Варианта
-        # «нет» среди метрик не держим: он размазывает вероятность между похожими метриками.
         try:
-            answers = await ranker.choose_many(
-                question,
-                {
-                    "kind": (_KIND_INSTRUCTIONS, _KIND_CRITERIA),
-                    "metric": (_METRIC_INSTRUCTIONS, criteria),
-                },
-            )
+            kind, choice = await _choose_metric(ranker, question, criteria)
+        except TooManyOptionsError:
+            # Это ошибка агента, а не сбой CLM: вопрос не уместился в протокол.
+            logger.error("metric skip reason=too_many_options count=%d", len(criteria))
+            return None
         except ModelError as exc:
             # Текст ошибки может нести тело ответа CLM, но не вопрос пользователя.
             logger.warning(
                 "metric clm failed error=%s:%s", type(exc).__name__, str(exc)[:120]
             )
             return None
-        kind, choice = answers["kind"], answers["metric"]
         kind_decision = decide_margin(kind.probabilities, set(_KIND_CRITERIA), menu_open=False)
         decision = decide_margin(choice.probabilities, set(criteria), menu_open=False)
         scores = sorted(choice.probabilities.values(), reverse=True)
@@ -1985,6 +1978,56 @@ _KIND_CRITERIA = {
     "other": "строка, лист, книга или другое",
 }
 _METRIC_INSTRUCTIONS = "Какой показатель?"
+# Вариантов в одной части списка метрик; частей из них набирается не больше MAX_OPTIONS.
+_METRIC_PART_SIZE = 25
+
+
+async def _choose_metric(
+    ranker: Any, question: str, criteria: dict[str, str]
+) -> tuple[Choice, Choice]:
+    """Ответы CLM ``(kind, metric)``. Вариантов больше MAX_OPTIONS — выбор в два запроса.
+
+    Два вопроса одним вызовом: про показатель или нет, и какой именно. Варианта «нет» среди
+    метрик не держим: он размазывает вероятность между похожими метриками.
+    Метрик больше предела: первый запрос — ``kind`` и по вопросу на часть списка
+    (``metric_1``…), второй — один вопрос ``metric`` среди лидеров частей.
+    """
+    ids = list(criteria)
+    whole = len(ids) <= MAX_OPTIONS
+    parts = (
+        [ids]
+        if whole
+        else [ids[i : i + _METRIC_PART_SIZE] for i in range(0, len(ids), _METRIC_PART_SIZE)]
+    )
+    logger.info("metric parts count=%d metrics=%d", len(parts), len(ids))
+    if whole:
+        answers = await ranker.choose_many(
+            question,
+            {
+                "kind": (_KIND_INSTRUCTIONS, _KIND_CRITERIA),
+                "metric": (_METRIC_INSTRUCTIONS, criteria),
+            },
+        )
+        return answers["kind"], answers["metric"]
+    first = await ranker.choose_many(
+        question,
+        {
+            "kind": (_KIND_INSTRUCTIONS, _KIND_CRITERIA),
+            **{
+                f"metric_{number}": (_METRIC_INSTRUCTIONS, {key: criteria[key] for key in part})
+                for number, part in enumerate(parts, start=1)
+            },
+        },
+    )
+    winners: list[str] = []
+    for number in range(1, len(parts) + 1):
+        probabilities = first[f"metric_{number}"].probabilities
+        winners.append(max(probabilities, key=lambda key: probabilities[key]))
+    second = await ranker.choose_many(
+        question,
+        {"metric": (_METRIC_INSTRUCTIONS, {key: criteria[key] for key in winners})},
+    )
+    return first["kind"], second["metric"]
 
 # Предел длины X-User-Id у сервиса анализа.
 _ACTOR_LIMIT = 128

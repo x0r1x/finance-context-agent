@@ -11,6 +11,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from finance_context_agent.app import create_app
 from finance_context_agent.clients.fas import FasError
+from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.lock import MemoryThreadLock
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
@@ -234,22 +235,6 @@ async def test_the_ranker_gets_kind_and_metric_in_one_call() -> None:
     kinds = ranker.calls[1]["questions"]["kind"]
     assert list(kinds) == ["metric", "other"]
     assert criteria["dscr"] == "DSCR: Коэффициент покрытия обслуживания долга"
-
-
-async def test_a_metric_card_that_fails_is_left_out() -> None:
-    fas = _fas(_analysis([_ratio("2015", 1.5)]))
-    original = fas.metric
-
-    async def metric(user: str, metric_id: str) -> dict[str, Any]:
-        if metric_id == "icr":
-            raise FasError(500, "boom", unavailable=True)
-        return await original(user, metric_id)
-
-    fas.metric = metric  # type: ignore[method-assign]
-    ranker = _ranker()
-    snap = await _turn(_graph(fas, ranker), "Какой DSCR?")
-    assert list(ranker.calls[1]["criteria"]) == ["dscr"]
-    assert "| 2015 |" in snap.values["draft"]
 
 
 async def test_the_pick_is_logged_without_the_question(caplog: pytest.LogCaptureFixture) -> None:
@@ -602,3 +587,127 @@ async def test_a_failing_service_without_a_row_is_still_an_error() -> None:
     graph = _graph(fas, _ranker(), model, _book())
     with pytest.raises(FasError):
         await graph.ainvoke(new_turn_input(QUESTION, JOB), run_config("t"), durability="sync")
+
+
+def _many_fas(count: int, *, dscr_at: int) -> FakeFas:
+    """``count`` метрик ``m01``…; на месте ``dscr_at`` (с 1) стоит dscr с живым ответом."""
+    fas = FakeFas()
+    for number in range(1, count + 1):
+        if number == dscr_at:
+            fas.add_metric("dscr", "Коэффициент покрытия обслуживания долга")
+        else:
+            fas.add_metric(f"m{number:02d}", f"Показатель {number}")
+    fas.analyses["dscr"] = _analysis([_ratio("2015", 1.8829626812)])
+    return fas
+
+
+def _lead(ids: list[str], leader: str) -> tuple[str, dict[str, float]]:
+    return leader, {key: (0.90 if key == leader else 0.01) for key in ids}
+
+
+def _parted_ranker(fas: FakeFas, sizes: list[int]) -> FakeRanker:
+    """Ответы по частям: лидер каждой части — её первый id, а победитель — dscr."""
+    ids = list(fas.metrics)
+    parts: list[tuple[str, dict[str, float]]] = []
+    start = 0
+    for size in sizes:
+        chunk = ids[start : start + size]
+        leader = "dscr" if "dscr" in chunk else chunk[0]
+        parts.append(_lead(chunk, leader))
+        start += size
+    winners = [key for key, _ in parts]
+    return FakeRanker().push("books", BOOKS).push_metric_parts(parts, _lead(winners, "dscr"))
+
+
+async def test_the_catalog_is_one_request_and_no_cards() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    await _turn(_graph(fas, _ranker()), "Какой DSCR?")
+    assert fas.catalog_calls == ["local:local"]
+    assert fas.metric_calls == []
+
+
+async def test_a_metric_without_a_definition_in_the_catalog_is_left_out() -> None:
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    fas.metrics["icr"]["definition"] = ""
+    ranker = _ranker()
+    snap = await _turn(_graph(fas, ranker), "Какой DSCR?")
+    assert list(ranker.calls[1]["criteria"]) == ["dscr"]
+    assert "| 2015 |" in snap.values["draft"]
+
+
+async def test_27_metrics_are_asked_in_two_parts_and_the_winner_is_taken(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _many_fas(27, dscr_at=26)
+    ranker = _parted_ranker(fas, [25, 2])
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(fas, ranker, ScriptedModel(), _book()), QUESTION)
+    assert fas.ratio_calls[0]["metrics"] == ["dscr"]
+    assert "| 2015 | 1.88 |" in snap.values["draft"]
+    first, second = ranker.calls[1]["questions"], ranker.calls[2]["questions"]
+    assert list(first) == ["kind", "metric_1", "metric_2"]
+    assert [len(first[name]) for name in ("metric_1", "metric_2")] == [25, 2]
+    assert list(second) == ["metric"]
+    assert len(second["metric"]) == 2
+    asked = [items for call in ranker.calls[1:] for items in call["questions"].values()]
+    assert all(len(items) <= 26 for items in asked)
+    assert "metric parts count=2 metrics=27" in [r.getMessage() for r in caplog.records]
+
+
+async def test_60_metrics_are_asked_in_three_parts() -> None:
+    fas = _many_fas(60, dscr_at=60)
+    ranker = _parted_ranker(fas, [25, 25, 10])
+    await _turn(_graph(fas, ranker, ScriptedModel(), _book()), QUESTION)
+    assert list(ranker.calls[1]["questions"]) == ["kind", "metric_1", "metric_2", "metric_3"]
+    assert list(ranker.calls[2]["questions"]) == ["metric"]
+    assert fas.ratio_calls[0]["metrics"] == ["dscr"]
+
+
+async def test_26_metrics_are_one_part_and_one_request(caplog: pytest.LogCaptureFixture) -> None:
+    fas = _many_fas(26, dscr_at=3)
+    ids = list(fas.metrics)
+    ranker = FakeRanker().push("books", BOOKS).push_metric(*_lead(ids, "dscr"))
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _turn(_graph(fas, ranker, ScriptedModel(), _book()), QUESTION)
+    assert len(ranker.calls) == 2
+    assert list(ranker.calls[1]["questions"]) == ["kind", "metric"]
+    assert fas.ratio_calls[0]["metrics"] == ["dscr"]
+    assert "metric parts count=1 metrics=26" in [r.getMessage() for r in caplog.records]
+
+
+async def test_too_many_winners_is_an_agent_error_not_a_clm_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 651 метрик: 27 частей, победителей больше 26 — второй вопрос не уместится.
+    fas = _many_fas(651, dscr_at=1)
+    ids = list(fas.metrics)
+    sizes = [25] * 26 + [1]
+    ranker = _parted_ranker(fas, sizes)
+    model = ScriptedModel().push_text("Привет.")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(fas, ranker, model), "Привет")
+    assert len(ids) == 651
+    assert snap.values["draft"] == "Привет."
+    assert fas.ratio_calls == []
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert [r.getMessage() for r in errors] == ["metric skip reason=too_many_options count=651"]
+    assert not any("metric clm failed" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_model_error_with_the_same_text_is_still_a_clm_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Ошибку «больше 26 вариантов» узнаём по типу, а не по тексту.
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    ranker = FakeRanker().push("books", BOOKS)
+
+    async def choose_many(state: str, questions: dict[str, Any]) -> dict[str, Any]:
+        raise ModelError("too_many_options")
+
+    ranker.choose_many = choose_many  # type: ignore[method-assign]
+    model = ScriptedModel().push_text("Привет.")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _turn(_graph(fas, ranker, model), "Привет")
+    lines = [r.getMessage() for r in caplog.records]
+    assert "metric clm failed error=ModelError:too_many_options" in lines
+    assert not any(r.levelno == logging.ERROR for r in caplog.records)

@@ -21,6 +21,11 @@ MAX_OPTIONS = 26
 
 logger = logging.getLogger(__name__)
 
+
+class TooManyOptionsError(ModelError):
+    """В вопросе больше MAX_OPTIONS вариантов: запрос не отправлялся, ошибка на стороне агента."""
+
+
 _INSTRUCTIONS = "Какой один пункт просит реплика?"
 _ACT_INSTRUCTIONS = "Что просит реплика?"
 _ACT_VALUES = "Одно число или ряд по периодам."
@@ -72,7 +77,7 @@ class RankerClient:
             # Протокол /v1/systemone (vLLM structured decisions) подписывает варианты буквами A–Z
             # и отвечает 400 на большее число. Не шлём заведомо отклонённый запрос.
             logger.warning("ranker too many options count=%d limit=%d", len(criteria), MAX_OPTIONS)
-            raise ModelError("too_many_options")
+            raise TooManyOptionsError("too_many_options")
         questions: dict[str, Any] = {
             "pick": {
                 "type": "choice",
@@ -118,7 +123,7 @@ class RankerClient:
                     len(criteria),
                     MAX_OPTIONS,
                 )
-                raise ModelError("too_many_options")
+                raise TooManyOptionsError("too_many_options")
         try:
             body = await self._post(
                 state,
