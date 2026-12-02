@@ -245,26 +245,7 @@ def build_graph(
 
         ``None``: каталог сервиса анализа недоступен (причина в логе).
         """
-        criteria: dict[str, str] = {}
-        definitions: dict[str, str] = {}
-        try:
-            # Id — из capabilities, определения — одним запросом каталога, без карточек.
-            metric_ids = await fas.metric_ids(owner)
-            catalog = await fas.metric_catalog(owner)
-        except FasError as exc:
-            # Сервис анализа не должен ломать ответы по строкам книги.
-            logger.warning("metric catalog unavailable status=%s code=%s", exc.status, exc.code)
-            return None
-        for metric_id in metric_ids:
-            definition = catalog.get(metric_id, "")
-            if not definition:
-                logger.warning("metric card skipped metric=%s reason=no_definition", metric_id)
-                continue
-            definitions[metric_id] = definition
-            # Имя метрики — в тексте варианта: CLM может не видеть ключей (эмулятор
-            # показывает модели только буквы и тексты), а в определении имени нет.
-            criteria[metric_id] = _named_definition(metric_id, definition)
-        return criteria, definitions
+        return await load_metrics(fas, owner)
 
     async def _metric_turn(
         state: dict[str, Any],
@@ -1844,17 +1825,7 @@ def build_graph(
                     skipped = "empty_catalog"
         if skipped:
             logger.info("router metrics skipped reason=%s", skipped)
-        answers = await _choose_with_metrics(
-            ranker,
-            question,
-            {
-                "kind": (KIND_INSTRUCTIONS, KIND_CRITERIA),
-                "then": (THEN_INSTRUCTIONS, THEN_CRITERIA),
-            },
-            criteria,
-            {"metric": _METRIC_INSTRUCTIONS, "metric2": _METRIC2_INSTRUCTIONS},
-        )
-        return build_route(answers, definitions, skipped)
+        return await route_question(ranker, question, criteria, definitions, skipped)
 
     async def _router_turn(
         state: dict[str, Any],
@@ -2851,6 +2822,62 @@ async def _choose_metric(
         {"metric": _METRIC_INSTRUCTIONS},
     )
     return answers["kind"], answers["metric"]
+
+
+async def load_metrics(
+    fas: Any, owner: str
+) -> tuple[dict[str, str], dict[str, str]] | None:
+    """Варианты для CLM и определения метрик: ``(id → текст, id → определение)``.
+
+    ``None``: каталог сервиса анализа недоступен (причина в логе). Общая для агента и для
+    скрипта оценки роутера: оба берут метрики одним способом.
+    """
+    criteria: dict[str, str] = {}
+    definitions: dict[str, str] = {}
+    try:
+        # Id — из capabilities, определения — одним запросом каталога, без карточек.
+        metric_ids = await fas.metric_ids(owner)
+        catalog = await fas.metric_catalog(owner)
+    except FasError as exc:
+        # Сервис анализа не должен ломать ответы по строкам книги.
+        logger.warning("metric catalog unavailable status=%s code=%s", exc.status, exc.code)
+        return None
+    for metric_id in metric_ids:
+        definition = catalog.get(metric_id, "")
+        if not definition:
+            logger.warning("metric card skipped metric=%s reason=no_definition", metric_id)
+            continue
+        definitions[metric_id] = definition
+        # Имя метрики — в тексте варианта: CLM может не видеть ключей (эмулятор
+        # показывает модели только буквы и тексты), а в определении имени нет.
+        criteria[metric_id] = _named_definition(metric_id, definition)
+    return criteria, definitions
+
+
+async def route_question(
+    ranker: Any,
+    question: str,
+    criteria: dict[str, str],
+    definitions: dict[str, str],
+    metrics_skipped: str = "",
+) -> RouteChoice:
+    """Один запрос CLM: ``kind``, ``then`` и, если есть ``criteria``, показатели.
+
+    Вызывается из графа и из скрипта оценки роутера: оценка идёт по тому же коду, что и агент.
+    ``metrics_skipped`` — почему показателей нет (``RouteChoice.metrics_skipped``).
+    """
+    answers = await _choose_with_metrics(
+        ranker,
+        question,
+        {
+            "kind": (KIND_INSTRUCTIONS, KIND_CRITERIA),
+            "then": (THEN_INSTRUCTIONS, THEN_CRITERIA),
+        },
+        criteria,
+        {"metric": _METRIC_INSTRUCTIONS, "metric2": _METRIC2_INSTRUCTIONS},
+    )
+    return build_route(answers, definitions, metrics_skipped)
+
 
 # Предел длины X-User-Id у сервиса анализа.
 _ACTOR_LIMIT = 128
