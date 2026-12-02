@@ -146,9 +146,12 @@ async def test_a_menu_dropped_when_the_row_turn_is_not_for_the_question(
 
 
 async def test_a_values_reply_is_logged(caplog: pytest.LogCaptureFixture) -> None:
-    fas = metric._fas(metric._analysis([metric._ratio("2015", 1.5), metric._ratio("2016", 2.0)]))
-    await metric._turn(metric._graph(fas, metric._ranker()), "Какой DSCR?")
+    second = metric._ratio("2016", 2.0, cell_ids=["Outputs!V14"])
+    analysis = metric._analysis([metric._ratio("2015", 1.5), second])
+    analysis["citations"].append(metric._citation("Outputs!V14", "130", "2016"))
+    await metric._turn(metric._graph(metric._fas(analysis), metric._ranker()), "Какой DSCR?")
     assert "metric reply values metric=dscr periods=2" in _lines(caplog)
+    assert not any(line.startswith("metric row unconfirmed") for line in _lines(caplog))
 
 
 async def test_a_service_failure_that_is_raised_is_logged(caplog: pytest.LogCaptureFixture) -> None:

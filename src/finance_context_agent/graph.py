@@ -73,6 +73,8 @@ class AgentState(TypedDict, total=False):
     calculations: list[dict[str, Any]]
     brief_values: list[str]
     draft: str
+    # Текст, который сверка чисел не видит (определение метрики); check приписывает его после неё.
+    appendix: str
     citations: list[dict[str, Any]]
     gaps: list[str]
     satisfactory: bool
@@ -434,7 +436,15 @@ def build_graph(
                 return deferrable("unavailable", spoken("", deferred_error=exc))
             logger.warning("metric ratios failed status=%s code=%s", exc.status, exc.code)
             raise
-        rows = _metric_rows(analysis, metric)
+        rows, broken = _metric_rows(analysis, metric)
+        if broken:
+            # Тело не по контракту: это сбой сервиса, а не «метрика не посчитана».
+            logger.warning("metric bad response metric=%s field=%s", metric, broken)
+            steps.append({"kind": "metric", "metric": metric, "periods": []})
+            bad = f"Сервис анализа вернул ответ не по формату, посчитать {metric} не удалось."
+            if after_decision:
+                raise _NotRecomputed(bad, [f"recompute_failed:{metric}"], "fas_bad_response")
+            return deferrable("bad_response", spoken(bad, gaps=["fas_bad_response"]))
         computed = [row for row in rows if row.get("status") == "computed" and _has_value(row)]
         if not computed:
             steps.append({"kind": "metric", "metric": metric, "periods": []})
@@ -442,10 +452,10 @@ def build_graph(
             needs = analysis.get("needs_input")
             ask = await _concept_ask(owner, job_id, metric, rows, needs, asked)
             if ask is None:
-                gap = _metric_gap(metric, rows, analysis.get("needs_input"))
+                gap, gap_ids = _metric_gap(metric, rows, analysis.get("needs_input"))
                 if after_decision:
-                    raise _NotRecomputed(gap, [f"not_computed:{metric}"], "not_computed")
-                return deferrable("gap", spoken(gap))
+                    raise _NotRecomputed(gap, gap_ids, "not_computed")
+                return deferrable("gap", spoken(gap, gaps=gap_ids))
             asked_about = (
                 "Сервис анализа спрашивает, какая строка книги соответствует понятию "
                 f"«{ask['subject']}» (нужно для {metric}). "
@@ -499,11 +509,42 @@ def build_graph(
                     "nudge_now": False,
                 },
             )
-        named = _periods_in_question(question, computed)
-        shown = [row for row in computed if str(row.get("period_id")) in named] or computed
-        text, cited, calculations = _metric_table(
-            metric, definition, shown, analysis.get("citations")
+        targets = _periods_in_question(question, rows)
+        shown = computed
+        absent: list[tuple[str, str]] = []
+        if targets:
+            have = {str(row.get("period_id")) for row in computed}
+            wanted = {period for _label, ids in targets for period in ids}
+            shown = [row for row in computed if str(row.get("period_id")) in wanted]
+            absent = [
+                (label, _absence_reason(rows, ids))
+                for label, ids in targets
+                if not have.intersection(ids)
+            ]
+            logger.info(
+                "metric periods named metric=%s named=%d absent=%d shown=%d",
+                metric,
+                len(targets),
+                len(absent),
+                len(shown),
+            )
+        absent_gaps = [f"period_absent:{label}" for label, _reason in absent]
+        if not shown:
+            # Названный период не подменяется другими: говорим, что его нет и что есть.
+            logger.info("metric periods absent metric=%s absent=%d shown=0", metric, len(absent))
+            steps.append({"kind": "metric", "metric": metric, "periods": []})
+            lines = " ".join(f"{metric} за {label} не рассчитан{why}." for label, why in absent)
+            have_list = ", ".join(dict.fromkeys(str(row.get("period_id")) for row in computed))
+            said = f"{lines} Есть значения за: {have_list}."
+            if after_decision:
+                raise _NotRecomputed(said, absent_gaps, "period_absent")
+            return deferrable("period_absent", spoken(said, gaps=absent_gaps))
+        text, cited, calculations, unconfirmed = _metric_table(
+            metric, shown, analysis.get("citations")
         )
+        if absent:
+            text += "\n\n" + " ".join(f"За {label} не рассчитан{why}." for label, why in absent)
+            calculations.append(_literals_calculation(label for label, _why in absent))
         steps.append(
             {
                 "kind": "metric",
@@ -513,7 +554,14 @@ def build_graph(
         )
         evidence = [*evidence, *cited]
         logger.info("metric reply values metric=%s periods=%d", metric, len(shown))
-        return spoken(text, calculations=[*list(state.get("calculations") or []), *calculations])
+        extra: dict[str, Any] = {
+            "calculations": [*list(state.get("calculations") or []), *calculations],
+            "appendix": f"{metric} — {definition}" if definition.strip() else "",
+        }
+        gaps = [*unconfirmed, *absent_gaps]
+        if gaps:
+            extra["gaps"] = gaps
+        return spoken(text, **extra)
 
     async def _concept_ask(
         owner: str,
@@ -1757,6 +1805,8 @@ def build_graph(
             step.get("name") == "book_brief" and step.get("rendered") for step in steps
         )
         saw_cells = any(step.get("name") in {"read_cells", "calculate"} for step in steps)
+        # Значения метрики строит код, но таблица проходит ту же сверку, что и числа модели.
+        saw_metric = any(step.get("kind") == "metric" and step.get("periods") for step in steps)
         model_brief = (
             any(step.get("name") == "book_brief" for step in steps) and not rendered_brief
         )
@@ -1775,12 +1825,18 @@ def build_graph(
             calculations=list(state.get("calculations") or []),
             brief_values=list(state.get("brief_values") or []),
             enforce_numbers=saw_cells
+            or saw_metric
             or model_brief
             or (bool(state.get("nudged")) and bare_number),
         )
         draft = str(grounded["draft"])
         citations = list(grounded["citations"])
         gaps = [*list(state.get("gaps") or []), *list(grounded["gaps"])]
+        appendix = str(state.get("appendix") or "").strip()
+        if appendix and not any(str(gap).startswith("number:") for gap in grounded["gaps"]):
+            draft = f"{draft}\n\n{appendix}"
+        elif appendix:
+            logger.warning("appendix dropped reason=answer_replaced")
         satisfactory = bool(grounded["satisfactory"]) and not state.get("gaps")
         if state.get("outside") and not saw_numbers and NUMBER.findall(draft):
             draft = SCOPE_REPLY
@@ -2085,28 +2141,107 @@ def _parse_pick(text: str, ask: dict[str, Any]) -> dict[str, Any] | None:
     return {"kind": "set", "option": named[0]} if len(named) == 1 else None
 
 
-def _metric_rows(analysis: dict[str, Any], metric: str) -> list[dict[str, Any]]:
+def _metric_rows(analysis: dict[str, Any], metric: str) -> tuple[list[dict[str, Any]], str]:
+    """Строки одной запрошенной метрики и признак битого тела.
+
+    Второй элемент пуст, если тело по контракту (пустой ``ratios`` — честный пустой расчёт).
+    Иначе в нём имя поля, которое не по контракту: так сбой сервиса не путается с пробелом.
+    """
     data = analysis.get("result_data")
-    items = data.get("ratios") if isinstance(data, dict) else None
-    return [
-        item
-        for item in (items if isinstance(items, list) else [])
-        if isinstance(item, dict) and item.get("metric") == metric
-    ]
+    if not isinstance(data, dict):
+        return [], "result_data"
+    items = data.get("ratios")
+    if not isinstance(items, list):
+        return [], "ratios"
+    for item in items:
+        if not isinstance(item, dict):
+            return [], "row"
+        if not str(item.get("period_id") or ""):
+            return [], "period_id"
+        # Запрошена одна метрика: строка другой метрики в ответе — не по контракту.
+        if item.get("metric") != metric:
+            return [], "metric"
+    return list(items), ""
 
 
 def _has_value(row: dict[str, Any]) -> bool:
     return _full_value(row.get("value_f")) is not None
 
 
-def _periods_in_question(question: str, rows: list[dict[str, Any]]) -> set[str]:
-    """Периоды ответа, названные в вопросе целым токеном."""
-    tokens = {token.casefold() for token in re.findall(r"\w+(?:[.\-]\w+)*", question)}
-    return {
-        str(row.get("period_id"))
-        for row in rows
-        if str(row.get("period_id") or "").casefold() in tokens
-    }
+_YEAR = r"(?:19|20)\d{2}"
+# Год или квартал/месяц, написанные целым токеном; «2016Q3» не год 2016.
+_PERIOD_TOKEN = re.compile(rf"(?<![\w.]){_YEAR}(?:-?[qQ][1-4]|-\d{{2}})?(?![\w])")
+_YEAR_RANGE = re.compile(rf"(?<![\w.])({_YEAR})\s*[-–—]\s*({_YEAR})(?![\w])")
+_YEAR_RANGE_WORDS = re.compile(rf"(?<!\w)с\s+({_YEAR})\s+по\s+({_YEAR})(?!\w)", re.IGNORECASE)
+_RANGE_YEARS_CAP = 50
+
+
+def _period_key(raw: str) -> str:
+    return re.sub(r"[-_\s]", "", raw.casefold())
+
+
+def _periods_in_question(question: str, rows: list[dict[str, Any]]) -> list[tuple[str, list[str]]]:
+    """Периоды, названные в вопросе: подпись и id всех строк метрики (любого status) под ней.
+
+    Название — id периода строки целым токеном, год (``2016`` — это и ``2016Q1``, и ``2016-03``)
+    или диапазон лет. Пустой список — ни один период не назван. Подпись без строк —
+    названный период, которого в ответе сервиса нет.
+    """
+    ids = list(dict.fromkeys(str(row.get("period_id")) for row in rows if row.get("period_id")))
+    targets: dict[str, tuple[str, set[str]]] = {}
+
+    def add(label: str, found: list[str]) -> None:
+        key = _period_key(label)
+        known = targets.get(key)
+        targets[key] = (known[0] if known else label, {*(known[1] if known else set()), *found})
+
+    def by_year(year: str) -> list[str]:
+        return [pid for pid in ids if re.match(rf"{year}(?!\d)", pid)]
+
+    for token in re.findall(r"\w+(?:[.\-]\w+)*", question):
+        found = [pid for pid in ids if _period_key(pid) == _period_key(token)]
+        if found:
+            add(found[0], found)
+    for match in _PERIOD_TOKEN.finditer(question):
+        token = match.group(0)
+        if re.fullmatch(_YEAR, token):
+            add(token, by_year(token))
+        elif _period_key(token) not in targets:
+            add(token, [])
+    for pattern in (_YEAR_RANGE, _YEAR_RANGE_WORDS):
+        for match in pattern.finditer(question):
+            first, last = int(match.group(1)), int(match.group(2))
+            if first <= last and last - first <= _RANGE_YEARS_CAP:
+                for year in range(first, last + 1):
+                    add(str(year), by_year(str(year)))
+    return [(label, sorted(found)) for label, found in targets.values()]
+
+
+def _absence_reason(rows: list[dict[str, Any]], period_ids: list[str]) -> str:
+    """Почему названного периода нет среди посчитанных: по status и reason его строк."""
+    reasons: list[str] = []
+    for row in rows:
+        if str(row.get("period_id")) not in period_ids:
+            continue
+        status = row.get("status")
+        if status == "input_absent":
+            reasons.append("нет входа")
+        elif status == "not_computed":
+            reasons.append(str(row.get("reason") or "не посчитан"))
+        elif status != "computed":
+            reasons.append(f"статус {status}" if status else "статус не указан")
+        else:
+            reasons.append("нет значения")
+    return f" ({', '.join(dict.fromkeys(reasons))})" if reasons else ""
+
+
+def _literals_calculation(labels: Any) -> dict[str, Any]:
+    """Названия периодов, которые код показал сам: их цифры сверка принимает как данные сервиса."""
+    literals: list[str] = []
+    for label in labels:
+        literals.append(str(label))
+        literals.extend(NUMBER.findall(str(label)))
+    return {"ok": True, "result": "", "literals": list(dict.fromkeys(literals))}
 
 
 def _full_value(raw: Any) -> str | None:
@@ -2129,13 +2264,24 @@ def _rounded_value(full: str) -> str:
     return format(value.quantize(step, rounding=ROUND_HALF_UP), "f")
 
 
+def _row_window(row: dict[str, Any]) -> set[str]:
+    """Периоды, из которых строка вправе брать ячейки: окно (LTM) или её период."""
+    window = row.get("window")
+    if isinstance(window, list) and window:
+        return {str(period) for period in window}
+    return {str(row.get("period_id") or "")}
+
+
 def _metric_table(
     metric: str,
-    definition: str,
     rows: list[dict[str, Any]],
     citations: Any,
-) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
-    """Таблица значений метрики, ячейки входов как наблюдения парсера и числа для проверки."""
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Таблица значений метрики, цитаты входов как наблюдения парсера, числа для проверки, gaps.
+
+    Строка подтверждена, если у каждой её ячейки есть цитата того же периода (или окна строки).
+    Неподтверждённая строка числа не получает: ни в таблице, ни в ``calculations``.
+    """
     by_cell = {
         str(item.get("cell_id")): item
         for item in (citations if isinstance(citations, list) else [])
@@ -2144,20 +2290,49 @@ def _metric_table(
     records: list[dict[str, Any]] = []
     cited: list[dict[str, Any]] = []
     calculations: list[dict[str, Any]] = []
+    unconfirmed: list[str] = []
+    period_names: list[str] = []
     seen: set[str] = set()
     for row in rows:
         full = _full_value(row.get("value_f"))
         if full is None:
             continue
-        rounded = _rounded_value(full)
-        for shown in dict.fromkeys((rounded, full)):
-            calculations.append({"ok": True, "result": shown, "literals": []})
+        period = str(row.get("period_id") or "")
+        period_names.append(period)
+        window = _row_window(row)
         inputs: list[str] = []
+        missing = foreign = 0
         for raw_cell in row.get("cell_ids") or []:
             cell_id = str(raw_cell)
             item = by_cell.get(cell_id)
-            shown_input = (item or {}).get("normalized_value") or (item or {}).get("value")
-            if item is None or shown_input in (None, ""):
+            if item is None:
+                missing += 1
+                inputs.append(f"{cell_id} — нет цитаты")
+                continue
+            cell_period = str(item.get("period_id") or "")
+            cell_axis = str(item.get("axis_id") or "")
+            row_axis = str(row.get("axis_id") or "")
+            if not cell_period:
+                # Сервис обязан отдавать период ячейки: без него совпадение не доказано.
+                logger.warning("metric citation without period cell=%s", cell_id)
+                foreign += 1
+                inputs.append(f"{cell_id} — цитата без периода")
+                continue
+            if cell_axis and row_axis and cell_axis != row_axis:
+                # Ось ячейки выровнена сервисом с осью результата: её период не равен окну.
+                logger.info(
+                    "metric citation other axis cell=%s axis=%s row_axis=%s",
+                    cell_id,
+                    cell_axis,
+                    row_axis,
+                )
+            elif cell_period not in window:
+                foreign += 1
+                period_names.append(cell_period)
+                inputs.append(f"{cell_id} — цитата за {cell_period}")
+                continue
+            shown_input = item.get("normalized_value") or item.get("value")
+            if shown_input in (None, ""):
                 inputs.append(cell_id)
                 continue
             # normalized_value без хвоста float («18659504.9», а не «18659504.899999999»).
@@ -2165,16 +2340,30 @@ def _metric_table(
             if cell_id not in seen:
                 seen.add(cell_id)
                 cited.append(_metric_observation(item))
+        no_cells = not inputs
+        if missing or foreign or no_cells:
+            # Значение без единой ячейки входов ничем не доказано (§5).
+            logger.warning(
+                "metric row unconfirmed metric=%s period=%s missing=%d foreign=%d%s",
+                metric,
+                period,
+                missing,
+                foreign,
+                " reason=no_cells" if no_cells else "",
+            )
+            unconfirmed.append(f"unconfirmed:{metric}:{period}")
+            value = "не подтверждено"
+        else:
+            value = _rounded_value(full)
+            for shown in dict.fromkeys((value, full)):
+                calculations.append({"ok": True, "result": shown, "literals": []})
         records.append(
-            {
-                "Период": str(row.get("period_id") or ""),
-                "Значение": rounded,
-                "Ячейки входов": "; ".join(inputs),
-            }
+            {"Период": period, "Значение": value, "Ячейки входов": "; ".join(inputs)}
         )
-    header = f"{metric} — {definition}"
+    # Id периодов и окон показывает код по данным сервиса; их цифры сверка принимает.
+    calculations.append(_literals_calculation(dict.fromkeys(period_names)))
     table = markdown_table(records, order=["Период", "Значение", "Ячейки входов"])
-    return (f"{header}\n\n{table}" if table else header), cited, calculations
+    return (f"{metric}\n\n{table}" if table else metric), cited, calculations, unconfirmed
 
 
 def _metric_observation(item: dict[str, Any]) -> dict[str, Any]:
@@ -2194,23 +2383,24 @@ def _metric_observation(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _metric_gap(metric: str, rows: list[dict[str, Any]], needs_input: Any) -> str:
-    subjects = [
-        str(item.get("subject"))
-        for item in (needs_input if isinstance(needs_input, list) else [])
-        if isinstance(item, dict) and item.get("kind") == "concept" and item.get("subject")
-    ]
+def _metric_gap(
+    metric: str, rows: list[dict[str, Any]], needs_input: Any
+) -> tuple[str, list[str]]:
+    """Текст «не посчитано» и gaps: ``missing_input:<понятие>`` или ``not_computed:<метрика>``."""
+    subjects = _missing_subjects(needs_input)
+    not_computed = [f"not_computed:{metric}"]
     if subjects or any(row.get("status") == "input_absent" for row in rows):
-        what = ", ".join(dict.fromkeys(subjects)) or "входных данных"
-        return f"Чтобы посчитать {metric}, сервису анализа не хватает: {what}."
+        what = ", ".join(subjects) or "входных данных"
+        gaps = [f"missing_input:{subject}" for subject in subjects] or not_computed
+        return f"Чтобы посчитать {metric}, сервису анализа не хватает: {what}.", gaps
     reasons = [
         str(row.get("reason"))
         for row in rows
         if row.get("status") == "not_computed" and row.get("reason")
     ]
     if reasons:
-        return f"{metric} не посчитан: {', '.join(dict.fromkeys(reasons))}."
-    return f"Сервис анализа не посчитал {metric} по этой книге."
+        return f"{metric} не посчитан: {', '.join(dict.fromkeys(reasons))}.", not_computed
+    return f"Сервис анализа не посчитал {metric} по этой книге.", not_computed
 
 
 def _values_table(observations: list[dict[str, Any]]) -> str:

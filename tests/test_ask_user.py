@@ -198,7 +198,7 @@ async def test_zero_says_the_row_is_absent() -> None:
     assert snap.next == ()
     assert snap.values["draft"].startswith("Выбор записан. ")
     assert "не хватает: cfads" in snap.values["draft"]
-    assert snap.values["gaps"] == ["not_computed:dscr"]
+    assert snap.values["gaps"] == ["missing_input:cfads"]
 
 
 async def test_the_exact_label_picks_the_option() -> None:
@@ -873,3 +873,37 @@ async def test_a_metric_that_is_not_computed_after_a_decision_says_it_was_record
     assert snap.values["draft"] == "Выбор записан. dscr не посчитан: grain_unknown."
     assert snap.values["gaps"] == ["not_computed:dscr"]
     assert snap.next == ()
+
+
+async def test_a_body_off_the_contract_after_a_decision_says_it_was_recorded(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    fas.after_decision["dscr"] = {"analysis_id": "a2", "result_data": ["x"], "citations": []}
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "1")
+    assert snap.values["draft"] == (
+        "Выбор записан. Сервис анализа вернул ответ не по формату, посчитать dscr не удалось."
+    )
+    assert snap.values["gaps"] == ["recompute_failed:dscr"]
+    assert snap.values["satisfactory"] is False
+    assert snap.next == ()
+    assert "metric bad response metric=dscr field=result_data" in [
+        r.getMessage() for r in caplog.records
+    ]
+    assert "fas recompute failed after decision job_id=job-1 metric=dscr code=fas_bad_response" in [
+        r.getMessage() for r in caplog.records
+    ]
+
+
+async def test_a_missing_concept_after_a_decision_names_it_in_the_gaps() -> None:
+    fas = _fas()
+    fas.after_decision["dscr"] = _missing()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.question_list = []
+    snap = await _reply(graph, "1")
+    assert snap.values["gaps"] == ["missing_input:cfads"]
+    assert snap.values["draft"].startswith("Выбор записан. Чтобы посчитать dscr")

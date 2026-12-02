@@ -125,15 +125,21 @@ async def test_an_input_is_shown_by_its_normalized_value() -> None:
 
 
 async def test_a_picked_metric_gives_a_table_with_citations() -> None:
-    fas = _fas(_analysis([_ratio("2015", 1.8829626812), _ratio("2016", 2.0)]))
+    second = _ratio("2016", 2.0, cell_ids=["Outputs!V14", "Outputs!V22"])
+    analysis = _analysis([_ratio("2015", 1.8829626812), second])
+    analysis["citations"] += [
+        _citation("Outputs!V14", "130", "2016"),
+        _citation("Outputs!V22", "65", "2016"),
+    ]
+    fas = _fas(analysis)
     snap = await _turn(_graph(fas, _ranker()), "Какой DSCR?")
     text = snap.values["draft"]
-    assert text.startswith("dscr — Коэффициент покрытия обслуживания долга")
-    assert "| Период | Значение | Ячейки входов |" in text
+    assert text.startswith("dscr\n\n| Период | Значение | Ячейки входов |")
+    assert text.endswith("dscr — Коэффициент покрытия обслуживания долга")
     assert "| 2015 | 1.88 | Outputs!U14 = 120.5; Outputs!U22 = 64 |" in text
-    assert "| 2016 | 2.00 |" in text
+    assert "| 2016 | 2.00 | Outputs!V14 = 130; Outputs!V22 = 65 |" in text
     assert snap.values["satisfactory"] is True
-    assert {item["cell"] for item in snap.values["citations"]} == {"U14", "U22"}
+    assert {item["cell"] for item in snap.values["citations"]} == {"U14", "U22", "V14", "V22"}
     assert {"kind": "metric", "metric": "dscr", "periods": ["2015", "2016"]} in snap.values["steps"]
     assert len(fas.ratio_calls) == 1
     call = fas.ratio_calls[0]
@@ -153,7 +159,10 @@ async def test_a_period_named_in_the_question_narrows_the_table() -> None:
 
 
 async def test_a_small_value_keeps_four_significant_digits() -> None:
-    fas = _fas(_analysis([_ratio("2015", 0.001234567), _ratio("2016", 0.0)]))
+    second = _ratio("2016", 0.0, cell_ids=["Outputs!V14"])
+    analysis = _analysis([_ratio("2015", 0.001234567), second])
+    analysis["citations"].append(_citation("Outputs!V14", "130", "2016"))
+    fas = _fas(analysis)
     snap = await _turn(_graph(fas, _ranker()), "Какой DSCR?")
     text = snap.values["draft"]
     assert "| 2015 | 0.001235 |" in text
@@ -259,7 +268,8 @@ async def test_an_absent_input_names_what_is_missing() -> None:
     )
     snap = await _turn(_graph(_fas(analysis), _ranker()), QUESTION)
     assert snap.values["draft"] == "Чтобы посчитать dscr, сервису анализа не хватает: cfads."
-    assert snap.values["satisfactory"] is True
+    assert snap.values["satisfactory"] is False
+    assert snap.values["gaps"] == ["missing_input:cfads"]
 
 
 async def test_not_computed_gives_the_reason() -> None:
@@ -275,11 +285,22 @@ async def test_not_computed_gives_the_reason() -> None:
     )
     snap = await _turn(_graph(_fas(analysis), _ranker()), QUESTION)
     assert snap.values["draft"] == "dscr не посчитан: grain_unknown."
+    assert snap.values["satisfactory"] is False
+    assert snap.values["gaps"] == ["not_computed:dscr"]
 
 
 async def test_an_empty_analysis_is_not_an_error() -> None:
     snap = await _turn(_graph(_fas(_analysis([])), _ranker()), QUESTION)
     assert snap.values["draft"] == "Сервис анализа не посчитал dscr по этой книге."
+    assert snap.values["satisfactory"] is False
+    assert snap.values["gaps"] == ["not_computed:dscr"]
+
+
+async def test_an_absent_input_without_a_named_concept_is_not_computed() -> None:
+    analysis = _analysis([{"metric": "dscr", "period_id": "2015", "status": "input_absent"}])
+    snap = await _turn(_graph(_fas(analysis), _ranker()), QUESTION)
+    assert snap.values["gaps"] == ["not_computed:dscr"]
+    assert snap.values["satisfactory"] is False
 
 
 async def test_pending_asks_to_come_back() -> None:
