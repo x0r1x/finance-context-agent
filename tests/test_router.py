@@ -1,0 +1,839 @@
+"""Роутер на CLM: путь вопроса выбирает один запрос, а не списки слов."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+
+from finance_context_agent.clients.fas import FasError
+from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
+from finance_context_agent.graph import build_graph
+from finance_context_agent.settings import Settings
+from finance_context_agent.turn import new_turn_input, run_config
+from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel, catalog_row, observation
+
+JOB = "job-1"
+BOOKS = {"books": 0.95, "other": 0.01}
+
+
+def _citation(cell: str, value: str, period: str = "2016", label: str = "") -> dict[str, Any]:
+    sheet, address = cell.split("!")
+    return {
+        "cell_id": cell,
+        "sheet": sheet,
+        "cell": address,
+        "row_key": f"row-{address}",
+        "axis_id": "forecast",
+        "period_id": period,
+        "label": label or f"Вход {address}",
+        "value": value,
+        "value_status": "cached",
+        "scale_factor": None,
+        "normalized_value": value,
+        "binding_key": f"bk-{address}",
+    }
+
+
+def _analysis(metric: str, value: float, cells: tuple[str, str], numbers: tuple[str, str]):
+    return {
+        "analysis_id": f"a-{metric}",
+        "result_data": {
+            "ratios": [
+                {
+                    "metric": metric,
+                    "axis_id": "forecast",
+                    "period_id": "2016",
+                    "value_f": value,
+                    "status": "computed",
+                    "cell_ids": list(cells),
+                }
+            ]
+        },
+        "citations": [_citation(cells[0], numbers[0]), _citation(cells[1], numbers[1])],
+        "needs_input": [],
+    }
+
+
+def _fas() -> FakeFas:
+    fas = (
+        FakeFas()
+        .add_metric("dscr", "Коэффициент покрытия обслуживания долга")
+        .add_metric("icr", "Коэффициент покрытия процентов")
+    )
+    fas.analyses["dscr"] = _analysis("dscr", 1.88, ("Outputs!U14", "Outputs!U22"), ("120.5", "64"))
+    fas.analyses["icr"] = _analysis("icr", 3.25, ("Outputs!U30", "Outputs!U31"), ("260", "80"))
+    return fas
+
+
+def _book() -> FakeParser:
+    parser = FakeParser()
+    parser.rows[JOB] = [catalog_row("traffic", "Traffic Evolution")]
+    return parser
+
+
+def _graph(
+    ranker: FakeRanker,
+    *,
+    model: ScriptedModel | None = None,
+    fas: FakeFas | None = None,
+    parser: FakeParser | None = None,
+    saver: Any = None,
+    router: bool = True,
+):
+    return build_graph(
+        parser or _book(),
+        model or ScriptedModel(),
+        saver or InMemorySaver(),
+        Settings(_env_file=None, router_enabled=router),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
+        ranker=ranker,
+        fas=fas,
+    )
+
+
+async def _ask(graph, question: str, thread: str = "t"):
+    await graph.ainvoke(new_turn_input(question, JOB), run_config(thread), durability="sync")
+    return await graph.aget_state(run_config(thread))
+
+
+async def _reply(graph, text: str, thread: str = "t"):
+    await graph.ainvoke(Command(resume=text), run_config(thread), durability="sync")
+    return await graph.aget_state(run_config(thread))
+
+
+def _lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records]
+
+
+def test_the_router_is_off_by_default() -> None:
+    assert Settings(_env_file=None).router_enabled is False
+
+
+def test_a_blank_router_value_keeps_the_default() -> None:
+    assert Settings(_env_file=None, router_enabled="").router_enabled is False
+    assert Settings(_env_file=None, router_enabled="true").router_enabled is True
+
+
+async def test_a_disabled_router_is_never_asked() -> None:
+    ranker = FakeRanker().push("books", BOOKS)
+    model = ScriptedModel().push_text("Привет.")
+    snap = await _ask(_graph(ranker, model=model, router=False), "Привет")
+    assert snap.values["draft"] == "Привет."
+    assert all("kind" not in call.get("questions", {}) for call in ranker.calls)
+
+
+def _ranker(*route_args: Any, **route_kwargs: Any) -> FakeRanker:
+    """Первый вопрос хода — проверка темы (outside), второй — роутер."""
+    return FakeRanker().push("books", BOOKS).push_route(*route_args, **route_kwargs)
+
+
+def _router_calls(ranker: FakeRanker) -> list[dict[str, Any]]:
+    return [call for call in ranker.calls if "kind" in call.get("questions", {})]
+
+
+def _brief_parser() -> FakeParser:
+    parser = _book()
+    parser.context = {
+        "blocks": [
+            {
+                "rows": [
+                    {
+                        "label": "Debt",
+                        "kind": "fact",
+                        "disposition": "mapped",
+                        "numeric_summary": {"first": "2", "last": "2", "n": 1},
+                    }
+                ]
+            }
+        ]
+    }
+    return parser
+
+
+def _traffic_parser() -> FakeParser:
+    parser = _book()
+    parser.axes = [{"id": "forecast", "periods": [{"period_key": "2015"}]}]
+    parser.observations[(JOB, "traffic")] = [
+        observation("traffic", "2015", "1000", "B5", label="Traffic Evolution")
+    ]
+    return parser
+
+
+async def test_the_overview_kind_gives_the_overview_not_the_unclear_row() -> None:
+    ranker = _ranker("overview")
+    # Модель только «проговаривает» обзор для истории: ответ строит код.
+    model = ScriptedModel().push_text("Кратко о книге.")
+    snap = await _ask(_graph(ranker, model=model, parser=_brief_parser()), "Что в этой книге?")
+    assert "Не понял" not in snap.values["draft"]
+    assert "Debt" in snap.values["draft"] or "2" in snap.values["draft"]
+    assert any(step.get("name") == "book_brief" for step in snap.values["steps"])
+    assert len(model.seen) == 1
+
+
+async def test_the_row_kind_reads_the_row() -> None:
+    ranker = _ranker("row")
+    snap = await _ask(_graph(ranker, parser=_traffic_parser()), "Покажи Traffic Evolution")
+    assert "1000" in snap.values["draft"]
+    assert len(_router_calls(ranker)) == 1
+
+
+async def test_the_row_kind_without_a_row_says_so() -> None:
+    ranker = _ranker("row")
+    model = ScriptedModel().push_text("перевод")
+    snap = await _ask(_graph(ranker, model=model), "что-то странное")
+    assert snap.values["draft"].startswith("Не понял, какую строку")
+    assert len(_router_calls(ranker)) == 1
+
+
+async def test_the_books_kind_goes_to_the_model_with_tools(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = _ranker("books")
+    parser = _book()
+    parser.jobs = [{"job_id": JOB, "source_filename": "a.xlsx"}]
+    model = (
+        ScriptedModel()
+        .push_tools([{"name": "list_books", "arguments": {}}])
+        .push_text("Есть файл a.xlsx.")
+    )
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_graph(ranker, model=model, parser=parser), "Что у меня лежит?")
+    assert any(step.get("name") == "list_books" for step in snap.values["steps"])
+    assert "a.xlsx" in snap.values["draft"]
+    assert "router path=books via=llm" in _lines(caplog)
+
+
+async def test_the_compare_kind_goes_to_the_model_until_phase_six(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = _ranker("compare")
+    model = ScriptedModel().push_text("Сравнить пока не могу.")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_graph(ranker, model=model), "Сравни две книги")
+    assert snap.values["draft"] == "Сравнить пока не могу."
+    assert "router path=compare via=llm reason=not_in_phase5" in _lines(caplog)
+
+
+async def test_the_other_kind_goes_to_the_model() -> None:
+    ranker = _ranker("other")
+    model = ScriptedModel().push_text("Здравствуйте.")
+    snap = await _ask(_graph(ranker, model=model), "Приветствую вас")
+    assert snap.values["draft"] == "Здравствуйте."
+    assert len(model.seen) == 1
+
+
+def _value_row(key: str, label: str) -> dict[str, Any]:
+    return {
+        "row_key": key,
+        "label": label,
+        "sheet": "Model",
+        "label_path": [],
+        "disposition": "mapped",
+        "axis_ids": [],
+    }
+
+
+def _influence_parser() -> FakeParser:
+    parser = FakeParser()
+    parser.rows[JOB] = [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF")]
+    parser.traces[(JOB, "ebitda")] = {
+        "origin": "ebitda",
+        "direction": "dependents",
+        "depth": 2,
+        "nodes": [
+            {"node_id": "EBITDA!C10", "depth": 0, "row_key": "ebitda"},
+            {"node_id": "OCF!D20", "depth": 1, "row_key": "ocf"},
+        ],
+        "edges": [{"source": "OCF!D20", "target": "EBITDA!C10", "kind": "ref"}],
+        "stopped": "complete",
+    }
+    parser.observations[(JOB, "ocf")] = [observation("ocf", "Y1", "11", "D20", label="OCF")]
+    return parser
+
+
+async def test_the_why_kind_walks_the_dependents_without_the_trigger_words() -> None:
+    ranker = _ranker("why")
+    model = ScriptedModel()
+    snap = await _ask(
+        _graph(ranker, model=model, parser=_influence_parser()), "Почему EBITDA такая?"
+    )
+    assert "Прямые зависимости" in snap.values["draft"]
+    assert any(step.get("name") == "trace_dependents" for step in snap.values["steps"])
+    assert model.seen == []
+
+
+async def test_the_why_kind_without_a_row_goes_on_to_the_row_turn() -> None:
+    ranker = _ranker("why")
+    model = ScriptedModel().push_text("перевод")
+    snap = await _ask(_graph(ranker, model=model, parser=_influence_parser()), "Почему всё так?")
+    assert snap.values["draft"].startswith("Не понял, какую строку")
+    assert not any(step.get("name") == "trace_dependents" for step in snap.values["steps"])
+    assert len(_router_calls(ranker)) == 1
+
+
+async def test_the_metric_kind_gives_the_table_without_a_second_clm_question() -> None:
+    fas = _fas()
+    ranker = _ranker("metric", metric="dscr", metric2="icr")
+    model = ScriptedModel()
+    snap = await _ask(_graph(ranker, model=model, fas=fas), "Какой DSCR за 2016?")
+    text = snap.values["draft"]
+    assert text.startswith("dscr\n\n| Период | Значение |")
+    assert "icr" not in text
+    assert len(fas.ratio_calls) == 1
+    # outside + один запрос роутера: внутри хода метрики CLM не спрашивают ещё раз.
+    assert len(ranker.calls) == 2
+    assert set(_router_calls(ranker)[0]["questions"]) == {"kind", "then", "metric", "metric2"}
+    assert model.seen == []
+
+
+async def test_two_metrics_are_answered_in_one_reply() -> None:
+    fas = _fas()
+    ranker = _ranker("metric", then="metric", metric="dscr", metric2="icr")
+    snap = await _ask(_graph(ranker, fas=fas), "DSCR и ICR за 2016")
+    text = snap.values["draft"]
+    assert "dscr\n\n| Период | Значение |" in text
+    assert "icr\n\n| Период | Значение |" in text
+    assert [call["metrics"] for call in fas.ratio_calls] == [["dscr"], ["icr"]]
+    cells = {item["cell"] for item in snap.values["citations"]}
+    assert {"U14", "U22", "U30", "U31"} <= cells
+    steps = [step for step in snap.values["steps"] if step.get("kind") == "metric"]
+    assert [step["metric"] for step in steps] == ["dscr", "icr"]
+    assert len([s for s in snap.values["steps"] if s.get("kind") == "verdict"]) == 1
+    assert text.endswith("icr — Коэффициент покрытия процентов")
+    assert "dscr — Коэффициент покрытия обслуживания долга" in text
+    assert snap.values["satisfactory"] is True
+    assert [item["role"] for item in snap.values["messages"]] == ["user", "assistant"]
+
+
+async def test_a_second_metric_that_is_not_named_is_said_so() -> None:
+    fas = _fas()
+    ranker = _ranker(
+        "metric",
+        then="metric",
+        metric="dscr",
+        metric2="icr",
+        metric2_probabilities={"icr": 0.30, "dscr": 0.28},
+    )
+    snap = await _ask(_graph(ranker, fas=fas), "DSCR и ещё что-то за 2016")
+    text = snap.values["draft"]
+    assert "dscr\n\n| Период | Значение |" in text
+    assert "Второй показатель определить не удалось" in text
+    assert "metric2_unclear" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert len(fas.ratio_calls) == 1
+
+
+async def test_a_metric_that_is_not_taken_opens_the_menu_at_once() -> None:
+    fas = _fas()
+    ranker = _ranker("metric", metric="dscr", metric_probabilities={"dscr": 0.40, "icr": 0.30})
+    parser = _book()
+    model = ScriptedModel()
+    snap = await _ask(_graph(ranker, model=model, fas=fas, parser=parser), "Какой показатель?")
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["kind"] == "metric_pick"
+    assert [item["metric"] for item in snap.values["ask"]["options"]] == ["dscr", "icr"]
+    assert parser.list_row_calls == []
+    assert model.seen == []
+    assert fas.ratio_calls == []
+
+
+async def test_a_metric_answer_from_the_menu_gives_the_table() -> None:
+    fas = _fas()
+    ranker = _ranker("metric", metric="dscr", metric_probabilities={"dscr": 0.40, "icr": 0.30})
+    graph = _graph(ranker, fas=fas)
+    await _ask(graph, "Какой показатель?")
+    snap = await _reply(graph, "2")
+    assert snap.values["draft"].startswith("icr\n\n| Период | Значение |")
+
+
+async def test_declining_the_metric_menu_does_not_route_again() -> None:
+    fas = _fas()
+    ranker = _ranker("metric", metric="dscr", metric_probabilities={"dscr": 0.40, "icr": 0.30})
+    model = ScriptedModel().push_text("перевод")
+    graph = _graph(ranker, model=model, fas=fas)
+    await _ask(graph, "Какой показатель?")
+    snap = await _reply(graph, "0")
+    assert snap.values["draft"].startswith("Не понял, какую строку")
+    assert len(_router_calls(ranker)) == 1
+
+
+_UNSURE = {"metric": 0.40, "row": 0.35, "overview": 0.10, "other": 0.05}
+
+
+async def test_an_unsure_kind_asks_which_path() -> None:
+    ranker = _ranker("metric", kind_probabilities=_UNSURE)
+    model = ScriptedModel()
+    snap = await _ask(_graph(ranker, model=model, parser=_traffic_parser()), "Traffic Evolution?")
+    assert snap.next == ("ask_user",)
+    ask = snap.values["ask"]
+    assert ask["kind"] == "route_pick"
+    assert [item["kind"] for item in ask["options"]] == ["metric", "row"]
+    assert snap.values["user_question"] == (
+        "Не уверен, о чём вопрос. Выберите:\n\n"
+        "1. значение показателя\n"
+        "2. значение строки\n\n"
+        "0 — ничего из этого. Напишите номер или название."
+    )
+    assert model.seen == []
+
+
+async def test_a_number_from_the_path_menu_runs_that_path() -> None:
+    ranker = _ranker("metric", kind_probabilities=_UNSURE)
+    graph = _graph(ranker, parser=_traffic_parser())
+    await _ask(graph, "Покажи Traffic Evolution")
+    snap = await _reply(graph, "2")
+    assert "1000" in snap.values["draft"]
+    assert snap.values["ask"] == {}
+    assert snap.values["question"] == "Покажи Traffic Evolution"
+    # Меню и ответ «2» не попадают в историю модели: после вопроса сразу ответ.
+    assert [item["role"] for item in snap.values["messages"]] == ["user", "assistant"]
+
+
+async def test_the_metric_number_from_the_path_menu_runs_the_metric_path() -> None:
+    fas = _fas()
+    ranker = _ranker("metric", kind_probabilities=_UNSURE)
+    # Ход метрики после выбора пользователя спрашивает CLM про показатель сам.
+    ranker.push_metric("dscr", {"dscr": 0.90, "icr": 0.05})
+    graph = _graph(ranker, fas=fas)
+    await _ask(graph, "Какой DSCR за 2016?")
+    snap = await _reply(graph, "1")
+    assert snap.values["draft"].startswith("dscr\n\n| Период | Значение |")
+
+
+async def test_zero_from_the_path_menu_goes_to_the_model() -> None:
+    ranker = _ranker("metric", kind_probabilities=_UNSURE)
+    model = ScriptedModel().push_text("Расскажу своими словами.")
+    graph = _graph(ranker, model=model)
+    await _ask(graph, "Странный вопрос")
+    snap = await _reply(graph, "0")
+    assert snap.values["draft"] == "Расскажу своими словами."
+    assert len(_router_calls(ranker)) == 1
+
+
+async def test_a_label_from_the_path_menu_is_a_choice() -> None:
+    ranker = _ranker("metric", kind_probabilities=_UNSURE)
+    graph = _graph(ranker, parser=_traffic_parser())
+    await _ask(graph, "Покажи Traffic Evolution")
+    snap = await _reply(graph, "значение строки")
+    assert "1000" in snap.values["draft"]
+
+
+async def test_other_text_from_the_path_menu_is_a_new_question() -> None:
+    ranker = _ranker("metric", kind_probabilities=_UNSURE).push("books", BOOKS)
+    ranker.push_route("other")
+    model = ScriptedModel().push_text("Здравствуйте.")
+    graph = _graph(ranker, model=model)
+    await _ask(graph, "Странный вопрос")
+    snap = await _reply(graph, "Здравствуйте, коллеги")
+    assert snap.values["question"] == "Здравствуйте, коллеги"
+    assert snap.values["draft"] == "Здравствуйте."
+    assert snap.values["ask"] == {}
+
+
+async def test_the_path_menu_survives_a_new_graph_on_the_same_checkpointer() -> None:
+    saver = InMemorySaver()
+    first = _ranker("metric", kind_probabilities=_UNSURE)
+    await _ask(_graph(first, saver=saver, parser=_traffic_parser()), "Покажи Traffic Evolution")
+    second = _graph(FakeRanker(), saver=saver, parser=_traffic_parser())
+    snap = await _reply(second, "2")
+    assert "1000" in snap.values["draft"]
+
+
+async def test_a_clm_failure_falls_back_to_the_word_rules(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = FakeRanker().push("books", BOOKS).fail()
+    model = ScriptedModel().push_text("Кратко о книге.")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_graph(ranker, model=model, parser=_brief_parser()), "Дай саммари")
+    assert any(step.get("name") == "book_brief" for step in snap.values["steps"])
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "router failed error=ModelError:boom fallback=rules" in warnings
+
+
+async def test_no_leader_among_kinds_and_no_menu_falls_back_to_the_rules(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    flat = {name: 0.10 for name in ("metric", "why", "compare", "row", "overview", "books")}
+    ranker = _ranker("other", kind_probabilities=flat)
+    model = ScriptedModel().push_text("Кратко о книге.")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_graph(ranker, model=model, parser=_brief_parser()), "Дай саммари")
+    assert any(step.get("name") == "book_brief" for step in snap.values["steps"])
+    assert "router fallback reason=no_kind fallback=rules" in _warnings(caplog)
+
+
+async def test_the_router_log_has_the_choice_but_not_the_question(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    ranker = _ranker("metric", then="metric", metric="dscr", metric2="icr")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _ask(_graph(ranker, fas=fas), "Секретный вопрос про DSCR и ICR")
+    lines = _lines(caplog)
+    choice = [line for line in lines if line.startswith("router choice ")]
+    assert len(choice) == 1
+    assert choice[0].startswith(
+        "router choice kind=metric kind_top=0.90 kind_second=0.02 then=metric "
+        "metric=dscr metric_top=0.90 metric2=icr"
+    )
+    assert not any("Секретный" in line for line in lines)
+
+
+async def test_without_the_analysis_service_the_router_asks_no_metric_question(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = _ranker("metric")
+    model = ScriptedModel().push_text("перевод")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_graph(ranker, model=model), "Какой DSCR?")
+    assert set(_router_calls(ranker)[0]["questions"]) == {"kind", "then"}
+    assert snap.values["draft"].startswith("Не понял, какую строку")
+    assert "router path=metric reason=no_metrics" in _lines(caplog)
+
+
+async def test_a_broken_metric_catalog_leaves_the_router_without_metric_questions(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    fas.error = FasError(429, "rate_limited")
+    ranker = _ranker("metric")
+    model = ScriptedModel().push_text("перевод")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _ask(_graph(ranker, model=model, fas=fas), "Какой DSCR?")
+    assert set(_router_calls(ranker)[0]["questions"]) == {"kind", "then"}
+    assert "metric catalog unavailable status=429 code=rate_limited" in _lines(caplog)
+
+
+async def test_a_long_catalog_is_split_into_parts_for_both_metric_questions() -> None:
+    fas = FakeFas()
+    for number in range(27):
+        fas.add_metric(f"m{number:02d}", f"Определение m{number:02d}")
+    fas.analyses["m03"] = _analysis("m03", 1.5, ("Outputs!A1", "Outputs!A2"), ("1", "2"))
+    fas.analyses["m25"] = _analysis("m25", 2.5, ("Outputs!B1", "Outputs!B2"), ("3", "4"))
+    # Первый запрос роутера: kind, then и по вопросу на часть каждого списка; второй — победители.
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_answers(
+            {
+                "kind": ("metric", {"metric": 0.90, "row": 0.05}),
+                "then": ("metric", {"metric": 0.90, "none": 0.05}),
+                "metric_1": ("m03", {"m03": 0.80}),
+                "metric_2": ("m26", {"m26": 0.80}),
+                "metric2_1": ("m04", {"m04": 0.80}),
+                "metric2_2": ("m25", {"m25": 0.80}),
+            }
+        )
+        .push_answers({"metric": ("m03", {"m03": 0.90}), "metric2": ("m25", {"m25": 0.90})})
+    )
+    snap = await _ask(_graph(ranker, fas=fas), "m03 и m25")
+    first, second = _router_calls(ranker)[0], ranker.calls[-1]
+    assert set(first["questions"]) == {
+        "kind",
+        "then",
+        "metric_1",
+        "metric_2",
+        "metric2_1",
+        "metric2_2",
+    }
+    assert all(len(options) <= 26 for options in first["questions"].values())
+    assert set(second["questions"]) == {"metric", "metric2"}
+    assert [call["metrics"] for call in fas.ratio_calls] == [["m03"], ["m25"]]
+    assert snap.values["draft"].startswith("m03\n\n")
+
+
+# --- Второй показатель никогда не портит и не теряет первый ---------------------------------
+
+
+def _missing(metric: str) -> dict[str, Any]:
+    return {
+        "analysis_id": f"a0-{metric}",
+        "result_data": {
+            "ratios": [{"metric": metric, "period_id": "2016", "status": "input_absent"}]
+        },
+        "citations": [],
+        "needs_input": [{"kind": "concept", "reason": "concept_unknown", "subject": "cfads"}],
+    }
+
+
+def _concept_question(metric: str) -> dict[str, Any]:
+    return {
+        "question_id": f"q-{metric}",
+        "kind": "concept",
+        "subject": "cfads",
+        "reason": "ambiguous",
+        "needed_by": [metric],
+        "status": "open",
+        "candidates": [
+            {"binding_key": "bk1", "row_ref": "DCF|10|DCF!r3", "label": "CFADS итого"},
+            {"binding_key": "bk2", "row_ref": "DCF|20|DCF!r4", "label": "Денежный поток"},
+        ],
+    }
+
+
+def _both(**route_kwargs: Any) -> FakeRanker:
+    return _ranker("metric", then="metric", metric="dscr", metric2="icr", **route_kwargs)
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+async def test_a_second_metric_that_asks_leaves_the_first_answer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    fas.analyses["icr"] = _missing("icr")
+    fas.question_list = [_concept_question("icr")]
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_graph(_both(), fas=fas), "DSCR и ICR за 2016")
+    text = snap.values["draft"]
+    assert snap.next == ()
+    assert "dscr\n\n| Период | Значение |" in text
+    assert (
+        "Для icr сервис анализа спрашивает, какая строка соответствует понятию «cfads»: "
+        "спросите про icr отдельно."
+    ) in text
+    assert "metric2_needs_input:icr" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert "router then_metric second_asks metric2=icr" in _warnings(caplog)
+
+
+async def test_a_second_metric_that_fails_leaves_the_first_answer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class FailingSecond(FakeFas):
+        async def ratios(self, user, job_id, metrics, *, key):
+            if metrics == ["icr"]:
+                raise FasError(500, "internal")
+            return await super().ratios(user, job_id, metrics, key=key)
+
+    fas = FailingSecond()
+    fas.metrics = _fas().metrics
+    fas.analyses = _fas().analyses
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_graph(_both(), fas=fas), "DSCR и ICR за 2016")
+    text = snap.values["draft"]
+    assert "dscr\n\n| Период | Значение |" in text
+    assert "Посчитать icr не удалось: сервис анализа ответил ошибкой." in text
+    assert "metric2_failed:icr" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    failed = "router then_metric failed status=500 code=internal"
+    assert any(w.startswith(failed) for w in _warnings(caplog))
+
+
+async def test_the_same_metric_twice_is_said_so(caplog: pytest.LogCaptureFixture) -> None:
+    fas = _fas()
+    ranker = _ranker("metric", then="metric", metric="dscr", metric2="dscr")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_graph(ranker, fas=fas), "DSCR и DSCR за 2016")
+    assert "Второй показатель определить не удалось" in snap.values["draft"]
+    assert "metric2_unclear" in snap.values["gaps"]
+    assert "router then_metric skipped reason=same_metric" in _warnings(caplog)
+    assert len(fas.ratio_calls) == 1
+
+
+async def test_a_second_metric_that_is_not_named_is_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = _ranker(
+        "metric",
+        then="metric",
+        metric="dscr",
+        metric2="icr",
+        metric2_probabilities={"icr": 0.30, "dscr": 0.28},
+    )
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _ask(_graph(ranker, fas=_fas()), "DSCR и ещё что-то за 2016")
+    assert "router then_metric skipped reason=second_not_taken" in _warnings(caplog)
+
+
+async def test_a_first_metric_that_asks_says_the_second_is_waiting(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    fas.analyses["dscr"] = _missing("dscr")
+    fas.question_list = [_concept_question("dscr")]
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_graph(_both(), fas=fas), "DSCR и ICR за 2016")
+    assert snap.next == ("ask_user",)
+    assert snap.values["user_question"].endswith("Про icr спросите отдельно после ответа.")
+    assert "router then_metric skipped reason=first_asks metric2=icr" in _warnings(caplog)
+
+
+async def test_a_second_metric_without_the_period_keeps_the_numbers_of_the_first() -> None:
+    fas = _fas()
+    later = _analysis("icr", 3.25, ("Outputs!U30", "Outputs!U31"), ("260", "80"))
+    later["result_data"]["ratios"][0]["period_id"] = "2015"
+    fas.analyses["icr"] = later
+    snap = await _ask(_graph(_both(), fas=fas), "DSCR и ICR за 2016")
+    text = snap.values["draft"]
+    assert "| 2016 | 1.88 |" in text
+    assert "icr за 2016 не рассчитан" in text
+    assert not any(str(gap).startswith("number:") for gap in snap.values["gaps"])
+    assert "period_absent:2016" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert snap.values["calculations"]
+    assert {item["cell"] for item in snap.values["citations"]} >= {"U14", "U22"}
+
+
+async def test_a_first_metric_without_the_period_does_not_cost_the_second_table() -> None:
+    fas = _fas()
+    earlier = _analysis("dscr", 1.88, ("Outputs!U14", "Outputs!U22"), ("120.5", "64"))
+    earlier["result_data"]["ratios"][0]["period_id"] = "2015"
+    fas.analyses["dscr"] = earlier
+    snap = await _ask(_graph(_both(), fas=fas), "DSCR и ICR за 2016")
+    text = snap.values["draft"]
+    assert "dscr за 2016 не рассчитан" in text
+    assert "icr\n\n| Период | Значение |" in text
+    assert "| 2016 | 3.25 |" in text
+    assert not any(str(gap).startswith("number:") for gap in snap.values["gaps"])
+    assert "period_absent:2016" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+
+
+@pytest.mark.parametrize("then", ["why", "compare"])
+async def test_a_later_part_of_the_question_is_not_lost_silently(
+    then: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    ranker = _ranker("metric", then=then, metric="dscr")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_graph(ranker, fas=_fas()), "DSCR за 2016 и почему")
+    text = snap.values["draft"]
+    assert "dscr\n\n| Период | Значение |" in text
+    assert "Вторую часть вопроса („почему“ / „сравнить“) спросите отдельно." in text
+    assert f"then_unanswered:{then}" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert f"router then skipped then={then} reason=not_in_phase5" in _lines(caplog)
+
+
+# --- Выбор человека живёт один ход -----------------------------------------------------------
+
+
+async def test_a_path_chosen_from_the_menu_does_not_outlive_a_failed_turn() -> None:
+    class Broken(FakeFas):
+        async def ratios(self, user, job_id, metrics, *, key):
+            raise FasError(500, "internal")
+
+    fas = Broken()
+    fas.metrics = _fas().metrics
+    ranker = _ranker("metric", kind_probabilities=_UNSURE)
+    ranker.push_metric("dscr", {"dscr": 0.90, "icr": 0.05})
+    model = ScriptedModel().push_text("Здравствуйте.")
+    graph = _graph(ranker, model=model, fas=fas, parser=_traffic_parser())
+    await _ask(graph, "Покажи Traffic Evolution")
+    with pytest.raises(FasError):
+        await _reply(graph, "1")
+    ranker.push("books", BOOKS).push_route("other")
+    snap = await _ask(graph, "Покажи Traffic Evolution")
+    assert snap.values["draft"] == "Здравствуйте."
+    # Запросы роутера (с вопросом «then»): первый ход и новый ход. Принудительный путь
+    # спрашивает CLM без «then», поэтому третий запрос сюда не входит.
+    assert len([c for c in _router_calls(ranker) if "then" in c["questions"]]) == 2
+
+
+# --- Запасные пути роутера говорят причину ---------------------------------------------------
+
+
+async def test_no_kind_is_a_warning(caplog: pytest.LogCaptureFixture) -> None:
+    flat = {name: 0.10 for name in ("metric", "why", "compare", "row", "overview", "books")}
+    ranker = _ranker("other", kind_probabilities=flat)
+    model = ScriptedModel().push_text("перевод")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _ask(_graph(ranker, model=model), "что-то")
+    assert "router fallback reason=no_kind fallback=rules" in _warnings(caplog)
+
+
+async def test_an_empty_path_menu_is_a_warning(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from finance_context_agent import graph as graph_module
+
+    monkeypatch.setattr(graph_module, "PATH_LABELS", {})
+    ranker = _ranker("metric", kind_probabilities=_UNSURE)
+    model = ScriptedModel().push_text("перевод")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _ask(_graph(ranker, model=model), "что-то")
+    assert "router fallback reason=empty_menu fallback=rules" in _warnings(caplog)
+
+
+async def test_an_empty_metric_menu_is_not_no_leader(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from finance_context_agent import routing
+
+    real = routing.decide_margin
+
+    def ghost(probabilities, keys, *, menu_open):
+        if "dscr" in keys:
+            return {"act": "menu", "keys": ["ghost"]}
+        return real(probabilities, keys, menu_open=menu_open)
+
+    monkeypatch.setattr(routing, "decide_margin", ghost)
+    ranker = _ranker("metric", metric="dscr")
+    model = ScriptedModel().push_text("перевод")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _ask(_graph(ranker, model=model, fas=_fas()), "Какой показатель?")
+    assert "router path=metric reason=empty_menu" in _lines(caplog)
+    assert "router path=metric reason=no_leader" not in _lines(caplog)
+
+
+async def test_a_metric_that_falls_back_to_the_row_is_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = _ranker("metric")
+    model = ScriptedModel().push_text("перевод")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _ask(_graph(ranker, model=model), "Какой DSCR?")
+    assert "router path=metric fallback=row" in _warnings(caplog)
+
+
+async def test_a_why_that_falls_back_to_the_row_is_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = _ranker("why")
+    model = ScriptedModel().push_text("перевод")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _ask(_graph(ranker, model=model, parser=_influence_parser()), "Почему всё так?")
+    assert "router path=why fallback=row" in _warnings(caplog)
+
+
+async def test_an_overview_without_a_book_names_the_reason(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = _ranker("overview")
+    model = ScriptedModel().push_text("Откройте книгу.")
+    graph = _graph(ranker, model=model)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await graph.ainvoke(new_turn_input("Что в книге?"), run_config("t"), durability="sync")
+    assert "router path=overview via=llm reason=no_book" in _lines(caplog)
+
+
+async def test_the_router_says_why_it_asks_no_metric_question(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    broken = _fas()
+    broken.error = FasError(429, "rate_limited")
+    empty = FakeFas()
+    cases = [
+        ("no_fas", None, True),
+        ("no_book", _fas(), False),
+        ("catalog_unavailable", broken, True),
+        ("empty_catalog", empty, True),
+    ]
+    for reason, fas, with_book in cases:
+        caplog.clear()
+        ranker = _ranker("other")
+        model = ScriptedModel().push_text("Здравствуйте.")
+        graph = _graph(ranker, model=model, fas=fas)
+        job = JOB if with_book else None
+        with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+            await graph.ainvoke(
+                new_turn_input("Привет", job), run_config(reason), durability="sync"
+            )
+        assert f"router metrics skipped reason={reason}" in _lines(caplog), reason

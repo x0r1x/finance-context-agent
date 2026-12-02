@@ -37,6 +37,18 @@ from finance_context_agent.prompts import (
     system_prompt,
     tool_reminder,
 )
+from finance_context_agent.routing import (
+    KIND_CRITERIA,
+    KIND_INSTRUCTIONS,
+    PATH_LABELS,
+    ROUTE_PICK,
+    THEN_CRITERIA,
+    THEN_INSTRUCTIONS,
+    RouteChoice,
+    build_route,
+    path_menu_ask,
+    path_menu_text,
+)
 from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
 from finance_context_agent.select import (
     ambiguous_phrases,
@@ -93,6 +105,8 @@ class AgentState(TypedDict, total=False):
     ask: dict[str, Any]
     asked_questions: list[str]
     metric_declined: bool
+    # Путь, выбранный человеком в меню роутера: {"kind": ..., "question": ...}. Живёт один ход.
+    route: dict[str, Any]
 
 
 def build_graph(
@@ -224,33 +238,11 @@ def build_graph(
             payload["gaps"] = gaps
         return payload
 
-    async def _metric_turn(
-        state: dict[str, Any],
-        messages: list[dict[str, Any]],
-        *,
-        question: str,
-        job_id: str,
-        book_name: str,
-        owner: str,
-        config: RunnableConfig,
-    ) -> dict[str, Any] | None:
-        """Метрика из сервиса анализа: метрику выбирает CLM, значения строит код."""
-        skip = (
-            "no_fas"
-            if fas is None
-            else "no_ranker"
-            if ranker is None
-            else "no_book"
-            if not job_id
-            else "declined"
-            if state.get("metric_declined")
-            else ""
-        )
-        if skip:
-            logger.info("metric skip reason=%s", skip)
-            return None
-        steps = list(state.get("steps") or [])
-        evidence = list(state.get("evidence") or [])
+    async def _load_metrics(owner: str) -> tuple[dict[str, str], dict[str, str]] | None:
+        """Варианты для CLM и определения метрик: ``(id → текст, id → определение)``.
+
+        ``None``: каталог сервиса анализа недоступен (причина в логе).
+        """
         criteria: dict[str, str] = {}
         definitions: dict[str, str] = {}
         try:
@@ -270,6 +262,42 @@ def build_graph(
             # Имя метрики — в тексте варианта: CLM может не видеть ключей (эмулятор
             # показывает модели только буквы и тексты), а в определении имени нет.
             criteria[metric_id] = _named_definition(metric_id, definition)
+        return criteria, definitions
+
+    async def _metric_turn(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+        owner: str,
+        config: RunnableConfig,
+        force: bool = False,
+    ) -> dict[str, Any] | None:
+        """Метрика из сервиса анализа: метрику выбирает CLM, значения строит код.
+
+        ``force``: человек сам выбрал путь «показатель» в меню роутера. Проверка ``kind`` не
+        нужна, а исход (меню или значения) не откладывается за ход строки.
+        """
+        skip = (
+            "no_fas"
+            if fas is None
+            else "no_ranker"
+            if ranker is None
+            else "no_book"
+            if not job_id
+            else "declined"
+            if state.get("metric_declined")
+            else ""
+        )
+        if skip:
+            logger.info("metric skip reason=%s", skip)
+            return None
+        loaded = await _load_metrics(owner)
+        if loaded is None:
+            return None
+        criteria, definitions = loaded
         if not criteria:
             logger.warning("metric skip reason=empty_catalog")
             return None
@@ -297,7 +325,9 @@ def build_graph(
             scores[0] if scores else 0.0,
             scores[1] if len(scores) > 1 else 0.0,
         )
-        if kind_decision.get("act") != "take" or kind_decision.get("key") != "metric":
+        if not force and (
+            kind_decision.get("act") != "take" or kind_decision.get("key") != "metric"
+        ):
             logger.info("metric not_chosen reason=kind_not_metric")
             return None
         if decision.get("act") == "menu":
@@ -305,32 +335,15 @@ def build_graph(
             if not menu:
                 logger.info("metric not_chosen reason=empty_menu")
                 return None
-            ask = {
-                # Один вариант: вопрос-подтверждение, а не меню из одного пункта.
-                "kind": "metric_confirm" if len(menu) == 1 else "metric_pick",
-                "source": "clm",
-                "options": [
-                    {"n": number, "metric": key, "label": _metric_label(key, definitions[key])}
-                    for number, key in enumerate(menu, start=1)
-                ],
-                "allow_none": True,
-            }
+            payload = _metric_menu_payload(
+                state, messages, menu, definitions, job_id=job_id, book_name=book_name
+            )
+            if force:
+                logger.info("metric ask options=%d reason=chosen_by_user", len(menu))
+                return payload
             logger.info("metric ask deferred options=%d", len(menu))
             # Вопрос откладывается: model_node покажет его, только если ход строки строку не найдёт.
-            return {
-                "deferred_kind": "menu",
-                "messages": messages,
-                "turn_messages": [],
-                "pending_tools": [],
-                "draft": "",
-                "steps": steps,
-                "job_id": job_id,
-                "book_name": book_name,
-                "evidence": evidence,
-                "user_question": _metric_ask_text(ask),
-                "ask": ask,
-                "nudge_now": False,
-            }
+            return {"deferred_kind": "menu", **payload}
         metric = str(decision.get("key") or "")
         if decision.get("act") != "take" or not metric:
             logger.info("metric not_chosen reason=no_leader")
@@ -345,7 +358,7 @@ def build_graph(
             metric=metric,
             definition=definitions[metric],
             config=config,
-            defer=True,
+            defer=not force,
         )
 
     async def _metric_reply(
@@ -621,6 +634,30 @@ def build_graph(
             *list(state.get("messages") or []),
             {"role": "assistant", "content": str(state.get("user_question") or "")},
         ]
+        if ask.get("kind") == ROUTE_PICK:
+            # Меню пути не зависит от сервиса анализа: разбор ответа идёт и без него.
+            chosen = _parse_pick(text, ask)
+            if chosen is None:
+                logger.info("ask closed reason=not_a_choice kind=%s", ROUTE_PICK)
+                return {
+                    **new_turn_input(text),
+                    "messages": messages,
+                    "ask": {},
+                    "user_question": "",
+                    "asked_questions": [],
+                }
+            path = "other" if chosen["kind"] == "absent" else str(chosen["option"]["kind"])
+            logger.info("ask answered kind=%s choice=%s", ROUTE_PICK, path)
+            question = str(state.get("question") or "")
+            # Исходный вопрос идёт выбранным путём; меню и номер в историю модели не попадают.
+            return {
+                **new_turn_input(question),
+                "messages": list(state.get("messages") or []),
+                "ask": {},
+                "user_question": "",
+                "asked_questions": [],
+                "route": {"kind": path, "question": question},
+            }
         picked = _parse_pick(text, ask) if fas is not None else None
         ask_kind = str(ask.get("kind") or "-")
         if picked is not None:
@@ -873,8 +910,10 @@ def build_graph(
         prior_user: str,
         prior_answer: str,
         owner: str,
+        force: bool = False,
     ) -> dict[str, Any] | None:
-        if not is_summary(question):
+        # force: путь «обзор» выбрал роутер, слова вопроса уже не проверяем.
+        if not force and not is_summary(question):
             return None
         if any(step.get("name") == "book_brief" for step in state.get("steps") or []):
             return None
@@ -1214,8 +1253,10 @@ def build_graph(
         book_name: str,
         owner: str,
         catalog: list[dict[str, Any]] | None = None,
+        routed: bool = False,
     ) -> dict[str, Any] | None:
-        if is_greeting(question) or is_summary(question) or is_book_list(question):
+        # routed: путь «строка» выбрал роутер, правила по словам его не отменяют.
+        if not routed and (is_greeting(question) or is_summary(question) or is_book_list(question)):
             return None
         filename = first_xlsx(question)
         if not job_id and not filename:
@@ -1509,7 +1550,467 @@ def build_graph(
             step=_influence_step(depth, stopped, origin, walked["rows"], labels),
         )
 
+    async def _influence_path(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None]:
+        """Путь «на что влияет»: ответ хода (``None``, если строка не названа) и каталог строк."""
+        try:
+            loaded = await parser.list_rows(job_id)
+        except ParserError as exc:
+            text, gaps = _catalog_failure(exc)
+            return (
+                _spoken(
+                    messages,
+                    text,
+                    steps=list(state.get("steps") or []),
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=list(state.get("evidence") or []),
+                    gaps=gaps,
+                ),
+                None,
+            )
+        catalog = _plain_rows(loaded)
+        origin, clarification = _influence_choice(question, catalog)
+        if origin:
+            return (
+                await _influence_turn(
+                    state,
+                    messages,
+                    question=question,
+                    job_id=job_id,
+                    book_name=book_name,
+                    origin=origin,
+                    catalog=catalog,
+                ),
+                catalog,
+            )
+        if clarification:
+            return (
+                _spoken(
+                    messages,
+                    clarification,
+                    steps=list(state.get("steps") or []),
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=list(state.get("evidence") or []),
+                    gaps=[],
+                ),
+                catalog,
+            )
+        return None, catalog
+
+    async def _rules_turn(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+        prior_user: str,
+        prior_answer: str,
+        owner: str,
+        config: RunnableConfig,
+        catalog: list[dict[str, Any]] | None,
+    ) -> dict[str, Any] | None:
+        """Путь по правилам слов: обзор, метрика, строка. ``None``: дальше цикл модели."""
+        summary = await _summary_turn(
+            state,
+            messages,
+            question=question,
+            job_id=job_id,
+            book_name=book_name,
+            prior_user=prior_user,
+            prior_answer=prior_answer,
+            owner=owner,
+        )
+        if summary is not None:
+            return summary
+        metric_reply = await _metric_turn(
+            state,
+            messages,
+            question=question,
+            job_id=job_id,
+            book_name=book_name,
+            owner=owner,
+            config=config,
+        )
+        deferred: dict[str, Any] | None = None
+        deferred_kind = ""
+        deferred_error: FasError | None = None
+        if metric_reply is not None:
+            deferred_kind = str(metric_reply.pop("deferred_kind", ""))
+            deferred_error = metric_reply.pop("deferred_error", None)
+            if not deferred_kind:
+                return metric_reply
+            deferred = metric_reply
+        picked = await _row_turn(
+            state,
+            messages,
+            question=question,
+            job_id=job_id,
+            book_name=book_name,
+            catalog=catalog,
+            owner=owner,
+        )
+        if picked is not None:
+            not_found = bool(picked.pop("row_not_found", False))
+            if not_found and deferred_error is not None:
+                raise deferred_error
+            if deferred is not None and not not_found:
+                if deferred_kind == "menu":
+                    logger.info("metric ask dropped reason=row_found")
+                else:
+                    logger.info("metric reply dropped reason=row_found kind=%s", deferred_kind)
+            if not_found and deferred is not None:
+                if deferred_kind == "menu":
+                    shown = len(deferred["ask"]["options"])
+                    logger.info("metric ask options=%d reason=row_not_found", shown)
+                else:
+                    logger.info("metric reply shown reason=row_not_found")
+                return deferred
+            return picked
+        if deferred_error is not None:
+            raise deferred_error
+        if deferred is not None and deferred_kind != "menu":
+            # Ход строки не для этого вопроса, а метрика выбрана уверенно: её исход.
+            logger.info("metric reply shown reason=row_none")
+            return deferred
+        if deferred is not None:
+            logger.info("metric ask dropped reason=row_none")
+        return None
+
+    def _router_on(state: dict[str, Any]) -> bool:
+        """Роутер включён и может работать в этом ходе; иначе причина в логе."""
+        if not settings.router_enabled:
+            return False
+        if ranker is None:
+            logger.info("router skip reason=no_ranker")
+            return False
+        if state.get("metric_declined"):
+            # Человек отказался от показателя: роутер вернул бы тот же вопрос в меню метрик.
+            logger.info("router skip reason=metric_declined")
+            return False
+        return True
+
+    async def _route(question: str, *, job_id: str, owner: str) -> RouteChoice:
+        """Один запрос CLM: ``kind``, ``then`` и, если есть сервис анализа и книга, показатели."""
+        criteria: dict[str, str] = {}
+        definitions: dict[str, str] = {}
+        skipped = "no_fas" if fas is None else "" if job_id else "no_book"
+        if not skipped:
+            loaded = await _load_metrics(owner)
+            if loaded is None:
+                skipped = "catalog_unavailable"
+            else:
+                criteria, definitions = loaded
+                if not criteria:
+                    skipped = "empty_catalog"
+        if skipped:
+            logger.info("router metrics skipped reason=%s", skipped)
+        answers = await _choose_with_metrics(
+            ranker,
+            question,
+            {
+                "kind": (KIND_INSTRUCTIONS, KIND_CRITERIA),
+                "then": (THEN_INSTRUCTIONS, THEN_CRITERIA),
+            },
+            criteria,
+            {"metric": _METRIC_INSTRUCTIONS, "metric2": _METRIC2_INSTRUCTIONS},
+        )
+        return build_route(answers, definitions)
+
+    async def _router_turn(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+        prior_user: str,
+        prior_answer: str,
+        owner: str,
+        config: RunnableConfig,
+    ) -> Any:
+        """Путь по ответу CLM: ответ хода, ``None`` (цикл модели) или ``_RULES`` (правила)."""
+        try:
+            route = await _route(question, job_id=job_id, owner=owner)
+        except TooManyOptionsError:
+            # Ошибка агента, а не сбой CLM: запрос не уместился в протокол.
+            logger.error("router failed reason=too_many_options fallback=rules")
+            return _RULES
+        except ModelError as exc:
+            # Текст ошибки может нести тело ответа CLM, но не вопрос пользователя.
+            logger.warning(
+                "router failed error=%s:%s fallback=rules", type(exc).__name__, str(exc)[:120]
+            )
+            return _RULES
+        logger.info(
+            "router choice kind=%s kind_top=%.2f kind_second=%.2f then=%s "
+            "metric=%s metric_top=%.2f metric2=%s kind_act=%s",
+            route.kind,
+            route.kind_top,
+            route.kind_second,
+            route.then,
+            route.metric or "-",
+            route.metric_top,
+            route.metric2 or "-",
+            route.kind_decision.get("act"),
+        )
+        act = route.kind_decision.get("act")
+        if act == "take":
+            return await _follow(
+                str(route.kind_decision["key"]),
+                route,
+                state,
+                messages,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                prior_user=prior_user,
+                prior_answer=prior_answer,
+                owner=owner,
+                config=config,
+                catalog=None,
+            )
+        keys = [key for key in route.kind_decision.get("keys") or [] if key in PATH_LABELS]
+        if act == "menu" and keys:
+            ask = path_menu_ask(keys)
+            logger.info("router ask options=%d", len(keys))
+            return _ask_payload(
+                state, messages, ask, path_menu_text(ask), job_id=job_id, book_name=book_name
+            )
+        reason = "empty_menu" if act == "menu" else "no_kind"
+        logger.warning("router fallback reason=%s fallback=rules", reason)
+        return _RULES
+
+    async def _metric_path(
+        route: RouteChoice,
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+        owner: str,
+        config: RunnableConfig,
+    ) -> dict[str, Any] | None:
+        """Путь «показатель» по ответу роутера. ``None``: показателя нет, идём ходом строки."""
+        if not route.definitions:
+            logger.info("router path=metric reason=no_metrics")
+            return None
+        decision = route.metric_decision
+        if decision.get("act") == "menu":
+            # Роутер уверен, что вопрос про показатель, но не какой: спрашиваем сразу.
+            menu = [key for key in decision.get("keys") or [] if key in route.definitions]
+            if not menu:
+                logger.info("router path=metric reason=empty_menu")
+                return None
+            logger.info("router metric ask options=%d", len(menu))
+            return _metric_menu_payload(
+                state, messages, menu, route.definitions, job_id=job_id, book_name=book_name
+            )
+        metric = str(decision.get("key") or "")
+        if decision.get("act") != "take" or metric not in route.definitions:
+            logger.info("router path=metric reason=no_leader")
+            return None
+        first = await _metric_reply(
+            state,
+            messages,
+            question=question,
+            job_id=job_id,
+            book_name=book_name,
+            owner=owner,
+            metric=metric,
+            definition=route.definitions[metric],
+            config=config,
+        )
+        if route.then in ("why", "compare"):
+            # Пути «почему» и «сравнить» после показателя вводит фаза 6.
+            logger.info("router then skipped then=%s reason=not_in_phase5", route.then)
+            if first.get("ask"):
+                return first
+            return _first_with_note(
+                first, messages, _THEN_LATER, f"then_unanswered:{route.then}"
+            )
+        if route.then != "metric":
+            return first
+        second_metric = route.metric2
+        if first.get("ask"):
+            if second_metric and second_metric != metric:
+                logger.warning(
+                    "router then_metric skipped reason=first_asks metric2=%s", second_metric
+                )
+                waiting = f"Про {second_metric} спросите отдельно после ответа."
+                first["user_question"] = f"{first['user_question']}\n\n{waiting}"
+            else:
+                logger.info("router then_metric skipped reason=first_asks metric2=-")
+            return first
+        if not second_metric or second_metric == metric:
+            reason = "same_metric" if second_metric else "second_not_taken"
+            logger.warning("router then_metric skipped reason=%s", reason)
+            return _first_with_note(first, messages, _SECOND_UNCLEAR, "metric2_unclear")
+        # Второй показатель считается поверх накопленного первым: шаги, доказательства, расчёты.
+        carried = {
+            **state,
+            "steps": first["steps"],
+            "evidence": first["evidence"],
+            "calculations": first.get("calculations") or list(state.get("calculations") or []),
+        }
+        try:
+            second = await _metric_reply(
+                carried,
+                messages,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                owner=owner,
+                metric=second_metric,
+                definition=route.definitions[second_metric],
+                config=config,
+            )
+        except FasError as exc:
+            # Первый ответ уже посчитан: сбой второго его не отменяет.
+            logger.warning(
+                "router then_metric failed status=%s code=%s", exc.status, exc.code
+            )
+            return _first_with_note(
+                first,
+                messages,
+                f"Посчитать {second_metric} не удалось: сервис анализа ответил ошибкой.",
+                f"metric2_failed:{second_metric}",
+            )
+        if second.get("ask"):
+            logger.warning("router then_metric second_asks metric2=%s", second_metric)
+            subject = str(second["ask"].get("subject") or "")
+            return _first_with_note(
+                first,
+                messages,
+                f"Для {second_metric} сервис анализа спрашивает, какая строка соответствует "
+                f"понятию «{subject}»: спросите про {second_metric} отдельно.",
+                f"metric2_needs_input:{second_metric}",
+            )
+        logger.info("router then_metric merged metrics=2")
+        return _merge_metric_replies(first, second, messages)
+
+    async def _follow(
+        kind: str,
+        route: RouteChoice | None,
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+        prior_user: str,
+        prior_answer: str,
+        owner: str,
+        config: RunnableConfig,
+        catalog: list[dict[str, Any]] | None,
+    ) -> dict[str, Any] | None:
+        """Идёт по выбранному пути. ``None``: цикл модели с инструментами.
+
+        ``route`` пуст, когда путь выбрал человек в меню: тогда показатель спрашивает ход метрики.
+        """
+        if kind == "metric":
+            if route is None:
+                payload = await _metric_turn(
+                    state,
+                    messages,
+                    question=question,
+                    job_id=job_id,
+                    book_name=book_name,
+                    owner=owner,
+                    config=config,
+                    force=True,
+                )
+            else:
+                payload = await _metric_path(
+                    route,
+                    state,
+                    messages,
+                    question=question,
+                    job_id=job_id,
+                    book_name=book_name,
+                    owner=owner,
+                    config=config,
+                )
+            if payload is not None:
+                logger.info("router path=metric via=code")
+                return payload
+            logger.warning("router path=metric fallback=row")
+            kind = "row"
+        elif kind == "why":
+            if job_id:
+                done, catalog = await _influence_path(
+                    state, messages, question=question, job_id=job_id, book_name=book_name
+                )
+                if done is not None:
+                    logger.info("router path=why via=code")
+                    return done
+            logger.warning("router path=why fallback=row")
+            kind = "row"
+        if kind == "overview":
+            summary = await _summary_turn(
+                state,
+                messages,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                prior_user=prior_user,
+                prior_answer=prior_answer,
+                owner=owner,
+                force=True,
+            )
+            if summary is None:
+                # _summary_turn с force отказывает только в двух случаях.
+                done = any(step.get("name") == "book_brief" for step in state.get("steps") or [])
+                reason = "already_done" if done else "no_book"
+                logger.warning("router path=overview via=llm reason=%s", reason)
+                return None
+            logger.info("router path=overview via=code")
+            return summary
+        if kind == "books":
+            logger.info("router path=books via=llm")
+            return None
+        if kind == "compare":
+            # Путь сравнения вводит фаза 6: пока вопрос идёт в цикл модели.
+            logger.info("router path=compare via=llm reason=not_in_phase5")
+            return None
+        if kind != "row":
+            logger.info("router path=%s via=llm", kind)
+            return None
+        picked = await _row_turn(
+            state,
+            messages,
+            question=question,
+            job_id=job_id,
+            book_name=book_name,
+            catalog=catalog,
+            owner=owner,
+            routed=True,
+        )
+        if picked is None:
+            logger.warning("router path=row via=llm reason=no_row")
+            return None
+        # Роутер уверен, что это строка: «не нашёл строку» — ответ, а не повод для меню метрик.
+        picked.pop("row_not_found", None)
+        logger.info("router path=row via=code")
+        return picked
+
     async def model_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+        payload = await _model_step(state, config)
+        if state.get("route"):
+            # Выбор человека из меню пути действует один ход: следующий вопрос идёт через роутер.
+            payload["route"] = {}
+        return payload
+
+    async def _model_step(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
         owner = _owner(config)
         messages = list(state.get("messages") or [])
         question = str(state.get("question") or "")
@@ -1523,116 +2024,92 @@ def build_graph(
         job_id = str(state.get("job_id") or "")
         if not turn and not state.get("nudged"):
             catalog: list[dict[str, Any]] | None = None
-            if job_id and wants_influence(question, ""):
-                try:
-                    loaded = await parser.list_rows(job_id)
-                except ParserError as exc:
-                    text, gaps = _catalog_failure(exc)
-                    return _spoken(
-                        messages,
-                        text,
-                        steps=list(state.get("steps") or []),
-                        job_id=job_id,
-                        book_name=book_name,
-                        evidence=list(state.get("evidence") or []),
-                        gaps=gaps,
+            forced = state.get("route") or {}
+            # Выбор человека относится только к вопросу, на который он отвечал.
+            forced_kind = (
+                str(forced.get("kind") or "") if forced.get("question") == question else ""
+            )
+            router_on = _router_on(state)
+            # Правила по словам идут после проверки темы; выбор роутера или человека их заменяет.
+            use_rules = True
+            if forced_kind:
+                # Человек выбрал путь в меню: тема и роутер этим ходом уже пройдены.
+                use_rules = False
+                routed = await _follow(
+                    forced_kind,
+                    None,
+                    state,
+                    messages,
+                    question=question,
+                    job_id=job_id,
+                    book_name=book_name,
+                    prior_user=prior_user,
+                    prior_answer=prior_answer,
+                    owner=owner,
+                    config=config,
+                    catalog=None,
+                )
+                if routed is not None:
+                    return routed
+            else:
+                if not router_on and job_id and wants_influence(question, ""):
+                    done, catalog = await _influence_path(
+                        state, messages, question=question, job_id=job_id, book_name=book_name
                     )
-                catalog = _plain_rows(loaded)
-                origin, clarification = _influence_choice(question, catalog)
-                if origin:
-                    return await _influence_turn(
+                    if done is not None:
+                        return done
+                if await outside(ranker, question, book_name, prior_answer):
+                    messages = [*messages, {"role": "assistant", "content": SCOPE_REPLY}]
+                    return {
+                        "messages": messages,
+                        "turn_messages": [],
+                        "pending_tools": [],
+                        "draft": SCOPE_REPLY,
+                        "nudge_now": False,
+                        "outside": True,
+                    }
+                if router_on:
+                    routed = await _router_turn(
                         state,
                         messages,
                         question=question,
                         job_id=job_id,
                         book_name=book_name,
-                        origin=origin,
-                        catalog=catalog,
+                        prior_user=prior_user,
+                        prior_answer=prior_answer,
+                        owner=owner,
+                        config=config,
                     )
-                if clarification:
-                    return _spoken(
-                        messages,
-                        clarification,
-                        steps=list(state.get("steps") or []),
-                        job_id=job_id,
-                        book_name=book_name,
-                        evidence=list(state.get("evidence") or []),
-                        gaps=[],
-                    )
-            if await outside(ranker, question, book_name, prior_answer):
-                messages = [*messages, {"role": "assistant", "content": SCOPE_REPLY}]
-                return {
-                    "messages": messages,
-                    "turn_messages": [],
-                    "pending_tools": [],
-                    "draft": SCOPE_REPLY,
-                    "nudge_now": False,
-                    "outside": True,
-                }
-            summary = await _summary_turn(
-                state,
-                messages,
-                question=question,
-                job_id=job_id,
-                book_name=book_name,
-                prior_user=prior_user,
-                prior_answer=prior_answer,
-                owner=owner,
-            )
-            if summary is not None:
-                return summary
-            metric_reply = await _metric_turn(
-                state,
-                messages,
-                question=question,
-                job_id=job_id,
-                book_name=book_name,
-                owner=owner,
-                config=config,
-            )
-            deferred: dict[str, Any] | None = None
-            deferred_kind = ""
-            deferred_error: FasError | None = None
-            if metric_reply is not None:
-                deferred_kind = str(metric_reply.pop("deferred_kind", ""))
-                deferred_error = metric_reply.pop("deferred_error", None)
-                if not deferred_kind:
-                    return metric_reply
-                deferred = metric_reply
-            picked = await _row_turn(
-                state,
-                messages,
-                question=question,
-                job_id=job_id,
-                book_name=book_name,
-                catalog=catalog,
-                owner=owner,
-            )
-            if picked is not None:
-                not_found = bool(picked.pop("row_not_found", False))
-                if not_found and deferred_error is not None:
-                    raise deferred_error
-                if deferred is not None and not not_found:
-                    if deferred_kind == "menu":
-                        logger.info("metric ask dropped reason=row_found")
+                    if routed is _RULES:
+                        if job_id and wants_influence(question, ""):
+                            done, catalog = await _influence_path(
+                                state,
+                                messages,
+                                question=question,
+                                job_id=job_id,
+                                book_name=book_name,
+                            )
+                            if done is not None:
+                                return done
                     else:
-                        logger.info("metric reply dropped reason=row_found kind=%s", deferred_kind)
-                if not_found and deferred is not None:
-                    if deferred_kind == "menu":
-                        shown = len(deferred["ask"]["options"])
-                        logger.info("metric ask options=%d reason=row_not_found", shown)
-                    else:
-                        logger.info("metric reply shown reason=row_not_found")
-                    return deferred
-                return picked
-            if deferred_error is not None:
-                raise deferred_error
-            if deferred is not None and deferred_kind != "menu":
-                # Ход строки не для этого вопроса, а метрика выбрана уверенно: её исход.
-                logger.info("metric reply shown reason=row_none")
-                return deferred
-            if deferred is not None:
-                logger.info("metric ask dropped reason=row_none")
+                        use_rules = False
+                        if routed is not None:
+                            return routed
+            if use_rules:
+                ruled = await _rules_turn(
+                    state,
+                    messages,
+                    question=question,
+                    job_id=job_id,
+                    book_name=book_name,
+                    prior_user=prior_user,
+                    prior_answer=prior_answer,
+                    owner=owner,
+                    config=config,
+                    catalog=catalog,
+                )
+                if ruled is not None:
+                    return ruled
         result = await model.complete(
             messages=[
                 _system(book_name, job_id, prior_user, prior_answer),
@@ -1985,56 +2462,74 @@ _KIND_CRITERIA = {
     "other": "строка, лист, книга или другое",
 }
 _METRIC_INSTRUCTIONS = "Какой показатель?"
+_METRIC2_INSTRUCTIONS = "Какой второй показатель?"
+_SECOND_UNCLEAR = "Второй показатель определить не удалось: назовите его по имени."
+_THEN_LATER = "Вторую часть вопроса („почему“ / „сравнить“) спросите отдельно."
+# Ответ роутера «идти правилами по словам»: сбой CLM, нет лидера и нет меню.
+_RULES = object()
 # Вариантов в одной части списка метрик; частей из них набирается не больше MAX_OPTIONS.
 _METRIC_PART_SIZE = 25
+
+
+async def _choose_with_metrics(
+    ranker: Any,
+    question: str,
+    fixed: dict[str, tuple[str, dict[str, str]]],
+    criteria: dict[str, str],
+    names: dict[str, str],
+) -> dict[str, Choice]:
+    """Ответы CLM на ``fixed`` и по одному вопросу на каждое имя из ``names`` (имя → инструкция).
+
+    Варианты каждого вопроса про метрику — ``criteria``. Варианта «нет» среди метрик не держим:
+    он размазывает вероятность между похожими метриками. Метрик больше MAX_OPTIONS — выбор
+    в два запроса: первый — ``fixed`` и по вопросу на часть списка (``metric_1``…), второй —
+    по одному вопросу на имя среди лидеров его частей. Метрик нет: только ``fixed``.
+    """
+    if not criteria:
+        return await ranker.choose_many(question, fixed)
+    ids = list(criteria)
+    if len(ids) <= MAX_OPTIONS:
+        logger.info("metric parts count=1 metrics=%d", len(ids))
+        return await ranker.choose_many(
+            question,
+            {**fixed, **{name: (text, criteria) for name, text in names.items()}},
+        )
+    parts = [ids[i : i + _METRIC_PART_SIZE] for i in range(0, len(ids), _METRIC_PART_SIZE)]
+    logger.info("metric parts count=%d metrics=%d", len(parts), len(ids))
+    first = await ranker.choose_many(
+        question,
+        {
+            **fixed,
+            **{
+                f"{name}_{number}": (text, {key: criteria[key] for key in part})
+                for name, text in names.items()
+                for number, part in enumerate(parts, start=1)
+            },
+        },
+    )
+    second_questions: dict[str, tuple[str, dict[str, str]]] = {}
+    for name, text in names.items():
+        winners: list[str] = []
+        for number in range(1, len(parts) + 1):
+            probabilities = first[f"{name}_{number}"].probabilities
+            winners.append(max(probabilities, key=lambda key: probabilities[key]))
+        second_questions[name] = (text, {key: criteria[key] for key in winners})
+    second = await ranker.choose_many(question, second_questions)
+    return {**{name: first[name] for name in fixed}, **second}
 
 
 async def _choose_metric(
     ranker: Any, question: str, criteria: dict[str, str]
 ) -> tuple[Choice, Choice]:
-    """Ответы CLM ``(kind, metric)``. Вариантов больше MAX_OPTIONS — выбор в два запроса.
-
-    Два вопроса одним вызовом: про показатель или нет, и какой именно. Варианта «нет» среди
-    метрик не держим: он размазывает вероятность между похожими метриками.
-    Метрик больше предела: первый запрос — ``kind`` и по вопросу на часть списка
-    (``metric_1``…), второй — один вопрос ``metric`` среди лидеров частей.
-    """
-    ids = list(criteria)
-    whole = len(ids) <= MAX_OPTIONS
-    parts = (
-        [ids]
-        if whole
-        else [ids[i : i + _METRIC_PART_SIZE] for i in range(0, len(ids), _METRIC_PART_SIZE)]
-    )
-    logger.info("metric parts count=%d metrics=%d", len(parts), len(ids))
-    if whole:
-        answers = await ranker.choose_many(
-            question,
-            {
-                "kind": (_KIND_INSTRUCTIONS, _KIND_CRITERIA),
-                "metric": (_METRIC_INSTRUCTIONS, criteria),
-            },
-        )
-        return answers["kind"], answers["metric"]
-    first = await ranker.choose_many(
+    """Ответы CLM ``(kind, metric)``: про показатель или нет, и какой именно (фаза 4)."""
+    answers = await _choose_with_metrics(
+        ranker,
         question,
-        {
-            "kind": (_KIND_INSTRUCTIONS, _KIND_CRITERIA),
-            **{
-                f"metric_{number}": (_METRIC_INSTRUCTIONS, {key: criteria[key] for key in part})
-                for number, part in enumerate(parts, start=1)
-            },
-        },
+        {"kind": (_KIND_INSTRUCTIONS, _KIND_CRITERIA)},
+        criteria,
+        {"metric": _METRIC_INSTRUCTIONS},
     )
-    winners: list[str] = []
-    for number in range(1, len(parts) + 1):
-        probabilities = first[f"metric_{number}"].probabilities
-        winners.append(max(probabilities, key=lambda key: probabilities[key]))
-    second = await ranker.choose_many(
-        question,
-        {"metric": (_METRIC_INSTRUCTIONS, {key: criteria[key] for key in winners})},
-    )
-    return first["kind"], second["metric"]
+    return answers["kind"], answers["metric"]
 
 # Предел длины X-User-Id у сервиса анализа.
 _ACTOR_LIMIT = 128
@@ -2148,6 +2643,110 @@ def _metric_ask_text(ask: dict[str, Any]) -> str:
         f"Какой показатель вы имеете в виду?\n\n{lines}\n\n"
         "0 — ни один. Напишите номер или название показателя."
     )
+
+
+def _metric_menu_payload(
+    state: dict[str, Any],
+    messages: list[dict[str, Any]],
+    menu: list[str],
+    definitions: dict[str, str],
+    *,
+    job_id: str,
+    book_name: str,
+) -> dict[str, Any]:
+    """Ход встаёт на вопрос «какой показатель»: меню из ``menu`` или подтверждение одного."""
+    ask = {
+        # Один вариант: вопрос-подтверждение, а не меню из одного пункта.
+        "kind": "metric_confirm" if len(menu) == 1 else "metric_pick",
+        "source": "clm",
+        "options": [
+            {"n": number, "metric": key, "label": _metric_label(key, definitions[key])}
+            for number, key in enumerate(menu, start=1)
+        ],
+        "allow_none": True,
+    }
+    return _ask_payload(
+        state, messages, ask, _metric_ask_text(ask), job_id=job_id, book_name=book_name
+    )
+
+
+def _ask_payload(
+    state: dict[str, Any],
+    messages: list[dict[str, Any]],
+    ask: dict[str, Any],
+    text: str,
+    *,
+    job_id: str,
+    book_name: str,
+) -> dict[str, Any]:
+    """Ход встаёт на паузу: ``text`` — вопрос человеку, ``ask`` — как разобрать его ответ."""
+    return {
+        "messages": messages,
+        "turn_messages": [],
+        "pending_tools": [],
+        "draft": "",
+        "steps": list(state.get("steps") or []),
+        "job_id": job_id,
+        "book_name": book_name,
+        "evidence": list(state.get("evidence") or []),
+        "user_question": text,
+        "ask": ask,
+        "nudge_now": False,
+    }
+
+
+def _union(*groups: Any) -> list[Any]:
+    """Элементы всех списков по порядку, без повторов."""
+    merged: list[Any] = []
+    for group in groups:
+        for item in group or []:
+            if item not in merged:
+                merged.append(item)
+    return merged
+
+
+def _first_with_note(
+    first: dict[str, Any], messages: list[dict[str, Any]], note: str, gap: str
+) -> dict[str, Any]:
+    """Ответ по первому показателю, а к нему строка о том, чего не дали, и gap."""
+    text = f"{first['draft']}\n\n{note}"
+    noted = dict(first)
+    noted["draft"] = text
+    noted["messages"] = [*messages, {"role": "assistant", "content": text}]
+    noted["gaps"] = [*list(first.get("gaps") or []), gap]
+    return noted
+
+
+def _merge_metric_replies(
+    first: dict[str, Any], second: dict[str, Any], messages: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Два ответа по метрикам — один: тексты, определения и пробелы подряд.
+
+    ``second`` считался поверх состояния ``first``, поэтому шаги, доказательства и расчёты
+    в нём уже накопились.
+    """
+    text = f"{first['draft']}\n\n{second['draft']}"
+    merged = dict(second)
+    merged["draft"] = text
+    merged["messages"] = [*messages, {"role": "assistant", "content": text}]
+    # Второй ответ без таблицы (нет периода, ещё считает) расчётов не несёт: числа первого
+    # должны дойти до сверки.
+    # Текст без таблицы (период, которого нет) собран кодом: его цифры — данные сервиса.
+    literals = [
+        _literals_calculation([reply["draft"]])
+        for reply in (first, second)
+        if not reply.get("calculations")
+    ]
+    merged["calculations"] = _union(
+        first.get("calculations"), second.get("calculations"), literals
+    )
+    merged["evidence"] = _union(first.get("evidence"), second.get("evidence"))
+    appendix = "\n".join(item for item in (first.get("appendix"), second.get("appendix")) if item)
+    merged["appendix"] = appendix
+    gaps = [*list(first.get("gaps") or []), *list(second.get("gaps") or [])]
+    if gaps:
+        merged["gaps"] = gaps
+    return merged
 
 
 def _ask_text(ask: dict[str, Any]) -> str:
