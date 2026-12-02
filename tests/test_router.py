@@ -14,6 +14,7 @@ from finance_context_agent.clients.fas import FasClient, FasError
 from finance_context_agent.clients.ranker import Choice
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
+from finance_context_agent.routing import KIND_CRITERIA, KIND_INSTRUCTIONS, THEN_CRITERIA
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
 from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel, catalog_row, observation
@@ -1746,3 +1747,10 @@ async def test_an_auto_taken_single_option_does_not_say_chosen_by_user(
         await _ask(_graph(ranker, fas=_fas()), "Какой показатель?")
     assert "metric ask options=2 reason=single_option" in _lines(caplog)
     assert "metric ask options=2 reason=chosen_by_user" not in _lines(caplog)
+
+
+def test_router_variant_keys_and_question_text_are_fixed() -> None:
+    """Ключи вариантов не меняются, а вопрос kind — текст, выбранный прогоном на CLM."""
+    assert set(KIND_CRITERIA) == {"metric", "why", "compare", "row", "overview", "books", "other"}
+    assert set(THEN_CRITERIA) == {"none", "metric", "why", "compare"}
+    assert KIND_INSTRUCTIONS == "Что именно спрашивает пользователь о финансовой модели?"
