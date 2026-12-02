@@ -122,6 +122,7 @@
   - Цитата с другой оси (`axis_id` цитаты не равен `axis_id` строки) принимается: сервис сам выровнял эту ось с осью результата (`aligned` в `covenant._cite_used`), и `period_id` ячейки там законно другой.
   - Строка без `cell_ids` и цитата без `period_id` — не подтверждены.
 - **`satisfactory: false`, если ответ не дал числа, о котором спросили.** Это «не хватает: cfads» (`gaps: ["missing_input:cfads"]`), «не посчитан», «сервис не посчитал» и неполные цитаты. `check` уже гасит `satisfactory`, когда `gaps` не пуст.
+- **`satisfactory` выводится из `gaps`: false всегда с причиной.** `satisfactory == (gaps пуст)` по итоговому списку в `check`; числа без цитат — `citation:none`, если другой причины нет (иначе он только дублирует `unconfirmed:*` или `missing_input:*`). Единственное исключение — пауза (`awaiting_user`): причина в самой паузе. Причины заменённого текста (`number:*`, `citation:none` при ответе `SCOPE_REPLY`) из `gaps` убираются.
 - **Битое тело ответа сервиса** (нет `result_data`, `ratios` не список, чужой `metric`, нет `period_id`) — это сбой, а не «не посчитано»: `gaps: ["fas_bad_response"]` и WARNING в лог с полем, которое не сошлось.
 
 ## §6. Результат хода
@@ -137,7 +138,7 @@
 | calculation_trace | `steps[]` с `kind: metric` | метрика, период, `analysis_id`, `cell_ids` входов, `binding_key` понятий |
 | assumptions | `assumptions` (новое, фаза 6) | что агент принял сам: период по умолчанию, метрику при единственном кандидате |
 | warnings | `warnings` (новое, фаза 6) | предупреждения сервисов: `warnings` анализа, джоба `degraded` |
-| gaps | `gaps` | чего не хватило: `missing_input:<понятие>`, `period_absent:<id>`, `fas_bad_response` |
+| gaps | `gaps` | чего не хватило: `missing_input:<понятие>`, `period_absent:<id>`, `fas_bad_response`, `citation:none` (числа в ответе без цитат) |
 | satisfactory | `satisfactory` | хватило ли данных (§5) |
 | steps | `steps` | что сделал ход, по шагу на путь |
 
