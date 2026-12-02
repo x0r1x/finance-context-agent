@@ -25,6 +25,7 @@ from finance_context_agent.api.schemas import (
     last_user_text,
     prior_dialogue,
 )
+from finance_context_agent.clients.fas import FasError
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.openwebui import OpenWebUIError
 from finance_context_agent.clients.parser import ParserError
@@ -32,10 +33,12 @@ from finance_context_agent.clients.registry import owner_key
 from finance_context_agent.intake import Attachment, attachments_from, text_of
 from finance_context_agent.session import (
     JobMismatchError,
+    abandoned_turn,
     decide_input,
     derived_thread_id,
     dialog_key,
     ensure_same_job,
+    input_kind,
     interrupts_of,
     message_completion,
     next_nodes,
@@ -50,6 +53,11 @@ _THREAD_ID = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
 _JOB_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 # Статусы джобы парсера, после которых она не меняется.
 _FINAL_STATUSES = {"succeeded", "degraded", "failed"}
+
+
+def _building_text(name: str) -> str:
+    """Ответ про книгу, которая не успела собраться; срок не обещаем меньше реального."""
+    return f"Книга {name} собирается. Большие книги собираются до 40 минут — спросите о ней позже."
 
 
 def error(status: int, code: str) -> JSONResponse:
@@ -164,7 +172,14 @@ async def _run(
             if repeat_pause:
                 ensure_same_job(snapshot, job_id)
             else:
+                if abandoned_turn(snapshot, text):
+                    # Оборванный ход закрываем, как при привязке книги: у check одно ребро в END.
+                    await graph.aupdate_state(
+                        config, {"ask": {}, "user_question": ""}, as_node="check"
+                    )
+                    logger.info("turn abandoned: new question replaces the unfinished one")
                 payload = decide_input(snapshot, text, job_id, history)
+                logger.info("turn input kind=%s", input_kind(payload))
                 try:
                     await graph.ainvoke(payload, config, durability="sync")
                 except GraphInterrupt:
@@ -176,6 +191,7 @@ async def _run(
     except (
         ModelError,
         ParserError,
+        FasError,
         OpenWebUIError,
         httpx.HTTPError,
         RedisError,
@@ -337,7 +353,7 @@ async def _take_files(
             if final in _FINAL_STATUSES:
                 lines.append(f"Парсер не смог разобрать {name}.")
             else:
-                lines.append(f"Книга {name} собирается. Спросите о ней через минуту.")
+                lines.append(_building_text(name))
         kind = "several" if accepted else "problem"
         return _Taken(reply="\n".join([*lines, *problems]), kind=kind)
     if not accepted:
@@ -349,7 +365,7 @@ async def _take_files(
     if final in _FINAL_STATUSES:
         return _Taken(reply=f"Парсер не смог разобрать {name}.", kind="failed")
     return _Taken(
-        reply=f"Книга {name} собирается. Спросите о ней через минуту.",
+        reply=_building_text(name),
         job_id=job_id,
         book_name=name,
         kind="building",

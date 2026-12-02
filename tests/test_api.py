@@ -4,19 +4,23 @@ import logging
 import re
 from typing import Any
 
+import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.memory import InMemorySaver
 from redis.exceptions import RedisError
 
 from finance_context_agent.app import create_app
+from finance_context_agent.clients.fas import FasClient
 from finance_context_agent.clients.lock import MemoryThreadLock
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import _TRANSLATE, build_graph
+from finance_context_agent.request_id import RequestIdFilter, current_request_id
 from finance_context_agent.session import derived_thread_id, dialog_key
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import run_config
+from tests import test_metric_turn as metric_turn
 from tests.fakes import FakeParser, ScriptedModel, catalog_row, observation, page, year_axes
 
 THREAD = "thread-1"
@@ -275,12 +279,31 @@ async def test_a_failed_model_call_is_continued() -> None:
         failed = await client.post("/v1/chat/completions", json=_payload(MODEL_QUESTION))
         assert failed.status_code == 503
         assert failed.json()["error"] == "upstream_unavailable"
-        continued = await client.post("/v1/chat/completions", json=_payload("другой вопрос"))
+        continued = await client.post("/v1/chat/completions", json=_payload(MODEL_QUESTION))
     assert continued.status_code == 200
     assert continued.json()["choices"][0]["message"]["content"] == "Продолжаю."
     snap = await graph.aget_state(_local_config(THREAD))
     assert snap.values["question"] == MODEL_QUESTION
     _assert_reached_model(model, calls=2)
+
+
+@pytest.mark.asyncio
+async def test_another_question_after_a_failed_turn_gets_its_own_answer() -> None:
+    parser = FakeParser()
+    _ready(parser)
+    model = ScriptedModel().fail().push_text("Ответ на новый вопрос.")
+    app, graph = _app(parser, model)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        failed = await client.post("/v1/chat/completions", json=_payload(MODEL_QUESTION))
+        assert failed.status_code == 503
+        fresh = await client.post("/v1/chat/completions", json=_payload("Здравствуйте"))
+    assert fresh.status_code == 200
+    assert fresh.json()["choices"][0]["message"]["content"] == "Ответ на новый вопрос."
+    snap = await graph.aget_state(_local_config(THREAD))
+    assert snap.values["question"] == "Здравствуйте"
+    assert snap.next == ()
+    last = model.seen[-1]["messages"][-1]
+    assert (last["role"], last["content"]) == ("user", "Здравствуйте")
 
 
 @pytest.mark.asyncio
@@ -297,6 +320,178 @@ async def test_model_error_is_logged_and_hidden(caplog: pytest.LogCaptureFixture
     assert failed.json() == {"error": "upstream_unavailable"}
     assert "boom" in caplog.text
     assert "boom" not in failed.text
+
+
+class _Lines(logging.Handler):
+    """Строки лога в том виде, как их печатает ``configure_logging``: с полем rid."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.lines: list[str] = []
+        self.setFormatter(logging.Formatter("%(levelname)s rid=%(rid)s %(message)s"))
+        self.addFilter(RequestIdFilter())
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.lines.append(self.format(record))
+
+
+async def _greet(client: AsyncClient, headers: dict[str, str] | None = None, **extra):
+    return await client.post(
+        "/v1/chat/completions", json=_payload(MODEL_QUESTION, **extra), headers=headers or {}
+    )
+
+
+def _greeting_app() -> Any:
+    parser = FakeParser()
+    _ready(parser)
+    return _app(parser, ScriptedModel().push_text("Здравствуйте.").push_text("Снова."))[0]
+
+
+@pytest.mark.asyncio
+async def test_the_request_id_from_the_client_comes_back_in_the_answer_and_the_stream() -> None:
+    app = _greeting_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        plain = await _greet(client, {"X-Request-Id": "req-1.a:b"})
+        streamed = await _greet(client, {"X-Request-Id": "req-2"}, stream=True)
+    assert plain.headers["x-request-id"] == "req-1.a:b"
+    assert streamed.headers["x-request-id"] == "req-2"
+
+
+@pytest.mark.asyncio
+async def test_a_request_without_an_id_gets_a_generated_one() -> None:
+    app = _greeting_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        first = await _greet(client)
+        second = await _greet(client)
+    ids = [first.headers["x-request-id"], second.headers["x-request-id"]]
+    assert all(re.fullmatch(r"[0-9a-f]{32}", item) for item in ids)
+    assert ids[0] != ids[1]
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_request_id_is_replaced_and_warned_about(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = _greeting_app()
+    bad = "bad id with spaces"
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent"):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+            response = await _greet(client, {"X-Request-Id": bad})
+    assert re.fullmatch(r"[0-9a-f]{32}", response.headers["x-request-id"])
+    lines = [r.getMessage() for r in caplog.records]
+    assert f"request id rejected len={len(bad)}" in lines
+    assert not any(bad in line for line in lines)
+
+
+@pytest.mark.asyncio
+async def test_every_line_of_a_turn_carries_the_request_id_and_the_next_turn_has_its_own() -> None:
+    app = _greeting_app()
+    sink = _Lines()
+    root = logging.getLogger("finance_context_agent")
+    level = root.level
+    root.addHandler(sink)
+    root.setLevel(logging.INFO)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+            await _greet(client, {"X-Request-Id": "turn-a"})
+            await _greet(client, {"X-Request-Id": "turn-b"})
+    finally:
+        root.removeHandler(sink)
+        root.setLevel(level)
+    assert any("turn input" in line for line in sink.lines)
+    assert all(("rid=turn-a " in line) != ("rid=turn-b " in line) for line in sink.lines)
+    # Строки идут по ходам: пока не началась вторая серия, вторая не встречается.
+    ids = [line.split("rid=", 1)[1].split(" ", 1)[0] for line in sink.lines]
+    assert ids == sorted(ids)
+    assert {"turn-a", "turn-b"} <= set(ids)
+
+
+@pytest.mark.asyncio
+async def test_the_request_id_reaches_the_analysis_service() -> None:
+    seen: list[httpx.Request] = []
+    analysis = metric_turn._analysis([metric_turn._ratio("2015", 1.5)])
+    catalog = {
+        "indicators": {
+            "dscr": {"id": "dscr", "definition": "Покрытие долга", "status": "active"},
+            "icr": {"id": "icr", "definition": "Покрытие процентов", "status": "active"},
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path = request.url.path
+        if path == "/v1/capabilities":
+            return httpx.Response(200, json={"metrics": ["dscr", "icr"]})
+        if path == "/v1/metrics":
+            return httpx.Response(200, json=catalog)
+        return httpx.Response(200, json=analysis)
+
+    fas = FasClient("http://fas", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    registry = MemoryBookRegistry({owner_key("local", "local"): [JOB]})
+    settings = Settings(_env_file=None, auth_disabled=True)
+    graph = build_graph(
+        FakeParser(),
+        ScriptedModel(),
+        InMemorySaver(),
+        settings,
+        registry=registry,
+        ranker=metric_turn._ranker(),
+        fas=fas,
+    )
+    app = create_app(
+        settings, graph=graph, lock=MemoryThreadLock(), registry=registry, parser=FakeParser()
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json=_payload("Какой DSCR?"),
+            headers={"X-Request-Id": "trace-9"},
+        )
+    assert response.status_code == 200
+    assert response.headers["x-request-id"] == "trace-9"
+    assert {r.url.path for r in seen} >= {"/v1/capabilities", "/v1/metrics"}
+    assert [r.headers.get("x-request-id") for r in seen] == ["trace-9"] * len(seen)
+
+
+@pytest.mark.asyncio
+async def test_every_kind_of_answer_has_the_request_id(caplog: pytest.LogCaptureFixture) -> None:
+    parser = FakeParser()
+    _ready(parser)
+    settings = _auth_settings()
+    app, _graph = _app(parser, ScriptedModel(), settings)
+
+    @app.get("/boom")
+    async def boom() -> None:
+        raise RuntimeError("секретное тело ответа")
+
+    sink = _Lines()
+    root = logging.getLogger("finance_context_agent")
+    level = root.level
+    root.addHandler(sink)
+    root.setLevel(logging.INFO)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+            denied = await client.post(
+                "/v1/chat/completions", json=_payload("Привет"), headers={"X-Request-Id": "r-401"}
+            )
+            broken = await client.post(
+                "/v1/chat/completions",
+                content=b"{not json",
+                headers={**_bearer(KEY_OWUI), "X-Request-Id": "r-422"},
+            )
+            crashed = await client.get("/boom", headers={"X-Request-Id": "r-500"})
+    finally:
+        root.removeHandler(sink)
+        root.setLevel(level)
+    assert (denied.status_code, denied.headers["x-request-id"]) == (401, "r-401")
+    assert (broken.status_code, broken.headers["x-request-id"]) == (422, "r-422")
+    assert (crashed.status_code, crashed.headers["x-request-id"]) == (500, "r-500")
+    assert crashed.json() == {"error": "internal"}
+    failed = [line for line in sink.lines if "request failed" in line]
+    assert failed == ["ERROR rid=r-500 request failed rid=r-500 error=RuntimeError"]
+    assert "секретное" not in " ".join(sink.lines)
+    # После запроса id сброшен.
+    assert current_request_id() is None
 
 
 @pytest.mark.asyncio

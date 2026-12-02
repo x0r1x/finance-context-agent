@@ -1,0 +1,843 @@
+"""Клиент сервиса анализа (finance-analysis-service): метрики, вопросы, решения.
+
+Сервис отвечает problem+json. Книгу, которую он ещё не загрузил, он грузит сам и пока
+отвечает 504 ``deadline_exceeded`` с ``retryable``. Клиент ждёт и повторяет запрос
+в пределах общего срока вызова; срок вышел — ``FasPending``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+from finance_context_agent.request_id import HEADER as REQUEST_ID_HEADER
+from finance_context_agent.request_id import current_request_id
+from finance_context_agent.settings import field_default
+
+logger = logging.getLogger(__name__)
+
+CLIENT_ID = "finance-context-agent"
+_MIN_RETRY_SEC = 0.5
+_MAX_RETRY_SEC = 5.0
+_OPERATION_WAIT_MS = 5000
+_DONE = ("succeeded", "failed", "cancelled")
+# Запас срока на чтение журнала решений: отправка и ожидание загрузки останавливаются раньше.
+_JOURNAL_RESERVE_SEC = 5.0
+_JOURNAL_PAGE_SIZE = 1000
+# Общий срок на каталог метрик: один запрос или все карточки запасного пути вместе.
+_CATALOG_WAIT_SEC = 15.0
+# Карточек метрик в полёте разом в запасном пути каталога.
+_CARDS_IN_FLIGHT = 8
+
+
+class FasError(Exception):
+    """Ошибка сервиса анализа. ``unavailable``: 5xx или сеть, а не отказ по запросу.
+
+    ``maybe_sent``: хотя бы одна попытка запроса могла дойти до сервиса (таймаут, обрыв,
+    503/504, ``request_in_progress``). Пока он стоит, «не ушло» и «занят» не доказаны.
+    """
+
+    maybe_sent: bool = False
+
+    def __init__(self, status: int, code: str, *, unavailable: bool = False) -> None:
+        self.status = status
+        self.code = code
+        self.unavailable = unavailable
+        super().__init__(f"{status} {code}")
+
+
+class FasPending(FasError):
+    """Срок вызова вышел, а сервис ещё грузит книгу или считает."""
+
+
+@dataclass(frozen=True)
+class DecisionOutcome:
+    """Чем кончилась отправка решения (architecture.md §7, §9).
+
+    ``status``: ``accepted``, ``rejected``, ``not_loaded``, ``busy``, ``not_written``
+    или ``unknown``.
+    ``code``: причина (``errors[].code``, код problem+json, ``unexpected_needs_confirm``…).
+    ``results``: ``results[]`` сервиса, если был ответ 200.
+    """
+
+    status: str
+    code: str | None = None
+    results: tuple[dict[str, Any], ...] = ()
+
+
+def _first_error_code(item: dict[str, Any]) -> str:
+    errors = item.get("errors")
+    if isinstance(errors, list):
+        for error in errors:
+            if isinstance(error, dict) and isinstance(error.get("code"), str) and error["code"]:
+                return error["code"]
+    return "rejected"
+
+
+def _active_definition(entry: Any, *, strict: bool) -> tuple[str, str]:
+    """``(определение, причина отбраковки)``: причина ``inactive`` / ``no_definition`` или пусто.
+
+    ``strict``: статус обязан быть ``active`` (каталог). Карточка без поля статуса проходит.
+    """
+    if not isinstance(entry, dict):
+        return "", "no_definition"
+    status = entry.get("status")
+    if status != "active" and (strict or status is not None):
+        return "", "inactive"
+    definition = str(entry.get("definition") or "").strip()
+    return (definition, "") if definition else ("", "no_definition")
+
+
+def _catalog_definitions(body: Any) -> tuple[dict[str, str], dict[str, int]]:
+    """Активные метрики ``{id: определение}`` из ``GET /v1/metrics`` и счётчики отброшенных."""
+    indicators = body.get("indicators") if isinstance(body, dict) else None
+    if not isinstance(indicators, dict):
+        raise FasError(502, "bad_catalog")
+    found: dict[str, str] = {}
+    dropped = {"inactive": 0, "no_definition": 0}
+    for metric_id, entry in indicators.items():
+        definition, reason = _active_definition(entry, strict=True)
+        if reason:
+            dropped[reason] += 1
+        elif isinstance(metric_id, str):
+            found[metric_id] = definition
+    return found, dropped
+
+
+def _is_decision(event: Any, decision: dict[str, Any]) -> bool:
+    """Запись журнала — это то же решение: вид, цель, значение и (если есть) вопрос."""
+    if not isinstance(event, dict):
+        return False
+    if (
+        event.get("type") != decision.get("kind")
+        or event.get("target") != decision.get("target")
+        or event.get("value") != decision.get("value")
+    ):
+        return False
+    question_id = decision.get("question_id")
+    return question_id is None or event.get("question_id") == question_id
+
+
+class FasConnectFailed(FasError):
+    """Соединения не вышло: запрос с ключом до сервиса не дошёл, решение не записано."""
+
+    def __init__(self, maybe_sent: bool = False) -> None:
+        super().__init__(503, "connect_failed", unavailable=True)
+        self.maybe_sent = maybe_sent
+
+
+class FasTransportError(FasError):
+    """Обрыв после отправки (чтение, запись, протокол): запрос мог дойти до сервиса."""
+
+    def __init__(self) -> None:
+        super().__init__(503, "transport_error", unavailable=True)
+
+
+def _problem_code(response: httpx.Response) -> tuple[str, bool, float | None]:
+    """``code``, ``retryable`` и ``retry_after`` из тела ошибки (или заголовка Retry-After)."""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    header = response.headers.get("retry-after", "")
+    fallback = float(header) if header.replace(".", "", 1).isdigit() else None
+    if not isinstance(body, dict):
+        return f"http_{response.status_code}", False, fallback
+    code = body.get("code")
+    retry_after = body.get("retry_after")
+    return (
+        code if isinstance(code, str) and code else f"http_{response.status_code}",
+        body.get("retryable") is True,
+        float(retry_after)
+        if isinstance(retry_after, int | float) and not isinstance(retry_after, bool)
+        else fallback,
+    )
+
+
+class FasClient:
+    def __init__(
+        self,
+        base_url: str,
+        client: httpx.AsyncClient | None = None,
+        *,
+        timeout: float | None = None,
+        wait: float | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._base = base_url.rstrip("/")
+        seconds = field_default("fas_timeout_sec") if timeout is None else timeout
+        self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(float(seconds)))
+        self._owns_client = client is None
+        self._wait = float(field_default("fas_wait_sec") if wait is None else wait)
+        self._sleep = sleep
+        self._metric_ids: list[str] | None = None
+        self._catalog: dict[str, str] | None = None
+        self._metrics: dict[str, dict[str, Any]] = {}
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def metric_ids(self, user: str) -> list[str]:
+        """Id метрик из ``/v1/capabilities``. Каталог не меняется за жизнь процесса."""
+        if self._metric_ids is None:
+            body = await self._call("GET", "/v1/capabilities", user)
+            items = body.get("metrics") if isinstance(body, dict) else None
+            if not isinstance(items, list):
+                raise FasError(502, "bad_capabilities")
+            self._metric_ids = [item for item in items if isinstance(item, str) and item]
+        return list(self._metric_ids)
+
+    async def metric_catalog(self, user: str) -> dict[str, str]:
+        """Определения активных метрик (id → текст) одним ``GET /v1/metrics``.
+
+        Каталог не меняется за жизнь процесса. Ответила ошибка (в том числе 503 на старых
+        сборках сервиса) — запасной путь: карточки по одной, но параллельно и под одним
+        общим сроком ``min(FAS_WAIT_SEC, 15 с)`` на всё. Недошедшая карточка пропускается;
+        неполный каталог не запоминаем, чтобы пропущенные получили новую попытку.
+        """
+        if self._catalog is not None:
+            return dict(self._catalog)
+        started = time.monotonic()
+        # Один срок на всё: запрос каталога, capabilities и карточки запасного пути.
+        deadline = started + min(self._wait, _CATALOG_WAIT_SEC)
+        complete = True
+        missing = total = 0
+        try:
+            # Основной запрос: одна попытка и не больше трети срока. Старые сборки сервиса
+            # отвечают 503 на каждый запрос, повторы съели бы время карточек запасного пути.
+            body = await asyncio.wait_for(
+                self._call("GET", "/v1/metrics", user, retry=False),
+                (deadline - started) / 3,
+            )
+            catalog, dropped = _catalog_definitions(body)
+            source = "catalog"
+        except (FasError, TimeoutError) as exc:
+            code = exc.code if isinstance(exc, FasError) else "timeout"
+            logger.warning("fas metric catalog fallback code=%s", code)
+            catalog, dropped, missing, total = await self._catalog_from_cards(user, deadline)
+            complete = missing == 0
+            source = "cards"
+        if not complete:
+            logger.warning("fas metric catalog partial missing=%d total=%d", missing, total)
+        if not catalog:
+            # Пустой каталог не запоминаем: сервис мог отдать его по сбою, а не по существу.
+            logger.warning(
+                "fas metric catalog empty source=%s dropped_inactive=%d dropped_no_definition=%d",
+                source,
+                dropped["inactive"],
+                dropped["no_definition"],
+            )
+        elif complete:
+            self._catalog = dict(catalog)
+        logger.info(
+            "fas metric catalog metrics=%d source=%s complete=%s "
+            "dropped_inactive=%d dropped_no_definition=%d ms=%d",
+            len(catalog),
+            source,
+            str(complete).lower(),
+            dropped["inactive"],
+            dropped["no_definition"],
+            int((time.monotonic() - started) * 1000),
+        )
+        return dict(catalog)
+
+    async def _catalog_from_cards(
+        self, user: str, deadline: float
+    ) -> tuple[dict[str, str], dict[str, int], int, int]:
+        """Определения из карточек: параллельно, не больше ``_CARDS_IN_FLIGHT`` разом.
+
+        Возвращает определения, счётчики отброшенных, число не дошедших карточек и общее число.
+        """
+        try:
+            ids = await asyncio.wait_for(self.metric_ids(user), max(deadline - time.monotonic(), 0))
+        except TimeoutError:
+            logger.warning("fas metric catalog capabilities timeout")
+            raise FasPending(504, "timeout") from None
+        gate = asyncio.Semaphore(_CARDS_IN_FLIGHT)
+
+        async def card(metric_id: str) -> dict[str, Any]:
+            async with gate:
+                return await self.metric(user, metric_id)
+
+        # Срок общий: очередь у семафора тоже в него входит.
+        left = max(deadline - time.monotonic(), 0)
+        results = await asyncio.gather(
+            *(asyncio.wait_for(card(metric_id), left) for metric_id in ids),
+            return_exceptions=True,
+        )
+        catalog: dict[str, str] = {}
+        dropped = {"inactive": 0, "no_definition": 0}
+        missing = 0
+        for metric_id, result in zip(ids, results, strict=True):
+            if isinstance(result, FasError | TimeoutError):
+                missing += 1
+                timed_out = not isinstance(result, FasError)
+                status = 504 if timed_out else result.status
+                code = "timeout" if timed_out else result.code
+                logger.warning(
+                    "fas metric card skipped metric=%s status=%s code=%s", metric_id, status, code
+                )
+            elif isinstance(result, BaseException):
+                raise result
+            else:
+                definition, reason = _active_definition(result, strict=False)
+                if reason:
+                    dropped[reason] += 1
+                    logger.warning(
+                        "fas metric card skipped metric=%s reason=%s", metric_id, reason
+                    )
+                else:
+                    catalog[metric_id] = definition
+        return catalog, dropped, missing, len(ids)
+
+    async def metric(self, user: str, metric_id: str) -> dict[str, Any]:
+        """Описание одной метрики: ``definition``, ``inputs``, ``input_concepts``…"""
+        if metric_id not in self._metrics:
+            body = await self._call("GET", f"/v1/metrics/{quote(metric_id, safe='')}", user)
+            if not isinstance(body, dict):
+                raise FasError(502, "bad_metric")
+            self._metrics[metric_id] = body
+        return self._metrics[metric_id]
+
+    async def ratios(
+        self, user: str, job_id: str, metrics: list[str], *, key: str
+    ) -> dict[str, Any]:
+        """Анализ ``ratios`` по книге. 202 с операцией ждём до результата.
+
+        ``key`` — ключ идемпотентности действия: его задаёт вызывающий, один на действие
+        человека, чтобы повтор после 504 не запускал второй расчёт.
+        """
+        deadline = time.monotonic() + self._wait
+        path = f"/v1/books/{quote(job_id, safe='')}/analyses"
+        response = await self._send(
+            "POST",
+            path,
+            user,
+            deadline,
+            json_body={"type": "ratios", "metrics": metrics},
+            key=key,
+        )
+        body = self._json(response)
+        if response.status_code != 202:
+            return body
+        operation_id = body.get("id")
+        if not isinstance(operation_id, str) or not operation_id:
+            raise FasError(502, "bad_operation")
+        analysis_id = await self._operation(user, operation_id, deadline)
+        return await self._json_call("GET", f"{path}/{quote(analysis_id, safe='')}", user, deadline)
+
+    async def questions(self, user: str, job_id: str) -> list[dict[str, Any]]:
+        body = await self._call("GET", f"/v1/books/{quote(job_id, safe='')}/questions", user)
+        items = body.get("questions") if isinstance(body, dict) else None
+        if not isinstance(items, list):
+            raise FasError(502, "bad_questions")
+        return [item for item in items if isinstance(item, dict)]
+
+    async def submit_decisions(
+        self, user: str, job_id: str, decisions: list[dict[str, Any]], *, key: str
+    ) -> DecisionOutcome:
+        """Решения по книге: исход отправки, а не тело ответа. Решения общие на всю книгу.
+
+        Один срок ``FAS_WAIT_SEC`` на всё: снимок журнала, отправку, ожидание загрузки книги
+        и чтение журнала. Повторы идут с тем же ключом. Прочие ошибки (400, 404, 409
+        ``binding_conflict``…) пробрасываются как ``FasError``.
+        """
+        deadline = time.monotonic() + self._wait
+        reserve = min(_JOURNAL_RESERVE_SEC, self._wait / 4)
+        snapshot = await self._journal_snapshot(user, job_id, deadline)
+        return await self._decide(
+            user, job_id, decisions, key, deadline, reserve, snapshot, after_load=False
+        )
+
+    async def decision_recorded(
+        self,
+        user: str,
+        job_id: str,
+        decision: dict[str, Any],
+        *,
+        after_seq: int = 0,
+        deadline: float | None = None,
+    ) -> bool:
+        """Есть ли в журнале книги запись нашего решения новее ``after_seq``.
+
+        Старая такая же запись (``seq`` не больше снимка) не считается: её сделали до отправки.
+        Журнал не прочитался — ``FasError``.
+        """
+        state = await self._record_state(
+            user, job_id, decision, after_seq=after_seq, deadline=deadline
+        )
+        return state == "new"
+
+    async def _record_state(
+        self,
+        user: str,
+        job_id: str,
+        decision: dict[str, Any],
+        *,
+        after_seq: int,
+        deadline: float | None,
+    ) -> str:
+        """``new``: запись новее снимка; ``older``: есть только старая такая же; ``none``: нет."""
+        limit = deadline if deadline is not None else time.monotonic() + self._wait
+        older = False
+        for item in await self._journal_items(user, job_id, limit):
+            seq = item.get("seq") if isinstance(item, dict) else None
+            if not isinstance(seq, int) or not _is_decision(item, decision):
+                continue
+            if seq > after_seq:
+                return "new"
+            older = True
+        return "older" if older else "none"
+
+    async def _journal_items(self, user: str, job_id: str, limit: float) -> list[Any]:
+        """Весь журнал книги: страницы по ``next_page_token`` до конца."""
+        path = f"/v1/books/{quote(job_id, safe='')}/decisions"
+        token: str | None = None
+        seen: set[str] = set()
+        events: list[Any] = []
+        while True:
+            params = {"page_size": str(_JOURNAL_PAGE_SIZE)}
+            if token:
+                params["page_token"] = token
+            body = await self._json_call("GET", path, user, limit, params=params)
+            items = body.get("items") if isinstance(body, dict) else None
+            if not isinstance(items, list):
+                raise FasError(502, "bad_journal")
+            events.extend(items)
+            following = body.get("next_page_token")
+            if not isinstance(following, str) or not following:
+                return events
+            if following in seen:
+                # Сервис вернул уже виденный токен: без этой защиты цикл не кончится.
+                logger.warning("fas journal page loop job_id=%s", job_id)
+                raise FasError(502, "bad_journal")
+            seen.add(following)
+            token = following
+
+    async def _journal_snapshot(self, user: str, job_id: str, deadline: float) -> int | None:
+        """``seq`` последней записи журнала до отправки (пустой журнал — 0).
+
+        Не прочитался — ``None``: тогда исход неизвестного ответа проверить нечем.
+        """
+        try:
+            events = await self._journal_items(user, job_id, deadline)
+        except FasError as exc:
+            logger.warning(
+                "fas decision journal snapshot failed job_id=%s status=%s code=%s",
+                job_id,
+                exc.status,
+                exc.code,
+            )
+            return None
+        seqs = [
+            item["seq"]
+            for item in events
+            if isinstance(item, dict) and isinstance(item.get("seq"), int)
+        ]
+        return max(seqs, default=0)
+
+    async def _decide(
+        self,
+        user: str,
+        job_id: str,
+        decisions: list[dict[str, Any]],
+        key: str,
+        deadline: float,
+        reserve: float,
+        snapshot: int | None,
+        *,
+        after_load: bool,
+    ) -> DecisionOutcome:
+        path = f"/v1/books/{quote(job_id, safe='')}/decisions"
+        try:
+            response = await self._send(
+                "POST",
+                path,
+                user,
+                deadline,
+                json_body={"decisions": decisions},
+                key=key,
+                reserve=reserve,
+            )
+        except FasPending as exc:
+            if exc.status == 429 and not exc.maybe_sent:
+                # Сервис отказал до записи, и ни одна попытка до него не дошла: решения нет.
+                return self._outcome(job_id, "busy", exc.code)
+            # 504, таймаут, request_in_progress, 429 после попытки, которая могла дойти.
+            return await self._check_journal(user, job_id, decisions, deadline, snapshot, exc.code)
+        except FasConnectFailed as exc:
+            if not exc.maybe_sent:
+                # Соединения не было с первой попытки: запрос не дошёл, журнал не нужен.
+                return self._outcome(job_id, "not_written", exc.code)
+            return await self._check_journal(user, job_id, decisions, deadline, snapshot, exc.code)
+        except FasError as exc:
+            if exc.unavailable:
+                # 5xx и обрыв после отправки: исход знает только журнал.
+                return await self._check_journal(
+                    user, job_id, decisions, deadline, snapshot, exc.code
+                )
+            raise
+        if response.status_code == 202:
+            if after_load:
+                return self._outcome(job_id, "not_loaded", "load_not_finished")
+            return await self._after_load(
+                user, job_id, decisions, key, deadline, reserve, snapshot, response
+            )
+        try:
+            return self._parse_results(job_id, decisions, self._json(response))
+        except FasError as exc:
+            if exc.status != 502:
+                raise
+            # 200 пришёл, но results нечитаем: записано ли решение, знает только журнал.
+            return await self._check_journal(user, job_id, decisions, deadline, snapshot, exc.code)
+
+    async def _after_load(
+        self,
+        user: str,
+        job_id: str,
+        decisions: list[dict[str, Any]],
+        key: str,
+        deadline: float,
+        reserve: float,
+        snapshot: int | None,
+        response: httpx.Response,
+    ) -> DecisionOutcome:
+        """202: книга не загружена, решение не записано. Ждём загрузку и шлём заново."""
+        try:
+            operation_id = self._operation_id(response)
+            await self._wait_operation(user, operation_id, deadline, reserve)
+        except FasError as exc:
+            # Загрузка не кончилась, упала или не читается: решение точно не записано.
+            return self._outcome(job_id, "not_loaded", exc.code)
+        # Ключ запоминает 202, поэтому прежний ключ решение не выполнит (§7). Новый ключ —
+        # хеш, чтобы в логе (первые 8 символов) две отправки различались.
+        after_key = hashlib.sha256(f"{key}:after-load".encode()).hexdigest()
+        return await self._decide(
+            user, job_id, decisions, after_key, deadline, reserve, snapshot, after_load=True
+        )
+
+    async def _check_journal(
+        self,
+        user: str,
+        job_id: str,
+        decisions: list[dict[str, Any]],
+        deadline: float,
+        snapshot: int | None,
+        reason: str,
+    ) -> DecisionOutcome:
+        """Исход неизвестен: смотрим журнал книги, а не гадаем.
+
+        Записью считаем только новую (``seq`` больше снимка до отправки). Нет снимка — старые
+        записи от новых не отличить, исход ``unknown``.
+        """
+        if snapshot is None:
+            return self._outcome(job_id, "unknown", "no_snapshot")
+        try:
+            states = [
+                await self._record_state(
+                    user, job_id, decision, after_seq=snapshot, deadline=deadline
+                )
+                for decision in decisions
+            ]
+        except FasError as exc:
+            logger.warning(
+                "fas decision journal unreadable job_id=%s status=%s code=%s",
+                job_id,
+                exc.status,
+                exc.code,
+            )
+            if exc.status == 404:
+                # Нет книги или журнала: решения в нём быть не может.
+                return self._outcome(job_id, "not_written", exc.code)
+            return self._outcome(job_id, "unknown", exc.code)
+        if "none" not in states and "older" in states:
+            # Повтор того же решения сервис считает дублем и новой записи не пишет:
+            # старая такая же запись не доказывает «не записано».
+            logger.info("fas decision journal checked job_id=%s found=older", job_id)
+            return self._outcome(job_id, "unknown", "older_record")
+        found = all(state == "new" for state in states)
+        logger.info("fas decision journal checked job_id=%s found=%s", job_id, str(found).lower())
+        return self._outcome(job_id, "accepted" if found else "not_written", reason)
+
+    def _parse_results(
+        self, job_id: str, decisions: list[dict[str, Any]], body: Any
+    ) -> DecisionOutcome:
+        results = body.get("results") if isinstance(body, dict) else None
+        if (
+            not isinstance(results, list)
+            or len(results) != len(decisions)
+            or not all(isinstance(item, dict) for item in results)
+        ):
+            # Пустой или неполный results записью не считаем.
+            logger.warning(
+                "fas decision bad results job_id=%s sent=%d got=%s",
+                job_id,
+                len(decisions),
+                len(results) if isinstance(results, list) else "-",
+            )
+            raise FasError(502, "bad_decisions")
+        for item in results:
+            status = item.get("status")
+            if status == "accepted":
+                continue
+            if status == "rejected":
+                return self._outcome(job_id, "rejected", _first_error_code(item), results)
+            if status == "needs_confirm":
+                # Фаза 4 шлёт только concept.set и concept.absent: подтверждения сервис не просит.
+                logger.warning("fas decision unexpected needs_confirm job_id=%s", job_id)
+                return self._outcome(job_id, "rejected", "unexpected_needs_confirm", results)
+            logger.warning(
+                "fas decision unknown status job_id=%s status=%s", job_id, str(status)[:40]
+            )
+            raise FasError(502, "bad_decisions")
+        return self._outcome(job_id, "accepted", None, results)
+
+    @staticmethod
+    def _outcome(
+        job_id: str,
+        status: str,
+        code: str | None,
+        results: list[dict[str, Any]] | None = None,
+    ) -> DecisionOutcome:
+        logger.log(
+            logging.INFO if status == "accepted" else logging.WARNING,
+            "fas decision outcome job_id=%s status=%s code=%s",
+            job_id,
+            status,
+            code or "-",
+        )
+        return DecisionOutcome(status=status, code=code, results=tuple(results or ()))
+
+    @staticmethod
+    def _operation_id(response: httpx.Response) -> str:
+        """Id операции из тела 202 или из ``Location``."""
+        body = FasClient._json(response)
+        operation_id = body.get("id") if isinstance(body, dict) else None
+        if not isinstance(operation_id, str) or not operation_id:
+            operation_id = response.headers.get("location", "").rstrip("/").rsplit("/", 1)[-1]
+        if not operation_id:
+            raise FasError(502, "bad_operation")
+        return operation_id
+
+    async def _operation(self, user: str, operation_id: str, deadline: float) -> str:
+        """Ждёт операцию анализа и отдаёт ``analysis_id`` из её результата."""
+        body = await self._wait_operation(user, operation_id, deadline)
+        result = body.get("result")
+        analysis_id = result.get("analysis_id") if isinstance(result, dict) else None
+        if not isinstance(analysis_id, str) or not analysis_id:
+            raise FasError(502, "bad_operation")
+        return analysis_id
+
+    async def _wait_operation(
+        self, user: str, operation_id: str, deadline: float, reserve: float = 0.0
+    ) -> dict[str, Any]:
+        """Ждёт, пока операция станет ``succeeded``, и отдаёт её тело как есть.
+
+        ``reserve`` — запас срока, которого ожидание не трогает (он нужен для чтения журнала).
+        """
+        path = f"/v1/operations/{quote(operation_id, safe='')}"
+        last = "operation_running"
+        while True:
+            remaining = deadline - reserve - time.monotonic()
+            if remaining <= 0:
+                self._log_pending("GET", path, deadline, f"504:{last}")
+                raise FasPending(504, last)
+            wait_ms = min(_OPERATION_WAIT_MS, int(remaining * 1000))
+            body = await self._json_call(
+                "GET", path, user, deadline, params={"wait_ms": str(wait_ms)}, reserve=reserve
+            )
+            status = body.get("status")
+            if status == "succeeded":
+                return body
+            if status in _DONE:
+                logger.warning("fas operation ended id=%s status=%s", operation_id, status)
+                raise FasError(502, f"operation_{status}")
+
+    async def _call(
+        self,
+        method: str,
+        path: str,
+        user: str,
+        *,
+        retry: bool = True,
+    ) -> Any:
+        """GET без тела и без ключа. POST с ключом идут через ``_send``: ключ задаёт вызывающий."""
+        deadline = time.monotonic() + self._wait
+        response = await self._send(method, path, user, deadline, retry=retry)
+        return self._json(response)
+
+    async def _json_call(
+        self,
+        method: str,
+        path: str,
+        user: str,
+        deadline: float,
+        *,
+        params: dict[str, str] | None = None,
+        reserve: float = 0.0,
+    ) -> dict[str, Any]:
+        response = await self._send(method, path, user, deadline, params=params, reserve=reserve)
+        return self._json(response)
+
+    @staticmethod
+    def _json(response: httpx.Response) -> Any:
+        try:
+            return response.json()
+        except ValueError:
+            raise FasError(502, "bad_json") from None
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        user: str,
+        deadline: float,
+        *,
+        params: dict[str, str] | None = None,
+        json_body: Any = None,
+        key: str | None = None,
+        reserve: float = 0.0,
+        retry: bool = True,
+    ) -> httpx.Response:
+        """Один запрос с повторами до ``deadline - reserve``. ``reserve`` — запас на журнал.
+
+        ``retry=False``: одна попытка. Срок для повторов считается уже вышедшим, поэтому
+        любой ответ «подождите» (429, 503, 504) и таймаут чтения сразу становятся ошибкой.
+        """
+        limit = deadline - reserve if retry else time.monotonic()
+        idem = None if key is None else key[:8]
+        headers = {"X-User-Id": user, "X-Client-Id": CLIENT_ID}
+        rid = current_request_id()
+        if rid is not None:
+            headers[REQUEST_ID_HEADER] = rid
+        if key is not None:
+            headers["Idempotency-Key"] = key
+        content = None
+        if json_body is not None:
+            content = json.dumps(json_body, separators=(",", ":"), ensure_ascii=False).encode()
+            headers["Content-Type"] = "application/json"
+        attempt = 0
+        maybe_sent = False
+        while True:
+            attempt += 1
+            started = time.monotonic()
+            try:
+                response = await self._client.request(
+                    method, f"{self._base}{path}", headers=headers, params=params, content=content
+                )
+            except httpx.TimeoutException as exc:
+                # Сервис держит запрос, пока грузит книгу: таймаут — «ещё занят», а не «недоступен».
+                self._log(method, path, "timeout", started, attempt, idem=idem)
+                if key is not None and isinstance(exc, httpx.ConnectTimeout):
+                    logger.warning(
+                        "fas connect failed method=%s path=%s reason=timeout", method, path
+                    )
+                    raise FasConnectFailed(maybe_sent) from exc
+                # Таймаут чтения или записи: запрос мог дойти.
+                maybe_sent = True
+                if time.monotonic() >= limit:
+                    self._log_pending(method, path, deadline, "504:timeout")
+                    raise FasPending(504, "timeout") from exc
+                continue
+            except httpx.HTTPError as exc:
+                self._log(method, path, "error", started, attempt, idem=idem)
+                logger.warning(
+                    "fas unavailable method=%s path=%s reason=%s",
+                    method,
+                    path,
+                    type(exc).__name__,
+                )
+                if key is not None:
+                    # Запрос с ключом: ConnectError — не дошёл, остальное — мог дойти.
+                    if isinstance(exc, httpx.ConnectError):
+                        raise FasConnectFailed(maybe_sent) from exc
+                    raise FasTransportError() from exc
+                raise FasError(503, "unavailable", unavailable=True) from exc
+            if response.status_code < 400:
+                self._log(method, path, response.status_code, started, attempt, idem=idem)
+                return response
+            code, retryable, retry_after = _problem_code(response)
+            if response.status_code in (503, 504) or (
+                response.status_code == 409 and code == "request_in_progress"
+            ):
+                maybe_sent = True
+            waiting = response.status_code == 429 or (
+                retryable
+                and (
+                    response.status_code in (503, 504)
+                    or (response.status_code == 409 and code == "request_in_progress")
+                )
+            )
+            delay = min(max(retry_after or 0.0, _MIN_RETRY_SEC), _MAX_RETRY_SEC)
+            self._log(
+                method,
+                path,
+                response.status_code,
+                started,
+                attempt,
+                retry_in=delay if waiting else None,
+                idem=idem,
+            )
+            if waiting:
+                if time.monotonic() + delay > limit:
+                    self._log_pending(method, path, deadline, f"{response.status_code}:{code}")
+                    if response.status_code == 503:
+                        raise FasError(503, code, unavailable=True)
+                    pending = FasPending(response.status_code, code)
+                    pending.maybe_sent = maybe_sent
+                    raise pending
+                await self._sleep(delay)
+                continue
+            unavailable = response.status_code >= 500
+            logger.warning(
+                "fas %s method=%s path=%s status=%s code=%s",
+                "unavailable" if unavailable else "refused",
+                method,
+                path,
+                response.status_code,
+                code,
+            )
+            raise FasError(response.status_code, code, unavailable=unavailable)
+
+    def _log_pending(self, method: str, path: str, deadline: float, last: str) -> None:
+        """Итог ожидания: срок вызова вышел, а сервис ещё занят."""
+        waited = time.monotonic() - (deadline - self._wait)
+        logger.warning(
+            "fas pending method=%s path=%s waited_ms=%d last=%s",
+            method,
+            path,
+            max(int(waited * 1000), 0),
+            last,
+        )
+
+    @staticmethod
+    def _log(
+        method: str,
+        path: str,
+        status: object,
+        started: float,
+        attempt: int,
+        *,
+        retry_in: float | None = None,
+        idem: str | None = None,
+    ) -> None:
+        logger.info(
+            "fas call method=%s path=%s status=%s ms=%d attempt=%d%s%s",
+            method,
+            path,
+            status,
+            int((time.monotonic() - started) * 1000),
+            attempt,
+            "" if retry_in is None else f" retry_in={retry_in}",
+            "" if idem is None else f" idem={idem}",
+        )

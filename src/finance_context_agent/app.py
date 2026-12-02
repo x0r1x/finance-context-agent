@@ -8,11 +8,13 @@ from typing import Any
 
 import redis.asyncio as aioredis
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 
 from finance_context_agent.api import router
 from finance_context_agent.api.auth import ApiError, api_error_handler
+from finance_context_agent.clients.fas import FasClient
 from finance_context_agent.clients.llm import OpenAIChat
 from finance_context_agent.clients.lock import RedisThreadLock
 from finance_context_agent.clients.openwebui import OpenWebUIClient
@@ -20,12 +22,29 @@ from finance_context_agent.clients.parser import ParserClient
 from finance_context_agent.clients.ranker import RankerClient
 from finance_context_agent.clients.registry import RedisBookRegistry
 from finance_context_agent.graph import build_graph
+from finance_context_agent.request_id import (
+    HEADER as REQUEST_ID_HEADER,
+)
+from finance_context_agent.request_id import (
+    RequestIdFilter,
+    bind_request_id,
+    clear_request_id,
+)
 from finance_context_agent.settings import Settings
+
+logger = logging.getLogger(__name__)
+
+
+def log_auth_mode(settings: Settings) -> None:
+    """Один раз при старте: без проверки ключей любой запрос идёт как local/local."""
+    if settings.auth_disabled:
+        logger.warning("auth disabled: every request runs as client=local user=local")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings: Settings = app.state.settings
+    log_auth_mode(settings)
     parser = ParserClient(settings.resolved_parser_base_url(), timeout=settings.parser_timeout_sec)
     openwebui = OpenWebUIClient(
         settings.resolved_openwebui_base_url(),
@@ -45,6 +64,15 @@ async def lifespan(app: FastAPI):
         settings.ranker_model,
         timeout=settings.ranker_timeout_sec,
     )
+    fas = (
+        FasClient(
+            settings.resolved_fas_base_url(),
+            timeout=settings.fas_timeout_sec,
+            wait=settings.fas_wait_sec,
+        )
+        if settings.fas_base_url
+        else None
+    )
     redis = aioredis.from_url(settings.redis_url, decode_responses=True)
     async with AsyncRedisSaver.from_conn_string(
         settings.redis_url, ttl=settings.saver_ttl()
@@ -58,9 +86,11 @@ async def lifespan(app: FastAPI):
             settings,
             registry=registry,
             ranker=ranker,
+            fas=fas,
         )
         app.state.registry = registry
         app.state.ranker = ranker
+        app.state.fas = fas
         app.state.redis = redis
         app.state.lock = RedisThreadLock(redis, ttl_seconds=settings.lock_ttl_sec)
         app.state.parser = parser
@@ -73,6 +103,8 @@ async def lifespan(app: FastAPI):
             await openwebui.aclose()
             await model.aclose()
             await ranker.aclose()
+            if fas is not None:
+                await fas.aclose()
             await redis.aclose()
 
 
@@ -97,40 +129,67 @@ def create_app(
         app.state.openwebui = openwebui
     app.add_exception_handler(ApiError, api_error_handler)  # type: ignore[arg-type]
     app.include_router(router)
+    app.middleware("http")(request_id_middleware)
     return app
+
+
+async def request_id_middleware(request: Request, call_next: Any) -> Response:
+    """Id запроса до любых зависимостей и заголовок ``X-Request-Id`` на каждом ответе.
+
+    Непойманное исключение: ERROR с id и типом (текст исключения может нести тело ответа
+    соседа) и ответ 500 ``internal``.
+    """
+    rid = bind_request_id(request.headers.get(REQUEST_ID_HEADER))
+    try:
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            logger.error("request failed rid=%s error=%s", rid, type(exc).__name__)
+            response = JSONResponse({"error": "internal"}, status_code=500)
+        response.headers[REQUEST_ID_HEADER] = rid
+        return response
+    finally:
+        clear_request_id()
 
 
 app = create_app()
 
 
-def main() -> None:
-    settings = Settings()
-    ranker_log = logging.getLogger("finance_context_agent.clients.ranker")
-    ranker_log.setLevel(logging.INFO)
-    if not ranker_log.handlers:
-        handler = logging.StreamHandler()
-        handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
-        ranker_log.addHandler(handler)
-    ranker_log.propagate = False
-    llm_log = logging.getLogger("finance_context_agent.clients.llm")
-    graph_log = logging.getLogger("finance_context_agent.graph")
-    # Приём файлов: чат, Open WebUI, разбор вложений и загрузка в парсер.
-    intake_logs = [
-        logging.getLogger(name)
-        for name in (
-            "finance_context_agent.api",
-            "finance_context_agent.intake",
-            "finance_context_agent.clients.openwebui",
-            "finance_context_agent.clients.parser",
-        )
-    ]
-    for item in (llm_log, graph_log, *intake_logs):
+# Логгеры, которые main() выводит в консоль на уровне INFO.
+_LOGGER_NAMES = (
+    "finance_context_agent.clients.ranker",
+    "finance_context_agent.clients.llm",
+    "finance_context_agent.graph",
+    # Приём файлов: чат и авторизация (api, api.auth), Open WebUI, разбор вложений, парсер.
+    "finance_context_agent.api",
+    "finance_context_agent.intake",
+    "finance_context_agent.clients.openwebui",
+    "finance_context_agent.clients.parser",
+    "finance_context_agent.clients.fas",
+    "finance_context_agent.clients.registry",
+    "finance_context_agent.tools",
+    "finance_context_agent.session",
+    "finance_context_agent.app",
+    "finance_context_agent.request_id",
+)
+
+
+def configure_logging() -> None:
+    for name in _LOGGER_NAMES:
+        item = logging.getLogger(name)
         item.setLevel(logging.INFO)
         if not item.handlers:
             handler = logging.StreamHandler()
-            handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+            # Фильтр на обработчике, а не на логгере: он видит и записи дочерних логгеров.
+            handler.addFilter(RequestIdFilter())
+            handler.setFormatter(logging.Formatter("%(levelname)s rid=%(rid)s %(message)s"))
             item.addHandler(handler)
         item.propagate = False
+
+
+def main() -> None:
+    settings = Settings()
+    configure_logging()
     uvicorn.run(
         "finance_context_agent.app:app",
         host=settings.host,

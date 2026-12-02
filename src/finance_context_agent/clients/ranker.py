@@ -16,8 +16,15 @@ PICK_FLOOR = 0.55
 PICK_GAP = 0.15
 MENU_FLOOR = 0.25
 MENU_CAP = 8
+# Не больше вариантов в одном вопросе-выборе протокола /v1/systemone.
+MAX_OPTIONS = 26
 
 logger = logging.getLogger(__name__)
+
+
+class TooManyOptionsError(ModelError):
+    """В вопросе больше MAX_OPTIONS вариантов: запрос не отправлялся, ошибка на стороне агента."""
+
 
 _INSTRUCTIONS = "Какой один пункт просит реплика?"
 _ACT_INSTRUCTIONS = "Что просит реплика?"
@@ -66,6 +73,11 @@ class RankerClient:
     async def choose(
         self, state: str, criteria: dict[str, str], *, ask_act: bool = False, ask_hold: bool = False
     ) -> Choice:
+        if len(criteria) > MAX_OPTIONS:
+            # Протокол /v1/systemone (vLLM structured decisions) подписывает варианты буквами A–Z
+            # и отвечает 400 на большее число. Не шлём заведомо отклонённый запрос.
+            logger.warning("ranker too many options count=%d limit=%d", len(criteria), MAX_OPTIONS)
+            raise TooManyOptionsError("too_many_options")
         questions: dict[str, Any] = {
             "pick": {
                 "type": "choice",
@@ -85,18 +97,7 @@ class RankerClient:
                 "instructions": _HOLD_INSTRUCTIONS,
                 "criteria": {"cell": _HOLD_CELL, "hold": _HOLD_HOLD},
             }
-        payload = {"model": self._model, "state": state, "questions": questions}
-        try:
-            response = await self._client.post(self._url, json=payload, headers=self._headers)
-        except httpx.HTTPError as exc:
-            raise ModelError(str(exc)) from exc
-        if response.status_code >= 400:
-            raise ModelError(
-                str(response.status_code),
-                status=response.status_code,
-                body=response.text[:300],
-            )
-        body = response.json()
+        body = await self._post(state, questions)
         choice = _choice(body, criteria)
         if ask_act:
             choice.sheets = _sheets(body)
@@ -109,6 +110,53 @@ class RankerClient:
             logged = "hold"
         logger.info("ranker post %s %s", self._url, logged)
         return choice
+
+    async def choose_many(
+        self, state: str, questions: dict[str, tuple[str, dict[str, str]]]
+    ) -> dict[str, Choice]:
+        """Несколько вопросов-выборов одним запросом: ``{имя: (инструкция, варианты)}``."""
+        for name, (_instructions, criteria) in questions.items():
+            if len(criteria) > MAX_OPTIONS:
+                logger.warning(
+                    "ranker too many options question=%s count=%d limit=%d",
+                    name,
+                    len(criteria),
+                    MAX_OPTIONS,
+                )
+                raise TooManyOptionsError("too_many_options")
+        try:
+            body = await self._post(
+                state,
+                {
+                    name: {"type": "choice", "instructions": instructions, "criteria": criteria}
+                    for name, (instructions, criteria) in questions.items()
+                },
+            )
+            answers = {
+                name: _choice(body, criteria, name)
+                for name, (_text, criteria) in questions.items()
+            }
+        except ModelError as exc:
+            logger.warning(
+                "ranker choose_many failed questions=%s error=%s", "+".join(questions), exc
+            )
+            raise
+        logger.info("ranker post %s %s", self._url, "+".join(questions))
+        return answers
+
+    async def _post(self, state: str, questions: dict[str, Any]) -> Any:
+        payload = {"model": self._model, "state": state, "questions": questions}
+        try:
+            response = await self._client.post(self._url, json=payload, headers=self._headers)
+        except httpx.HTTPError as exc:
+            raise ModelError(str(exc)) from exc
+        if response.status_code >= 400:
+            raise ModelError(
+                str(response.status_code),
+                status=response.status_code,
+                body=response.text[:300],
+            )
+        return response.json()
 
 
 def decide_margin(
@@ -141,8 +189,8 @@ def _prints_hold(ask_hold: bool, choice: Choice) -> bool:
     return decision.get("act") == "miss"
 
 
-def _choice(body: Any, criteria: dict[str, str]) -> Choice:
-    pick = _pick(body)
+def _choice(body: Any, criteria: dict[str, str], name: str = "pick") -> Choice:
+    pick = _pick(body, name)
     key = pick.get("choice")
     raw = pick.get("probabilities")
     if not isinstance(key, str) or key not in criteria or not isinstance(raw, dict):
@@ -168,8 +216,8 @@ def _scored(body: Any) -> dict[str, Any]:
     return scored
 
 
-def _pick(body: Any) -> dict[str, Any]:
-    pick = _scored(body).get("pick")
+def _pick(body: Any, name: str = "pick") -> dict[str, Any]:
+    pick = _scored(body).get(name)
     if not isinstance(pick, dict):
         raise ModelError("ranker schema")
     return pick

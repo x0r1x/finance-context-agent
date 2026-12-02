@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 import redis.asyncio as aioredis
@@ -82,3 +83,103 @@ async def test_redis_registry_orders_and_separates_owners(redis_url: str) -> Non
         assert await registry.jobs(owner_key("openwebui", "u2")) == []
     finally:
         await client.aclose()
+
+
+async def test_memory_registry_first_owner_keeps_the_book() -> None:
+    registry = MemoryBookRegistry()
+    first = owner_key("openwebui", "u1")
+    second = owner_key("openwebui", "u2")
+    await registry.add(first, "a")
+    await registry.add(second, "a")
+    assert await registry.claim_owner("a", second) == first
+    assert await registry.claim_owner("a", first) == first
+
+
+async def test_memory_registry_claim_owner_takes_a_book_without_an_owner() -> None:
+    registry = MemoryBookRegistry()
+    owner = owner_key("openwebui", "u1")
+    assert await registry.claim_owner("a", owner) == owner
+    assert await registry.claim_owner("a", owner_key("openwebui", "u2")) == owner
+
+
+async def test_memory_registry_initial_books_get_the_first_listed_owner() -> None:
+    first = owner_key("librechat", "alice")
+    second = owner_key("librechat", "bob")
+    registry = MemoryBookRegistry({first: ["a"], second: ["a"]})
+    assert await registry.claim_owner("a", second) == first
+
+
+async def test_redis_registry_owner_is_the_first_one_and_has_no_ttl(redis_url: str) -> None:  # noqa: F811
+    client = aioredis.from_url(redis_url, decode_responses=True)
+    try:
+        await client.flushdb()
+        registry = RedisBookRegistry(client)
+        first = owner_key("openwebui", "u1")
+        second = owner_key("openwebui", "u2")
+        await registry.add(first, "job-a")
+        await registry.add(second, "job-a")
+        assert await client.get("reg:job:job-a:owner") == first
+        assert await client.ttl("reg:job:job-a:owner") == -1
+        assert await registry.claim_owner("job-a", second) == first
+        assert await client.get("reg:job:job-a:owner") == first
+        # Книга без владельца (попала в реестр до этого правила): владельцем становится заявитель.
+        assert await registry.claim_owner("job-b", second) == second
+        assert await registry.claim_owner("job-b", first) == second
+        assert await client.ttl("reg:job:job-b:owner") == -1
+    finally:
+        await client.aclose()
+
+
+async def test_the_owner_log_names_the_owner_like_the_add_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    registry = MemoryBookRegistry()
+    first = owner_key("openwebui", "alice")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.clients.registry"):
+        await registry.claim_owner("job-1", first)
+        await registry.claim_owner("job-1", owner_key("openwebui", "bob"))
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("registry owner")]
+    assert lines == [
+        "registry owner job_id=job-1 claimed=true owner=openwebui:alice",
+        "registry owner job_id=job-1 claimed=false owner=openwebui:bob",
+    ]
+
+
+class _VanishingRedis:
+    """Клиент, у которого ключ владельца первые ``empty_reads`` чтений кажется снятым."""
+
+    def __init__(self, empty_reads: int) -> None:
+        self.empty_reads = empty_reads
+        self.sets = 0
+        self.value: str | None = None
+
+    async def set(self, key: str, value: str, nx: bool = False) -> bool:
+        self.sets += 1
+        if self.empty_reads == 0 and self.value is None:
+            self.value = value
+            return True
+        return False
+
+    async def get(self, key: str) -> str | None:
+        if self.empty_reads > 0:
+            self.empty_reads -= 1
+            return None
+        return self.value
+
+
+async def test_redis_claim_owner_retries_once_when_the_key_is_gone() -> None:
+    client = _VanishingRedis(empty_reads=1)
+    registry = RedisBookRegistry(client)  # type: ignore[arg-type]
+    assert await registry.claim_owner("job-1", "o:1") == "o:1"
+    assert client.sets == 2
+
+
+async def test_redis_claim_owner_never_returns_none_as_a_string(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _VanishingRedis(empty_reads=5)
+    registry = RedisBookRegistry(client)  # type: ignore[arg-type]
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.registry"):
+        with pytest.raises(RuntimeError):
+            await registry.claim_owner("job-1", "o:1")
+    assert "registry owner missing job_id=job-1" in [r.getMessage() for r in caplog.records]

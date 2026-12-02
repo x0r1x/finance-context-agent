@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 from langgraph.types import Command
 
-from finance_context_agent.session import JobMismatchError, decide_input
+from finance_context_agent.session import JobMismatchError, abandoned_turn, decide_input
 from finance_context_agent.turn import run_config
 
 
@@ -34,11 +34,27 @@ def test_ask_user_without_an_interrupt_resumes_with_the_reply() -> None:
     assert payload.resume == "давай номер 1"
 
 
-def test_pending_node_continues_without_a_new_question() -> None:
-    payload = decide_input(
-        _snap(values={"job_id": "job-1"}, nxt=("answer",)), "другой вопрос", "job-1"
-    )
-    assert payload is None
+def test_pending_node_continues_on_the_same_question() -> None:
+    """Тот же текст при незаконченном узле: клиент повторил запрос, ход продолжается."""
+    snapshot = _snap(values={"job_id": "job-1", "question": "тот же вопрос"}, nxt=("model",))
+    assert decide_input(snapshot, "  тот же вопрос ", "job-1") is None
+    assert not abandoned_turn(snapshot, "тот же вопрос")
+
+
+def test_pending_node_with_another_question_starts_a_new_turn() -> None:
+    """Другой текст при незаконченном узле: оборванный ход закрывается, начинается новый."""
+    snapshot = _snap(values={"job_id": "job-1", "question": "первый"}, nxt=("model",))
+    assert abandoned_turn(snapshot, "другой вопрос")
+    payload = decide_input(snapshot, "другой вопрос", "job-1")
+    assert payload["question"] == "другой вопрос"
+    assert payload["job_id"] == "job-1"
+
+
+def test_a_pause_is_not_an_abandoned_turn() -> None:
+    values = {"job_id": "job-1", "question": "первый"}
+    assert not abandoned_turn(_snap(values=values, nxt=("ask_user",)), "ответ")
+    assert not abandoned_turn(_snap(values=values, nxt=("model",), interrupts=["?"]), "ответ")
+    assert not abandoned_turn(_snap(values=values), "ответ")
 
 
 def test_finished_thread_starts_a_new_turn() -> None:

@@ -176,13 +176,16 @@ services:
       finance-context:
         condition: service_healthy
 
-  # Агент в полном стеке. Он обращается только к парсеру; к сервису анализа
-  # пока не обращается. Остальное берётся из базового файла и из ../.env.
+  # Агент в полном стеке: парсер и сервис анализа. Остальное берётся из
+  # базового файла и из ../.env.
   agent:
     environment:
       PARSER_BASE_URL: http://finance-context:8080
+      FAS_BASE_URL: http://finance-analysis:8080
     depends_on:
       finance-context:
+        condition: service_healthy
+      finance-analysis:
         condition: service_healthy
 
   # Локальная замена CLM (только для разработки). Запускается с --profile local-models.

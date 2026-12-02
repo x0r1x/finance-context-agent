@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from finance_context_agent.clients.fas import DecisionOutcome, FasError, FasPending
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
-from finance_context_agent.clients.ranker import Choice
+from finance_context_agent.clients.ranker import MAX_OPTIONS, Choice, TooManyOptionsError
 
 
 def catalog_row(
@@ -365,6 +366,64 @@ class FakeRanker:
         self._queue.append("boom")
         return self
 
+    def push_metric(
+        self,
+        metric: str,
+        probabilities: dict[str, float],
+        *,
+        kind: str = "metric",
+        kind_probabilities: dict[str, float] | None = None,
+    ) -> FakeRanker:
+        """Ответ на два вопроса хода метрики: ``kind`` (metric/other) и ``metric``."""
+        kind_probabilities = kind_probabilities or (
+            {"metric": 0.90, "other": 0.05} if kind == "metric" else {"metric": 0.05, "other": 0.90}
+        )
+        self._queue.append(
+            {"kind": (kind, kind_probabilities), "metric": (metric, probabilities)}
+        )
+        return self
+
+    def push_metric_parts(
+        self,
+        parts: list[tuple[str, dict[str, float]]],
+        winner: tuple[str, dict[str, float]],
+        *,
+        kind: str = "metric",
+    ) -> FakeRanker:
+        """Два запроса хода метрики больше 26 вариантов: ``kind`` + части, затем ``metric``."""
+        first: dict[str, Any] = {"kind": (kind, {"metric": 0.90, "other": 0.05})}
+        for number, part in enumerate(parts, start=1):
+            first[f"metric_{number}"] = part
+        self._queue.append(first)
+        self._queue.append({"metric": winner})
+        return self
+
+    async def choose_many(
+        self, state: str, questions: dict[str, tuple[str, dict[str, str]]]
+    ) -> dict[str, Choice]:
+        for _text, criteria in questions.values():
+            if len(criteria) > MAX_OPTIONS:
+                # Как настоящий клиент: больше вариантов в вопросе протокол не принимает.
+                raise TooManyOptionsError("too_many_options")
+        self.calls.append(
+            {
+                "state": state,
+                "questions": {name: dict(item[1]) for name, item in questions.items()},
+                # Варианты метрик: так же, как у обычного вызова, их читают тесты.
+                "criteria": dict(questions.get("metric", ("", {}))[1]),
+            }
+        )
+        if not self._queue:
+            return {
+                name: Choice(next(iter(criteria), ""), {key: 0.01 for key in criteria})
+                for name, (_text, criteria) in questions.items()
+            }
+        item = self._queue.pop(0)
+        if item == "boom":
+            raise ModelError("boom")
+        assert isinstance(item, dict), "в очереди ответ на choose, а вызван choose_many"
+        return {name: Choice(key, dict(probs)) for name, (key, probs) in item.items()}
+
     async def choose(
         self,
         state: str,
@@ -399,6 +458,113 @@ class FakeRanker:
             probabilities,
             sheets=sheets if ask_act else None,
             hold=hold if ask_hold else None,
+        )
+
+
+class FakeFas:
+    """Сервис анализа: заданные ответы и запись вызовов.
+
+    ``pending`` — сколько первых вызовов ``ratios``/``questions`` ответят ``FasPending``.
+    ``error`` — исключение для всех вызовов (например, ``FasError(409, "...")``).
+    ``decision_outcome`` — исход, который вернёт ``submit_decisions`` вместо ``accepted``;
+    ``decision_error`` — исключение вместо исхода. Любое отправленное решение попадает
+    в ``decisions`` (а ключ — в ``decision_keys``), но сервис «принимает» его
+    (``after_decision`` вступает в силу) только при ``accepted``.
+    ``ratio_error_after_decision`` — ошибка пересчёта, которая начинается после принятого решения.
+    """
+
+    def __init__(self) -> None:
+        self.metrics: dict[str, dict[str, Any]] = {}
+        self.analyses: dict[str, dict[str, Any]] = {}
+        self.question_list: list[dict[str, Any]] = []
+        self.pending = 0
+        self.error: FasError | None = None
+        self.decision_error: FasError | None = None
+        self.decision_outcome: DecisionOutcome | None = None
+        self.ratio_error_after_decision: FasError | None = None
+        self.decision_keys: list[str] = []
+        self.metric_ids_calls: list[str] = []
+        self.metric_calls: list[str] = []
+        self.catalog_calls: list[str] = []
+        self.ratio_calls: list[dict[str, Any]] = []
+        self.question_calls: list[dict[str, Any]] = []
+        self.decisions: list[dict[str, Any]] = []
+        # Анализы, которые появляются после принятого решения (по метрике).
+        self.after_decision: dict[str, dict[str, Any]] = {}
+        self._decided = False
+
+    def add_metric(self, metric_id: str, definition: str = "") -> FakeFas:
+        self.metrics[metric_id] = {"id": metric_id, "definition": definition or metric_id}
+        return self
+
+    def _check(self) -> None:
+        if self.error is not None:
+            raise self.error
+        if self.pending > 0:
+            self.pending -= 1
+            raise FasPending(504, "deadline_exceeded")
+
+    async def metric_ids(self, user: str) -> list[str]:
+        self.metric_ids_calls.append(user)
+        if self.error is not None:
+            raise self.error
+        return list(self.metrics)
+
+    async def metric_catalog(self, user: str) -> dict[str, str]:
+        """Определения активных метрик одним вызовом, как ``GET /v1/metrics``."""
+        self.catalog_calls.append(user)
+        if self.error is not None:
+            raise self.error
+        return {
+            metric_id: card["definition"]
+            for metric_id, card in self.metrics.items()
+            if str(card.get("definition") or "").strip()
+        }
+
+    async def metric(self, user: str, metric_id: str) -> dict[str, Any]:
+        self.metric_calls.append(metric_id)
+        if self.error is not None:
+            raise self.error
+        return dict(self.metrics[metric_id])
+
+    async def ratios(
+        self, user: str, job_id: str, metrics: list[str], *, key: str
+    ) -> dict[str, Any]:
+        self.ratio_calls.append(
+            {"user": user, "job_id": job_id, "metrics": list(metrics), "key": key}
+        )
+        self._check()
+        if self._decided and self.ratio_error_after_decision is not None:
+            raise self.ratio_error_after_decision
+        analysis = self.analyses.get(metrics[0]) if metrics else None
+        if analysis is None:
+            return {
+                "analysis_id": "a-empty",
+                "result_data": {"ratios": []},
+                "citations": [],
+                "needs_input": [],
+            }
+        return analysis
+
+    async def questions(self, user: str, job_id: str) -> list[dict[str, Any]]:
+        self.question_calls.append({"user": user, "job_id": job_id})
+        self._check()
+        return list(self.question_list)
+
+    async def submit_decisions(
+        self, user: str, job_id: str, decisions: list[dict[str, Any]], *, key: str
+    ) -> DecisionOutcome:
+        if self.decision_error is not None:
+            raise self.decision_error
+        self.decisions.append({"user": user, "job_id": job_id, "decisions": list(decisions)})
+        self.decision_keys.append(key)
+        if self.decision_outcome is not None:
+            return self.decision_outcome
+        self._decided = True
+        self.analyses.update(self.after_decision)
+        return DecisionOutcome(
+            status="accepted",
+            results=tuple({"index": i, "status": "accepted"} for i, _ in enumerate(decisions)),
         )
 
 

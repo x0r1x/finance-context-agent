@@ -1,7 +1,11 @@
 import pytest
 
 from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.clients.ranker import _choice, _hold, _sheets
+from finance_context_agent.clients.ranker import TooManyOptionsError, _choice, _hold, _sheets
+
+
+def test_too_many_options_is_a_model_error_of_its_own_type() -> None:
+    assert issubclass(TooManyOptionsError, ModelError)
 
 _CRITERIA = {"billing": "Charges and invoices", "technical": "Bugs and outages"}
 _PICK = {"choice": "billing", "probabilities": {"billing": 0.9, "technical": 0.1}}
@@ -81,3 +85,109 @@ def test_questions_key_wins_for_the_hold_too() -> None:
 def test_a_pick_without_a_hold_is_rejected_by_the_hold_reader() -> None:
     with pytest.raises(ModelError, match="ranker schema"):
         _hold({"questions": {"pick": _PICK}})
+
+
+# Протокол /v1/systemone (vLLM structured decisions): не больше 26 вариантов на вопрос,
+# варианты подписываются буквами A–Z. Больше — сервер отвечает 400.
+@pytest.mark.parametrize(("count", "sent"), [(26, True), (27, False)])
+async def test_more_than_26_options_are_not_sent(count: int, sent: bool) -> None:
+    import httpx
+
+    from finance_context_agent.clients.ranker import RankerClient
+
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200, json={"answers": {"pick": {"choice": "o0", "probabilities": {"o0": 1.0}}}}
+        )
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    criteria = {f"o{i}": f"вариант {i}" for i in range(count)}
+    if sent:
+        assert (await ranker.choose("вопрос", criteria)).key == "o0"
+    else:
+        with pytest.raises(TooManyOptionsError):
+            await ranker.choose("вопрос", criteria)
+    assert bool(calls) is sent
+
+
+async def test_choose_many_sends_every_question_in_one_request() -> None:
+    import json
+
+    import httpx
+
+    from finance_context_agent.clients.ranker import RankerClient
+
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "kind": {"choice": "metric", "probabilities": {"metric": 0.8, "other": 0.2}},
+                    "metric": {"choice": "dscr", "probabilities": {"dscr": 0.6, "icr": 0.4}},
+                }
+            },
+        )
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    answers = await ranker.choose_many(
+        "вопрос",
+        {
+            "kind": ("О чём вопрос?", {"metric": "показатель", "other": "другое"}),
+            "metric": ("Какой показатель?", {"dscr": "DSCR", "icr": "ICR"}),
+        },
+    )
+    assert len(calls) == 1
+    sent = json.loads(calls[0].content)
+    assert sent["state"] == "вопрос"
+    assert sent["questions"]["kind"] == {
+        "type": "choice",
+        "instructions": "О чём вопрос?",
+        "criteria": {"metric": "показатель", "other": "другое"},
+    }
+    assert list(sent["questions"]) == ["kind", "metric"]
+    assert answers["kind"].key == "metric"
+    assert answers["metric"].probabilities == {"dscr": 0.6, "icr": 0.4}
+
+
+async def test_choose_many_refuses_a_question_with_more_than_26_options() -> None:
+    import httpx
+
+    from finance_context_agent.clients.ranker import RankerClient
+
+    calls: list[httpx.Request] = []
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: calls.append(request) or httpx.Response(500))
+    )
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    many = {f"o{i}": "x" for i in range(27)}
+    with pytest.raises(TooManyOptionsError):
+        await ranker.choose_many("в", {"kind": ("?", {"a": "a"}), "metric": ("?", many)})
+    assert calls == []
+
+
+async def test_choose_many_rejects_a_missing_answer() -> None:
+    import httpx
+
+    from finance_context_agent.clients.ranker import RankerClient
+
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"answers": {"kind": _PICK_KIND}})
+        )
+    )
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    with pytest.raises(ModelError, match="ranker schema"):
+        await ranker.choose_many(
+            "в", {"kind": ("?", {"metric": "m", "other": "o"}), "metric": ("?", {"dscr": "d"})}
+        )
+
+
+_PICK_KIND = {"choice": "metric", "probabilities": {"metric": 0.8, "other": 0.2}}

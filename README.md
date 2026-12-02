@@ -11,6 +11,7 @@ The questions the agent asks the user are in Russian, because the prompts are Ru
 ## Contents
 
 - [Where the workbook comes from](#where-the-workbook-comes-from)
+- [Metrics and analysis-service questions](#metrics-and-analysis-service-questions)
 - [Requirements](#requirements)
 - [Environment](#environment)
 - [Local run](#local-run)
@@ -51,6 +52,17 @@ The user attaches an Excel file to a message. The agent uploads it to the parser
 
 The parser's `job_id` is a content hash: uploading the same file again gives the same book.
 
+## Metrics and analysis-service questions
+
+Active only when `FAS_BASE_URL` is set. Without it the agent answers from the book rows only, as before.
+
+- **Which metric.** For an open book the agent asks CLM to choose among the metrics of the analysis service (`/v1/capabilities`, the definition of each from `/v1/metrics/{id}`) plus the option "the question is not about a book metric". A clear winner is taken; otherwise, or when CLM fails, the question goes on to the row turn. The log line is `metric pick choice=… act=… top=… second=…`; the question text is not logged.
+- **The reply.** Code builds it: the metric and its definition, then a table "Период | Значение | Ячейки входов" (value rounded to 2 places; a non-zero value below 0.01 keeps 4 significant digits). The cells show the input values from the service's citations, so the numbers are checked like any other cell. A period named in the question narrows the table.
+- **When an input is missing.** If the service needs a row for a concept ("which row is CFADS?"), the dialog pauses and the reply is a numbered list of candidate rows (at most 8) with `awaiting_user: true`. The user answers with the number, `0` (or "ни одна", "нет такой": the book has no such row), or the exact row label. Any other text closes the pause and is treated as a new question. Code, not the model, sends the decision to the service (`concept.set` or `concept.absent`) and then asks for the metric again. The question and its options are kept in the checkpoint, so the pause survives a restart.
+- **A decision applies to the whole book**, not to one user. Anyone who has the book in the registry may send it; the actor is `X-User-Id: {client}:{user_id}` (at most 128 characters, otherwise the decision is not sent). If the service is still recounting after the decision (504), the reply says the decision was sent and asks to try again in a minute.
+- **Log lines** (INFO, never the user's reply): `fas call method=… path=… status=… ms=… attempt=…`, `fas ask job_id=… question_id=… subject=… options=N`, `fas decision job_id=… question_id=… kind=… binding_key=…`. WARNING: `metric catalog unavailable …`, `fas decision pending …`.
+- **Unavailable service.** If the catalog cannot be read, the question goes on to the row turn and rows are answered as before. Once a metric is chosen, a loading book is `Сервис анализа ещё загружает книгу…`, an unsupported book shape is a text answer, and any other failure is 503 `upstream_unavailable`.
+
 ## Requirements
 
 - Python 3.12+ and [uv](https://docs.astral.sh/uv/), or Docker.
@@ -65,6 +77,9 @@ The parser's `job_id` is a content hash: uploading the same file again gives the
 | --- | --- | --- |
 | `PARSER_BASE_URL` | `http://127.0.0.1:8080` | Parser. Inside the container a loopback host is rewritten to `host.docker.internal`. The base does not gain `/v1` |
 | `PARSER_TIMEOUT_SEC` | `15` | Parser HTTP timeout, seconds. Greater than 0 |
+| `FAS_BASE_URL` | empty | Analysis service. Empty turns it off: the agent answers from the book rows only. Inside the container a loopback host is rewritten to `host.docker.internal`. The base does not gain `/v1` |
+| `FAS_TIMEOUT_SEC` | `30` | One HTTP request to the analysis service, seconds. Greater than 0. Keep it above 20: the service holds a request that long while it loads a book |
+| `FAS_WAIT_SEC` | `60` | Whole call with retries (the service is still loading the book), seconds. Greater than 0 |
 | `LLM_BASE_URL` | `http://127.0.0.1:1234/v1` | Model. Inside the container a loopback host is rewritten to `host.docker.internal` |
 | `LLM_API_KEY` | empty | Sent as `Authorization: Bearer …` when set |
 | `LLM_MODEL` | `local` | Model name sent to the LLM server |

@@ -57,6 +57,20 @@ def ensure_same_job(snapshot: Any, job_id: str | None) -> None:
         raise JobMismatchError(existing)
 
 
+def abandoned_turn(snapshot: Any, text: str) -> bool:
+    """Ход упал на середине, а пользователь прислал другой текст.
+
+    Тот же текст, что в ``question``, клиент повторил запрос: ход продолжается. Пауза
+    (interrupt, ``ask_user``) не считается оборванным ходом. Закрывает такой ход вызывающий:
+    ``decide_input`` только читает снимок.
+    """
+    nodes = next_nodes(snapshot)
+    if not nodes or "ask_user" in nodes or interrupts_of(snapshot):
+        return False
+    values = getattr(snapshot, "values", None) or {}
+    return text.strip() != str(values.get("question") or "").strip()
+
+
 def decide_input(
     snapshot: Any,
     text: str,
@@ -66,20 +80,30 @@ def decide_input(
     """Resume a pause, continue a crashed run, or start a turn.
 
     A pause on ``ask_user`` resumes with the reply even when the interrupt
-    list is empty. Any other pending node is continued with ``None``.
+    list is empty. Any other pending node is continued with ``None``, unless the text is
+    not the turn's own question (``abandoned_turn``): then a new turn starts.
     An empty checkpoint takes the client's earlier replies. A stored journal stays.
     """
     ensure_same_job(snapshot, job_id)
     nodes = next_nodes(snapshot)
     if interrupts_of(snapshot) or "ask_user" in nodes:
         return Command(resume=text)
-    if nodes:
+    if nodes and not abandoned_turn(snapshot, text):
         return None
     payload = new_turn_input(text, job_id)
     values = getattr(snapshot, "values", None) or {}
     if history and not values.get("messages"):
         payload["messages"] = list(history)
     return payload
+
+
+def input_kind(payload: Any) -> str:
+    """Что решил ``decide_input``: для лога (текст пользователя не нужен)."""
+    if isinstance(payload, Command):
+        return "resume_pause"
+    if payload is None:
+        return "continue_unfinished"
+    return "new_turn_with_history" if payload.get("messages") else "new_turn"
 
 
 def public_citations(citations: list[dict[str, Any]]) -> list[dict[str, Any]]:
