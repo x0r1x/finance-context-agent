@@ -52,6 +52,8 @@ class RouteChoice:
     metric_top: float
     metric2: str
     definitions: dict[str, str] = field(default_factory=dict)
+    # Почему вопросов про показатели нет: no_fas / no_book / catalog_unavailable / empty_catalog.
+    metrics_skipped: str = ""
 
 
 def _top_two(choice: Choice) -> tuple[float, float]:
@@ -59,8 +61,13 @@ def _top_two(choice: Choice) -> tuple[float, float]:
     return (scores[0] if scores else 0.0, scores[1] if len(scores) > 1 else 0.0)
 
 
-def build_route(answers: dict[str, Choice], definitions: dict[str, str]) -> RouteChoice:
-    """Собирает ``RouteChoice`` из ответов CLM; вопросов про метрики может не быть."""
+def build_route(
+    answers: dict[str, Choice], definitions: dict[str, str], metrics_skipped: str = ""
+) -> RouteChoice:
+    """Собирает ``RouteChoice`` из ответов CLM; вопросов про метрики может не быть.
+
+    ``metrics_skipped`` — причина, по которой их нет: путь «показатель» говорит о ней человеку.
+    """
     kind = answers["kind"]
     kind_top, kind_second = _top_two(kind)
     then = decide_margin(answers["then"].probabilities, set(THEN_CRITERIA), menu_open=False)
@@ -91,12 +98,17 @@ def build_route(answers: dict[str, Choice], definitions: dict[str, str]) -> Rout
         metric_top=metric_top,
         metric2=metric2,
         definitions=definitions,
+        metrics_skipped=metrics_skipped,
     )
 
 
-def path_menu_ask(keys: list[str]) -> dict[str, Any]:
-    """Вопрос человеку, когда CLM не выбрал путь: ``keys`` — варианты не ниже порога меню."""
-    return {
+def path_menu_ask(keys: list[str], *, then: str = "", metric2: str = "") -> dict[str, Any]:
+    """Вопрос человеку, когда CLM не выбрал путь: ``keys`` — варианты не ниже порога меню.
+
+    ``then`` и ``metric2`` — что роутер понял в вопросе («и ICR»): пауза хранит это, чтобы
+    выбранный путь «показатель» посчитал и вторую метрику.
+    """
+    ask: dict[str, Any] = {
         "kind": ROUTE_PICK,
         "source": "clm",
         "options": [
@@ -105,6 +117,11 @@ def path_menu_ask(keys: list[str]) -> dict[str, Any]:
         ],
         "allow_none": True,
     }
+    if then and then != "none":
+        ask["then"] = then
+    if metric2:
+        ask["metric2"] = metric2
+    return ask
 
 
 def path_menu_text(ask: dict[str, Any]) -> str:

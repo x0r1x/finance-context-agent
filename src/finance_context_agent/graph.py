@@ -7,6 +7,7 @@ import heapq
 import json
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, TypedDict
 
@@ -274,12 +275,24 @@ def build_graph(
         owner: str,
         config: RunnableConfig,
         force: bool = False,
+        then: str = "",
+        metric2: str = "",
     ) -> dict[str, Any] | None:
         """Метрика из сервиса анализа: метрику выбирает CLM, значения строит код.
 
         ``force``: человек сам выбрал путь «показатель» в меню роутера. Проверка ``kind`` не
-        нужна, а исход (меню или значения) не откладывается за ход строки.
+        нужна, а исход (меню или значения) не откладывается за ход строки. ``then`` и
+        ``metric2`` — что роутер понял до меню пути: вторая метрика считается после первой.
         """
+
+        def unmet(reason: str) -> dict[str, Any] | None:
+            # Человек выбрал «показатель» сам: ответ строкой без сказанной причины недопустим.
+            if not force:
+                return None
+            return _without_metrics(
+                reason, state, messages, job_id=job_id, book_name=book_name, chosen=True
+            )
+
         skip = (
             "no_fas"
             if fas is None
@@ -293,26 +306,28 @@ def build_graph(
         )
         if skip:
             logger.info("metric skip reason=%s", skip)
-            return None
+            # no_ranker и declined при выборе человека не бывает: меню пути строит роутер,
+            # а отказ от показателя закрывает ход до меню.
+            return unmet(skip) if skip in ("no_fas", "no_book") else None
         loaded = await _load_metrics(owner)
         if loaded is None:
-            return None
+            return unmet("catalog_unavailable")
         criteria, definitions = loaded
         if not criteria:
             logger.warning("metric skip reason=empty_catalog")
-            return None
+            return unmet("empty_catalog")
         try:
             kind, choice = await _choose_metric(ranker, question, criteria)
         except TooManyOptionsError:
             # Это ошибка агента, а не сбой CLM: вопрос не уместился в протокол.
             logger.error("metric skip reason=too_many_options count=%d", len(criteria))
-            return None
+            return unmet("too_many_options")
         except ModelError as exc:
             # Текст ошибки может нести тело ответа CLM, но не вопрос пользователя.
             logger.warning(
                 "metric clm failed error=%s:%s", type(exc).__name__, str(exc)[:120]
             )
-            return None
+            return unmet("clm_failed")
         kind_decision = decide_margin(kind.probabilities, set(_KIND_CRITERIA), menu_open=False)
         decision = decide_margin(choice.probabilities, set(criteria), menu_open=False)
         scores = sorted(choice.probabilities.values(), reverse=True)
@@ -334,9 +349,16 @@ def build_graph(
             menu = [key for key in decision.get("keys") or [] if key in definitions]
             if not menu:
                 logger.info("metric not_chosen reason=empty_menu")
-                return None
+                return unmet("empty_menu")
             payload = _metric_menu_payload(
-                state, messages, menu, definitions, job_id=job_id, book_name=book_name
+                state,
+                messages,
+                menu,
+                definitions,
+                job_id=job_id,
+                book_name=book_name,
+                then=then if force else "",
+                metric2=metric2 if force else "",
             )
             if force:
                 logger.info("metric ask options=%d reason=chosen_by_user", len(menu))
@@ -347,8 +369,8 @@ def build_graph(
         metric = str(decision.get("key") or "")
         if decision.get("act") != "take" or not metric:
             logger.info("metric not_chosen reason=no_leader")
-            return None
-        return await _metric_reply(
+            return unmet("no_leader")
+        reply = await _metric_reply(
             state,
             messages,
             question=question,
@@ -359,6 +381,22 @@ def build_graph(
             definition=definitions[metric],
             config=config,
             defer=not force,
+        )
+        if not force:
+            return reply
+        return await _after_first(
+            reply,
+            state,
+            messages,
+            then=then,
+            metric=metric,
+            second_metric=metric2,
+            definition_of=_known_definition(definitions),
+            question=question,
+            job_id=job_id,
+            book_name=book_name,
+            owner=owner,
+            config=config,
         )
 
     async def _metric_reply(
@@ -656,7 +694,13 @@ def build_graph(
                 "ask": {},
                 "user_question": "",
                 "asked_questions": [],
-                "route": {"kind": path, "question": question},
+                "route": {
+                    "kind": path,
+                    "question": question,
+                    # Что роутер понял до меню: «и ICR» не теряется вместе с паузой.
+                    "then": str(ask.get("then") or ""),
+                    "metric2": str(ask.get("metric2") or ""),
+                },
             }
         picked = _parse_pick(text, ask) if fas is not None else None
         ask_kind = str(ask.get("kind") or "-")
@@ -675,26 +719,40 @@ def build_graph(
                     "metric_declined": True,
                 }
             metric = str(picked["option"]["metric"])
-            try:
-                definition = str((await fas.metric(owner, metric)).get("definition") or "")
-            except FasError as exc:
-                logger.warning(
-                    "metric card skipped metric=%s status=%s code=%s",
-                    metric,
-                    exc.status,
-                    exc.code,
-                )
-                definition = ""
+            definition = await _card_definition(owner, metric)
             messages.append({"role": "user", "content": text})
+            question = str(state.get("question") or "")
+            job_id = str(state.get("job_id") or "")
+            book_name = str(state.get("book_name") or "")
             payload = await _metric_reply(
                 state,
                 messages,
-                question=str(state.get("question") or ""),
-                job_id=str(state.get("job_id") or ""),
-                book_name=str(state.get("book_name") or ""),
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
                 owner=owner,
                 metric=metric,
                 definition=definition,
+                config=config,
+            )
+            # Меню роутера хранит «ещё один показатель»; пауза старого формата — без него.
+            then = str(ask.get("then") or "")
+            if then and not settings.router_enabled:
+                # Роутер выключен после паузы: «и ещё» — его понимание вопроса, оно не действует.
+                logger.info("router then dropped reason=router_off then=%s", then)
+                then = ""
+            payload = await _after_first(
+                payload,
+                state,
+                messages,
+                then=then,
+                metric=metric,
+                second_metric=str(ask.get("metric2") or ""),
+                definition_of=lambda metric_id: _card_definition(owner, metric_id),
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                owner=owner,
                 config=config,
             )
             return {"ask": {}, "user_question": "", **payload}
@@ -858,13 +916,7 @@ def build_graph(
                 outcome.status,
                 outcome.code,
             )
-        try:
-            definition = str((await fas.metric(owner, metric)).get("definition") or "")
-        except FasError as exc:
-            logger.warning(
-                "metric card skipped metric=%s status=%s code=%s", metric, exc.status, exc.code
-            )
-            definition = ""
+        definition = await _card_definition(owner, metric)
         try:
             payload = await _metric_reply(
                 state,
@@ -1723,7 +1775,7 @@ def build_graph(
             criteria,
             {"metric": _METRIC_INSTRUCTIONS, "metric2": _METRIC2_INSTRUCTIONS},
         )
-        return build_route(answers, definitions)
+        return build_route(answers, definitions, skipped)
 
     async def _router_turn(
         state: dict[str, Any],
@@ -1799,9 +1851,11 @@ def build_graph(
                 owner=owner,
                 config=config,
                 catalog=None,
+                then=route.then,
+                metric2=route.metric2,
             )
         if act == "menu" and keys:
-            ask = path_menu_ask(keys)
+            ask = path_menu_ask(keys, then=route.then, metric2=route.metric2)
             logger.info("router ask options=%d", len(keys))
             return _ask_payload(
                 state, messages, ask, path_menu_text(ask), job_id=job_id, book_name=book_name
@@ -1810,58 +1864,85 @@ def build_graph(
         logger.warning("router fallback reason=%s fallback=rules", reason)
         return _RULES
 
-    async def _metric_path(
-        route: RouteChoice,
+    def _without_metrics(
+        reason: str,
         state: dict[str, Any],
         messages: list[dict[str, Any]],
         *,
+        job_id: str,
+        book_name: str,
+        chosen: bool = False,
+    ) -> dict[str, Any] | None:
+        """Вопрос про показатель, а показателя нет: что делать (одно место для всех путей).
+
+        Сбой каталога говорим всегда: ход строки подставил бы другое число. ``chosen``:
+        «показатель» выбрал человек, поэтому любая причина из ``_METRIC_UNMET`` — ответ без
+        числа, со своим текстом и gap. Иначе (выбор роутера, kind мог быть неверным) остальные
+        причины — ``None``: ход строки или цикл модели.
+        """
+        said = _METRIC_UNMET.get(reason)
+        if said is not None and (chosen or reason == "catalog_unavailable"):
+            logger.warning("router path=metric reason=%s", reason)
+            text, gap = said
+            return _spoken(
+                messages,
+                text,
+                steps=list(state.get("steps") or []),
+                job_id=job_id,
+                book_name=book_name,
+                evidence=list(state.get("evidence") or []),
+                gaps=[gap],
+            )
+        # Причина уже в строке «router metrics skipped reason=…» этого хода.
+        logger.info("router path=metric reason=no_metrics")
+        return None
+
+    def _known_definition(definitions: dict[str, str]) -> Callable[[str], Awaitable[str]]:
+        async def definition_of(metric_id: str) -> str:
+            return definitions.get(metric_id, "")
+
+        return definition_of
+
+    async def _card_definition(owner: str, metric_id: str) -> str:
+        """Определение метрики из карточки; не дошла — пустое (подпись метрики без неё)."""
+        try:
+            return str((await fas.metric(owner, metric_id)).get("definition") or "")
+        except FasError as exc:
+            logger.warning(
+                "metric card skipped metric=%s status=%s code=%s", metric_id, exc.status, exc.code
+            )
+            return ""
+
+    async def _after_first(
+        first: dict[str, Any],
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        then: str,
+        metric: str,
+        second_metric: str,
+        definition_of: Callable[[str], Awaitable[str]],
         question: str,
         job_id: str,
         book_name: str,
         owner: str,
         config: RunnableConfig,
-    ) -> dict[str, Any] | None:
-        """Путь «показатель» по ответу роутера. ``None``: показателя нет, идём ходом строки."""
-        if not route.definitions:
-            logger.info("router path=metric reason=no_metrics")
-            return None
-        decision = route.metric_decision
-        if decision.get("act") == "menu":
-            # Роутер уверен, что вопрос про показатель, но не какой: спрашиваем сразу.
-            menu = [key for key in decision.get("keys") or [] if key in route.definitions]
-            if not menu:
-                logger.info("router path=metric reason=empty_menu")
-                return None
-            logger.info("router metric ask options=%d", len(menu))
-            return _metric_menu_payload(
-                state, messages, menu, route.definitions, job_id=job_id, book_name=book_name
-            )
-        metric = str(decision.get("key") or "")
-        if decision.get("act") != "take" or metric not in route.definitions:
-            logger.info("router path=metric reason=no_leader")
-            return None
-        first = await _metric_reply(
-            state,
-            messages,
-            question=question,
-            job_id=job_id,
-            book_name=book_name,
-            owner=owner,
-            metric=metric,
-            definition=route.definitions[metric],
-            config=config,
-        )
-        if route.then in ("why", "compare"):
+    ) -> dict[str, Any]:
+        """Что роутер понял в вопросе сверх первого показателя: «ещё один» (``then=metric``).
+
+        Один код для прямого пути и для продолжения меню: ``then`` и ``metric2`` живут в
+        паузе. ``first`` — уже посчитанный ответ по первому показателю ``metric``.
+        """
+        if then in ("why", "compare"):
             # Пути «почему» и «сравнить» после показателя вводит фаза 6.
-            logger.info("router then skipped then=%s reason=not_in_phase5", route.then)
+            logger.info("router then skipped then=%s reason=not_in_phase5", then)
             if first.get("ask"):
                 return first
             return _first_with_note(
-                first, messages, _THEN_LATER, f"then_unanswered:{route.then}"
+                first, messages, _THEN_LATER, f"then_unanswered:{then}"
             )
-        if route.then != "metric":
+        if then != "metric":
             return first
-        second_metric = route.metric2
         if first.get("ask"):
             if second_metric and second_metric != metric:
                 logger.warning(
@@ -1892,7 +1973,7 @@ def build_graph(
                 book_name=book_name,
                 owner=owner,
                 metric=second_metric,
-                definition=route.definitions[second_metric],
+                definition=await definition_of(second_metric),
                 config=config,
             )
         except FasError as exc:
@@ -1919,6 +2000,73 @@ def build_graph(
         logger.info("router then_metric merged metrics=2")
         return _merge_metric_replies(first, second, messages)
 
+    async def _metric_path(
+        route: RouteChoice,
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+        owner: str,
+        config: RunnableConfig,
+    ) -> dict[str, Any] | None:
+        """Путь «показатель» по ответу роутера.
+
+        ``None``: показателя нет, дальше ход строки или цикл модели.
+        """
+        if not route.definitions:
+            return _without_metrics(
+                route.metrics_skipped, state, messages, job_id=job_id, book_name=book_name
+            )
+        decision = route.metric_decision
+        if decision.get("act") == "menu":
+            # Роутер уверен, что вопрос про показатель, но не какой: спрашиваем сразу.
+            menu = [key for key in decision.get("keys") or [] if key in route.definitions]
+            if not menu:
+                logger.info("router path=metric reason=empty_menu")
+                return None
+            logger.info("router metric ask options=%d", len(menu))
+            return _metric_menu_payload(
+                state,
+                messages,
+                menu,
+                route.definitions,
+                job_id=job_id,
+                book_name=book_name,
+                then=route.then,
+                metric2=route.metric2,
+            )
+        metric = str(decision.get("key") or "")
+        if decision.get("act") != "take" or metric not in route.definitions:
+            logger.info("router path=metric reason=no_leader")
+            return None
+        first = await _metric_reply(
+            state,
+            messages,
+            question=question,
+            job_id=job_id,
+            book_name=book_name,
+            owner=owner,
+            metric=metric,
+            definition=route.definitions[metric],
+            config=config,
+        )
+        return await _after_first(
+            first,
+            state,
+            messages,
+            then=route.then,
+            metric=metric,
+            second_metric=route.metric2,
+            definition_of=_known_definition(route.definitions),
+            question=question,
+            job_id=job_id,
+            book_name=book_name,
+            owner=owner,
+            config=config,
+        )
+
     async def _follow(
         kind: str,
         route: RouteChoice | None,
@@ -1933,10 +2081,13 @@ def build_graph(
         owner: str,
         config: RunnableConfig,
         catalog: list[dict[str, Any]] | None,
+        then: str = "",
+        metric2: str = "",
     ) -> Any:
         """Идёт по выбранному пути: ответ хода, ``None`` (цикл модели) или ``_RULES`` (правила).
 
         ``route`` пуст, когда путь выбрал человек в меню: тогда показатель спрашивает ход метрики.
+        ``then`` и ``metric2`` — что роутер понял до меню (только для пути «показатель»).
         """
         if kind == "metric":
             if route is None:
@@ -1949,6 +2100,8 @@ def build_graph(
                     owner=owner,
                     config=config,
                     force=True,
+                    then=then,
+                    metric2=metric2,
                 )
             else:
                 payload = await _metric_path(
@@ -2069,6 +2222,10 @@ def build_graph(
             forced_kind = (
                 str(forced.get("kind") or "") if forced.get("question") == question else ""
             )
+            if forced_kind and not settings.router_enabled:
+                # Маршрут из чекпоинта — артефакт роутера: при выключенном флаге не действует.
+                logger.info("router route dropped reason=router_off kind=%s", forced_kind)
+                forced_kind = ""
             router_on = _router_on(state)
             # Правила по словам идут после проверки темы; выбор роутера или человека их заменяет.
             use_rules = True
@@ -2088,6 +2245,8 @@ def build_graph(
                     owner=owner,
                     config=config,
                     catalog=None,
+                    then=str(forced.get("then") or ""),
+                    metric2=str(forced.get("metric2") or ""),
                 )
                 if routed is _RULES:
                     # Путь, которого в фазе 5 ещё нет (compare): правила по словам.
@@ -2507,6 +2666,31 @@ _KIND_CRITERIA = {
 }
 _METRIC_INSTRUCTIONS = "Какой показатель?"
 _METRIC2_INSTRUCTIONS = "Какой второй показатель?"
+_NAME_IT = "Не удалось выбрать показатель — назовите его по имени."
+# Показателя нет: причина → (текст, gap). Тексты и gap-имена — в одном месте (docs §6).
+_METRIC_UNMET = {
+    "catalog_unavailable": (
+        "Сервис анализа сейчас не отвечает — посчитать показатель нельзя. Спросите позже.",
+        "fas_unavailable:catalog",
+    ),
+    # Каталог метрик общий для всех книг: «для этой книги» здесь не сказать.
+    "empty_catalog": (
+        "В сервисе анализа нет активных показателей.",
+        "metric_unavailable:empty_catalog",
+    ),
+    "no_fas": (
+        "Сервис анализа не подключён — посчитать показатель нельзя.",
+        "metric_unavailable:no_fas",
+    ),
+    "no_book": (
+        "Книга не открыта — показатель считать не по чему.",
+        "metric_unavailable:no_book",
+    ),
+    "clm_failed": (_NAME_IT, "metric_unchosen:clm_failed"),
+    "too_many_options": (_NAME_IT, "metric_unchosen:too_many_options"),
+    "no_leader": (_NAME_IT, "metric_unchosen:no_leader"),
+    "empty_menu": (_NAME_IT, "metric_unchosen:empty_menu"),
+}
 _SECOND_UNCLEAR = "Второй показатель определить не удалось: назовите его по имени."
 _THEN_LATER = "Вторую часть вопроса („почему“ / „сравнить“) спросите отдельно."
 # Ответ роутера «идти правилами по словам»: сбой CLM, нет лидера и нет меню.
@@ -2697,8 +2881,14 @@ def _metric_menu_payload(
     *,
     job_id: str,
     book_name: str,
+    then: str = "",
+    metric2: str = "",
 ) -> dict[str, Any]:
-    """Ход встаёт на вопрос «какой показатель»: меню из ``menu`` или подтверждение одного."""
+    """Ход встаёт на вопрос «какой показатель»: меню из ``menu`` или подтверждение одного.
+
+    ``then`` и ``metric2`` — что роутер понял в вопросе сверх первого показателя: они живут в
+    ``ask`` и доживают до выбора человека (``_after_first``).
+    """
     ask = {
         # Один вариант: вопрос-подтверждение, а не меню из одного пункта.
         "kind": "metric_confirm" if len(menu) == 1 else "metric_pick",
@@ -2709,6 +2899,10 @@ def _metric_menu_payload(
         ],
         "allow_none": True,
     }
+    if then:
+        ask["then"] = then
+    if metric2:
+        ask["metric2"] = metric2
     return _ask_payload(
         state, messages, ask, _metric_ask_text(ask), job_id=job_id, book_name=book_name
     )
