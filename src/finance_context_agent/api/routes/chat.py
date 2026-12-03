@@ -58,6 +58,8 @@ _FINAL_STATUSES = {"succeeded", "degraded", "failed"}
 INTAKE_PARSE_FAILED = "intake:parse_failed"
 INTAKE_REFUSED = "intake:refused"
 INTAKE_BUILDING = "intake:building"
+# Ответ приёма без графа при вопросе пользователя: вопрос не отвечен, что бы ни случилось с файлами.
+INTAKE_QUESTION_PENDING = "intake:question_pending"
 
 
 def _building_text(name: str) -> str:
@@ -155,6 +157,9 @@ async def _run(
                 taken.reply = f"Книга {taken.book_name} загружена. Что хотите узнать?"
                 taken.kind = "loaded"
             if taken.reply is not None:
+                if text.strip():
+                    # Граф не запускался: вопрос остался без ответа на любом исходе приёма.
+                    taken.gaps = [*taken.gaps, INTAKE_QUESTION_PENDING]
                 logger.info(
                     "intake reply without graph kind=%s job_id=%s gaps=%d gap_kinds=%s",
                     taken.kind,

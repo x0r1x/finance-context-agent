@@ -684,7 +684,7 @@ async def test_the_log_names_both_ids_of_a_foreign_open_webui_file(
     assert "intake attachment name='book.xlsx' source=openwebui file_id=f-1" in lines
     assert "openwebui file meta file_id=f-1 status=200 size=" in " ".join(lines)
     assert "intake openwebui owner mismatch file_id=f-1 owner=bob user=alice" in lines
-    assert "intake reply without graph kind=problem job_id=None gaps=1 gap_kinds=intake" in lines
+    assert "intake reply without graph kind=problem job_id=None gaps=2 gap_kinds=intake" in lines
     assert not any("file content" in line for line in lines)
 
 
@@ -828,9 +828,9 @@ async def test_an_intake_reply_without_the_graph_names_why_it_is_not_satisfactor
         "building": await _intake(building, one),
     }
     assert {name: reply["gaps"] for name, reply in got.items()} == {
-        "failed": ["intake:parse_failed"],
-        "refused": ["intake:refused"],
-        "building": ["intake:building"],
+        "failed": ["intake:parse_failed", "intake:question_pending"],
+        "refused": ["intake:refused", "intake:question_pending"],
+        "building": ["intake:building", "intake:question_pending"],
     }
     assert all(reply["satisfactory"] is False for reply in got.values())
 
@@ -839,7 +839,7 @@ async def test_an_intake_reply_without_the_graph_names_why_it_is_not_satisfactor
 async def test_an_unreadable_inline_file_is_a_refusal_in_the_gaps() -> None:
     broken = {"type": "file", "file": {"filename": "a.xlsx", "file_data": "data:x;base64,!!!"}}
     reply = await _intake(_parser(), _with_file(MODEL_QUESTION, broken))
-    assert reply["gaps"] == ["intake:refused"]
+    assert reply["gaps"] == ["intake:refused", "intake:question_pending"]
     assert reply["satisfactory"] is False
 
 
@@ -856,7 +856,11 @@ async def test_several_files_get_a_gap_per_file_that_was_not_loaded() -> None:
         MODEL_QUESTION, _part("a.xlsx"), _part("b.xlsx"), _part("c.xlsx")
     )
     reply = await _intake(parser, content)
-    assert reply["gaps"] == ["intake:building", "intake:parse_failed"]
+    assert reply["gaps"] == [
+        "intake:building",
+        "intake:parse_failed",
+        "intake:question_pending",
+    ]
     assert reply["satisfactory"] is False
 
 
@@ -865,14 +869,14 @@ async def test_several_files_with_one_refused_get_a_refusal_gap() -> None:
     parser = _parser(**{"a.xlsx": "job-a"})
     broken = {"type": "file", "file": {"filename": "b.xlsx", "file_data": "data:x;base64,!!!"}}
     reply = await _intake(parser, _with_file(MODEL_QUESTION, _part("a.xlsx"), broken))
-    assert reply["gaps"] == ["intake:refused"]
+    assert reply["gaps"] == ["intake:refused", "intake:question_pending"]
     assert reply["satisfactory"] is False
 
 
 @pytest.mark.asyncio
 async def test_several_files_that_are_all_loaded_have_no_gaps() -> None:
     parser = _parser(**{"a.xlsx": "job-a", "b.xlsx": "job-b"})
-    reply = await _intake(parser, _with_file(MODEL_QUESTION, _part("a.xlsx"), _part("b.xlsx")))
+    reply = await _intake(parser, [_part("a.xlsx"), _part("b.xlsx")])
     assert reply["gaps"] == []
     assert reply["satisfactory"] is True
 
@@ -882,5 +886,38 @@ async def test_a_loaded_book_without_a_question_is_satisfactory() -> None:
     parser = _parser(**{"book.xlsx": NEW_JOB})
     reply = await _intake(parser, [_part("book.xlsx")])
     assert reply["choices"][0]["message"]["content"] == LOADED
+    assert reply["gaps"] == []
+    assert reply["satisfactory"] is True
+
+
+@pytest.mark.asyncio
+async def test_several_ready_books_with_a_question_leave_it_unanswered_in_the_gaps() -> None:
+    parser = _parser(**{"a.xlsx": "job-a", "b.xlsx": "job-b"})
+    reply = await _intake(parser, _with_file(MODEL_QUESTION, _part("a.xlsx"), _part("b.xlsx")))
+    assert reply["gaps"] == ["intake:question_pending"]
+    assert reply["satisfactory"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_building_book_with_a_question_names_both_reasons() -> None:
+    building = _parser(**{"a.xlsx": "job-a"})
+    building.upload_status = "queued"
+    building.status_script = ["running"]
+    reply = await _intake(building, _with_file(MODEL_QUESTION, _part("a.xlsx")))
+    assert reply["gaps"] == ["intake:building", "intake:question_pending"]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_file_with_a_question_names_both_reasons() -> None:
+    refused = _parser()
+    refused.upload_error = ParserError(413, "file_too_large")
+    reply = await _intake(refused, _with_file(MODEL_QUESTION, _part("a.xlsx")))
+    assert reply["gaps"] == ["intake:refused", "intake:question_pending"]
+
+
+@pytest.mark.asyncio
+async def test_several_ready_books_without_a_question_have_no_pending_reason() -> None:
+    parser = _parser(**{"a.xlsx": "job-a", "b.xlsx": "job-b"})
+    reply = await _intake(parser, [_part("a.xlsx"), _part("b.xlsx")])
     assert reply["gaps"] == []
     assert reply["satisfactory"] is True
