@@ -28,6 +28,13 @@ from finance_context_agent.clients.ranker import (
     decide_margin,
 )
 from finance_context_agent.clients.registry import owner_key
+from finance_context_agent.path_result import (
+    NUMBERS_RENDERED,
+    PathResult,
+    metric_step,
+    numbers_mode,
+    tool_step,
+)
 from finance_context_agent.periods import (
     calendar_years_in_question,
     periods_named_in_question,
@@ -81,7 +88,6 @@ from finance_context_agent.turn import new_turn_input
 
 logger = logging.getLogger(__name__)
 
-_NUMBER_TOOLS = frozenset({"read_cells", "book_brief", "calculate"})
 _TOOL_NAMES = frozenset(
     item["function"]["name"] for item in tool_schemas() if item.get("function")
 )
@@ -185,7 +191,7 @@ def build_graph(
         steps: list[dict[str, Any]],
         choose_file: bool,
         owner: str,
-    ) -> dict[str, Any]:
+    ) -> PathResult:
         outcome = await run_tool(
             "open_book",
             {"filename": filename},
@@ -198,7 +204,7 @@ def build_graph(
         )
         result = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
         if outcome.get("job_id"):
-            steps.append({"kind": "tool", "name": "open_book"})
+            steps.append(tool_step("open_book"))
             return {
                 "job_id": str(outcome["job_id"]),
                 "book_name": str(result.get("source_filename") or book_name or filename),
@@ -239,8 +245,8 @@ def build_graph(
         brief_values: list[str] | None = None,
         evidence: list[dict[str, Any]] | None = None,
         gaps: list[str] | None = None,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+    ) -> PathResult:
+        payload: PathResult = {
             "messages": [*messages, {"role": "assistant", "content": text}],
             "turn_messages": [],
             "pending_tools": [],
@@ -433,7 +439,7 @@ def build_graph(
         after_decision: bool = False,
         why: bool = False,
         compare: bool = False,
-    ) -> dict[str, Any]:
+    ) -> PathResult:
         """Значения метрики или вопрос пользователю, если сервису не хватает понятия.
 
         ``defer``: любой исход, кроме посчитанных значений, помечается ``deferred_kind``.
@@ -523,7 +529,7 @@ def build_graph(
         if broken:
             # Тело не по контракту: это сбой сервиса, а не «метрика не посчитана».
             logger.warning("metric bad response metric=%s field=%s", metric, broken)
-            steps.append({"kind": "metric", "metric": metric, "periods": []})
+            steps.append(metric_step(metric, []))
             bad = f"Сервис анализа вернул ответ не по формату, посчитать {metric} не удалось."
             if after_decision:
                 raise _NotRecomputed(
@@ -544,7 +550,7 @@ def build_graph(
         )  # итоговый список: его же несёт _NotRecomputed, даже пустой
         computed = [row for row in rows if row.get("status") == "computed" and _has_value(row)]
         if not computed:
-            steps.append({"kind": "metric", "metric": metric, "periods": []})
+            steps.append(metric_step(metric, []))
             asked = list(state.get("asked_questions") or [])
             needs = analysis.get("needs_input")
             ask = await _concept_ask(owner, job_id, metric, rows, needs, asked)
@@ -637,7 +643,7 @@ def build_graph(
         if not shown:
             # Названный период не подменяется другими: говорим, что его нет и что есть.
             logger.info("metric periods absent metric=%s absent=%d shown=0", metric, len(absent))
-            steps.append({"kind": "metric", "metric": metric, "periods": []})
+            steps.append(metric_step(metric, []))
             lines = " ".join(f"{metric} за {label} не рассчитан{why}." for label, why in absent)
             have_list = ", ".join(dict.fromkeys(str(row.get("period_id")) for row in computed))
             said = f"{lines} Есть значения за: {have_list}."
@@ -706,13 +712,7 @@ def build_graph(
             calculations = [*calculations, *section["calculations"]]
             why_gaps = section["gaps"]
             warns = _union(warns, section["warnings"])
-        steps.append(
-            {
-                "kind": "metric",
-                "metric": metric,
-                "periods": [str(row.get("period_id") or "") for row in shown],
-            }
-        )
+        steps.append(metric_step(metric, [str(row.get("period_id") or "") for row in shown]))
         evidence = [*evidence, *cited]
         logger.info("metric reply values metric=%s periods=%d", metric, len(shown))
         extra: dict[str, Any] = {
@@ -1724,7 +1724,7 @@ def build_graph(
         prior_answer: str,
         owner: str,
         force: bool = False,
-    ) -> dict[str, Any] | None:
+    ) -> PathResult | None:
         # force: путь «обзор» выбрал роутер, слова вопроса уже не проверяем.
         if not force and not is_summary(question):
             return None
@@ -1769,7 +1769,7 @@ def build_graph(
             evidence=evidence,
             settings=settings,
         )
-        steps.append({"kind": "tool", "name": "book_brief"})
+        steps.append(tool_step("book_brief"))
         brief = brief_outcome.get("result") if isinstance(brief_outcome.get("result"), dict) else {}
         if brief.get("error"):
             code = str(brief.get("error") or "")
@@ -1785,7 +1785,9 @@ def build_graph(
                 gaps=gaps,
             )
         brief_values.extend(brief_outcome.get("brief_values") or [])
+        # Текст обзора собрал код из данных, а не модель: сверка чисел не строгая.
         steps[-1]["rendered"] = True
+        steps[-1]["numbers"] = NUMBERS_RENDERED
         await _speak_brief(
             messages,
             brief,
@@ -1895,7 +1897,7 @@ def build_graph(
         book_name: str,
         evidence: list[dict[str, Any]],
         aspect: str,
-    ) -> dict[str, Any]:
+    ) -> PathResult:
         asks_period = await _asks_period(question, job_id)
         raw: list[dict[str, Any]] = []
         kept: list[dict[str, Any]] = []
@@ -1917,7 +1919,7 @@ def build_graph(
                     continue
                 items, cut = await _stored_periods(job_id, row_key)
                 partial = partial or cut
-            steps = [*steps, {"kind": "tool", "name": "read_cells"}]
+            steps = [*steps, tool_step("read_cells")]
             stamped = [_stamp(item, row) for item in items]
             raw.extend(stamped)
             kept_items = [item for item in stamped if not _observation_blank(item)]
@@ -2794,7 +2796,7 @@ def build_graph(
         config: RunnableConfig,
         why: bool = False,
         compare: bool = False,
-    ) -> dict[str, Any] | None:
+    ) -> PathResult | None:
         """Путь «показатель» по ответу роутера.
 
         ``None``: показателя нет, дальше ход строки или цикл модели.
@@ -3313,9 +3315,7 @@ def build_graph(
             }
         elif not text:
             text = "Не удалось получить ответ."
-        cell_tools = any(
-            step.get("name") in _NUMBER_TOOLS for step in (state.get("steps") or [])
-        )
+        cell_tools = numbers_mode(list(state.get("steps") or []))[2]
         if (
             not turn
             and not state.get("nudged")
@@ -3385,7 +3385,7 @@ def build_graph(
                 if outcome.get("calculation"):
                     calculations.append(outcome["calculation"])
                 brief_values.extend(outcome.get("brief_values") or [])
-            steps.append({"kind": "tool", "name": name})
+            steps.append(tool_step(name))
             if isinstance(result, dict) and result.get("error") in (
                 "report_not_ready",
                 "not_found",
@@ -3415,23 +3415,16 @@ def build_graph(
         question = str(state.get("question") or "")
         raw = _drop_offer(str(state.get("draft") or "").strip()) or "Не удалось получить ответ."
         steps = list(state.get("steps") or [])
-        saw_numbers = any(step.get("name") in _NUMBER_TOOLS for step in steps)
-        rendered_brief = any(
-            step.get("name") == "book_brief" and step.get("rendered") for step in steps
-        )
-        saw_cells = any(step.get("name") in {"read_cells", "calculate"} for step in steps)
-        # Значения метрики строит код, но таблица проходит ту же сверку, что и числа модели.
-        saw_metric = any(step.get("kind") == "metric" and step.get("periods") for step in steps)
-        model_brief = (
-            any(step.get("name") == "book_brief" for step in steps) and not rendered_brief
-        )
-        listed = any(step.get("name") == "list_books" for step in steps)
-        bare_number = (
-            bool(NUMBER.findall(raw))
-            and not saw_cells
-            and not model_brief
-            and not rendered_brief
-            and not listed
+        # Только поля шагов: какой путь отработал, check не знает (§6). Значения метрики строит
+        # код, но её таблица тоже «факты» и проходит ту же сверку, что и числа модели.
+        saw_facts, saw_rendered, reads_book = numbers_mode(steps)
+        bare_number = bool(NUMBER.findall(raw)) and not saw_facts and not saw_rendered
+        enforce = saw_facts or (bool(state.get("nudged")) and bare_number)
+        logger.info(
+            "check numbers enforce=%s reads_book=%s bare=%s",
+            "yes" if enforce else "no",
+            "yes" if reads_book else "no",
+            "yes" if bare_number else "no",
         )
         grounded = ground_reply(
             question=question,
@@ -3439,10 +3432,7 @@ def build_graph(
             observations=list(state.get("evidence") or []),
             calculations=list(state.get("calculations") or []),
             brief_values=list(state.get("brief_values") or []),
-            enforce_numbers=saw_cells
-            or saw_metric
-            or model_brief
-            or (bool(state.get("nudged")) and bare_number),
+            enforce_numbers=enforce,
         )
         draft = str(grounded["draft"])
         citations = list(grounded["citations"])
@@ -3454,7 +3444,7 @@ def build_graph(
             logger.warning("appendix dropped reason=answer_replaced")
         satisfactory = bool(grounded["satisfactory"]) and not state.get("gaps")
         replaced = False
-        if state.get("outside") and not saw_numbers and NUMBER.findall(draft):
+        if state.get("outside") and not reads_book and NUMBER.findall(draft):
             replaced = True
             draft = SCOPE_REPLY
             citations = []
