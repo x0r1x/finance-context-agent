@@ -1153,6 +1153,19 @@ async def test_the_path_menu_why_with_a_sure_metric_gives_the_decomposition(
     assert "router path=why via=metric_turn" in _infos(caplog)
 
 
+async def test_a_person_chosen_why_without_metrics_does_not_log_an_auto_choice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Путь «почему» выбрал человек: лог причины не называет это автовыбором роутера.
+    ranker = FakeRanker().push("books", BOOKS).push_route("why", kind_probabilities=UNSURE_KIND)
+    graph = _graph(ranker, FakeFas(), ScriptedModel().push_text("перевод"))
+    await _start(graph, NAMED)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _reply(graph, "1")
+    assert not [line for line in _warnings(caplog) if "auto_choice" in line]
+    assert "router metric unmet reason=empty_catalog mode=why fallback=path" in _warnings(caplog)
+
+
 async def test_the_path_menu_why_with_an_unsure_metric_keeps_the_mode(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

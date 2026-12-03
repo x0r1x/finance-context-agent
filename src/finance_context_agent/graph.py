@@ -312,7 +312,13 @@ def build_graph(
             if not force:
                 _miss(miss, _MISS_REASON.get(reason, reason))
                 return None
-            if not chosen and reason != "catalog_unavailable":
+            if mode and reason != "catalog_unavailable":
+                # Ход «почему» / «сравнить»: без показателя он идёт своим запасным путём, кто бы
+                # ни выбрал путь; лог не называет это автовыбором роутера.
+                logger.warning(
+                    "router metric unmet reason=%s mode=%s fallback=path", reason, mode
+                )
+            elif not chosen and reason != "catalog_unavailable":
                 logger.warning("router auto_choice metric unmet reason=%s fallback=row", reason)
             return _without_metrics(
                 reason,
