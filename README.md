@@ -80,6 +80,7 @@ Active only when `FAS_BASE_URL` is set. Without it the agent answers from the bo
 | `FAS_BASE_URL` | empty | Analysis service. Empty turns it off: the agent answers from the book rows only. Inside the container a loopback host is rewritten to `host.docker.internal`. The base does not gain `/v1` |
 | `FAS_TIMEOUT_SEC` | `30` | One HTTP request to the analysis service, seconds. Greater than 0. Keep it above 20: the service holds a request that long while it loads a book |
 | `FAS_WAIT_SEC` | `60` | Whole call with retries (the service is still loading the book), seconds. Greater than 0 |
+| `COMPARE_BOOKS_MAX` | `4` | Other books compared with the open one in one question. Cut at start (WARNING in the log) if the worst case of `FAS_WAIT_SEC`, `PARSER_TIMEOUT_SEC` and `RANKER_TIMEOUT_SEC` does not fit `LOCK_TTL_SEC`; with `RANKER_TIMEOUT_SEC=300` it is 2. At least 1 |
 | `LLM_BASE_URL` | `http://127.0.0.1:1234/v1` | Model. Inside the container a loopback host is rewritten to `host.docker.internal` |
 | `LLM_API_KEY` | empty | Sent as `Authorization: Bearer …` when set |
 | `LLM_MODEL` | `local` | Model name sent to the LLM server |
@@ -290,7 +291,7 @@ A book that is still building is a normal 200. The assistant text is `Книга
 
 `gaps` names what failed. Examples: `report_not_ready`, `not_found`, `number:…`, `cell:…`, `scale:…`, `precedent`, `compare_sides`, `schema`, `clarify`. A citation carries `row_key`, `period_id`, `cell`, and when present `value` and `value_status` (`cached`, `empty`, `zero_explicit`, `not_applicable`). `steps` records the search and the observation calls of the turn.
 
-`warnings` carries the analysis service warnings for a metric: `{"source": "fas", "metric", "code", "message"}`, for example `dscr_reported` when the book's own DSCR row is shown because the variant was not computed. `assumptions` lists what the agent took on itself: `metric_chosen` (the model picked the metric, not the user), `period_all` (no period named, all computed periods shown), `path_single_option` (the router had one path to offer and took it). Both are empty on a new turn and are not part of the number check.
+`warnings` carries the analysis service warnings for a metric: `{"source": "fas", "metric", "code", "message"}` (a warning about another compared book also has its `job_id`); `{"source": "agent", "metric", "code": "units_unchecked", "message": null}` when money is compared across books whose currency the service does not report. For example `dscr_reported` when the book's own DSCR row is shown because the variant was not computed. `assumptions` lists what the agent took on itself: `metric_chosen` (the model picked the metric, not the user), `period_all` (no period named, all computed periods shown), `path_single_option` (the router had one path to offer and took it). Both are empty on a new turn and are not part of the number check.
 
 ## Chat clients
 
