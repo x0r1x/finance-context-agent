@@ -86,10 +86,17 @@ GROUPS = (
     "no_data",
     "clarify",
     "paraphrase",
+    # Фаза 6б: строка по смыслу, строки нет, показатель против строки.
+    "row_meaning",
+    "row_absent",
+    "metric_vs_row",
 )
 _TEXT_FIELDS = ("id", "part", "question", "book", "kind", "then", "metric", "metric2")
 _TEXT_FIELDS += ("paraphrase_of", "period", "prior", "group")
-_KNOWN = set(_TEXT_FIELDS) | {"clarify"}
+# Фаза 6б: ожидаемая строка и прошлый ход (их оценивает сквозной прогон, роутер не читает).
+_TEXT_FIELDS += ("row", "prior_kind", "prior_metric", "prior_row")
+_FLAGS = ("clarify", "absent")
+_KNOWN = set(_TEXT_FIELDS) | set(_FLAGS)
 _REQUIRED = ("id", "part", "question", "kind", "group")
 # Разница точности ``kind`` на перефразировках и исходных, после которой пишем предупреждение.
 ROBUST_GAP_POINTS = 10
@@ -144,10 +151,11 @@ def _parse_line(number: int, line: str) -> dict[str, Any]:
         if not isinstance(value, str):
             raise EvalInputError(f"line {number}: {key} must be a string")
         record[key] = value
-    clarify = raw.get("clarify", False)
-    if not isinstance(clarify, bool):
-        raise EvalInputError(f"line {number}: clarify must be true or false")
-    record["clarify"] = clarify
+    for flag in _FLAGS:
+        value = raw.get(flag, False)
+        if not isinstance(value, bool):
+            raise EvalInputError(f"line {number}: {flag} must be true or false")
+        record[flag] = value
     record["then"] = record["then"] or "none"
     for key in _REQUIRED:
         if not record[key].strip():

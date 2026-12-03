@@ -96,6 +96,36 @@ def test_the_sample_loads() -> None:
     assert first["then"] == "none" and first["clarify"] is False and first["metric2"] == ""
 
 
+def test_a_row_question_with_its_expected_row_and_prior_turn_loads(tmp_path: Path) -> None:
+    # Фаза 6б: ожидаемая строка, «строки нет» и разметка прошлого хода — поля набора.
+    path = _write(
+        tmp_path,
+        _row(id="a", kind="row", group="row_meaning", row="Drawn rate"),
+        _row(id="b", kind="row", group="row_absent", absent=True),
+        _row(
+            id="c",
+            kind="why",
+            group="followup",
+            prior="Какой DSCR?",
+            prior_kind="metric",
+            prior_metric="dscr",
+            prior_row="",
+        ),
+        _row(id="d", kind="row", group="metric_vs_row", row="DSCR capacity"),
+    )
+    first, absent, followup, mixed = router_eval.load_questions(path)
+    assert first["row"] == "Drawn rate" and first["absent"] is False
+    assert absent["absent"] is True and absent["row"] == ""
+    assert followup["prior_kind"] == "metric" and followup["prior_metric"] == "dscr"
+    assert mixed["group"] == "metric_vs_row"
+
+
+def test_absent_must_be_true_or_false(tmp_path: Path) -> None:
+    path = _write(tmp_path, _row(id="a", absent="yes"))
+    with pytest.raises(router_eval.EvalInputError, match="line 1: absent must be true or false"):
+        router_eval.load_questions(path)
+
+
 def test_an_unknown_kind_names_the_line_and_hides_the_question(tmp_path: Path) -> None:
     path = _write(tmp_path, _row(id="a"), _row(id="b", kind="weather", question="СЕКРЕТ"))
     with pytest.raises(router_eval.EvalInputError) as caught:
