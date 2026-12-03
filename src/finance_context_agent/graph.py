@@ -15,6 +15,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
+from finance_context_agent.calculate import calculate
 from finance_context_agent.citations import direct_precedents, ground_reply, wants_influence
 from finance_context_agent.clients.fas import FINDINGS_PAGE_SIZE, FasError, FasPending
 from finance_context_agent.clients.llm import ModelError
@@ -414,13 +415,18 @@ def build_graph(
         defer: bool = False,
         after_decision: bool = False,
         why: bool = False,
+        compare: bool = False,
     ) -> dict[str, Any]:
         """Значения метрики или вопрос пользователю, если сервису не хватает понятия.
 
         ``defer``: любой исход, кроме посчитанных значений, помечается ``deferred_kind``.
         Его покажет ``model_node``, если ход строки строку не найдёт.
         ``why``: к посчитанным значениям добавляется разложение по входам (``_metric_why``).
-        Любой другой исход (вопрос сервиса, не посчитано, нет периода) идёт как без ``why``.
+        ``compare``: к посчитанным значениям добавляется разница двух названных периодов
+        (``_compare_section``): единственное место сравнения периодов, откуда его зовут оба
+        входа (``then: compare`` и ``kind: compare``).
+        Любой другой исход (вопрос сервиса, не посчитано, нет периода) идёт как без ``why``
+        и ``compare``.
         ``after_decision``: пересчёт после записанного решения. Любой сбой сервиса, в том числе
         «ещё считает», уходит вызывающему: он скажет, что выбор записан, а пересчёта нет.
         """
@@ -445,9 +451,9 @@ def build_graph(
             return payload
 
         def deferrable(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
-            if why:
+            if why or compare:
                 skipped = _WHY_SKIPPED.get(kind, kind)
-                logger.info("why skipped reason=%s", skipped)
+                logger.info("%s skipped reason=%s", "why" if why else "compare", skipped)
             if defer:
                 logger.info("metric reply deferred kind=%s", kind)
                 payload["deferred_kind"] = kind
@@ -532,6 +538,9 @@ def build_graph(
                 if after_decision:
                     raise _NotRecomputed(gap, gap_ids, "not_computed", warns)
                 return deferrable("gap", spoken(gap, gaps=gap_ids))
+            if why or compare:
+                # Режим хода живёт в паузе: после ответа человека его возьмёт ``ask_user``.
+                ask = {**ask, "mode": "why" if why else "compare"}
             asked_about = (
                 "Сервис анализа спрашивает, какая строка книги соответствует понятию "
                 f"«{ask['subject']}» (нужно для {metric}). "
@@ -617,6 +626,8 @@ def build_graph(
             lines = " ".join(f"{metric} за {label} не рассчитан{why}." for label, why in absent)
             have_list = ", ".join(dict.fromkeys(str(row.get("period_id")) for row in computed))
             said = f"{lines} Есть значения за: {have_list}."
+            if compare:
+                said += f" {_COMPARE_ABSENT}"
             if after_decision:
                 raise _NotRecomputed(said, absent_gaps, "period_absent", warns)
             return deferrable("period_absent", spoken(said, gaps=absent_gaps))
@@ -627,6 +638,21 @@ def build_graph(
             text += "\n\n" + " ".join(f"За {label} не рассчитан{why}." for label, why in absent)
             calculations.append(_literals_calculation(label for label, _why in absent))
         why_gaps: list[str] = []
+        if compare:
+            pair = _compare_section(
+                metric,
+                question,
+                targets=targets,
+                computed=computed,
+                shown=shown,
+                absent=bool(absent),
+                unconfirmed=unconfirmed,
+            )
+            text += pair["text"]
+            calculations = [*calculations, *pair["calculations"]]
+            why_gaps = pair["gaps"]
+            if pair["step"]:
+                steps.append(pair["step"])
         if why:
             section = await _metric_why(
                 owner,
@@ -955,6 +981,7 @@ def build_graph(
             question = str(state.get("question") or "")
             job_id = str(state.get("job_id") or "")
             book_name = str(state.get("book_name") or "")
+            why, compare, unknown = _ask_mode(ask)
             payload = await _metric_reply(
                 state,
                 messages,
@@ -965,22 +992,32 @@ def build_graph(
                 metric=metric,
                 definition=definition,
                 config=config,
+                why=why,
+                compare=compare,
             )
-            then, second_metric = _second_part(ask)
-            payload = await _after_first(
-                payload,
-                state,
-                messages,
-                then=then,
-                metric=metric,
-                second_metric=second_metric,
-                definition_of=lambda metric_id: _card_definition(owner, metric_id),
-                question=question,
-                job_id=job_id,
-                book_name=book_name,
-                owner=owner,
-                config=config,
-            )
+            if unknown and not payload.get("ask"):
+                payload = _first_with_note(
+                    payload, messages, _WHY_THEN_LATER, f"then_unanswered:{unknown}"
+                )
+            elif why or compare:
+                # Режим хода (почему / сравнить) отвечает свою часть, вторая остаётся только в логе.
+                _lost_second_part(ask, "mode_first")
+            else:
+                then, second_metric = _second_part(ask)
+                payload = await _after_first(
+                    payload,
+                    state,
+                    messages,
+                    then=then,
+                    metric=metric,
+                    second_metric=second_metric,
+                    definition_of=lambda metric_id: _card_definition(owner, metric_id),
+                    question=question,
+                    job_id=job_id,
+                    book_name=book_name,
+                    owner=owner,
+                    config=config,
+                )
             return {"ask": {}, "user_question": "", **payload}
         if picked is None:
             # Не ответ на вопрос: пауза закрыта, текст идёт обычным новым вопросом.
@@ -1173,6 +1210,7 @@ def build_graph(
             )
         definition = await _card_definition(owner, metric)
 
+        why, compare, unknown = _ask_mode(ask)
         try:
             payload = await _metric_reply(
                 state,
@@ -1185,7 +1223,13 @@ def build_graph(
                 definition=definition,
                 config=config,
                 after_decision=True,
+                why=why,
+                compare=compare,
             )
+            if unknown and not payload.get("ask"):
+                payload = _first_with_note(
+                    payload, messages, _WHY_THEN_LATER, f"then_unanswered:{unknown}"
+                )
         except _NotRecomputed as exc:
             logger.warning(
                 "fas recompute failed after decision job_id=%s metric=%s code=%s",
@@ -1214,6 +1258,10 @@ def build_graph(
                 list(state.get("warnings") or []), metric, exc.code
             )
             return reply
+        if why or compare or unknown:
+            # Режим хода (почему / сравнить) отвечает свою часть, вторая остаётся только в логе.
+            _lost_second_part(ask, "mode_first")
+            return {**done, **payload}
         # Вопрос сервиса анализа мог прервать ход, где роутер понял и вторую часть вопроса.
         then, second_metric = _second_part(ask)
         payload = await _after_first(
@@ -2329,14 +2377,24 @@ def build_graph(
         owner: str,
         config: RunnableConfig,
         why: bool = False,
+        compare: bool = False,
     ) -> dict[str, Any] | None:
         """Путь «показатель» по ответу роутера.
 
         ``None``: показателя нет, дальше ход строки или цикл модели.
         ``why``: вопрос «почему» по показателю: значения и разложение по входам. Так же идёт
-        ``then: why`` после показателя; ``compare`` и второй показатель — в ``_after_first``.
+        ``then: why`` после показателя.
+        ``compare``: сравнение показателя за два периода. Так же идёт ``then: compare``.
+        ``kind: why`` сильнее ``then: compare``, а ``kind: compare`` сильнее ``then: why``:
+        отвечаем первую часть, вторая уходит в строку «спросите отдельно».
         """
-        why = why or route.then == "why"
+        asked_compare = (compare or route.then == "compare") and not why
+        why = why or (route.then == "why" and not asked_compare)
+        compare = asked_compare
+        if compare and first_xlsx(question):
+            # Сравнение книг — отдельный шаг: здесь сравниваются периоды одной книги.
+            logger.info("compare skipped reason=two_books")
+            compare = False
         if not route.definitions:
             return _without_metrics(
                 route.metrics_skipped, state, messages, job_id=job_id, book_name=book_name
@@ -2358,6 +2416,7 @@ def build_graph(
                 book_name=book_name,
                 then=route.then,
                 metric2=route.metric2,
+                mode="why" if why else "compare" if compare else "",
             )
         metric = str(decision.get("key") or "")
         if decision.get("act") != "take" or metric not in route.definitions:
@@ -2374,6 +2433,7 @@ def build_graph(
             definition=route.definitions[metric],
             config=config,
             why=why,
+            compare=compare,
         )
         # Показатель выбрал роутер, а не человек: допущение агента.
         first["assumptions"] = _union(
@@ -2382,6 +2442,21 @@ def build_graph(
         if why:
             # Разложение уже в ответе (или причина, почему его нет, в логе ``why skipped``).
             return first
+        if compare:
+            if route.then not in ("none", "compare") and not first.get("ask"):
+                # Вторую часть вопроса этот ход не отвечает: говорим об этом.
+                logger.info("router then skipped then=%s reason=compare_first", route.then)
+                return _first_with_note(
+                    first, messages, _WHY_THEN_LATER, f"then_unanswered:{route.then}"
+                )
+            return first
+        if asked_compare:
+            # Сравнение книг (в вопросе имя файла): значения показаны, сравнения нет.
+            if first.get("ask"):
+                return first
+            return _first_with_note(
+                first, messages, _THEN_LATER, f"then_unanswered:{route.then}"
+            )
         return await _after_first(
             first,
             state,
@@ -2525,6 +2600,50 @@ def build_graph(
                     return done
             logger.warning("router path=why fallback=row")
             kind = "row"
+        elif kind == "compare":
+            decision = route.metric_decision if route is not None else {}
+            if route is None:
+                skip = "no_route"
+            elif not job_id:
+                skip = "no_book"
+            elif decision.get("act") != "take":
+                skip = "not_take"
+            elif decision.get("key") not in route.definitions:
+                skip = "no_definition"
+            elif first_xlsx(question):
+                skip = "two_books"
+            else:
+                skip = ""
+            if skip:
+                logger.info("router path=compare metric=none reason=%s", skip)
+            if not skip and route is not None:
+                # Сравнение периодов показателя, который роутер выбрал уверенно.
+                try:
+                    payload = await _metric_path(
+                        route,
+                        state,
+                        messages,
+                        question=question,
+                        job_id=job_id,
+                        book_name=book_name,
+                        owner=owner,
+                        config=config,
+                        compare=True,
+                    )
+                except FasError as exc:
+                    logger.warning(
+                        "router path=compare fallback=rules reason=fas_error status=%s code=%s",
+                        exc.status,
+                        exc.code,
+                    )
+                    payload = None
+                else:
+                    if payload is None:
+                        logger.warning("router path=compare fallback=rules reason=no_payload")
+                if payload is not None:
+                    logger.info("router path=compare via=code")
+                    used("compare")
+                    return payload
         if kind == "overview":
             summary = await _summary_turn(
                 state,
@@ -2552,9 +2671,9 @@ def build_graph(
             used("books")
             return None
         if kind == "compare":
-            # Путь сравнения вводит фаза 6: до неё вопрос отвечают правила по словам (§8),
+            # Сравнения периодов не вышло (причина в логе выше): отвечают правила по словам (§8),
             # у модели нет данных сервиса анализа, и сверка забраковала бы её числа.
-            logger.info("router path=compare via=rules reason=not_in_phase5")
+            logger.info("router path=compare via=rules")
             used("rules")
             return _RULES
         if kind != "row":
@@ -3378,9 +3497,11 @@ def _metric_menu_payload(
     book_name: str,
     then: str = "",
     metric2: str = "",
+    mode: str = "",
 ) -> dict[str, Any]:
     """Ход встаёт на вопрос «какой показатель»: меню из ``menu`` или подтверждение одного.
 
+    ``mode``: режим хода (``why`` или ``compare``), который доживёт до ответа человека.
     ``then`` и ``metric2`` — что роутер понял в вопросе сверх первого показателя: они живут в
     ``ask`` и доживают до выбора человека (``_after_first``).
     """
@@ -3398,9 +3519,28 @@ def _metric_menu_payload(
         ask["then"] = then
     if metric2:
         ask["metric2"] = metric2
+    if mode:
+        ask["mode"] = mode
     return _ask_payload(
         state, messages, ask, _metric_ask_text(ask), job_id=job_id, book_name=book_name
     )
+
+
+_ASK_MODES = ("", "why", "compare")
+
+
+def _ask_mode(ask: dict[str, Any]) -> tuple[bool, bool, str]:
+    """Режим хода из паузы: ``(why, compare, неизвестный режим)``.
+
+    Вопрос хода («почему», «сравнить») должен дожить до продолжения после любой паузы
+    показателя. Неизвестное значение не угадываем: ответ значениями и строка о второй части.
+    """
+    mode = str(ask.get("mode") or "")
+    if mode in _ASK_MODES:
+        logger.info("ask resumed mode=%s", mode or "value")
+        return mode == "why", mode == "compare", ""
+    logger.warning("ask mode unknown")
+    return False, False, mode
 
 
 def _ask_payload(
@@ -3824,6 +3964,194 @@ _WHY_NO_BINDING = "Сопоставить замечания сервиса со
 _WHY_STALE = "Сервис анализа не подтвердил, что замечания относятся к текущему состоянию книги."
 _WHY_THEN_LATER = "Вторую часть вопроса спросите отдельно."
 _NOT_CONFIRMED = "не подтверждено"
+_COMPARE_ABSENT = "Разницу не считаю."
+_COMPARE_NO_MARKER = "без маркера"
+_COMPARE_NO_VARIANT = "без варианта"
+
+
+def _label_position(question: str, label: str) -> int:
+    """Где в вопросе первый раз названо это обозначение периода; нет — в конец."""
+    key = _period_key(label)
+    for match in re.finditer(r"\w+(?:[.\-]\w+)*", question):
+        if _period_key(match.group(0)) == key:
+            return match.start()
+    return len(question)
+
+
+def _compare_skipped(
+    metric: str, reason: str, text: str, extra: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Пару выбрать не удалось: строка с причиной и gap ``compare_sides``."""
+    logger.info("compare skipped reason=%s", reason)
+    return {
+        "text": f"\n\n{text}",
+        "calculations": extra or [],
+        "gaps": [f"compare_sides:{metric}"],
+        "step": None,
+    }
+
+
+def _signed(rounded: str) -> str:
+    return rounded if rounded.startswith("-") or Decimal(rounded) == 0 else f"+{rounded}"
+
+
+def _compare_section(
+    metric: str,
+    question: str,
+    *,
+    targets: list[tuple[str, list[str]]],
+    computed: list[dict[str, Any]],
+    shown: list[dict[str, Any]],
+    absent: bool,
+    unconfirmed: list[str],
+) -> dict[str, Any]:
+    """Разница показателя за два названных периода: ``text``, ``calculations``, ``gaps``, ``step``.
+
+    База — период, названный в вопросе первым (по позиции в тексте). Разницу считает
+    ``calculate`` по значениям строк, а не код. Не вышло выбрать пару или периоды несравнимы —
+    значения уже показаны таблицей, здесь только причина и gap.
+    """
+    named = sorted(targets, key=lambda item: _label_position(question, item[0]))
+    have = list(dict.fromkeys(str(row.get("period_id")) for row in computed))
+    if len(named) != 2:
+        reason = f"periods_named_{len(named)}"
+        if len(named) > 2:
+            return _compare_skipped(metric, reason, "Сравниваю только два периода: назовите два.")
+        return _compare_skipped(
+            metric,
+            reason,
+            f"Для сравнения назовите два периода. Есть значения за: {', '.join(have)}.",
+            [_literals_calculation(have)],
+        )
+    if absent:
+        # Текст «не рассчитан» и gap ``period_absent`` уже в ответе.
+        logger.info("compare skipped reason=period_absent")
+        return {
+            "text": f"\n\n{_COMPARE_ABSENT}",
+            "calculations": [],
+            "gaps": [],
+            "step": None,
+        }
+    picked: list[dict[str, Any]] = []
+    many: list[str] = []
+    reason = "many_variants"
+    for label, ids in named:
+        found = [row for row in shown if str(row.get("period_id")) in ids]
+        if len(found) <= 1:
+            picked.extend(found)
+            continue
+        found_ids = list(dict.fromkeys(str(row.get("period_id")) for row in found))
+        if len(found_ids) > 1:
+            reason = "many_rows"
+            many.append(f"За {label} несколько значений ({', '.join(found_ids)}): назовите один.")
+        else:
+            kinds = ", ".join(
+                dict.fromkeys(str(row.get("variant") or _COMPARE_NO_VARIANT) for row in found)
+            )
+            many.append(
+                f"За {label} {metric} посчитан несколькими вариантами ({kinds}): "
+                "сравнение по одному варианту пока не поддерживается."
+            )
+    if many:
+        return _compare_skipped(
+            metric,
+            reason,
+            " ".join(many),
+            [_literals_calculation([*have, *(label for label, _ids in named)])],
+        )
+    base, other = picked
+    base_id, other_id = str(base.get("period_id")), str(other.get("period_id"))
+    if base_id == other_id:
+        # Оба названия (год и его единственный квартал) указали на одну строку.
+        return _compare_skipped(
+            metric,
+            "same_period",
+            f"Оба названия указывают на один период ({base_id}): назовите два разных.",
+            [_literals_calculation([base_id])],
+        )
+    blocked: list[tuple[str, str]] = []
+    variants = [str(row.get("variant") or "") for row in picked]
+    if variants[0] != variants[1]:
+        shown_variants = " и ".join(item or _COMPARE_NO_VARIANT for item in variants)
+        line = f"В этих периодах {metric} считается по-разному: {shown_variants}."
+        blocked.append(("variant", line))
+    markers = [str(row.get("period_marker") or "") for row in picked]
+    if markers[0] != markers[1]:
+        shown_markers = " с ".join(item or _COMPARE_NO_MARKER for item in markers)
+        blocked.append(("marker", f"Сравнивается {shown_markers}, разницу не считаю."))
+    for period in (base_id, other_id):
+        if f"unconfirmed:{metric}:{period}" in unconfirmed:
+            line = f"Значение за {period} не подтверждено цитатами, разницу не считаю."
+            blocked.append(("unconfirmed", line))
+    if blocked:
+        for code, _line in blocked:
+            logger.info("compare blocked reason=%s", code)
+        literals = [_literals_calculation([base_id, other_id, *variants, *markers])]
+        return {
+            "text": "\n\n" + " ".join(line for _code, line in blocked),
+            "calculations": literals,
+            "gaps": [
+                f"compare_blocked:{metric}:{code}"
+                for code in dict.fromkeys(code for code, _line in blocked)
+            ],
+            "step": None,
+        }
+    first, second = _full_value(base.get("value_f")), _full_value(other.get("value_f"))
+    if first is None or second is None:
+        logger.warning("compare calc failed reason=no_value")
+        return {
+            "text": "\n\nРазницу посчитать не удалось: нет значения.",
+            "calculations": [_literals_calculation([base_id, other_id])],
+            "gaps": [f"compare_failed:{metric}"],
+            "step": None,
+        }
+    cells = {
+        "a": {"value": first, "value_status": "cached", "period_id": base_id},
+        "b": {"value": second, "value_status": "cached", "period_id": other_id},
+    }
+    results = [calculate("b-a", cells)]
+    with_percent = Decimal(first) > 0
+    if with_percent:
+        results.append(calculate("(b-a)/a*100", cells))
+    failed = next((item for item in results if not item.get("ok")), None)
+    if failed is not None:
+        reason = str(failed.get("reason") or "")
+        logger.warning("compare calc failed reason=%s", reason)
+        return {
+            "text": f"\n\nРазницу посчитать не удалось: {reason}.",
+            "calculations": [_literals_calculation([base_id, other_id])],
+            "gaps": [f"compare_failed:{metric}"],
+            "step": None,
+        }
+    calculations: list[dict[str, Any]] = [_literals_calculation([base_id, other_id])]
+    rounded: list[str] = []
+    for item in results:
+        short = _rounded_value(str(item["result"]))
+        rounded.append(short)
+        calculations.append(item)
+        calculations.append({"ok": True, "result": short, "literals": []})
+    change = f"{_signed(rounded[0])} ({_signed(rounded[1])}%)" if with_percent else (
+        f"{_signed(rounded[0])} (процент не считаю: база не положительная)"
+    )
+    logger.info(
+        "compare metric=%s base=%s other=%s delta=yes pct=%s",
+        metric,
+        base_id,
+        other_id,
+        "yes" if with_percent else "no",
+    )
+    return {
+        "text": f"\n\n{metric}: {other_id} к {base_id} — {change}.",
+        "calculations": calculations,
+        "gaps": [],
+        "step": {
+            "kind": "compare",
+            "metric": metric,
+            "base": base_id,
+            "other": other_id,
+            "delta": True,
+        },
+    }
 
 
 def _citation_state(item: dict[str, Any], row: dict[str, Any]) -> str:

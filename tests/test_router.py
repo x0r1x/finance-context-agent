@@ -211,7 +211,7 @@ async def test_the_books_kind_goes_to_the_model_with_tools(
     assert "router path=books via=llm" in _lines(caplog)
 
 
-async def test_the_compare_kind_goes_to_the_word_rules_until_phase_six(
+async def test_the_compare_kind_without_a_metric_goes_to_the_word_rules(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     question = "Сравни DSCR 2015 и 2016"
@@ -226,7 +226,7 @@ async def test_the_compare_kind_goes_to_the_word_rules_until_phase_six(
     assert expected.values["draft"].startswith("dscr\n\n| Период | Значение |")
     assert snap.values["draft"] == expected.values["draft"]
     assert model.seen == []
-    assert "router path=compare via=rules reason=not_in_phase5" in _lines(caplog)
+    assert "router path=compare metric=none reason=not_take" in _lines(caplog)
 
 
 async def test_the_other_kind_goes_to_the_model() -> None:
@@ -741,14 +741,15 @@ async def test_a_later_part_of_the_question_is_not_lost_silently(
     then: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     ranker = _ranker("metric", then=then, metric="dscr")
+    # Сравнение книг (имя файла) — шаг 5 фазы 6: пока вторая часть остаётся без ответа.
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
-        snap = await _ask(_graph(ranker, fas=_fas()), "DSCR за 2016 и почему")
+        snap = await _ask(_graph(ranker, fas=_fas()), "DSCR за 2016 и сравни с b.xlsx")
     text = snap.values["draft"]
     assert "dscr\n\n| Период | Значение |" in text
     assert "Вторую часть вопроса („почему“ / „сравнить“) спросите отдельно." in text
     assert f"then_unanswered:{then}" in snap.values["gaps"]
     assert snap.values["satisfactory"] is False
-    assert f"router then skipped then={then} reason=not_in_phase5" in _lines(caplog)
+    assert "compare skipped reason=two_books" in _lines(caplog)
 
 
 # --- Выбор человека живёт один ход -----------------------------------------------------------

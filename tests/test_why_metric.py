@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 
 from finance_context_agent.clients.fas import FasError, FasPending
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
@@ -699,3 +700,42 @@ async def test_cited_labels_are_not_added_to_the_checked_literals() -> None:
     literals = [lit for calc in snap.values["calculations"] for lit in calc.get("literals", [])]
     assert "Кредит 2" not in literals
     assert "Кредит" in snap.values["draft"]
+
+
+async def test_the_why_mode_survives_a_concept_question(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    fas.after_decision[METRIC] = fas.analyses[METRIC]
+    absent = {
+        "metric": METRIC,
+        "axis_id": "Model!r1",
+        "period_id": "2027",
+        "status": "input_absent",
+    }
+    fas.analyses[METRIC] = {
+        "analysis_id": "a0",
+        "result_data": {"ratios": [absent]},
+        "citations": [],
+        "needs_input": [{"kind": "concept", "reason": "concept_unknown", "subject": "cfads"}],
+    }
+    fas.question_list = [
+        {
+            "question_id": "q1",
+            "kind": "concept",
+            "subject": "cfads",
+            "reason": "ambiguous",
+            "needed_by": [METRIC],
+            "status": "open",
+            "candidates": [{"binding_key": "bk1", "row_ref": "DCF|10|DCF!r3", "label": "CFADS"}],
+        }
+    ]
+    graph = _graph(_why_ranker(), fas)
+    await graph.ainvoke(new_turn_input(NAMED, JOB), run_config("t"), durability="sync")
+    paused = await graph.aget_state(run_config("t"))
+    assert paused.values["ask"]["mode"] == "why"
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await graph.ainvoke(Command(resume="1"), run_config("t"), durability="sync")
+    snap = await graph.aget_state(run_config("t"))
+    assert f"| Период | {METRIC} | Чистый долг | EBITDA |" in snap.values["draft"]
+    assert "ask resumed mode=why" in _infos(caplog)
