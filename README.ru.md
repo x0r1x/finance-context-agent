@@ -89,6 +89,9 @@ Excel разбирает finance-context-builder. Загрузка идёт в �
 | `RANKER_BASE_URL` | `http://127.0.0.1:8700/v1/systemone` | Выбор CLM. Внутри контейнера loopback-хост переписывается на `host.docker.internal`. Путь сохраняется. Каждый ход выбирает `books` или `other`. Несколько подписей или имён файлов спрашивают его ещё раз |
 | `RANKER_API_KEY` | пусто | Уходит как `Authorization: Bearer …`, если задан |
 | `RANKER_MODEL` | `clm-latest` | Имя модели в запросе ранкера |
+| `RANKER_PICK_FLOOR`, `RANKER_PICK_GAP` | `0.55`, `0.15` | Выбор CLM принимается, если у лидера не меньше `PICK_FLOOR` и он опережает второго на `PICK_GAP`. Менять только после прогона `scripts/router_eval.py`: он читает те же переменные и пишет их в результат |
+| `RANKER_MENU_FLOOR`, `RANKER_MENU_CAP` | `0.25`, `8` | В меню — варианты не ниже `MENU_FLOOR`, не больше `MENU_CAP` (от 1 до 26, предел протокола CLM). `MENU_FLOOR` выше `PICK_FLOOR` — агент не стартует |
+| `WHY_FINDINGS_SHOWN` | `5` | Сколько замечаний аудита перечисляет ответ «почему»; остальные — строкой «и ещё N». Не меньше 1 |
 | `CLIENT_KEY_OPENWEBUI` | пусто | Ключ клиента Open WebUI. Запрос с `Authorization: Bearer <ключ>` считается запросом этого клиента. Пустой ключ не принимается никогда |
 | `CLIENT_KEY_LIBRECHAT` | пусто | Ключ клиента LibreChat, правило то же |
 | `AUTH_DISABLED` | `false` | `true` отключает проверку ключа: клиент `local`, а без заголовка пользователя пользователь `local`. Только для локальной отладки. Если ключей нет и значение `false`, все запросы к `/v1/chat/completions` и `/v1/models` получают 401 |

@@ -89,6 +89,9 @@ Active only when `FAS_BASE_URL` is set. Without it the agent answers from the bo
 | `RANKER_BASE_URL` | `http://127.0.0.1:8700/v1/systemone` | CLM choice. Inside the container a loopback host is rewritten to `host.docker.internal`. The path is kept. Every turn chooses `books` or `other`. Several row labels or file names ask it again |
 | `RANKER_API_KEY` | empty | Sent as `Authorization: Bearer …` when set |
 | `RANKER_MODEL` | `clm-latest` | Model name sent to the ranker |
+| `RANKER_PICK_FLOOR`, `RANKER_PICK_GAP` | `0.55`, `0.15` | A CLM choice is taken when the leader has at least `PICK_FLOOR` and beats the second by `PICK_GAP`. Change only after a run of `scripts/router_eval.py`, which reads the same variables and writes them into its result |
+| `RANKER_MENU_FLOOR`, `RANKER_MENU_CAP` | `0.25`, `8` | A menu offers options at or above `MENU_FLOOR`, at most `MENU_CAP` (1 to 26, the CLM protocol limit). `MENU_FLOOR` above `PICK_FLOOR` stops the start |
+| `WHY_FINDINGS_SHOWN` | `5` | Audit notes listed in a "why" answer; the rest is counted as "and N more". At least 1 |
 | `CLIENT_KEY_OPENWEBUI` | empty | Key of the Open WebUI client. A request with `Authorization: Bearer <key>` is that client. An empty key is never accepted |
 | `CLIENT_KEY_LIBRECHAT` | empty | Key of the LibreChat client, same rule |
 | `AUTH_DISABLED` | `false` | `true` skips the key check: the client is `local`, and a missing user header means user `local`. For local debugging only. With no key set and this `false`, every request to `/v1/chat/completions` and `/v1/models` is 401 |
