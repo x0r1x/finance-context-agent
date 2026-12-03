@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from langgraph.types import Command
 
+from finance_context_agent.citations import satisfactory_of
 from finance_context_agent.turn import new_turn_input
 
 AGENT_MODEL = "finance-context-agent"
@@ -148,6 +149,13 @@ def render_completion(snapshot: Any, *, thread_id: str) -> dict[str, Any]:
     }
 
 
-def message_completion(text: str, *, thread_id: str) -> dict[str, Any]:
-    """Ответ без запуска графа (приём файла): та же форма, что у ``render_completion``."""
-    return render_completion(SimpleNamespace(values={"draft": text}), thread_id=thread_id)
+def message_completion(
+    text: str, *, thread_id: str, gaps: list[str] | None = None
+) -> dict[str, Any]:
+    """Ответ без запуска графа (приём файла): та же форма, что у ``render_completion``.
+
+    ``satisfactory`` выводится из ``gaps`` так же, как в узле ``check``: false всегда с причиной.
+    """
+    reasons = list(gaps or [])
+    values = {"draft": text, "gaps": reasons, "satisfactory": satisfactory_of(reasons)}
+    return render_completion(SimpleNamespace(values=values), thread_id=thread_id)

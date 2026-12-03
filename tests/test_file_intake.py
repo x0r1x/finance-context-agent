@@ -684,7 +684,7 @@ async def test_the_log_names_both_ids_of_a_foreign_open_webui_file(
     assert "intake attachment name='book.xlsx' source=openwebui file_id=f-1" in lines
     assert "openwebui file meta file_id=f-1 status=200 size=" in " ".join(lines)
     assert "intake openwebui owner mismatch file_id=f-1 owner=bob user=alice" in lines
-    assert "intake reply without graph kind=problem job_id=None" in lines
+    assert "intake reply without graph kind=problem job_id=None gaps=1 gap_kinds=intake" in lines
     assert not any("file content" in line for line in lines)
 
 
@@ -798,3 +798,89 @@ async def test_the_log_of_a_plain_question_has_no_rag_block(
     # Без блока контекста начало вопроса в лог не попадает.
     assert "preview=''" in line
     assert MODEL_QUESTION not in line
+
+
+# --- Вердикт ответа без графа: satisfactory == (gaps пуст) ----------------------------------
+
+
+async def _intake(parser: FakeParser, content: list[dict]) -> dict:
+    app, _graph = _app(parser, ScriptedModel(), _settings(), MemoryBookRegistry())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await _send(client, content, _bearer(KEY_LC))
+    assert response.status_code == 200
+    return response.json()
+
+
+@pytest.mark.asyncio
+async def test_an_intake_reply_without_the_graph_names_why_it_is_not_satisfactory() -> None:
+    failed = _parser(**{"a.xlsx": "job-a"})
+    failed.upload_status = "queued"
+    failed.status_script = ["failed"]
+    refused = _parser()
+    refused.upload_error = ParserError(413, "file_too_large")
+    building = _parser(**{"a.xlsx": "job-a"})
+    building.upload_status = "queued"
+    building.status_script = ["running"]
+    one = _with_file(MODEL_QUESTION, _part("a.xlsx"))
+    got = {
+        "failed": await _intake(failed, one),
+        "refused": await _intake(refused, one),
+        "building": await _intake(building, one),
+    }
+    assert {name: reply["gaps"] for name, reply in got.items()} == {
+        "failed": ["intake:parse_failed"],
+        "refused": ["intake:refused"],
+        "building": ["intake:building"],
+    }
+    assert all(reply["satisfactory"] is False for reply in got.values())
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_inline_file_is_a_refusal_in_the_gaps() -> None:
+    broken = {"type": "file", "file": {"filename": "a.xlsx", "file_data": "data:x;base64,!!!"}}
+    reply = await _intake(_parser(), _with_file(MODEL_QUESTION, broken))
+    assert reply["gaps"] == ["intake:refused"]
+    assert reply["satisfactory"] is False
+
+
+@pytest.mark.asyncio
+async def test_several_files_get_a_gap_per_file_that_was_not_loaded() -> None:
+    parser = _parser(**{"a.xlsx": "job-a", "b.xlsx": "job-b", "c.xlsx": "job-c"})
+    parser.upload_status = "queued"
+    parser.status_scripts = {
+        "job-a": ["succeeded"],
+        "job-b": ["running"],
+        "job-c": ["failed"],
+    }
+    content = _with_file(
+        MODEL_QUESTION, _part("a.xlsx"), _part("b.xlsx"), _part("c.xlsx")
+    )
+    reply = await _intake(parser, content)
+    assert reply["gaps"] == ["intake:building", "intake:parse_failed"]
+    assert reply["satisfactory"] is False
+
+
+@pytest.mark.asyncio
+async def test_several_files_with_one_refused_get_a_refusal_gap() -> None:
+    parser = _parser(**{"a.xlsx": "job-a"})
+    broken = {"type": "file", "file": {"filename": "b.xlsx", "file_data": "data:x;base64,!!!"}}
+    reply = await _intake(parser, _with_file(MODEL_QUESTION, _part("a.xlsx"), broken))
+    assert reply["gaps"] == ["intake:refused"]
+    assert reply["satisfactory"] is False
+
+
+@pytest.mark.asyncio
+async def test_several_files_that_are_all_loaded_have_no_gaps() -> None:
+    parser = _parser(**{"a.xlsx": "job-a", "b.xlsx": "job-b"})
+    reply = await _intake(parser, _with_file(MODEL_QUESTION, _part("a.xlsx"), _part("b.xlsx")))
+    assert reply["gaps"] == []
+    assert reply["satisfactory"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_loaded_book_without_a_question_is_satisfactory() -> None:
+    parser = _parser(**{"book.xlsx": NEW_JOB})
+    reply = await _intake(parser, [_part("book.xlsx")])
+    assert reply["choices"][0]["message"]["content"] == LOADED
+    assert reply["gaps"] == []
+    assert reply["satisfactory"] is True

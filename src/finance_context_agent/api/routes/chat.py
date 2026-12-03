@@ -8,7 +8,7 @@ import logging
 import re
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Any
 
 import httpx
@@ -25,6 +25,7 @@ from finance_context_agent.api.schemas import (
     last_user_text,
     prior_dialogue,
 )
+from finance_context_agent.citations import gap_kinds
 from finance_context_agent.clients.fas import FasError
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.openwebui import OpenWebUIError
@@ -53,6 +54,10 @@ _THREAD_ID = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
 _JOB_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 # Статусы джобы парсера, после которых она не меняется.
 _FINAL_STATUSES = {"succeeded", "degraded", "failed"}
+# Причины ответа приёма файла без графа (docs/architecture.md §6): без имени файла и текста ошибки.
+INTAKE_PARSE_FAILED = "intake:parse_failed"
+INTAKE_REFUSED = "intake:refused"
+INTAKE_BUILDING = "intake:building"
 
 
 def _building_text(name: str) -> str:
@@ -151,9 +156,15 @@ async def _run(
                 taken.kind = "loaded"
             if taken.reply is not None:
                 logger.info(
-                    "intake reply without graph kind=%s job_id=%s", taken.kind, taken.job_id
+                    "intake reply without graph kind=%s job_id=%s gaps=%d gap_kinds=%s",
+                    taken.kind,
+                    taken.job_id,
+                    len(taken.gaps),
+                    gap_kinds(taken.gaps),
                 )
-                completion = message_completion(taken.reply, thread_id=chat_id)
+                completion = message_completion(
+                    taken.reply, thread_id=chat_id, gaps=taken.gaps
+                )
                 return _event_stream(completion) if stream else JSONResponse(completion)
         if job_id:
             # Книга пользователя попадает в реестр, как только он прислал её job_id.
@@ -248,6 +259,8 @@ class _Taken:
     ready: bool = False
     # Вид ответа без графа для логов: loaded, building, failed, several, problem.
     kind: str = ""
+    # Причины, по которым приём не дал книгу: по одной на каждый неготовый или отказанный файл.
+    gaps: list[str] = field(default_factory=list)
 
 
 def _usable(
@@ -295,6 +308,8 @@ async def _take_files(
     )
     accepted: list[tuple[str, str, object]] = []
     problems: list[str] = []
+    # Текст отказа у каждого свой, а в gaps причина без имени файла и без текста ошибки.
+    gaps: list[str] = []
     for item in attachments:
         if item.data is not None:
             logger.info(
@@ -327,6 +342,7 @@ async def _take_files(
                 problem = f"Парсер не принял файл {item.filename}: {exc.code}."
         if not job:
             problems.append(problem)
+            gaps.append(INTAKE_REFUSED)
             continue
         await state.registry.add(owner, str(job["job_id"]))
         accepted.append((item.filename, str(job["job_id"]), job.get("status")))
@@ -352,23 +368,28 @@ async def _take_files(
                 continue
             if final in _FINAL_STATUSES:
                 lines.append(f"Парсер не смог разобрать {name}.")
+                gaps.append(INTAKE_PARSE_FAILED)
             else:
                 lines.append(_building_text(name))
+                gaps.append(INTAKE_BUILDING)
         kind = "several" if accepted else "problem"
-        return _Taken(reply="\n".join([*lines, *problems]), kind=kind)
+        return _Taken(reply="\n".join([*lines, *problems]), kind=kind, gaps=gaps)
     if not accepted:
-        return _Taken(reply=problems[0], kind="problem")
+        return _Taken(reply=problems[0], kind="problem", gaps=gaps)
     name, job_id, status = accepted[0]
     final = await _wait_for_job(state.parser, state.settings, job_id, status)
     if final == "succeeded":
         return _Taken(job_id=job_id, book_name=name, ready=True)
     if final in _FINAL_STATUSES:
-        return _Taken(reply=f"Парсер не смог разобрать {name}.", kind="failed")
+        return _Taken(
+            reply=f"Парсер не смог разобрать {name}.", kind="failed", gaps=[INTAKE_PARSE_FAILED]
+        )
     return _Taken(
         reply=_building_text(name),
         job_id=job_id,
         book_name=name,
         kind="building",
+        gaps=[INTAKE_BUILDING],
     )
 
 
