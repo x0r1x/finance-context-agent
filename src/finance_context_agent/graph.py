@@ -731,6 +731,10 @@ def build_graph(
                 ),
             }
 
+        def refused(reason: str, reply_text: str) -> dict[str, Any]:
+            """Решение не записано, пауза закрыта: ход не дал спрошенное, причина в ``gaps``."""
+            return closed(reply_text, gaps=[f"decision_refused:{reason}"])
+
         def kept_open(reason: str, status: str, code: str | None) -> dict[str, Any]:
             """Решение не записано: вопрос тот же, ответ на него можно дать ещё раз."""
             logger.warning(
@@ -749,15 +753,22 @@ def build_graph(
 
         if len(owner) > _ACTOR_LIMIT:
             logger.warning("fas decision skipped job_id=%s reason=user_id_too_long", job_id)
-            return closed(
-                "Не могу записать решение в сервис анализа: слишком длинный id пользователя."
+            return refused(
+                "user_id_too_long",
+                "Не могу записать решение в сервис анализа: слишком длинный id пользователя.",
             )
         if job_id not in await registry.jobs(owner):
             logger.warning("fas decision skipped job_id=%s reason=book_not_in_registry", job_id)
-            return closed("Не могу записать решение в сервис анализа: этой книги нет среди ваших.")
+            return refused(
+                "book_not_in_registry",
+                "Не могу записать решение в сервис анализа: этой книги нет среди ваших.",
+            )
         if await registry.claim_owner(job_id, owner) != owner:
             logger.warning("fas decision skipped job_id=%s reason=not_owner", job_id)
-            return closed("Разметку этой книги ведёт другой пользователь, ваш выбор не записан.")
+            return refused(
+                "not_owner",
+                "Разметку этой книги ведёт другой пользователь, ваш выбор не записан.",
+            )
         if picked["kind"] == "set":
             option = picked["option"]
             decision = {
@@ -788,7 +799,7 @@ def build_graph(
                 logger.warning(
                     "fas decision conflict job_id=%s question_id=%s", job_id, question_id
                 )
-                return closed("Выбор для этой строки уже сделан.")
+                return refused("binding_conflict", "Выбор для этой строки уже сделан.")
             if exc.status not in _PROVEN_REFUSALS:
                 # 5xx и прочее: записано ли решение, неизвестно. Пауза остаётся.
                 logger.warning(
@@ -811,7 +822,7 @@ def build_graph(
                 exc.status,
                 exc.code,
             )
-            return closed(f"Сервис анализа отказал ({exc.code}).")
+            return refused(str(exc.code), f"Сервис анализа отказал ({exc.code}).")
         if outcome.status == "rejected":
             if outcome.code in _AGENT_FAULT_CODES:
                 logger.error(
@@ -960,7 +971,8 @@ def build_graph(
         if brief.get("error"):
             code = str(brief.get("error") or "")
             text = "Книга ещё собирается." if code == "report_not_ready" else "Книга не найдена."
-            gaps = [code] if code in ("report_not_ready", "not_found") else []
+            # Любой сбой чтения сводки — не ответ на вопрос: причина названа всегда.
+            gaps = [code or "brief_failed"]
             return _spoken(
                 messages,
                 text,
@@ -1127,6 +1139,7 @@ def build_graph(
                     job_id=job_id,
                     book_name=book_name,
                     evidence=evidence,
+                    gaps=["no_values"],
                 )
             text = _values_table(kept) if kept else ""
             if scalar:
@@ -1150,6 +1163,7 @@ def build_graph(
                 job_id=job_id,
                 book_name=book_name,
                 evidence=evidence,
+                gaps=["no_values"],
             )
         return _spoken(
             messages,

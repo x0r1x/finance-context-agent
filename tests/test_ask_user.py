@@ -958,3 +958,39 @@ async def test_the_second_user_text_with_a_label_with_digits_has_only_its_reason
     snap = await _ask(_graph(fas, ranker, registry=registry), _config("bob", "t-bob"))
     assert "другой пользователь" in snap.values["draft"]
     assert snap.values["gaps"] == ["not_owner:dscr"]
+
+
+@pytest.mark.parametrize(
+    ("case", "gap"),
+    [
+        ("binding_conflict", "decision_refused:binding_conflict"),
+        ("unprocessable", "decision_refused:unprocessable"),
+        ("not_found", "decision_refused:not_found"),
+        ("not_owner", "decision_refused:not_owner"),
+        ("book_not_in_registry", "decision_refused:book_not_in_registry"),
+        ("user_id_too_long", "decision_refused:user_id_too_long"),
+    ],
+)
+async def test_a_refused_decision_is_never_satisfactory(case: str, gap: str) -> None:
+    # Решение не записано, метрика не пересчитана: ход не дал спрошенное и называет причину.
+    fas = _fas()
+    registry = _two_users()
+    graph = _graph(fas, _ranker(), registry=registry)
+    config = _config("alice")
+    await _ask(graph, config)
+    if case == "binding_conflict":
+        fas.decision_error = FasError(409, "binding_conflict")
+    elif case in ("unprocessable", "not_found"):
+        status = 422 if case == "unprocessable" else 404
+        fas.decision_error = FasError(status, case)
+    elif case == "not_owner":
+        registry._owners[JOB] = owner_key("librechat", "bob")
+    elif case == "book_not_in_registry":
+        registry._used.clear()
+    else:
+        config = _config("x" * 200)
+    snap = await _reply(graph, "1", config)
+    assert snap.next == ()
+    assert fas.decisions == []
+    assert snap.values["gaps"] == [gap]
+    assert snap.values["satisfactory"] is False
