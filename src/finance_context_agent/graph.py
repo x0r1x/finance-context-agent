@@ -1984,15 +1984,21 @@ def build_graph(
         elif aspect == "adjustments":
             text = _adjustments_table(raw)
         else:
+            text = ""
+        if aspect not in _ASPECT_ASKED or text == "не нашёл":
+            # Таблицы аспекта нет (или аспект — значения): решают прочитанные значения.
             scalar, scalar_values = await _scalar_lines(job_id, empty_rows)
             if not kept and not scalar:
-                logger.info(
-                    "row read not_found rows=%d raw=%d empty_rows=%d scalar=no aspect=%s",
-                    len(rows),
-                    len(raw),
-                    len(empty_rows),
-                    aspect,
-                )
+                if aspect in _ASPECT_ASKED:
+                    logger.info("row read not_found aspect=%s raw=%d", aspect, len(raw))
+                else:
+                    logger.info(
+                        "row read not_found rows=%d raw=%d empty_rows=%d scalar=no aspect=%s",
+                        len(rows),
+                        len(raw),
+                        len(empty_rows),
+                        aspect,
+                    )
                 return _spoken(
                     messages,
                     "не нашёл",
@@ -2000,30 +2006,33 @@ def build_graph(
                     job_id=job_id,
                     book_name=book_name,
                     evidence=evidence,
+                    gaps=["row_empty"],
                 )
-            text = _values_table(kept) if kept else ""
+            shown = _values_table(kept) if kept else ""
             if scalar:
-                text = f"{text}\n\n{scalar}" if text else scalar
+                shown = f"{shown}\n\n{scalar}" if shown else scalar
             if partial:
-                text = f"{text}\n\nПоказана только часть интервала."
+                shown = f"{shown}\n\nПоказана только часть интервала."
+            gaps: list[str] = []
+            if aspect in _ASPECT_ASKED:
+                reason = _empty_reason(aspect, raw, rows, partial)
+                logger.info(
+                    "row read aspect_empty aspect=%s shown=values rows=%d reason=%s",
+                    aspect,
+                    len(rows),
+                    reason,
+                )
+                shown = f"{_ASPECT_EMPTY[reason]}\n\n{shown}"
+                gaps = [f"aspect_empty:{aspect}"]
             return _spoken(
                 messages,
-                text,
+                shown,
                 steps=steps,
                 job_id=job_id,
                 book_name=book_name,
                 evidence=[*evidence, *kept],
                 brief_values=scalar_values,
-            )
-        if text == "не нашёл":
-            logger.info("row read not_found aspect=%s raw=%d", aspect, len(raw))
-            return _spoken(
-                messages,
-                text,
-                steps=steps,
-                job_id=job_id,
-                book_name=book_name,
-                evidence=evidence,
+                gaps=gaps,
             )
         return _spoken(
             messages,
@@ -2277,6 +2286,7 @@ def build_graph(
                     job_id=job_id,
                     book_name=book_name,
                     evidence=evidence,
+                    gaps=["row_not_found"],
                 )
                 # Явный признак «строку не нашли»: по нему, а не по тексту, решается меню метрик.
                 unclear["row_not_found"] = True
@@ -3742,6 +3752,80 @@ _TRANSLATE = (
 _UNCLEAR = (
     "Не понял, какую строку, лист или заголовок вы имеете в виду. Напишите ещё раз."
 )
+
+
+# Таблица корректировок: период с введённым числом среди периодов с формулой.
+_NUMBER_INSTEAD = "число вместо формулы"
+# Аспекты структуры строки: у каждого своя таблица, и она может оказаться пустой.
+_ASPECT_ASKED = ("formula", "inputs", "adjustments")
+# Строка перед таблицей значений, когда таблица аспекта пуста: причина → текст.
+# Причину решают данные строк (``_empty_reason``), а не спрошенный аспект.
+_ASPECT_EMPTY = {
+    "no_formula": "У строки нет формулы — это введённое значение.",
+    "no_refs": "Формула строки не ссылается на другие ячейки — входов нет.",
+    "single_formula": "Корректировок в строке нет: формула одна во всех периодах.",
+    # Ни наблюдений, ни признака каталога: про формулу ничего не известно, не утверждаем.
+    "unknown": "Показать спрошенное по данным книги не получилось — вот значения строки.",
+}
+
+
+# Формула из одних чисел и операторов (``=1200*12``): ссылок на ячейки и имён в ней нет.
+_PLAIN_FORMULA = re.compile(r"^=[\d\s.,+\-*/()%^]+$")
+
+
+def _empty_reason(
+    aspect: str,
+    raw: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    partial: bool = False,
+) -> str:
+    """Почему таблица аспекта пуста; причину ищем у каждой найденной строки отдельно.
+
+    Причина у всех строк одна — её ключ. Разные причины или данных мало — ``unknown``:
+    причину одной строки другой не приписываем.
+    """
+    reasons = {_row_empty_reason(aspect, raw, row, partial) for row in rows}
+    return reasons.pop() if len(reasons) == 1 else "unknown"
+
+
+def _row_empty_reason(
+    aspect: str, raw: list[dict[str, Any]], row: dict[str, Any], partial: bool
+) -> str:
+    """Причина для одной строки: наблюдения первичны, признак каталога ``has_formula`` — запасной.
+
+    ``single_formula`` — только если сравнили периоды: есть ≥2 непустых наблюдений с формулой
+    и чтение не обрезано. Иначе, как и при неизвестной формуле, — ``unknown``.
+    """
+    key = str(row.get("row_key") or "")
+    own = [item for item in raw if key and str(item.get("row_key") or "") == key]
+    # Формулу ячейки причина читает так же, как таблица этого аспекта: одно правило — одно место.
+    formula_of = _formula_of if aspect == "adjustments" else _linked_formula
+    catalog = row.get("has_formula")
+    if own:
+        has_formula = any(formula_of(item) for item in own)
+        if not has_formula and catalog is True:
+            # Каталог видит формулу, прочитанные ячейки — нет: данные спорят, не утверждаем.
+            return "unknown"
+    elif isinstance(catalog, bool):
+        has_formula = catalog
+    else:
+        return "unknown"
+    if not has_formula:
+        # Прочитана часть интервала: в непрочитанных периодах формула может быть.
+        return "unknown" if partial else "no_formula"
+    if aspect == "inputs":
+        # Входов нет, только если формула — из одних чисел; ссылки или имена в тексте при
+        # пустом списке входов значат неполный разбор, а не их отсутствие.
+        texts = [formula_of(item) for item in own if formula_of(item)]
+        plain = bool(texts) and all(_PLAIN_FORMULA.match(text) for text in texts)
+        return "no_refs" if plain else "unknown"
+    if aspect == "adjustments":
+        compared = [
+            item for item in own if not _observation_blank(item) and formula_of(item)
+        ]
+        return "single_formula" if len(compared) >= 2 and not partial else "unknown"
+    # Формула есть, а таблица формул пуста: причину данные не называют — не утверждаем.
+    return "unknown"
 
 
 def _own_axis(row: dict[str, Any]) -> bool:
@@ -5454,10 +5538,12 @@ def _adjustments_table(observations: list[dict[str, Any]]) -> str:
         identity = (_place(item, "sheet"), _place(item, "section"), _place(item, "label"))
         grouped.setdefault(identity, []).append(item)
     records: list[dict[str, Any]] = []
+    plain: list[dict[str, Any]] = []
     for identity, items in grouped.items():
         texts = [_formula_of(item) for item in items]
         if not any(texts):
-            records.append(
+            # Формулы нет ни в одном периоде: корректировок у строки нет, это не корректировка.
+            plain.append(
                 {"sheet": identity[0], "section": identity[1], "label": identity[2], "formula": ""}
             )
             continue
@@ -5471,11 +5557,13 @@ def _adjustments_table(observations: list[dict[str, Any]]) -> str:
                     "section": identity[1],
                     "label": identity[2],
                     "period_id": item.get("period_id") or "",
-                    "formula": text,
+                    # В ряду с формулами период без неё — введённое число.
+                    "formula": text or _NUMBER_INSTEAD,
                 }
             )
     if not records:
         return "не нашёл"
+    records.extend(plain)
     order = ["sheet", "section", "label", "period_id", "formula"]
     if all(not record.get("period_id") for record in records):
         order = ["sheet", "section", "label", "formula"]
