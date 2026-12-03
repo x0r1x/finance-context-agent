@@ -7,7 +7,9 @@ import heapq
 import json
 import logging
 import re
+from collections import Counter
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from string import Formatter
 from typing import Any, TypedDict
 
 from langchain_core.runnables import RunnableConfig
@@ -15,6 +17,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from finance_context_agent.citations import (
+    declared_in,
     direct_precedents,
     gap_kinds,
     ground_reply,
@@ -560,7 +563,12 @@ def build_graph(
             lines = " ".join(f"{metric} за {label} не рассчитан{why}." for label, why in absent)
             said = f"{lines} Есть значения за: {', '.join(have)}."
             # Подписи: метрика и сами периоды, названные в вопросе и имеющиеся в ответе сервиса.
-            said_labels = [metric, *(label for label, _why in absent), *have]
+            # Метрика вписана в каждую строку «{metric} за {label}», период — по разу.
+            said_labels = [
+                *[metric] * len(absent),
+                *(label for label, _why in absent),
+                *have,
+            ]
             if after_decision:
                 raise _NotRecomputed(said, absent_gaps, "period_absent", said_labels)
             return deferrable("period_absent", spoken(said, said_labels, gaps=absent_gaps))
@@ -1528,7 +1536,7 @@ def build_graph(
             if isinstance(observed, dict) and observed.get("truncated") is True:
                 table = f"{table}\n\nПоказана только часть интервала."
             blocks[key] = table
-        text, gaps = _compose_influence(
+        text, gaps, said = _compose_influence(
             walked,
             labels=labels,
             blocks=blocks,
@@ -1540,7 +1548,7 @@ def build_graph(
             gaps,
             step=_influence_step(depth, stopped, origin, walked["rows"], labels),
             # Подписи строк берутся из каталога и вписаны в текст кодом.
-            shown=[*labels.values(), *labels],
+            shown=said,
         )
 
     async def model_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
@@ -2337,10 +2345,13 @@ def _absence_reason(rows: list[dict[str, Any]], period_ids: list[str]) -> str:
 def _say(template: str, **labels: str) -> tuple[str, list[str]]:
     """Текст с подписями из данных и список этих подписей: форматирование и объявление вместе.
 
-    Подпись, вписанная в текст ответа, который пишет код, объявляется здесь же; тогда сверка чисел
-    (``ground_reply``) вырезает её целиком и не принимает её цифры за числа без источника.
+    Подпись, вписанная в текст ответа, который пишет код, объявляется здесь же: по одному объявлению
+    на каждое вхождение ``{имя}`` в шаблоне. Сверка чисел (``ground_reply``) вырезает ровно
+    столько вхождений, сколько объявлено, и не принимает их цифры за числа без источника.
     """
-    return template.format(**labels), [str(value) for value in labels.values()]
+    uses = Counter(name for _text, name, _spec, _conv in Formatter().parse(template) if name)
+    declared = [str(value) for name, value in labels.items() for _ in range(uses[name])]
+    return template.format(**labels), declared
 
 
 def _literals_calculation(labels: Any) -> dict[str, Any]:
@@ -2473,7 +2484,8 @@ def _metric_table(
     table = markdown_table(records, order=["Период", "Значение", "Ячейки входов"])
     text = f"{metric}\n\n{table}" if table else metric
     # Подписи: метрика и id периодов, показанные кодом (в том числе в «цитата за …»).
-    labels = [metric, *dict.fromkeys(period_names)]
+    # Период стоит в таблице по разу на строку и по разу в каждой «цитата за …»: без дедупликации.
+    labels = [metric, *period_names]
     return text, cited, calculations, unconfirmed, labels
 
 
@@ -3059,7 +3071,9 @@ def _influence_choice(
     if len(facts) == 1 and not headers:
         return str(facts[0].get("row_key") or "") or None, None, []
     text = _influence_clarification(facts, headers, catalog)
-    return None, text, _row_labels([*facts, *headers, *_children_of(headers, catalog)])
+    # Текст целиком из каталога: подписи объявляем по вхождениям в нём.
+    rows = [*facts, *headers, *_children_of(headers, catalog)]
+    return None, text, declared_in(text, _row_labels(rows))
 
 
 def _children_of(
@@ -3722,7 +3736,7 @@ def _compose_influence(
     blocks: dict[str, str],
     failures: dict[str, str],
     max_rows: int,
-) -> tuple[str, list[str]]:
+) -> tuple[str, list[str], list[str]]:
     rows = list(walked["rows"])
     shown = rows[:max_rows]
     found = len(rows)
@@ -3783,4 +3797,8 @@ def _compose_influence(
         parts.append(_EMPTY_GRAPH)
     parts.extend(sections)
     parts.extend(extra for extra in extras if extra)
-    return "\n\n".join(parts), _unique(gaps)
+    # Подписи объявляем по вхождениям в разделах (их целиком собрал код из каталога и данных
+    # книги) и в строках про неподтверждённые связи; счётчики и тексты парсера не объявляются.
+    said = declared_in("\n\n".join(sections), [*labels.values(), *labels])
+    said.extend(labels.get(str(key)) or str(key) for key in walked["unreached"])
+    return "\n\n".join(parts), _unique(gaps), said

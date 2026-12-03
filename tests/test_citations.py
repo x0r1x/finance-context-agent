@@ -450,6 +450,56 @@ def test_a_digit_beside_a_declared_label_is_still_a_number_without_a_source(text
     assert grounded["gaps"] == ["citation:none"]
 
 
+def _grounded(text: str, labels: list[str]) -> dict:
+    return ground_reply(
+        question="DSCR",
+        text=text,
+        observations=[],
+        calculations=[],
+        brief_values=[],
+        enforce_numbers=False,
+        shown_labels=labels,
+    )
+
+
+def test_a_label_hides_only_as_many_occurrences_as_were_declared() -> None:
+    # Подписи объявлены по разу, а «2029» в «Итого: 2029» вписано не как подпись: источника нет.
+    grounded = _grounded("Есть значения за: 2028, 2029. Итого: 2029", ["2028", "2029"])
+    assert grounded["gaps"] == ["citation:none"]
+
+
+def test_a_label_written_twice_is_declared_twice_and_hides_both() -> None:
+    # Две строки с одним периодом: код вписал подпись дважды и объявил дважды.
+    grounded = _grounded(
+        "Строка А за 2028. Строка Б за 2028.",
+        ["Строка А", "Строка Б", "2028", "2028"],
+    )
+    assert grounded["gaps"] == []
+
+
+def test_a_counter_equal_to_a_label_is_checked_like_any_other_number() -> None:
+    # Вердикт не зависит от того, совпала ли подпись по тексту с числом в соседней фразе.
+    same = _grounded("1 и 2. Показаны 1 из 2", ["1", "2"])
+    named = _grounded(
+        "Резерв 1 и Отложенный резерв 2. Показаны 1 из 2",
+        ["Резерв 1", "Отложенный резерв 2"],
+    )
+    assert same["gaps"] == named["gaps"] == ["citation:none"]
+
+
+def test_a_label_inside_another_number_is_not_cut() -> None:
+    # Граница слова: подпись «2028» не режет кусок числа 12028 или 2028.5.
+    grounded = _grounded("Значения: 12028 и 2028.5", ["2028"])
+    assert grounded["gaps"] == ["citation:none"]
+
+
+def test_labels_declared_in_text_counts_occurrences_longest_first() -> None:
+    from finance_context_agent.citations import declared_in
+
+    found = declared_in("Резерв 1. Резерв 1. Строка 1", ["1", "Резерв 1"])
+    assert sorted(found) == ["1", "Резерв 1", "Резерв 1"]
+
+
 def test_a_calculation_without_a_result_does_not_declare_labels() -> None:
     # Подписи объявляет код отдельным полем, а не пустой результат калькуляции.
     grounded = ground_reply(

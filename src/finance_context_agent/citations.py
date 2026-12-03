@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import re
+from collections import Counter
 from typing import Any
 
 from finance_context_agent.text_numbers import (
@@ -12,6 +14,8 @@ from finance_context_agent.text_numbers import (
     scale_display,
     scale_factor_is_unit,
 )
+
+logger = logging.getLogger(__name__)
 
 _HOW_PHRASES = (
     "по какой формуле",
@@ -374,10 +378,43 @@ def _citation_from(observation: dict[str, Any]) -> dict[str, Any]:
     return citation
 
 
+def _label_pattern(label: str) -> re.Pattern[str]:
+    """Целое вхождение подписи: внутри слова или другого числа оно не в счёт."""
+    return re.compile(rf"(?<![\w.]){re.escape(label)}(?!\w|[.,]\d)")
+
+
+def _longest_first(labels: Any) -> list[str]:
+    return sorted((item.strip() for item in labels if item.strip()), key=len, reverse=True)
+
+
+def declared_in(text: str, candidates: list[str]) -> list[str]:
+    """Объявление для текста, где код не может посчитать вписывания сам (каталог, таблицы).
+
+    Каждое целое вхождение подписи в тексте, который целиком собрал код, — одно объявление
+    (длинные подписи первыми, найденное вычитается). Текст с чужими числами сюда не передаём.
+    """
+    found: list[str] = []
+    for label in _longest_first(set(candidates)):
+        pattern = _label_pattern(label)
+        found.extend([label] * len(pattern.findall(text)))
+        text = pattern.sub(" ", text)
+    return found
+
+
 def _without_labels(text: str, labels: list[str]) -> str:
-    """Убирает объявленные подписи целиком (самые длинные первыми), как целые значения."""
-    for label in sorted({item.strip() for item in labels if item.strip()}, key=len, reverse=True):
-        text = re.sub(rf"(?<![\w.]){re.escape(label)}(?!\w|[.,]\d)", " ", text)
+    """Убирает столько вхождений каждой подписи, сколько их объявлено (длинные первыми).
+
+    Объявление подписи — это объявление одного вхождения: остальные совпадения с тем же текстом
+    сверка проверяет как обычные числа.
+    """
+    declared = Counter(item.strip() for item in labels if item.strip())
+    for label in _longest_first(declared):
+        text, cut = _label_pattern(label).subn(" ", text, count=declared[label])
+        if cut < declared[label]:
+            # Код объявил подпись, которой в тексте нет: расхождение объявления и текста.
+            logger.warning(
+                "declared label not found in reply declared=%d cut=%d", declared[label], cut
+            )
     return text
 
 
@@ -398,7 +435,7 @@ def _without_whole_values(text: str, allowed: set[str]) -> str:
         reverse=True,
     )
     for item in wholes:
-        text = re.sub(rf"(?<![\w.]){re.escape(item)}(?!\w|[.,]\d)", " ", text)
+        text = _label_pattern(item).sub(" ", text)
     return text
 
 

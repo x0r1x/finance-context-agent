@@ -3638,3 +3638,12 @@ async def test_a_named_own_book_that_is_still_building_gets_the_building_reply()
     assert not snap.values.get("job_id")
     assert model.seen == []
     assert not any(step.get("name") == "book_brief" for step in snap.values["steps"])
+
+
+def test_say_declares_a_label_once_per_place_it_is_written() -> None:
+    from finance_context_agent.graph import _say
+
+    template = "{metric} за {period}. {metric} не рассчитан."
+    text, declared = _say(template, metric="DSCR", period="2028")
+    assert text == "DSCR за 2028. DSCR не рассчитан."
+    assert sorted(declared) == ["2028", "DSCR", "DSCR"]
