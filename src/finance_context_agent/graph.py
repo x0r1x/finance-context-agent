@@ -1943,16 +1943,23 @@ def build_graph(
         for row in rows:
             row_key = str(row.get("row_key") or "")
             if not row_key:
+                logger.info("row read skip reason=no_row_key")
                 continue
             if _own_axis(row):
                 keys, missed = await _period_keys(question, [row], job_id)
                 if missed or not keys:
+                    logger.info(
+                        "row read period_miss keys=%d missed=%s",
+                        len(keys),
+                        "yes" if missed else "no",
+                    )
                     empty_rows.append(row)
                     continue
                 items, cut = await _axis_periods(job_id, row_key, keys)
                 partial = partial or cut
             else:
                 if asks_period:
+                    logger.info("row read skip reason=asks_period_no_axis")
                     continue
                 items, cut = await _stored_periods(job_id, row_key)
                 partial = partial or cut
@@ -1960,6 +1967,12 @@ def build_graph(
             stamped = [_stamp(item, row) for item in items]
             raw.extend(stamped)
             kept_items = [item for item in stamped if not _observation_blank(item)]
+            logger.info(
+                "row read items=%d kept=%d cut=%s",
+                len(stamped),
+                len(kept_items),
+                "yes" if cut else "no",
+            )
             if kept_items:
                 kept.extend(kept_items)
             else:
@@ -1973,6 +1986,13 @@ def build_graph(
         else:
             scalar, scalar_values = await _scalar_lines(job_id, empty_rows)
             if not kept and not scalar:
+                logger.info(
+                    "row read not_found rows=%d raw=%d empty_rows=%d scalar=no aspect=%s",
+                    len(rows),
+                    len(raw),
+                    len(empty_rows),
+                    aspect,
+                )
                 return _spoken(
                     messages,
                     "не нашёл",
@@ -1996,6 +2016,7 @@ def build_graph(
                 brief_values=scalar_values,
             )
         if text == "не нашёл":
+            logger.info("row read not_found aspect=%s raw=%d", aspect, len(raw))
             return _spoken(
                 messages,
                 text,
@@ -2020,7 +2041,12 @@ def build_graph(
             return "", []
         try:
             document = await parser.get_context(job_id)
-        except ParserError:
+        except ParserError as exc:
+            logger.warning(
+                "row scalar context failed status=%s code=%s fallback=no_scalar",
+                exc.status,
+                exc.code,
+            )
             return "", []
         by_key: dict[str, dict[str, Any]] = {}
         for block in document.get("blocks") or []:
@@ -2031,16 +2057,23 @@ def build_graph(
                     by_key[str(item.get("row_key") or "")] = item
         records: list[dict[str, Any]] = []
         values: list[str] = []
+        missing = no_figures = no_label = no_first = 0
         for row in rows:
             source = by_key.get(str(row.get("row_key") or ""))
             if source is None:
+                missing += 1
                 continue
             figures = _scalar_figures(source)
             if not figures:
+                no_figures += 1
                 continue
             label = " ".join(str(row.get("label") or source.get("label") or "").split())
             shown = str(figures.get("first") or "")
-            if not label or not shown:
+            if not label:
+                no_label += 1
+                continue
+            if not shown:
+                no_first += 1
                 continue
             records.append(
                 {
@@ -2054,6 +2087,16 @@ def build_graph(
             for key in ("first", "last", "minimum", "maximum", "n"):
                 if fold_decimal(figures.get(key)) is not None:
                     values.append(str(figures.get(key)))
+        logger.info(
+            "row scalar rows=%d found=%d missing_in_context=%d no_figures=%d no_label=%d "
+            "no_first=%d",
+            len(rows),
+            len(records),
+            missing,
+            no_figures,
+            no_label,
+            no_first,
+        )
         if not records:
             return "", values
         return _values_table(records), values
@@ -2068,8 +2111,16 @@ def build_graph(
         axis_ids = _axis_ids(rows, axes)
         if named or years:
             resolved, error = resolve_periods(named or years, axes, axis_ids)
-            return (resolved, True) if error or not resolved else (resolved, False)
+            if error or not resolved:
+                logger.info(
+                    "row periods miss reason=unresolved error=%s axis_ids=%d",
+                    error or "empty",
+                    len(axis_ids),
+                )
+                return resolved, True
+            return resolved, False
         if not axis_ids:
+            logger.info("row periods miss reason=no_axis_ids")
             return [], True
         allowed = set(axis_ids)
         pool = [axis for axis in axes if str(axis.get("id") or "") in allowed]
@@ -2082,6 +2133,7 @@ def build_graph(
             seen.add(key)
             keys.append(key)
         if not keys:
+            logger.info("row periods miss reason=no_keys axis_ids=%d", len(axis_ids))
             return [], True
         return keys, False
 
@@ -2264,8 +2316,8 @@ def build_graph(
                 choice = await ranker.choose(f"{text}\nФраза: {phrase}", criteria)
             except ModelError as exc:
                 logger.warning(
-                    "row phrase choice failed code=%s status=%s fallback=unresolved",
-                    type(exc).__name__,
+                    "row phrase choice failed cause=%s status=%s fallback=unresolved",
+                    type(exc.__cause__).__name__ if exc.__cause__ else "none",
                     exc.status,
                 )
                 continue
@@ -2288,6 +2340,7 @@ def build_graph(
 
     async def _aspect(question: str) -> str:
         if ranker is None:
+            logger.info("row aspect fallback reason=no_ranker stage=coarse")
             return "values"
         coarse = await _narrow(
             question,
@@ -2298,6 +2351,7 @@ def build_graph(
                 ),
                 "reading": "Письменное заключение по названным строкам.",
             },
+            "coarse",
         )
         if coarse != "structure":
             return coarse if coarse in {"values", "reading"} else "values"
@@ -2311,20 +2365,28 @@ def build_graph(
                     "или внутри неё записано число."
                 ),
             },
+            "fine",
         )
         if fine in {"formula", "inputs", "adjustments"}:
             return fine
         return "values"
 
-    async def _narrow(question: str, criteria: dict[str, str]) -> str:
+    async def _narrow(question: str, criteria: dict[str, str], stage: str) -> str:
         menu = dict(criteria)
         shrunk = False
         while True:
-            if len(menu) < 2 or ranker is None:
+            if ranker is None or len(menu) < 2:
+                reason = "no_ranker" if ranker is None else "menu_exhausted"
+                logger.info("row aspect fallback reason=%s stage=%s", reason, stage)
                 return "values"
             try:
                 choice = await ranker.choose(question, menu)
-            except ModelError:
+            except ModelError as exc:
+                logger.warning(
+                    "row aspect choice failed cause=%s status=%s fallback=values",
+                    type(exc.__cause__).__name__ if exc.__cause__ else "none",
+                    exc.status,
+                )
                 return "values"
             decision = decide_margin(
                 choice.probabilities, set(menu), menu_open=False, margins=margins
@@ -2332,12 +2394,18 @@ def build_graph(
             taken = str(decision.get("key") or "")
             if decision.get("act") == "take" and taken in menu:
                 return taken
+            if decision.get("act") == "take":
+                # Ключ вне меню: как раньше, идём дальше (сужение или откат), но с причиной в логе.
+                logger.info("row aspect choice ignored reason=unknown_choice stage=%s", stage)
             if shrunk:
+                logger.info("row aspect fallback reason=low_margin stage=%s", stage)
                 return "values"
             weakest = min(menu, key=lambda name: float(choice.probabilities.get(name, 0.0)))
             smaller = {key: text for key, text in menu.items() if key != weakest}
             if len(smaller) < 2:
+                logger.info("row aspect fallback reason=menu_exhausted stage=%s", stage)
                 return "values"
+            logger.info("row aspect narrow options=%d", len(smaller))
             menu = smaller
             shrunk = True
 
