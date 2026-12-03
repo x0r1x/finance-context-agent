@@ -257,7 +257,7 @@
    - **Случай:** «Какой DSCR и ICR за 2016?», человек выбрал DSCR в меню, затем строку в вопросе сервиса анализа — итог содержал только DSCR, `satisfactory=true`.
    - **Где:** `_after_first` кладёт `then` и `metric2` в новую паузу, `ask_user` после ответа на вопрос сервиса и пересчёта применяет их той же `_after_first`; чтение полей — `_second_part`.
    - **Что:** ответ по первому показателю + таблица второго либо строка и gap (`metric2_unclear`, `metric2_needs_input`, `metric2_failed`), `satisfactory: false`. Пауза старого формата продолжается как раньше.
-   - **Закрытие паузы вопроса сервиса:** на любом закрытии (сбой пересчёта, `not_owner`, `binding_conflict`, отказ сервиса и т. д.) вторая часть называется строкой «спросите отдельно» и gap `then_unanswered:<then>` — одна `closed(..., reason=…)` в `ask_user`. `not_a_choice`, `declined` и `metric_fallback_row` пишут только WARNING (остаток до фазы 6).
+   - **Закрытие паузы вопроса сервиса:** на любом закрытии (сбой пересчёта, `not_owner`, `binding_conflict`, отказ сервиса и т. д.) вторая часть называется строкой «спросите отдельно» и gap `then_unanswered:<then>` — одна `closed(..., reason=…)` в `ask_user`. `declined` («0» в меню показателя) и `metric_fallback_row` (путь ушёл в строку) называют её в ответе тем же механизмом, что режим хода фазы 6 (`unmet_carry` / `rules_gap`, gap `then_unanswered:metric`); `not_a_choice` — новый вопрос человека, поэтому только WARNING.
    - **Лог автовыбора:** `metric ask … reason=single_option` вместо `chosen_by_user`.
    - **Лог:** INFO `router then carried_in_pause then=… metric2=… kind=…`; WARNING `router then unanswered reason=recompute_failed then=… metric2=…`.
 

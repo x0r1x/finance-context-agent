@@ -1718,3 +1718,32 @@ def test_router_variant_keys_and_question_text_are_fixed() -> None:
     assert set(KIND_CRITERIA) == {"metric", "why", "compare", "row", "overview", "books", "other"}
     assert set(THEN_CRITERIA) == {"none", "metric", "why", "compare"}
     assert KIND_INSTRUCTIONS == "Что именно спрашивает пользователь о финансовой модели?"
+
+
+async def test_declining_the_metric_menu_names_the_second_part_in_the_answer() -> None:
+    # «0» в меню показателя: ход строки ответит вместо паузы и скажет, что вторую часть не считал.
+    ranker = _ranker(
+        "metric",
+        then="metric",
+        metric="dscr",
+        metric_probabilities={"dscr": 0.40, "icr": 0.30},
+        metric2="icr",
+    )
+    model = ScriptedModel().push_text("ок")
+    graph = _graph(ranker, model=model, fas=_fas(), parser=_traffic_parser())
+    await _ask(graph, "Какой DSCR и ICR за 2016?")
+    snap = await _reply(graph, "0")
+    assert snap.next == ()
+    assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+    assert "then_unanswered:metric" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+
+
+async def test_a_metric_that_falls_back_to_the_row_names_the_second_part_in_the_answer() -> None:
+    ranker = _ranker("metric", then="metric", metric="dscr", metric2="icr")
+    graph = _graph(ranker, fas=None, parser=_traffic_parser())
+    snap = await _ask(graph, _ROW_QUESTION)
+    assert snap.next == ()
+    assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+    assert "then_unanswered:metric" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
