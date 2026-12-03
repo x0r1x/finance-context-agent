@@ -210,3 +210,39 @@ async def test_a_body_that_is_not_json_is_a_model_error(many: bool) -> None:
             await ranker.choose("в", {"a": "a"})
     assert caught.value.status == 200
     assert "oops" in caught.value.body
+
+
+# --- Вероятности вне [0, 1] не принимаются ---------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", [1.5, -0.5, float("nan"), float("inf"), float("-inf")])
+def test_a_probability_outside_the_unit_range_in_a_pick_is_rejected(bad: float) -> None:
+    pick = {"choice": "billing", "probabilities": {"billing": bad, "technical": 0.1}}
+    with pytest.raises(ModelError, match="ranker schema"):
+        _choice({"answers": {"pick": pick}}, _CRITERIA)
+
+
+@pytest.mark.parametrize("bad", [1.5, -0.1, float("nan"), float("inf")])
+def test_a_score_outside_the_unit_range_beside_the_pick_is_rejected(bad: float) -> None:
+    with pytest.raises(ModelError, match="ranker schema"):
+        _sheets({"answers": {"act": {"probabilities": {"sheets": bad, "values": 0.1}}}})
+    with pytest.raises(ModelError, match="ranker schema"):
+        _hold({"answers": {"hold": {"probabilities": {"hold": bad}}}})
+
+
+def test_the_edges_of_the_unit_range_are_accepted() -> None:
+    pick = {"choice": "billing", "probabilities": {"billing": 1.0, "technical": 0.0}}
+    assert _choice({"answers": {"pick": pick}}, _CRITERIA).probabilities["billing"] == 1.0
+    assert _sheets({"answers": {"act": {"probabilities": {"sheets": 0.0}}}}) == 0.0
+
+
+def test_a_huge_integer_is_a_model_error_not_an_overflow(caplog: pytest.LogCaptureFixture) -> None:
+    pick = {"choice": "billing", "probabilities": {"billing": 10**400, "technical": 0.1}}
+    with caplog.at_level("WARNING", logger="finance_context_agent.clients.ranker"):
+        with pytest.raises(ModelError, match="ranker schema"):
+            _choice({"answers": {"pick": pick}}, _CRITERIA)
+        with pytest.raises(ModelError, match="ranker schema"):
+            _sheets({"answers": {"act": {"probabilities": {"sheets": 10**400}}}})
+    messages = [r.getMessage() for r in caplog.records]
+    assert "ranker bad probability reason=out_of_range name=billing" in messages
+    assert "ranker bad probability reason=out_of_range name=sheets" in messages

@@ -196,6 +196,27 @@ def _prints_hold(ask_hold: bool, choice: Choice) -> bool:
     return decision.get("act") == "miss"
 
 
+def _probability(score: Any, name: str) -> float:
+    """Вероятность из ответа CLM: число (не bool), конечное, в [0, 1]; иначе ``ModelError``.
+
+    ``name`` — ключ варианта для лога (не текст вопроса). Сумму не проверяем: протокол её не
+    обещает (``docs/architecture.md`` §8), а у вопроса ``act``/``hold`` отдаются отдельные
+    оценки, а не распределение.
+    """
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        raise ModelError("ranker schema")
+    try:
+        value = float(score)
+    except OverflowError:
+        # Целое из JSON больше float: тоже число вне [0, 1], а не сбой агента.
+        value = float("inf")
+    # NaN и inf не проходят это сравнение, отдельная проверка не нужна.
+    if not 0.0 <= value <= 1.0:
+        logger.warning("ranker bad probability reason=out_of_range name=%s", name)
+        raise ModelError("ranker schema")
+    return value
+
+
 def _choice(body: Any, criteria: dict[str, str], name: str = "pick") -> Choice:
     pick = _pick(body, name)
     key = pick.get("choice")
@@ -204,9 +225,9 @@ def _choice(body: Any, criteria: dict[str, str], name: str = "pick") -> Choice:
         raise ModelError("ranker schema")
     probabilities: dict[str, float] = {}
     for name, score in raw.items():
-        if name not in criteria or isinstance(score, bool) or not isinstance(score, (int, float)):
+        if name not in criteria:
             raise ModelError("ranker schema")
-        probabilities[str(name)] = float(score)
+        probabilities[str(name)] = _probability(score, str(name))
     if key not in probabilities:
         raise ModelError("ranker schema")
     return Choice(key, probabilities)
@@ -248,7 +269,4 @@ def _named_score(question: dict[str, Any], name: str) -> float:
     raw = question.get("probabilities")
     if not isinstance(raw, dict):
         raise ModelError("ranker schema")
-    score = raw.get(name)
-    if isinstance(score, bool) or not isinstance(score, (int, float)):
-        raise ModelError("ranker schema")
-    return float(score)
+    return _probability(raw.get(name), name)
