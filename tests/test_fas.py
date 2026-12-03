@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -1359,3 +1361,117 @@ async def test_a_catalog_empty_because_every_request_failed_is_an_error(
     assert "fas metric catalog failed missing=2 total=2" in [
         r.getMessage() for r in caplog.records
     ]
+
+
+# --- Трасса, замечания, названия правил (ход «почему» по показателю) -------------------------
+
+_FIXTURES = Path(__file__).parent / "fixtures"
+_TRACE = "/v1/books/job-1/metrics/net_debt_ebitda/trace"
+_FINDINGS = "/v1/books/job-1/findings"
+_CAPABILITIES = "/v1/capabilities"
+
+
+def _fixture(name: str) -> Any:
+    return json.loads((_FIXTURES / name).read_text(encoding="utf-8"))
+
+
+async def test_a_trace_is_read_with_the_variant_in_the_query() -> None:
+    body = _fixture("fas_trace_net_debt_ebitda.json")
+    script = _Script().push("GET", _TRACE, httpx.Response(200, json=body))
+    fas, _ = _client(script)
+    got = await fas.metric_trace("u", "job-1", "net_debt_ebitda", variant="v1")
+    assert [step["concept"] for step in got["steps"]] == ["net_debt", "ebitda"]
+    assert script.calls[0].url.params["variant"] == "v1"
+
+
+async def test_a_trace_without_a_variant_has_no_variant_in_the_query() -> None:
+    body = _fixture("fas_trace_net_debt_ebitda.json")
+    script = _Script().push("GET", _TRACE, httpx.Response(200, json=body))
+    fas, _ = _client(script)
+    await fas.metric_trace("u", "job-1", "net_debt_ebitda")
+    assert "variant" not in script.calls[0].url.params
+
+
+@pytest.mark.parametrize("body", [[], {"steps": "x"}, {"metric_id": "m"}])
+async def test_a_trace_of_the_wrong_shape_is_bad_trace(body: Any) -> None:
+    script = _Script().push("GET", _TRACE, httpx.Response(200, json=body))
+    fas, _ = _client(script)
+    with pytest.raises(FasError) as info:
+        await fas.metric_trace("u", "job-1", "net_debt_ebitda")
+    assert (info.value.status, info.value.code) == (502, "bad_trace")
+
+
+async def test_findings_are_read_with_the_page_size() -> None:
+    body = _fixture("fas_findings_escrow.json")
+    script = _Script().push("GET", _FINDINGS, httpx.Response(200, json=body))
+    fas, _ = _client(script)
+    got = await fas.findings("u", "job-1")
+    assert len(got["items"]) == 6
+    assert script.calls[0].url.params["page_size"] == "1000"
+
+
+@pytest.mark.parametrize("path", [_TRACE, _FINDINGS])
+async def test_a_202_on_a_trace_or_findings_is_pending_not_a_bad_body(path: str) -> None:
+    # Книгу ещё грузят: тело 202 — операция, а не трасса и не замечания.
+    script = _Script().push("GET", path, httpx.Response(202, json={"id": "op-1"}))
+    fas, _ = _client(script)
+    with pytest.raises(FasPending) as info:
+        if path == _TRACE:
+            await fas.metric_trace("u", "job-1", "net_debt_ebitda")
+        else:
+            await fas.findings("u", "job-1")
+    assert info.value.status == 202
+
+
+async def test_capabilities_with_no_titles_are_empty_and_not_cached(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    script = _Script().push(
+        "GET", _CAPABILITIES, httpx.Response(200, json={"rules": [{"code": "x"}, "junk"]})
+    )
+    fas, _ = _client(script)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
+        assert await fas.rule_titles("u") == {}
+        assert await fas.rule_titles("u") == {}
+    assert len(script.calls) == 2
+    assert "fas rule_titles empty rules=2" in [r.getMessage() for r in caplog.records]
+
+
+async def test_findings_before_an_audit_are_a_404_no_audit() -> None:
+    script = _Script().push("GET", _FINDINGS, _problem(404, "no_audit"))
+    fas, _ = _client(script)
+    with pytest.raises(FasError) as info:
+        await fas.findings("u", "job-1")
+    assert (info.value.status, info.value.code) == (404, "no_audit")
+
+
+@pytest.mark.parametrize("body", [[], {"items": "x"}, {"next_page_token": None}])
+async def test_findings_of_the_wrong_shape_are_bad_findings(body: Any) -> None:
+    script = _Script().push("GET", _FINDINGS, httpx.Response(200, json=body))
+    fas, _ = _client(script)
+    with pytest.raises(FasError) as info:
+        await fas.findings("u", "job-1")
+    assert (info.value.status, info.value.code) == (502, "bad_findings")
+
+
+async def test_rule_titles_are_taken_from_capabilities_and_cached() -> None:
+    rules = _fixture("fas_capabilities_rules.json")
+    script = _Script().push(
+        "GET", _CAPABILITIES, httpx.Response(200, json={"metrics": ["dscr"], "rules": rules})
+    )
+    fas, _ = _client(script)
+    first = await fas.rule_titles("u")
+    assert first["literal_in_formula"] == "Числовой литерал в формуле"
+    assert set(first) == {"literal_in_formula", "missing_unit", "missing_cached_value"}
+    again = await fas.rule_titles("u")
+    assert again == first
+    assert len(script.calls) == 1
+
+
+@pytest.mark.parametrize("body", [{"metrics": []}, {"rules": "x"}])
+async def test_capabilities_without_rules_are_bad_capabilities(body: Any) -> None:
+    script = _Script().push("GET", _CAPABILITIES, httpx.Response(200, json=body))
+    fas, _ = _client(script)
+    with pytest.raises(FasError) as info:
+        await fas.rule_titles("u")
+    assert (info.value.status, info.value.code) == (502, "bad_capabilities")

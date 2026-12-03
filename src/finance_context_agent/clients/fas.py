@@ -37,6 +37,8 @@ _JOURNAL_PAGE_SIZE = 1000
 _CATALOG_WAIT_SEC = 15.0
 # Карточек метрик в полёте разом в запасном пути каталога.
 _CARDS_IN_FLIGHT = 8
+# Одна страница замечаний, максимальная у сервиса: ход «почему» читает только её.
+FINDINGS_PAGE_SIZE = 1000
 
 
 class FasError(Exception):
@@ -182,6 +184,7 @@ class FasClient:
         self._metric_ids: list[str] | None = None
         self._catalog: dict[str, str] | None = None
         self._metrics: dict[str, dict[str, Any]] = {}
+        self._rule_titles: dict[str, str] | None = None
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -348,6 +351,58 @@ class FasClient:
         if not isinstance(items, list):
             raise FasError(502, "bad_questions")
         return [item for item in items if isinstance(item, dict)]
+
+    async def metric_trace(
+        self, user: str, job_id: str, metric: str, *, variant: str | None = None
+    ) -> dict[str, Any]:
+        """След показателя по книге: шаги по входам (``concept``, ``cell_ids``, ``binding_key``)."""
+        path = f"/v1/books/{quote(job_id, safe='')}/metrics/{quote(metric, safe='')}/trace"
+        body = await self._call(
+            "GET",
+            path,
+            user,
+            params={"variant": variant} if variant else None,
+            pending_on_202=True,
+        )
+        if not isinstance(body, dict) or not isinstance(body.get("steps"), list):
+            raise FasError(502, "bad_trace")
+        return body
+
+    async def findings(self, user: str, job_id: str) -> dict[str, Any]:
+        """Первая страница замечаний сервиса по книге (до 1000). 404 ``no_audit`` — аудита нет."""
+        body = await self._call(
+            "GET",
+            f"/v1/books/{quote(job_id, safe='')}/findings",
+            user,
+            params={"page_size": str(FINDINGS_PAGE_SIZE)},
+            pending_on_202=True,
+        )
+        if not isinstance(body, dict) or not isinstance(body.get("items"), list):
+            raise FasError(502, "bad_findings")
+        return body
+
+    async def rule_titles(self, user: str) -> dict[str, str]:
+        """Названия правил (код → ``title``) из ``/v1/capabilities``; кэш на процесс."""
+        if self._rule_titles is None:
+            body = await self._call("GET", "/v1/capabilities", user)
+            rules = body.get("rules") if isinstance(body, dict) else None
+            if not isinstance(rules, list):
+                raise FasError(502, "bad_capabilities")
+            titles = {
+                rule["code"]: rule["title"]
+                for rule in rules
+                if isinstance(rule, dict)
+                and isinstance(rule.get("code"), str)
+                and isinstance(rule.get("title"), str)
+                and rule["code"]
+                and rule["title"]
+            }
+            if not titles:
+                # Пустой словарь не запоминаем: сервис мог отдать его по сбою, а не по существу.
+                logger.warning("fas rule_titles empty rules=%d", len(rules))
+                return {}
+            self._rule_titles = titles
+        return dict(self._rule_titles)
 
     async def submit_decisions(
         self, user: str, job_id: str, decisions: list[dict[str, Any]], *, key: str
@@ -676,10 +731,18 @@ class FasClient:
         user: str,
         *,
         retry: bool = True,
+        params: dict[str, str] | None = None,
+        pending_on_202: bool = False,
     ) -> Any:
-        """GET без тела и без ключа. POST с ключом идут через ``_send``: ключ задаёт вызывающий."""
+        """GET без тела и без ключа. POST с ключом идут через ``_send``: ключ задаёт вызывающий.
+
+        ``pending_on_202``: 202 значит «книгу ещё грузят», а тело — операция, не ответ.
+        """
         deadline = time.monotonic() + self._wait
-        response = await self._send(method, path, user, deadline, retry=retry)
+        response = await self._send(method, path, user, deadline, retry=retry, params=params)
+        if pending_on_202 and response.status_code == 202:
+            logger.warning("fas pending method=%s path=%s last=202:load_not_finished", method, path)
+            raise FasPending(202, "load_not_finished")
         return self._json(response)
 
     async def _json_call(

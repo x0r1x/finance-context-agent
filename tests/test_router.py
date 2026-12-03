@@ -736,7 +736,7 @@ async def test_a_first_metric_without_the_period_does_not_cost_the_second_table(
     assert snap.values["satisfactory"] is False
 
 
-@pytest.mark.parametrize("then", ["why", "compare"])
+@pytest.mark.parametrize("then", ["compare"])
 async def test_a_later_part_of_the_question_is_not_lost_silently(
     then: str, caplog: pytest.LogCaptureFixture
 ) -> None:

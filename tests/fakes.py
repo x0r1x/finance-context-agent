@@ -530,6 +530,16 @@ class FakeFas:
         self.ratio_calls: list[dict[str, Any]] = []
         self.question_calls: list[dict[str, Any]] = []
         self.decisions: list[dict[str, Any]] = []
+        # Ход «почему»: трасса по метрике, замечания книги, названия правил и их сбои.
+        self.traces: dict[str, dict[str, Any]] = {}
+        self.trace_error: FasError | None = None
+        self.findings_body: dict[str, Any] = {"items": []}
+        self.findings_error: FasError | None = None
+        self.titles: dict[str, str] = {}
+        self.titles_error: FasError | None = None
+        self.trace_calls: list[dict[str, Any]] = []
+        self.findings_calls: list[str] = []
+        self.title_calls: list[str] = []
         # Анализы, которые появляются после принятого решения (по метрике).
         self.after_decision: dict[str, dict[str, Any]] = {}
         self._decided = False
@@ -591,6 +601,28 @@ class FakeFas:
         self.question_calls.append({"user": user, "job_id": job_id})
         self._check()
         return list(self.question_list)
+
+    async def metric_trace(
+        self, user: str, job_id: str, metric: str, *, variant: str | None = None
+    ) -> dict[str, Any]:
+        self.trace_calls.append(
+            {"user": user, "job_id": job_id, "metric": metric, "variant": variant}
+        )
+        if self.trace_error is not None:
+            raise self.trace_error
+        return self.traces[metric]
+
+    async def findings(self, user: str, job_id: str) -> dict[str, Any]:
+        self.findings_calls.append(job_id)
+        if self.findings_error is not None:
+            raise self.findings_error
+        return self.findings_body
+
+    async def rule_titles(self, user: str) -> dict[str, str]:
+        self.title_calls.append(user)
+        if self.titles_error is not None:
+            raise self.titles_error
+        return dict(self.titles)
 
     async def submit_decisions(
         self, user: str, job_id: str, decisions: list[dict[str, Any]], *, key: str

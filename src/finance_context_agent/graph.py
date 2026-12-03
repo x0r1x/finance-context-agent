@@ -16,7 +16,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from finance_context_agent.citations import direct_precedents, ground_reply, wants_influence
-from finance_context_agent.clients.fas import FasError, FasPending
+from finance_context_agent.clients.fas import FINDINGS_PAGE_SIZE, FasError, FasPending
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserClient, ParserError
 from finance_context_agent.clients.ranker import (
@@ -413,11 +413,14 @@ def build_graph(
         config: RunnableConfig,
         defer: bool = False,
         after_decision: bool = False,
+        why: bool = False,
     ) -> dict[str, Any]:
         """Значения метрики или вопрос пользователю, если сервису не хватает понятия.
 
         ``defer``: любой исход, кроме посчитанных значений, помечается ``deferred_kind``.
         Его покажет ``model_node``, если ход строки строку не найдёт.
+        ``why``: к посчитанным значениям добавляется разложение по входам (``_metric_why``).
+        Любой другой исход (вопрос сервиса, не посчитано, нет периода) идёт как без ``why``.
         ``after_decision``: пересчёт после записанного решения. Любой сбой сервиса, в том числе
         «ещё считает», уходит вызывающему: он скажет, что выбор записан, а пересчёта нет.
         """
@@ -442,6 +445,9 @@ def build_graph(
             return payload
 
         def deferrable(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if why:
+                skipped = _WHY_SKIPPED.get(kind, kind)
+                logger.info("why skipped reason=%s", skipped)
             if defer:
                 logger.info("metric reply deferred kind=%s", kind)
                 payload["deferred_kind"] = kind
@@ -620,6 +626,21 @@ def build_graph(
         if absent:
             text += "\n\n" + " ".join(f"За {label} не рассчитан{why}." for label, why in absent)
             calculations.append(_literals_calculation(label for label, _why in absent))
+        why_gaps: list[str] = []
+        if why:
+            section = await _metric_why(
+                owner,
+                job_id,
+                metric,
+                shown=shown,
+                analysis=analysis,
+                unconfirmed=unconfirmed,
+            )
+            text += section["text"]
+            cited = _union(cited, section["cited"])
+            calculations = [*calculations, *section["calculations"]]
+            why_gaps = section["gaps"]
+            warns = _union(warns, section["warnings"])
         steps.append(
             {
                 "kind": "metric",
@@ -633,7 +654,7 @@ def build_graph(
             "calculations": [*list(state.get("calculations") or []), *calculations],
             "appendix": f"{metric} — {definition}" if definition.strip() else "",
         }
-        gaps = [*unconfirmed, *absent_gaps]
+        gaps = [*unconfirmed, *absent_gaps, *why_gaps]
         if gaps:
             extra["gaps"] = gaps
         if not targets and len(shown) > 1:
@@ -641,6 +662,186 @@ def build_graph(
             period_all = _assumption("period_all", "metric", metric, periods=len(shown))
             assumed = _union(assumed, [period_all])
         return spoken(text, **extra)
+
+    async def _metric_why(
+        owner: str,
+        job_id: str,
+        metric: str,
+        *,
+        shown: list[dict[str, Any]],
+        analysis: dict[str, Any],
+        unconfirmed: list[str],
+    ) -> dict[str, Any]:
+        """Разложение показателя по входам трассы и замечания сервиса. Текст собирает код.
+
+        Одна функция на оба входа в путь «почему» (``then: why`` и ``kind: why``). Выводов
+        о причинах не делает: показывает входы и то, что о строках входа сказал сервис.
+        Возвращает ``text`` (дописывается к значениям), ``cited``, ``calculations``, ``gaps``.
+        """
+        variant = _why_variant(shown)
+        rows, dropped = _why_rows(shown, variant)
+        if dropped:
+            logger.warning(
+                "why rows dropped variant=%s dropped=%d", variant or "-", dropped
+            )
+        try:
+            trace = await fas.metric_trace(owner, job_id, metric, variant=variant)
+        except FasError as exc:
+            # Значения показателя уже есть: сбой трассы не отменяет их, но называется.
+            logger.warning(
+                "why trace failed metric=%s status=%s code=%s", metric, exc.status, exc.code
+            )
+            logger.info("why findings skipped reason=no_trace")
+            if isinstance(exc, FasPending):
+                text = (
+                    f"Сервис анализа ещё загружает книгу, разложить {metric} по входам "
+                    "пока нельзя. Спросите позже."
+                )
+                gap = f"why_trace_pending:{metric}"
+            elif exc.status == 409 and exc.code == "unsupported_builder_shape":
+                text = f"Разложить {metric} по входам нельзя: сервис анализа не принял форму книги."
+                gap = f"why_trace_failed:{metric}"
+            else:
+                text = (
+                    f"Разложить {metric} по входам не удалось: сервис анализа ответил ошибкой."
+                )
+                gap = f"why_trace_failed:{metric}"
+            return {
+                "text": f"\n\n{text}",
+                "cited": [],
+                "calculations": [],
+                "gaps": [gap],
+                "warnings": [],
+            }
+        raw_steps = trace["steps"]
+        steps = [step for step in raw_steps if isinstance(step, dict)]
+        if len(steps) != len(raw_steps):
+            logger.warning("why trace steps malformed dropped=%d", len(raw_steps) - len(steps))
+        by_cell = _citations_by_cell(analysis.get("citations"))
+        built = _why_table(metric, rows, steps, by_cell, set(unconfirmed))
+        gaps: list[str] = []
+        if steps:
+            parts = [f"Разложение {metric} по входам\n\n{built['table']}"]
+        else:
+            # Трасса без входов раскладывать не из чего: след неполный, таблицы нет.
+            logger.warning("why trace empty metric=%s", metric)
+            parts = ["След показателя неполный: нет входов."]
+            gaps.append(f"trace_incomplete:{metric}:*")
+        if dropped:
+            parts.append(
+                f"Разложение — для варианта {variant or 'без варианта'}; "
+                "для остальных строк его нет."
+            )
+        for concept, code in _why_incomplete(trace, steps):
+            logger.warning(
+                "why trace incomplete metric=%s concept=%s code=%s", metric, concept, code
+            )
+            what = "показателя" if concept == "*" else f"входа {concept}"
+            parts.append(f"След {what} неполный: {code}.")
+            gaps.append(f"trace_incomplete:{metric}:{concept}")
+        keys = {str(step["binding_key"]) for step in steps if step.get("binding_key")}
+        lines, found, audit, shown_words, stale = await _why_findings(
+            owner, job_id, keys, built["cells"]
+        )
+        # Устаревшие замечания идут и в предупреждения ответа, не только строкой текста.
+        warnings = (
+            [{"source": "fas", "metric": metric, "code": "findings_stale", "message": None}]
+            if stale
+            else []
+        )
+        parts.append("\n".join(lines))
+        # Подписи цитат разрешает сверка по наблюдениям. Здесь только то, что вывел код сам:
+        # имена понятий вместо подписи, периоды, названия правил, ячейки, числа «и ещё N».
+        calculations = [_literals_calculation([*built["words"], *shown_words])]
+        logger.info(
+            "why metric=%s periods=%d inputs=%d findings=%d audit=%s",
+            metric,
+            len(rows),
+            len(steps),
+            found,
+            audit,
+        )
+        return {
+            "text": "\n\n" + "\n\n".join(parts),
+            "cited": built["cited"],
+            "calculations": calculations,
+            "gaps": list(dict.fromkeys(gaps)),
+            "warnings": warnings,
+        }
+
+    async def _why_findings(
+        owner: str, job_id: str, keys: set[str], cells: set[str]
+    ) -> tuple[list[str], int, str, list[str], bool]:
+        """Замечания сервиса по строкам входа: строки, число находок, ``audit=``, слова, устарели.
+
+        Находка относится ко входам по ``binding_key`` шага или по ячейке места среди ячеек
+        входов. Читается одна страница; есть следующая — «нет» сказать нельзя.
+        Любой сбой — строка в ответе и лог, но не gap: число показателя дано.
+        """
+        if not keys and not cells:
+            logger.info("why findings skipped reason=no_binding")
+            return [_WHY_NO_BINDING], 0, "skipped", [], False
+        try:
+            body = await fas.findings(owner, job_id)
+        except FasError as exc:
+            if exc.status == 404 and exc.code == "no_audit":
+                logger.info("why findings skipped reason=no_audit")
+                return [_WHY_NO_AUDIT], 0, "no", [], False
+            if isinstance(exc, FasPending):
+                logger.warning("why findings pending status=%s code=%s", exc.status, exc.code)
+                return [_WHY_FINDINGS_PENDING], 0, "pending", [], False
+            logger.warning("why findings failed status=%s code=%s", exc.status, exc.code)
+            return [_WHY_FINDINGS_FAILED], 0, "failed", [], False
+        page = str(FINDINGS_PAGE_SIZE)
+        cut = bool(body.get("next_page_token"))
+        if cut:
+            logger.warning("why findings truncated shown=%s", page)
+        warnings = body.get("warnings")
+        if body.get("is_latest") is False or warnings:
+            codes = sorted(
+                {
+                    str(item.get("code") if isinstance(item, dict) else item)
+                    for item in (warnings if isinstance(warnings, list) else [])
+                }
+            )
+            logger.warning(
+                "why findings stale is_latest=%s warnings=%s",
+                body.get("is_latest"),
+                ",".join(codes) or "-",
+            )
+        is_stale = bool(body.get("is_latest") is False or warnings)
+        stale = [_WHY_STALE] if is_stale else []
+        items = [item for item in body["items"] if isinstance(item, dict)]
+        matched = [item for item in items if _why_matches(item, keys, cells)]
+        words = [page] if cut else []
+        if not matched:
+            line = f"Среди первых {page} замечаний сервиса по строкам входа нет" if cut else (
+                _WHY_NO_FINDINGS.rstrip(".")
+            )
+            unbound = sum(1 for item in items if _why_unbound(item))
+            if unbound:
+                # Находки без ключа и места сопоставить нечем: «нет» говорим с оговоркой.
+                line += f"; {unbound} замечаний без привязки к ячейкам не сопоставлялись"
+                words.append(str(unbound))
+            return [line + ".", *stale], 0, "yes", words, is_stale
+        try:
+            titles = await fas.rule_titles(owner)
+        except FasError as exc:
+            # Без названий остаётся код правила: он тоже ответ сервиса.
+            logger.warning("why rule_titles failed status=%s code=%s", exc.status, exc.code)
+            titles = {}
+        lines = ["Замечания сервиса анализа по строкам входа:"]
+        for item in matched[:_WHY_FINDINGS_SHOWN]:
+            title, line, cell = _why_finding_line(item, titles)
+            lines.append(line)
+            words.extend([title, cell])
+        rest = len(matched) - _WHY_FINDINGS_SHOWN
+        if rest > 0:
+            lines.append(f"- и ещё {rest}")
+            words.append(str(rest))
+        if cut:
+            lines.append(f"Просмотрены первые {page} замечаний сервиса.")
+        return [*lines, *stale], len(matched), "yes", words, is_stale
 
     async def _concept_ask(
         owner: str,
@@ -2127,11 +2328,15 @@ def build_graph(
         book_name: str,
         owner: str,
         config: RunnableConfig,
+        why: bool = False,
     ) -> dict[str, Any] | None:
         """Путь «показатель» по ответу роутера.
 
         ``None``: показателя нет, дальше ход строки или цикл модели.
+        ``why``: вопрос «почему» по показателю: значения и разложение по входам. Так же идёт
+        ``then: why`` после показателя; ``compare`` и второй показатель — в ``_after_first``.
         """
+        why = why or route.then == "why"
         if not route.definitions:
             return _without_metrics(
                 route.metrics_skipped, state, messages, job_id=job_id, book_name=book_name
@@ -2168,11 +2373,15 @@ def build_graph(
             metric=metric,
             definition=route.definitions[metric],
             config=config,
+            why=why,
         )
         # Показатель выбрал роутер, а не человек: допущение агента.
         first["assumptions"] = _union(
             first.get("assumptions"), [_assumption("metric_chosen", "metric", metric)]
         )
+        if why:
+            # Разложение уже в ответе (или причина, почему его нет, в логе ``why skipped``).
+            return first
         return await _after_first(
             first,
             state,
@@ -2259,6 +2468,53 @@ def build_graph(
                 logger.warning("router then dropped reason=metric_fallback_row then=%s", lost)
             kind = "row"
         elif kind == "why":
+            decision = route.metric_decision if route is not None else {}
+            if route is None:
+                skip = "no_route"
+            elif not job_id:
+                skip = "no_book"
+            elif decision.get("act") != "take":
+                skip = "not_take"
+            elif decision.get("key") not in route.definitions:
+                skip = "no_definition"
+            else:
+                skip = ""
+            if skip:
+                logger.info("router path=why metric=none reason=%s", skip)
+            if not skip and route is not None:
+                # «Почему» про показатель, который роутер выбрал уверенно: значения и входы.
+                try:
+                    payload = await _metric_path(
+                        route,
+                        state,
+                        messages,
+                        question=question,
+                        job_id=job_id,
+                        book_name=book_name,
+                        owner=owner,
+                        config=config,
+                        why=True,
+                    )
+                except FasError as exc:
+                    # Сервис анализа не посчитал: прежний ход зависимостей от него не зависит.
+                    logger.warning(
+                        "router path=why fallback=influence reason=fas_error status=%s code=%s",
+                        exc.status,
+                        exc.code,
+                    )
+                    payload = None
+                if payload is not None:
+                    if route.then in ("metric", "compare") and not payload.get("ask"):
+                        # Вторую часть вопроса этот ход не отвечает: говорим об этом.
+                        logger.info(
+                            "router then skipped then=%s reason=why_first", route.then
+                        )
+                        payload = _first_with_note(
+                            payload, messages, _WHY_THEN_LATER, f"then_unanswered:{route.then}"
+                        )
+                    logger.info("router path=why via=code")
+                    used("why")
+                    return payload
             if job_id:
                 done, catalog = await _influence_path(
                     state, messages, question=question, job_id=job_id, book_name=book_name
@@ -2862,6 +3118,8 @@ _METRIC_UNMET = {
     "empty_menu": (_NAME_IT, "metric_unchosen:empty_menu"),
 }
 _SECOND_UNCLEAR = "Второй показатель определить не удалось: назовите его по имени."
+# Исходы ``_metric_reply``, после которых разложения «почему» нет: причина в логе.
+_WHY_SKIPPED = {"gap": "not_computed", "concept_ask": "ask", "foreign_ask": "ask"}
 _THEN_LATER = "Вторую часть вопроса („почему“ / „сравнить“) спросите отдельно."
 # Ответ роутера «идти правилами по словам»: сбой CLM, нет лидера и нет меню.
 _RULES = object()
@@ -3468,11 +3726,7 @@ def _metric_table(
     Строка подтверждена, если у каждой её ячейки есть цитата того же периода (или окна строки).
     Неподтверждённая строка числа не получает: ни в таблице, ни в ``calculations``.
     """
-    by_cell = {
-        str(item.get("cell_id")): item
-        for item in (citations if isinstance(citations, list) else [])
-        if isinstance(item, dict) and item.get("cell_id")
-    }
+    by_cell = _citations_by_cell(citations)
     records: list[dict[str, Any]] = []
     cited: list[dict[str, Any]] = []
     calculations: list[dict[str, Any]] = []
@@ -3485,7 +3739,6 @@ def _metric_table(
             continue
         period = str(row.get("period_id") or "")
         period_names.append(period)
-        window = _row_window(row)
         inputs: list[str] = []
         missing = foreign = 0
         for raw_cell in row.get("cell_ids") or []:
@@ -3496,23 +3749,20 @@ def _metric_table(
                 inputs.append(f"{cell_id} — нет цитаты")
                 continue
             cell_period = str(item.get("period_id") or "")
-            cell_axis = str(item.get("axis_id") or "")
-            row_axis = str(row.get("axis_id") or "")
-            if not cell_period:
-                # Сервис обязан отдавать период ячейки: без него совпадение не доказано.
+            state = _citation_state(item, row)
+            if state == "no_period":
                 logger.warning("metric citation without period cell=%s", cell_id)
                 foreign += 1
                 inputs.append(f"{cell_id} — цитата без периода")
                 continue
-            if cell_axis and row_axis and cell_axis != row_axis:
-                # Ось ячейки выровнена сервисом с осью результата: её период не равен окну.
+            if state == "other_axis":
                 logger.info(
                     "metric citation other axis cell=%s axis=%s row_axis=%s",
                     cell_id,
-                    cell_axis,
-                    row_axis,
+                    item.get("axis_id"),
+                    row.get("axis_id"),
                 )
-            elif cell_period not in window:
+            elif state == "foreign":
                 foreign += 1
                 period_names.append(cell_period)
                 inputs.append(f"{cell_id} — цитата за {cell_period}")
@@ -3550,6 +3800,214 @@ def _metric_table(
     calculations.append(_literals_calculation(dict.fromkeys(period_names)))
     table = markdown_table(records, order=["Период", "Значение", "Ячейки входов"])
     return (f"{metric}\n\n{table}" if table else metric), cited, calculations, unconfirmed
+
+
+def _citations_by_cell(citations: Any) -> dict[str, dict[str, Any]]:
+    """Цитаты ответа ``ratios`` по ``cell_id``."""
+    return {
+        str(item.get("cell_id")): item
+        for item in (citations if isinstance(citations, list) else [])
+        if isinstance(item, dict) and item.get("cell_id")
+    }
+
+
+# Сколько замечаний сервиса показывает ответ «почему»; остальные считаются строкой «и ещё N».
+_WHY_FINDINGS_SHOWN = 5
+# Строки ответа «почему» про замечания сервиса.
+_WHY_NO_AUDIT = (
+    "Проверку книги (аудит) сервис анализа ещё не делал, поэтому замечаний по строкам у него нет."
+)
+_WHY_FINDINGS_FAILED = "Замечания сервиса анализа получить не удалось."
+_WHY_FINDINGS_PENDING = "Сервис анализа ещё загружает книгу, замечания получить пока нельзя."
+_WHY_NO_FINDINGS = "Замечаний сервиса анализа по строкам входа нет."
+_WHY_NO_BINDING = "Сопоставить замечания сервиса со строками входа нельзя: у входов нет привязки."
+_WHY_STALE = "Сервис анализа не подтвердил, что замечания относятся к текущему состоянию книги."
+_WHY_THEN_LATER = "Вторую часть вопроса спросите отдельно."
+_NOT_CONFIRMED = "не подтверждено"
+
+
+def _citation_state(item: dict[str, Any], row: dict[str, Any]) -> str:
+    """Подтверждена ли цитата входа для строки метрики: одно правило для таблицы и разложения.
+
+    ``ok``: период цитаты в окне строки. ``other_axis``: ось цитаты не равна оси строки,
+    сервис выровнял её с осью результата, период окну не равен. ``no_period``: сервис обязан
+    отдавать период ячейки, без него совпадение не доказано. ``foreign``: период вне окна.
+    """
+    cell_period = str(item.get("period_id") or "")
+    if not cell_period:
+        return "no_period"
+    cell_axis = str(item.get("axis_id") or "")
+    row_axis = str(row.get("axis_id") or "")
+    if cell_axis and row_axis and cell_axis != row_axis:
+        return "other_axis"
+    return "ok" if cell_period in _row_window(row) else "foreign"
+
+
+def _why_variant(shown: list[dict[str, Any]]) -> str | None:
+    """Вариант свёртки показанных строк ``ratios``: первый заданный или ``None``."""
+    for row in shown:
+        variant = row.get("variant")
+        if isinstance(variant, str) and variant:
+            return variant
+    return None
+
+
+def _why_rows(
+    shown: list[dict[str, Any]], variant: str | None
+) -> tuple[list[dict[str, Any]], int]:
+    """Показанные строки нужного варианта и число отброшенных строк другого варианта.
+
+    Предыдущий период не берём: порядок строк ``ratios[]`` по времени сервис не гарантирует.
+    """
+    rows = [row for row in shown if (row.get("variant") or None) == variant]
+    return rows, len(shown) - len(rows)
+
+
+def _why_input_cells(
+    row: dict[str, Any], step: dict[str, Any], by_cell: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Цитаты входа за период строки: ячейки шага трассы, которые есть и в строке ``ratios``."""
+    step_cells = {str(cell) for cell in step.get("cell_ids") or []}
+    return [
+        by_cell[cell_id]
+        for cell_id in (str(cell) for cell in row.get("cell_ids") or [])
+        if cell_id in step_cells and cell_id in by_cell
+    ]
+
+
+def _why_table(
+    metric: str,
+    rows: list[dict[str, Any]],
+    steps: list[dict[str, Any]],
+    by_cell: dict[str, dict[str, Any]],
+    unconfirmed: set[str],
+) -> dict[str, Any]:
+    """Таблица ``Период | показатель | входы…``: ``table``, ``cited``, ``cells``, ``words``.
+
+    Нет цитаты входа за период — ``—``: это не ошибка. Цитата, не подтверждённая для строки
+    (``_citation_state``), — «не подтверждено»: в ``cited`` она не идёт. Ячеек несколько
+    (окно) — у каждого значения период цитаты. ``cells``: ячейки входов показанных строк.
+    ``words``: что вывел код сам и чего нет в наблюдениях (подписи-заглушки, периоды).
+    """
+    labels: list[str] = []
+    words: list[str] = []
+    taken = {"Период", metric}
+    for step in steps:
+        concept = str(step.get("concept") or "")
+        # Подпись берём только у подтверждённой цитаты со значением: она же идёт в ``cited``.
+        found = next(
+            (
+                item
+                for row in rows
+                for item in _why_input_cells(row, step, by_cell)
+                if item.get("label")
+                and (item.get("normalized_value") or item.get("value")) not in (None, "")
+                and _citation_state(item, row) not in ("no_period", "foreign")
+            ),
+            None,
+        )
+        if found is None:
+            words.append(concept)
+        label = str(found["label"]) if found else concept
+        if label in taken:
+            # Столбцы не должны склеиваться: ни один не теряется.
+            logger.info("why column renamed concept=%s", concept)
+            label = f"{label} ({concept})"
+            number = 2
+            while label in taken:
+                label = f"{label.split(' #')[0]} #{number}"
+                number += 1
+        taken.add(label)
+        labels.append(label)
+    records: list[dict[str, Any]] = []
+    cited: list[dict[str, Any]] = []
+    cells: set[str] = set()
+    for row in rows:
+        row_cells = {str(cell) for cell in row.get("cell_ids") or []}
+        for step in steps:
+            # Для сопоставления замечаний важны все ячейки входов, а не только процитированные.
+            cells.update(row_cells & {str(cell) for cell in step.get("cell_ids") or []})
+        period = str(row.get("period_id") or "")
+        full = _full_value(row.get("value_f"))
+        if f"unconfirmed:{metric}:{period}" in unconfirmed:
+            value = _NOT_CONFIRMED
+        else:
+            value = _rounded_value(full) if full is not None else "—"
+        record: dict[str, Any] = {"Период": period, metric: value}
+        for step, label in zip(steps, labels, strict=True):
+            found_cells = _why_input_cells(row, step, by_cell)
+            shown: list[str] = []
+            for item in found_cells:
+                if _citation_state(item, row) in ("no_period", "foreign"):
+                    shown.append(_NOT_CONFIRMED)
+                    continue
+                number = item.get("normalized_value") or item.get("value")
+                if number in (None, ""):
+                    continue
+                if len(found_cells) > 1:
+                    cell_period = str(item.get("period_id") or "")
+                    words.append(cell_period)
+                    shown.append(f"{number} ({cell_period})")
+                else:
+                    shown.append(str(number))
+                observation = _metric_observation(item)
+                if observation not in cited:
+                    cited.append(observation)
+            record[label] = "; ".join(shown) or "—"
+        records.append(record)
+    table = markdown_table(records, order=["Период", metric, *labels])
+    return {"table": table, "cited": cited, "cells": cells, "words": words}
+
+
+def _why_incomplete(trace: dict[str, Any], steps: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """Неполный след: ``(понятие или *, код)`` из ``missing_trace`` трассы и шагов."""
+    found: list[tuple[str, str]] = []
+    code = trace.get("missing_trace")
+    if isinstance(code, str) and code:
+        found.append(("*", code))
+    for step in steps:
+        code = step.get("missing_trace")
+        if isinstance(code, str) and code:
+            found.append((str(step.get("concept") or "*"), code))
+    if trace.get("physical_lineage_complete") is False:
+        found.append(("*", "physical_lineage_incomplete"))
+    return found
+
+
+def _why_places(item: dict[str, Any]) -> list[dict[str, Any]]:
+    places = item.get("locations")
+    if not isinstance(places, list):
+        return []
+    return [place for place in places if isinstance(place, dict)]
+
+
+def _why_matches(item: dict[str, Any], keys: set[str], cells: set[str]) -> bool:
+    """Находка относится к входам: ``binding_key`` шага или ячейка места среди ячеек входов."""
+    key = item.get("binding_key")
+    if isinstance(key, str) and key in keys:
+        return True
+    return any(
+        isinstance(place.get("cell_id"), str) and place["cell_id"] in cells
+        for place in _why_places(item)
+    )
+
+
+def _why_unbound(item: dict[str, Any]) -> bool:
+    """Находку нельзя сопоставить ни по ключу, ни по ячейке: у неё нет ни того, ни другого."""
+    if isinstance(item.get("binding_key"), str) and item["binding_key"]:
+        return False
+    return not any(
+        isinstance(place.get("cell_id"), str) and place["cell_id"] for place in _why_places(item)
+    )
+
+
+def _why_finding_line(item: dict[str, Any], titles: dict[str, str]) -> tuple[str, str, str]:
+    """Название правила (или его код), строка находки и ячейка первого места (или ``—``)."""
+    code = str(item.get("code") or "—")
+    title = titles.get(code) or code
+    places = _why_places(item)
+    cell = str(places[0].get("cell_id") or "—") if places else "—"
+    return title, f"- {title} — {item.get('severity') or '—'}, ячейка {cell}", cell
 
 
 def _metric_observation(item: dict[str, Any]) -> dict[str, Any]:

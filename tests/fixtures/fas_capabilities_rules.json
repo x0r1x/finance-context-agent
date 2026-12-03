@@ -1,0 +1,26 @@
+[
+  {
+    "code": "literal_in_formula",
+    "version": "1",
+    "error_class": "qualitative",
+    "severity": "low",
+    "basis": ["FAST 3.04-01", "ICAEW avoid hardcoding"],
+    "title": "Числовой литерал в формуле"
+  },
+  {
+    "code": "missing_unit",
+    "version": "1",
+    "error_class": "qualitative",
+    "severity": "low",
+    "basis": ["FAST 3.05-04", "ICAEW «clear units»"],
+    "title": "Нет единицы"
+  },
+  {
+    "code": "missing_cached_value",
+    "version": "1",
+    "error_class": "omission",
+    "severity": "medium",
+    "basis": [],
+    "title": "Формула без значения в кэше"
+  }
+]

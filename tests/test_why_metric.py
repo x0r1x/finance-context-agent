@@ -1,0 +1,701 @@
+"""Ход «почему» по показателю: значения, разложение по входам трассы, замечания сервиса."""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+
+from finance_context_agent.clients.fas import FasError, FasPending
+from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
+from finance_context_agent.graph import build_graph
+from finance_context_agent.settings import Settings
+from finance_context_agent.turn import new_turn_input, run_config
+from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel, catalog_row
+
+JOB = "job-1"
+METRIC = "net_debt_ebitda"
+BOOKS = {"books": 0.95, "other": 0.01}
+FIXTURES = Path(__file__).parent / "fixtures"
+# Ключ находки фикстуры замечаний, которой подставляем шаг трассы (две находки с этим ключом).
+MATCHED_KEY = "d75a7d9a16eebc8c2518e7fb75604bd571567114"
+# Периоды книги (столбцы C, D, E листа Model в трассе) и числа входов: долг / EBITDA = значение.
+COLUMNS = {"2026": "C", "2027": "D", "2028": "E"}
+DEBT = {"2026": "1500", "2027": "1350", "2028": "1200"}
+EBITDA = {"2026": "500", "2027": "540", "2028": "600"}
+VALUE = {"2026": 3.0, "2027": 2.5, "2028": 2.0}
+LABELS = {"net_debt": "Чистый долг", "ebitda": "EBITDA"}
+NOT_CONFIRMED = "не подтверждено"
+
+
+def _fixture(name: str) -> Any:
+    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def _trace(*, matched: bool = True) -> dict[str, Any]:
+    """Живая трасса ``net_debt_ebitda``; ключ первого шага совпадает с находкой фикстуры."""
+    trace = _fixture("fas_trace_net_debt_ebitda.json")
+    if matched:
+        trace["steps"][0]["binding_key"] = MATCHED_KEY
+    return trace
+
+
+def _citation(concept: str, period: str, value: str, row_key: str) -> dict[str, Any]:
+    row = {"net_debt": 54, "ebitda": 6}[concept]
+    address = f"{COLUMNS[period]}{row}"
+    return {
+        "cell_id": f"Model!{address}",
+        "sheet": "Model",
+        "cell": address,
+        "row_key": row_key,
+        "axis_id": "Model!r1",
+        "period_id": period,
+        "label": LABELS[concept],
+        "value": value,
+        "value_status": "cached",
+        "scale_factor": None,
+        "normalized_value": value,
+        "binding_key": f"bk-{concept}",
+    }
+
+
+def _ratio(period: str, **extra: Any) -> dict[str, Any]:
+    column = COLUMNS[period]
+    return {
+        "metric": METRIC,
+        "axis_id": "Model!r1",
+        "period_id": period,
+        "value_f": VALUE[period],
+        "status": "computed",
+        "cell_ids": [f"Model!{column}54", f"Model!{column}6"],
+        **extra,
+    }
+
+
+def _analysis(ratios: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    rows = ratios if ratios is not None else [_ratio(period) for period in COLUMNS]
+    citations = []
+    for period in COLUMNS:
+        citations.append(_citation("net_debt", period, DEBT[period], "Model|54|Model!r1"))
+        citations.append(_citation("ebitda", period, EBITDA[period], "Model|6|Model!r1"))
+    return {
+        "analysis_id": "a1",
+        "result_data": {"ratios": rows},
+        "citations": citations,
+        "needs_input": [],
+    }
+
+
+def _cit(analysis: dict[str, Any], cell_id: str) -> dict[str, Any]:
+    return next(item for item in analysis["citations"] if item["cell_id"] == cell_id)
+
+
+def _fas(
+    *, trace: dict[str, Any] | None = None, analysis: dict[str, Any] | None = None
+) -> FakeFas:
+    fas = FakeFas().add_metric(METRIC, "Чистый долг к EBITDA")
+    fas.analyses[METRIC] = analysis or _analysis()
+    fas.traces[METRIC] = trace or _trace()
+    fas.findings_body = _fixture("fas_findings_escrow.json")
+    fas.titles = {rule["code"]: rule["title"] for rule in _fixture("fas_capabilities_rules.json")}
+    return fas
+
+
+def _graph(ranker: FakeRanker, fas: FakeFas, model: ScriptedModel | None = None):
+    parser = FakeParser()
+    parser.rows[JOB] = [catalog_row("traffic", "Traffic Evolution")]
+    return build_graph(
+        parser,
+        model or ScriptedModel(),
+        InMemorySaver(),
+        Settings(_env_file=None, router_enabled=True),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
+        ranker=ranker,
+        fas=fas,
+    )
+
+
+def _why_ranker(**route: Any) -> FakeRanker:
+    route.setdefault("then", "why")
+    return FakeRanker().push("books", BOOKS).push_route("metric", metric=METRIC, **route)
+
+
+async def _ask(
+    fas: FakeFas,
+    question: str,
+    ranker: FakeRanker | None = None,
+    model: ScriptedModel | None = None,
+):
+    graph = _graph(ranker or _why_ranker(), fas, model)
+    await graph.ainvoke(new_turn_input(question, JOB), run_config("t"), durability="sync")
+    return await graph.aget_state(run_config("t"))
+
+
+def _infos(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def _gaps_with_colon(snap: Any) -> list[str]:
+    return [gap for gap in snap.values["gaps"] if ":" in gap]
+
+
+def _no_token(fas: FakeFas) -> None:
+    fas.findings_body = {**fas.findings_body, "next_page_token": None}
+
+
+NAMED = f"Какой {METRIC} в 2027 и почему такой?"
+UNNAMED = f"Какой {METRIC} и почему такой?"
+PAGE_NOTE = "Просмотрены первые 1000 замечаний сервиса."
+
+
+async def test_a_named_period_is_decomposed_with_its_inputs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, NAMED)
+    text = snap.values["draft"]
+    # Значения показателя — как у хода метрики.
+    assert text.startswith(f"{METRIC}\n\n| Период | Значение | Ячейки входов |")
+    # Разложение: только названный период (порядок строк сервиса не доказан), подписи из цитат.
+    assert f"| Период | {METRIC} | Чистый долг | EBITDA |" in text
+    assert "| 2027 | 2.50 | 1350 | 540 |" in text
+    assert "| 2026 |" not in text
+    assert "| 2028 |" not in text
+    # Замечания сервиса по строке входа: название правила из capabilities, ячейка первого места.
+    assert "Числовой литерал в формуле — low, ячейка Проверки!B3" in text
+    assert "Нет единицы — low, ячейка —" in text
+    assert "и ещё" not in text
+    # В фикстуре есть следующая страница: список неполный, и ответ об этом говорит.
+    assert PAGE_NOTE in text
+    assert snap.values["satisfactory"] is True
+    assert not _gaps_with_colon(snap)
+    assert "then_unanswered:why" not in snap.values["gaps"]
+    assert [call["metric"] for call in fas.trace_calls] == [METRIC]
+    assert fas.trace_calls[0]["variant"] is None
+    assert len(fas.findings_calls) == 1
+    assert {"kind": "metric_chosen", "metric": METRIC} in snap.values["assumptions"]
+    cells = {item.get("cell") for item in snap.values["evidence"]}
+    assert {"D54", "D6"} <= cells
+    assert f"why metric={METRIC} periods=1 inputs=2 findings=2 audit=yes" in _infos(caplog)
+
+
+async def test_an_unnamed_period_decomposes_every_shown_period(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_fas(), UNNAMED)
+    text = snap.values["draft"]
+    for row in (
+        "| 2026 | 3.00 | 1500 | 500 |",
+        "| 2027 | 2.50 | 1350 | 540 |",
+        "| 2028 | 2.00 | 1200 | 600 |",
+    ):
+        assert row in text
+    assert snap.values["satisfactory"] is True
+    assert f"why metric={METRIC} periods=3 inputs=2 findings=2 audit=yes" in _infos(caplog)
+
+
+async def test_an_input_without_a_cell_in_the_row_is_a_dash() -> None:
+    analysis = _analysis([_ratio("2026"), _ratio("2027", cell_ids=["Model!D54"])])
+    snap = await _ask(_fas(analysis=analysis), NAMED)
+    assert "| 2027 | 2.50 | 1350 | — |" in snap.values["draft"]
+    assert not _gaps_with_colon(snap)
+
+
+@pytest.mark.parametrize("period", ["", "2026"])
+async def test_an_input_citation_of_another_period_is_not_confirmed(period: str) -> None:
+    # Цитата без периода или чужого периода не доказывает вход строки: как в таблице значений.
+    analysis = _analysis()
+    _cit(analysis, "Model!D6")["period_id"] = period
+    snap = await _ask(_fas(analysis=analysis), NAMED)
+    text = snap.values["draft"]
+    assert f"| 2027 | {NOT_CONFIRMED} | 1350 | {NOT_CONFIRMED} |" in text
+    assert "D6" not in {item.get("cell") for item in snap.values["evidence"]}
+    assert f"unconfirmed:{METRIC}:2027" in snap.values["gaps"]
+
+
+async def test_an_input_citation_of_another_axis_is_accepted() -> None:
+    analysis = _analysis()
+    _cit(analysis, "Model!D6")["axis_id"] = "Other!r1"
+    snap = await _ask(_fas(analysis=analysis), NAMED)
+    assert "| 2027 | 2.50 | 1350 | 540 |" in snap.values["draft"]
+
+
+async def test_a_window_row_shows_every_cell_with_its_period() -> None:
+    row = _ratio("2027", cell_ids=["Model!C54", "Model!D54", "Model!D6"], window=["2026", "2027"])
+    snap = await _ask(_fas(analysis=_analysis([_ratio("2026"), row])), NAMED)
+    text = snap.values["draft"]
+    assert "| 2027 | 2.50 | 1500 (2026); 1350 (2027) | 540 |" in text
+    assert snap.values["satisfactory"] is True
+
+
+async def test_the_variant_of_the_row_goes_to_the_trace() -> None:
+    analysis = _analysis([_ratio(period, variant="ratio_of_sums") for period in COLUMNS])
+    fas = _fas(analysis=analysis)
+    await _ask(fas, NAMED)
+    assert fas.trace_calls[0]["variant"] == "ratio_of_sums"
+
+
+async def test_rows_of_another_variant_are_dropped_with_a_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    rows = [
+        _ratio("2027", variant="mean_of_ratios"),
+        _ratio("2027", variant="ratio_of_sums"),
+    ]
+    fas = _fas(analysis=_analysis(rows))
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, NAMED)
+    assert "Разложение — для варианта mean_of_ratios; для остальных строк его нет." in (
+        snap.values["draft"]
+    )
+    assert fas.trace_calls[0]["variant"] == "mean_of_ratios"
+    assert "why rows dropped variant=mean_of_ratios dropped=1" in _warnings(caplog)
+
+
+async def test_an_incomplete_step_is_named_and_is_a_gap(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    trace = _trace()
+    trace["steps"][1]["missing_trace"] = "no_cell"
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_fas(trace=trace), NAMED)
+    assert "След входа ebitda неполный: no_cell." in snap.values["draft"]
+    assert f"trace_incomplete:{METRIC}:ebitda" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert any(line.startswith("why trace incomplete") for line in _warnings(caplog))
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "code"),
+    [
+        ("physical_lineage_complete", False, "physical_lineage_incomplete"),
+        ("missing_trace", "metric_unknown", "metric_unknown"),
+    ],
+)
+async def test_an_incomplete_trace_is_named_without_a_star(
+    field: str, value: Any, code: str
+) -> None:
+    trace = _trace()
+    trace[field] = value
+    snap = await _ask(_fas(trace=trace), NAMED)
+    text = snap.values["draft"]
+    assert f"След показателя неполный: {code}." in text
+    assert "*" not in text
+    assert f"trace_incomplete:{METRIC}:*" in snap.values["gaps"]
+
+
+async def test_steps_that_are_not_objects_are_dropped_with_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    trace = _trace()
+    trace["steps"].append("garbage")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_fas(trace=trace), NAMED)
+    assert f"| Период | {METRIC} | Чистый долг | EBITDA |" in snap.values["draft"]
+    assert "why trace steps malformed dropped=1" in _warnings(caplog)
+
+
+async def test_a_failed_trace_keeps_the_values_and_skips_the_findings(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    fas.trace_error = FasError(500, "internal", unavailable=True)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, NAMED)
+    text = snap.values["draft"]
+    assert text.startswith(f"{METRIC}\n\n| Период | Значение |")
+    assert f"Разложить {METRIC} по входам не удалось: сервис анализа ответил ошибкой." in text
+    assert f"| Период | {METRIC} |" not in text
+    assert f"why_trace_failed:{METRIC}" in snap.values["gaps"]
+    assert fas.findings_calls == []
+    assert f"why trace failed metric={METRIC} status=500 code=internal" in _warnings(caplog)
+    assert "why findings skipped reason=no_trace" in _infos(caplog)
+
+
+async def test_a_trace_of_a_book_that_is_loading_says_to_ask_later() -> None:
+    fas = _fas()
+    fas.trace_error = FasPending(504, "deadline_exceeded")
+    snap = await _ask(fas, NAMED)
+    assert (
+        f"Сервис анализа ещё загружает книгу, разложить {METRIC} по входам пока нельзя. "
+        "Спросите позже."
+    ) in snap.values["draft"]
+    assert f"why_trace_pending:{METRIC}" in snap.values["gaps"]
+    assert fas.findings_calls == []
+
+
+async def test_a_trace_of_a_rejected_book_shape_says_so() -> None:
+    fas = _fas()
+    fas.trace_error = FasError(409, "unsupported_builder_shape")
+    snap = await _ask(fas, NAMED)
+    assert (
+        f"Разложить {METRIC} по входам нельзя: сервис анализа не принял форму книги."
+        in snap.values["draft"]
+    )
+    assert f"why_trace_failed:{METRIC}" in snap.values["gaps"]
+
+
+async def test_findings_before_an_audit_are_a_line_not_a_gap(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    fas.findings_error = FasError(404, "no_audit")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, NAMED)
+    text = snap.values["draft"]
+    assert (
+        "Проверку книги (аудит) сервис анализа ещё не делал, поэтому замечаний по строкам "
+        "у него нет."
+    ) in text
+    assert f"| Период | {METRIC} | Чистый долг | EBITDA |" in text
+    assert not _gaps_with_colon(snap)
+    assert snap.values["satisfactory"] is True
+    assert "why findings skipped reason=no_audit" in _infos(caplog)
+    assert f"why metric={METRIC} periods=1 inputs=2 findings=0 audit=no" in _infos(caplog)
+
+
+@pytest.mark.parametrize(
+    "error", [FasError(503, "dependency_unavailable", unavailable=True)]
+)
+async def test_findings_that_failed_are_a_line_and_a_warning(
+    error: FasError, caplog: pytest.LogCaptureFixture
+) -> None:
+    fas = _fas()
+    fas.findings_error = error
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, NAMED)
+    assert "Замечания сервиса анализа получить не удалось." in snap.values["draft"]
+    assert not _gaps_with_colon(snap)
+    assert snap.values["satisfactory"] is True
+    assert f"why findings failed status={error.status} code={error.code}" in _warnings(caplog)
+    assert f"why metric={METRIC} periods=1 inputs=2 findings=0 audit=failed" in _infos(caplog)
+
+
+async def test_findings_of_other_rows_are_not_shown_but_a_cut_page_is_not_a_no() -> None:
+    # Ключи шагов не совпадают ни с одной находкой; следующая страница есть: «нет» сказать нельзя.
+    snap = await _ask(_fas(trace=_trace(matched=False)), NAMED)
+    text = snap.values["draft"]
+    assert (
+        "Среди первых 1000 замечаний сервиса по строкам входа нет; "
+        "1 замечаний без привязки к ячейкам не сопоставлялись."
+    ) in text
+    assert "Числовой литерал" not in text
+    assert snap.values["satisfactory"] is True
+
+
+async def test_findings_of_other_rows_on_the_last_page_are_a_plain_no() -> None:
+    fas = _fas(trace=_trace(matched=False))
+    _no_token(fas)
+    snap = await _ask(fas, NAMED)
+    assert (
+        "Замечаний сервиса анализа по строкам входа нет; "
+        "1 замечаний без привязки к ячейкам не сопоставлялись."
+    ) in snap.values["draft"]
+    assert snap.values["satisfactory"] is True
+    assert snap.values["satisfactory"] is True
+
+
+async def test_a_finding_in_an_uncited_input_cell_matches() -> None:
+    # Ячейка входа есть в шаге трассы и в строке, но цитаты у неё нет.
+    analysis = _analysis([_ratio("2027")])
+    analysis["citations"] = [c for c in analysis["citations"] if c["cell_id"] != "Model!D6"]
+    fas = _fas(trace=_trace(matched=False), analysis=analysis)
+    template = copy.deepcopy(fas.findings_body["items"][1])
+    template["binding_key"] = None
+    template["locations"] = [{"cell_id": "Model!D6"}]
+    fas.findings_body = {**fas.findings_body, "items": [template]}
+    snap = await _ask(fas, NAMED)
+    assert "Числовой литерал в формуле — low, ячейка Model!D6" in snap.values["draft"]
+
+
+async def test_findings_with_unhashable_keys_do_not_break_the_answer() -> None:
+    fas = _fas()
+    odd = {"code": "x", "binding_key": ["a"], "locations": [{"cell_id": ["b"]}, "junk"]}
+    fas.findings_body = {**fas.findings_body, "items": [odd]}
+    snap = await _ask(fas, NAMED)
+    assert "по строкам входа нет" in snap.values["draft"]
+
+
+async def test_a_label_comes_only_from_a_confirmed_citation() -> None:
+    analysis = _analysis([_ratio("2027")])
+    cell = _cit(analysis, "Model!D54")
+    cell["period_id"] = ""
+    cell["label"] = "Секрет"
+    snap = await _ask(_fas(analysis=analysis), NAMED)
+    text = snap.values["draft"]
+    assert f"| Период | {METRIC} | net_debt | EBITDA |" in text
+    assert "Секрет" not in text.split("Разложение", 1)[1]
+
+
+async def test_a_label_that_repeats_a_name_is_made_unique_and_no_column_is_lost(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    analysis = _analysis([_ratio("2027")])
+    _cit(analysis, "Model!D54")["label"] = "Период"
+    _cit(analysis, "Model!D6")["label"] = METRIC
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_fas(analysis=analysis), NAMED)
+    text = snap.values["draft"]
+    header = f"| Период | {METRIC} | Период (net_debt) | {METRIC} (ebitda) |"
+    assert header in text
+    assert "| 2027 | 2.50 | 1350 | 540 |" in text
+    assert "why column renamed concept=net_debt" in _infos(caplog)
+
+
+async def test_two_columns_with_the_same_label_keep_both() -> None:
+    analysis = _analysis([_ratio("2027")])
+    _cit(analysis, "Model!D54")["label"] = "Вход"
+    _cit(analysis, "Model!D6")["label"] = "Вход"
+    snap = await _ask(_fas(analysis=analysis), NAMED)
+    text = snap.values["draft"]
+    assert f"| Период | {METRIC} | Вход | Вход (ebitda) |" in text
+    assert "| 2027 | 2.50 | 1350 | 540 |" in text
+
+
+async def test_a_trace_without_steps_is_incomplete_and_has_no_table(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    trace = {**_trace(), "steps": []}
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_fas(trace=trace), NAMED)
+    text = snap.values["draft"]
+    assert "След показателя неполный: нет входов." in text
+    assert f"| Период | {METRIC} |" not in text
+    assert f"trace_incomplete:{METRIC}:*" in snap.values["gaps"]
+    assert f"why trace empty metric={METRIC}" in _warnings(caplog)
+
+
+async def test_findings_of_a_book_that_is_loading_are_their_own_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    fas.findings_error = FasPending(202, "load_not_finished")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, NAMED)
+    assert (
+        "Сервис анализа ещё загружает книгу, замечания получить пока нельзя."
+        in snap.values["draft"]
+    )
+    assert "why findings pending status=202 code=load_not_finished" in _warnings(caplog)
+    assert not _gaps_with_colon(snap)
+
+
+async def test_a_finding_in_an_input_cell_matches_without_a_binding_key() -> None:
+    fas = _fas(trace=_trace(matched=False))
+    template = copy.deepcopy(fas.findings_body["items"][1])
+    template["binding_key"] = None
+    template["locations"] = [
+        {"cell_id": "Model!D54", "row_key": "r", "axis_id": "a", "period_id": "p"}
+    ]
+    fas.findings_body = {**fas.findings_body, "items": [template]}
+    snap = await _ask(fas, NAMED)
+    assert "Числовой литерал в формуле — low, ячейка Model!D54" in snap.values["draft"]
+
+
+async def test_inputs_without_a_binding_are_not_matched_and_nothing_is_asked(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    trace = _trace()
+    for step in trace["steps"]:
+        step["binding_key"] = None
+        step["cell_ids"] = []
+    analysis = _analysis([_ratio("2027", cell_ids=[])])
+    fas = _fas(trace=trace, analysis=analysis)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _ask(fas, NAMED)
+    assert fas.findings_calls == []
+    assert "why findings skipped reason=no_binding" in _infos(caplog)
+
+
+async def test_the_no_binding_line_is_in_the_answer() -> None:
+    trace = _trace()
+    for step in trace["steps"]:
+        step["binding_key"] = None
+        step["cell_ids"] = []
+    fas = _fas(trace=trace, analysis=_analysis([_ratio("2027")]))
+    snap = await _ask(fas, NAMED)
+    assert (
+        "Сопоставить замечания сервиса со строками входа нельзя: у входов нет привязки."
+        in snap.values["draft"]
+    )
+
+
+@pytest.mark.parametrize(
+    "stale", [{"is_latest": False}, {"warnings": [{"code": "build_changed"}]}]
+)
+async def test_stale_findings_say_so(
+    stale: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    fas = _fas()
+    fas.findings_body = {**fas.findings_body, **stale}
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, NAMED)
+    assert (
+        "Сервис анализа не подтвердил, что замечания относятся к текущему состоянию книги."
+        in snap.values["draft"]
+    )
+    assert any(line.startswith("why findings stale is_latest=") for line in _warnings(caplog))
+    assert {
+        "source": "fas",
+        "metric": METRIC,
+        "code": "findings_stale",
+        "message": None,
+    } in snap.values["warnings"]
+
+
+async def test_fresh_findings_have_no_stale_line() -> None:
+    snap = await _ask(_fas(), NAMED)
+    assert "не подтвердил" not in snap.values["draft"]
+
+
+async def test_more_than_five_findings_are_cut_with_the_rest_counted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    template = next(
+        item for item in fas.findings_body["items"] if item["binding_key"] == MATCHED_KEY
+    )
+    fas.findings_body = {
+        **fas.findings_body,
+        "items": [
+            {**copy.deepcopy(template), "fingerprint": f"fp{number}"} for number in range(7)
+        ],
+    }
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, NAMED)
+    text = snap.values["draft"]
+    assert text.count("Числовой литерал в формуле — low") == 5
+    assert "и ещё 2" in text
+    assert snap.values["satisfactory"] is True
+    assert "why findings truncated shown=1000" in _warnings(caplog)
+
+
+async def test_a_rule_without_a_title_is_shown_by_its_code(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    fas.titles_error = FasError(503, "dependency_unavailable", unavailable=True)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, NAMED)
+    text = snap.values["draft"]
+    assert "literal_in_formula — low, ячейка Проверки!B3" in text
+    assert "missing_unit — low, ячейка —" in text
+    assert "why rule_titles failed status=503 code=dependency_unavailable" in _warnings(caplog)
+    assert snap.values["satisfactory"] is True
+
+
+async def test_a_metric_that_is_not_computed_is_not_decomposed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    rows = [
+        {
+            "metric": METRIC,
+            "axis_id": "Model!r1",
+            "period_id": "2027",
+            "status": "not_computed",
+            "reason": "grain_unknown",
+            "cell_ids": [],
+        }
+    ]
+    fas = _fas(analysis={**_analysis(rows), "citations": []})
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, NAMED)
+    assert f"{METRIC} не посчитан: grain_unknown." in snap.values["draft"]
+    assert fas.trace_calls == []
+    assert fas.findings_calls == []
+    assert "why skipped reason=not_computed" in _infos(caplog)
+
+
+async def test_a_why_kind_with_a_taken_metric_goes_the_metric_way(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    ranker = FakeRanker().push("books", BOOKS).push_route("why", metric=METRIC)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, f"Почему {METRIC} в 2027 такой?", ranker)
+    text = snap.values["draft"]
+    assert f"| Период | {METRIC} | Чистый долг | EBITDA |" in text
+    assert "| 2027 | 2.50 | 1350 | 540 |" in text
+    assert {"kind": "metric_chosen", "metric": METRIC} in snap.values["assumptions"]
+    assert [call["metric"] for call in fas.trace_calls] == [METRIC]
+    assert "router path=why via=code" in _infos(caplog)
+
+
+@pytest.mark.parametrize("then", ["metric", "compare"])
+async def test_a_why_kind_with_a_second_part_says_it_is_not_answered(
+    then: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    ranker = FakeRanker().push("books", BOOKS).push_route("why", then=then, metric=METRIC)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_fas(), f"Почему {METRIC} в 2027 такой?", ranker)
+    assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+    assert f"then_unanswered:{then}" in snap.values["gaps"]
+    assert f"router then skipped then={then} reason=why_first" in _infos(caplog)
+
+
+async def test_a_why_kind_without_a_metric_keeps_the_dependents_path(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+    ranker = FakeRanker().push("books", BOOKS).push_route("why")
+    model = ScriptedModel().push_text("перевод")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, "Почему всё так?", ranker, model)
+    assert snap.values["draft"].startswith("Не понял, какую строку")
+    assert fas.trace_calls == []
+    assert fas.ratio_calls == []
+    assert "router path=why metric=none reason=not_take" in _infos(caplog)
+
+
+async def test_a_why_kind_falls_back_to_dependents_when_ratios_fail(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+
+    async def broken(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise FasError(503, "dependency_unavailable", unavailable=True)
+
+    fas.ratios = broken  # type: ignore[method-assign]
+    ranker = FakeRanker().push("books", BOOKS).push_route("why", metric=METRIC)
+    model = ScriptedModel().push_text("перевод")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, "Почему всё так?", ranker, model)
+    assert snap.values["draft"].startswith("Не понял, какую строку")
+    assert (
+        "router path=why fallback=influence reason=fas_error status=503 "
+        "code=dependency_unavailable"
+    ) in _warnings(caplog)
+    assert fas.trace_calls == []
+
+
+async def test_the_why_log_has_no_labels_and_no_values(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.DEBUG):
+        await _ask(_fas(), NAMED)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("why ")]
+    assert lines
+    for line in lines:
+        for secret in ("Чистый долг", "EBITDA", "1350", "540", "Проверки", "Числовой"):
+            assert secret not in line
+
+
+async def test_cited_labels_are_not_added_to_the_checked_literals() -> None:
+    # Подписи цитат разрешает сверка по наблюдениям; своим литералом их делать нельзя.
+    analysis = _analysis()
+    _cit(analysis, "Model!D54")["label"] = "Кредит 2"
+    snap = await _ask(_fas(analysis=analysis), NAMED)
+    literals = [lit for calc in snap.values["calculations"] for lit in calc.get("literals", [])]
+    assert "Кредит 2" not in literals
+    assert "Кредит" in snap.values["draft"]
