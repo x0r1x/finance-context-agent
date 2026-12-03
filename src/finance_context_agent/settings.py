@@ -169,7 +169,8 @@ class Settings(BaseSettings):
     # Сколько замечаний сервиса анализа показано в ответе «почему»; остальные считаются.
     why_findings_shown: int = Field(default=5, ge=1)
     # Путь вопроса выбирает CLM (docs/architecture.md §8). Выключен: работают правила по словам.
-    router_enabled: bool = False
+    # Включён по умолчанию с фазы 6: сквозной прогон control2 (docs/roadmap.md, фаза 6).
+    router_enabled: bool = True
     # Ключи клиентов чата. Пустой ключ клиента не принимается.
     client_key_openwebui: str = ""
     client_key_librechat: str = ""

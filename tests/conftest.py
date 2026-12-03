@@ -4,6 +4,11 @@ from collections.abc import Iterator
 import pytest
 
 os.environ["LANGGRAPH_STRICT_MSGPACK"] = "true"
+# Роутер в продукте включён по умолчанию (фаза 6). Тесты, которые строят граф без своих
+# настроек, — тесты пути правил по словам (фазы 4–5): для них флаг выключен явно здесь.
+# Тесты роутера задают ``router_enabled=True`` сами; значение по умолчанию проверяют
+# test_settings.py и test_router.py, очищая переменную.
+os.environ["ROUTER_ENABLED"] = "false"
 
 
 @pytest.fixture(autouse=True, scope="session")
