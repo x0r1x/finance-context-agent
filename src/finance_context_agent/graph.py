@@ -275,22 +275,28 @@ def build_graph(
         owner: str,
         config: RunnableConfig,
         force: bool = False,
+        chosen: bool = False,
         then: str = "",
         metric2: str = "",
     ) -> dict[str, Any] | None:
         """Метрика из сервиса анализа: метрику выбирает CLM, значения строит код.
 
-        ``force``: человек сам выбрал путь «показатель» в меню роутера. Проверка ``kind`` не
-        нужна, а исход (меню или значения) не откладывается за ход строки. ``then`` и
-        ``metric2`` — что роутер понял до меню пути: вторая метрика считается после первой.
+        ``force``: путь «показатель» уже выбран (человеком в меню или единственным вариантом
+        меню). Проверка ``kind`` не нужна, а исход (меню или значения) не откладывается за ход
+        строки. ``chosen``: путь выбрал именно человек; только тогда отказ без показателя —
+        ответ без числа. Автовыбор единственного варианта — решение роутера: отказ уходит
+        в ход строки. ``then`` и ``metric2`` — что роутер понял до меню пути: вторая метрика
+        считается после первой.
         """
 
         def unmet(reason: str) -> dict[str, Any] | None:
             # Человек выбрал «показатель» сам: ответ строкой без сказанной причины недопустим.
             if not force:
                 return None
+            if not chosen and reason != "catalog_unavailable":
+                logger.warning("router auto_choice metric unmet reason=%s fallback=row", reason)
             return _without_metrics(
-                reason, state, messages, job_id=job_id, book_name=book_name, chosen=True
+                reason, state, messages, job_id=job_id, book_name=book_name, chosen=chosen
             )
 
         skip = (
@@ -361,7 +367,11 @@ def build_graph(
                 metric2=metric2 if force else "",
             )
             if force:
-                logger.info("metric ask options=%d reason=chosen_by_user", len(menu))
+                logger.info(
+                    "metric ask options=%d reason=%s",
+                    len(menu),
+                    "chosen_by_user" if chosen else "single_option",
+                )
                 return payload
             logger.info("metric ask deferred options=%d", len(menu))
             # Вопрос откладывается: model_node покажет его, только если ход строки строку не найдёт.
@@ -677,6 +687,7 @@ def build_graph(
             chosen = _parse_pick(text, ask)
             if chosen is None:
                 logger.info("ask closed reason=not_a_choice kind=%s", ROUTE_PICK)
+                _lost_second_part(ask, "not_a_choice")
                 return {
                     **new_turn_input(text),
                     "messages": messages,
@@ -709,6 +720,7 @@ def build_graph(
         if picked is not None and ask.get("kind") in _METRIC_ASKS:
             if picked["kind"] == "absent":
                 logger.info("ask closed reason=declined kind=%s", ask_kind)
+                _lost_second_part(ask, "declined")
                 # Метрика не нужна: ход строки с исходным вопросом, а не с «0».
                 return {
                     **new_turn_input(str(state.get("question") or "")),
@@ -735,19 +747,14 @@ def build_graph(
                 definition=definition,
                 config=config,
             )
-            # Меню роутера хранит «ещё один показатель»; пауза старого формата — без него.
-            then = str(ask.get("then") or "")
-            if then and not settings.router_enabled:
-                # Роутер выключен после паузы: «и ещё» — его понимание вопроса, оно не действует.
-                logger.info("router then dropped reason=router_off then=%s", then)
-                then = ""
+            then, second_metric = _second_part(ask)
             payload = await _after_first(
                 payload,
                 state,
                 messages,
                 then=then,
                 metric=metric,
-                second_metric=str(ask.get("metric2") or ""),
+                second_metric=second_metric,
                 definition_of=lambda metric_id: _card_definition(owner, metric_id),
                 question=question,
                 job_id=job_id,
@@ -760,6 +767,7 @@ def build_graph(
             # Не ответ на вопрос: пауза закрыта, текст идёт обычным новым вопросом.
             closed_reason = "no_fas" if fas is None else "not_a_choice"
             logger.info("ask closed reason=%s kind=%s", closed_reason, ask_kind)
+            _lost_second_part(ask, closed_reason)
             return {
                 **new_turn_input(text),
                 "messages": messages,
@@ -775,7 +783,28 @@ def build_graph(
         question_id = str(ask.get("question_id") or "")
         done = {"ask": {}, "user_question": ""}
 
-        def closed(reply_text: str, gaps: list[str] | None = None) -> dict[str, Any]:
+        def closed(
+            reply_text: str, gaps: list[str] | None = None, *, reason: str
+        ) -> dict[str, Any]:
+            """Пауза закрыта без ответа по метрике: вторая часть вопроса называется, а не теряется.
+
+            ``reason`` — почему закрыта, он идёт в лог. Тексты и gaps самого закрытия не меняются:
+            к ним только дописывается часть про ``then``.
+            """
+            then, second_metric = _second_part(ask)
+            if then:
+                logger.warning(
+                    "router then unanswered reason=%s then=%s metric2=%s",
+                    reason,
+                    then,
+                    second_metric or "-",
+                )
+                if then == "metric" and second_metric:
+                    note = f"Про {second_metric} спросите отдельно."
+                else:
+                    note = "Вторую часть вопроса спросите отдельно."
+                reply_text = f"{reply_text}\n\n{note}"
+                gaps = [*(gaps or []), f"then_unanswered:{then}"]
             return {
                 **done,
                 **_spoken(
@@ -808,14 +837,21 @@ def build_graph(
         if len(owner) > _ACTOR_LIMIT:
             logger.warning("fas decision skipped job_id=%s reason=user_id_too_long", job_id)
             return closed(
-                "Не могу записать решение в сервис анализа: слишком длинный id пользователя."
+                "Не могу записать решение в сервис анализа: слишком длинный id пользователя.",
+                reason="user_id_too_long",
             )
         if job_id not in await registry.jobs(owner):
             logger.warning("fas decision skipped job_id=%s reason=book_not_in_registry", job_id)
-            return closed("Не могу записать решение в сервис анализа: этой книги нет среди ваших.")
+            return closed(
+                "Не могу записать решение в сервис анализа: этой книги нет среди ваших.",
+                reason="book_not_in_registry",
+            )
         if await registry.claim_owner(job_id, owner) != owner:
             logger.warning("fas decision skipped job_id=%s reason=not_owner", job_id)
-            return closed("Разметку этой книги ведёт другой пользователь, ваш выбор не записан.")
+            return closed(
+                "Разметку этой книги ведёт другой пользователь, ваш выбор не записан.",
+                reason="not_owner",
+            )
         if picked["kind"] == "set":
             option = picked["option"]
             decision = {
@@ -846,7 +882,7 @@ def build_graph(
                 logger.warning(
                     "fas decision conflict job_id=%s question_id=%s", job_id, question_id
                 )
-                return closed("Выбор для этой строки уже сделан.")
+                return closed("Выбор для этой строки уже сделан.", reason="binding_conflict")
             if exc.status not in _PROVEN_REFUSALS:
                 # 5xx и прочее: записано ли решение, неизвестно. Пауза остаётся.
                 logger.warning(
@@ -869,7 +905,7 @@ def build_graph(
                 exc.status,
                 exc.code,
             )
-            return closed(f"Сервис анализа отказал ({exc.code}).")
+            return closed(f"Сервис анализа отказал ({exc.code}).", reason="refused")
         if outcome.status == "rejected":
             if outcome.code in _AGENT_FAULT_CODES:
                 logger.error(
@@ -917,6 +953,7 @@ def build_graph(
                 outcome.code,
             )
         definition = await _card_definition(owner, metric)
+
         try:
             payload = await _metric_reply(
                 state,
@@ -937,7 +974,7 @@ def build_graph(
                 metric,
                 exc.code,
             )
-            return closed(f"Выбор записан. {exc.text}", gaps=exc.gaps)
+            return closed(f"Выбор записан. {exc.text}", exc.gaps, reason="recompute_failed")
         except FasError as exc:
             # Решение уже записано: второй раз его не шлём, пауза закрыта.
             logger.warning(
@@ -948,9 +985,49 @@ def build_graph(
             )
             return closed(
                 f"Выбор записан. Пересчитать {metric} не удалось — спросите о ней ещё раз.",
-                gaps=[f"recompute_failed:{metric}"],
+                [f"recompute_failed:{metric}"],
+                reason="recompute_failed",
             )
+        # Вопрос сервиса анализа мог прервать ход, где роутер понял и вторую часть вопроса.
+        then, second_metric = _second_part(ask)
+        payload = await _after_first(
+            payload,
+            state,
+            messages,
+            then=then,
+            metric=metric,
+            second_metric=second_metric,
+            definition_of=lambda metric_id: _card_definition(owner, metric_id),
+            question=str(state.get("question") or ""),
+            job_id=job_id,
+            book_name=book_name,
+            owner=owner,
+            config=config,
+        )
         return {**done, **payload}
+
+    def _lost_second_part(ask: dict[str, Any], reason: str) -> None:
+        """Пауза закрыта, и ход идёт дальше новым вопросом: вторая часть остаётся только в логе.
+
+        Назвать её в ответе умеет механизм фазы 6, здесь ход строки или цикл модели.
+        """
+        then, second_metric = _second_part(ask)
+        if then:
+            logger.warning(
+                "router then unanswered reason=%s then=%s metric2=%s",
+                reason,
+                then,
+                second_metric or "-",
+            )
+
+    def _second_part(ask: dict[str, Any]) -> tuple[str, str]:
+        """``then`` и ``metric2`` из паузы; пауза старого формата — без них."""
+        then = str(ask.get("then") or "")
+        if then and not settings.router_enabled:
+            # Роутер выключен после паузы: «и ещё» — его понимание вопроса, оно не действует.
+            logger.info("router then dropped reason=router_off then=%s", then)
+            return "", ""
+        return then, str(ask.get("metric2") or "")
 
     async def _summary_turn(
         state: dict[str, Any],
@@ -1832,7 +1909,8 @@ def build_graph(
             )
         keys = [key for key in route.kind_decision.get("keys") or [] if key in PATH_LABELS]
         if act == "menu" and len(keys) == 1:
-            # Выбирать нечего: идём единственным путём, как будто его выбрали в меню.
+            # Выбирать нечего: идём единственным путём. Меню показателя спросим, как у выбора
+            # человека, а «показателя нет» (chosen=False) — не отказ: ход строки, как у роутера.
             logger.info(
                 "router ask skipped reason=single_option kind=%s kind_top=%.2f",
                 keys[0],
@@ -1930,29 +2008,31 @@ def build_graph(
     ) -> dict[str, Any]:
         """Что роутер понял в вопросе сверх первого показателя: «ещё один» (``then=metric``).
 
-        Один код для прямого пути и для продолжения меню: ``then`` и ``metric2`` живут в
-        паузе. ``first`` — уже посчитанный ответ по первому показателю ``metric``.
+        Один код для прямого пути и для продолжения любой паузы пути «показатель» (меню пути,
+        меню показателя, вопрос сервиса анализа): ``then`` и ``metric2`` живут в паузе.
+        ``first`` — ответ по первому показателю ``metric``: посчитанный или новая пауза; новая
+        пауза получает эти поля дальше, и вторая часть применяется после неё этой же функцией.
         """
+        if then not in ("metric", "why", "compare"):
+            return first
+        if first.get("ask"):
+            # Первый показатель ещё спрашивает человека: вторая часть ждёт в паузе.
+            ask = dict(first["ask"])
+            ask["then"] = then
+            if second_metric:
+                ask["metric2"] = second_metric
+            first["ask"] = ask
+            logger.info(
+                "router then carried_in_pause then=%s metric2=%s kind=%s",
+                then,
+                second_metric or "-",
+                ask.get("kind"),
+            )
+            return first
         if then in ("why", "compare"):
             # Пути «почему» и «сравнить» после показателя вводит фаза 6.
             logger.info("router then skipped then=%s reason=not_in_phase5", then)
-            if first.get("ask"):
-                return first
-            return _first_with_note(
-                first, messages, _THEN_LATER, f"then_unanswered:{then}"
-            )
-        if then != "metric":
-            return first
-        if first.get("ask"):
-            if second_metric and second_metric != metric:
-                logger.warning(
-                    "router then_metric skipped reason=first_asks metric2=%s", second_metric
-                )
-                waiting = f"Про {second_metric} спросите отдельно после ответа."
-                first["user_question"] = f"{first['user_question']}\n\n{waiting}"
-            else:
-                logger.info("router then_metric skipped reason=first_asks metric2=-")
-            return first
+            return _first_with_note(first, messages, _THEN_LATER, f"then_unanswered:{then}")
         if not second_metric or second_metric == metric:
             reason = "same_metric" if second_metric else "second_not_taken"
             logger.warning("router then_metric skipped reason=%s", reason)
@@ -2081,12 +2161,17 @@ def build_graph(
         owner: str,
         config: RunnableConfig,
         catalog: list[dict[str, Any]] | None,
+        chosen: bool = False,
         then: str = "",
         metric2: str = "",
     ) -> Any:
         """Идёт по выбранному пути: ответ хода, ``None`` (цикл модели) или ``_RULES`` (правила).
 
-        ``route`` пуст, когда путь выбрал человек в меню: тогда показатель спрашивает ход метрики.
+        ``route`` пуст, когда путь выбран без показателя от роутера (меню или единственный
+        вариант): тогда показатель спрашивает ход метрики. ``chosen`` — кто выбрал: ``True`` —
+        человек в меню пути, ``False`` — код (единственный вариант меню, решение роутера).
+        Это явный признак, а не вывод из ``route``: от него зависит, ответит ли путь
+        «показатель» отказом без числа или уйдёт в ход строки.
         ``then`` и ``metric2`` — что роутер понял до меню (только для пути «показатель»).
         """
         if kind == "metric":
@@ -2100,6 +2185,7 @@ def build_graph(
                     owner=owner,
                     config=config,
                     force=True,
+                    chosen=chosen,
                     then=then,
                     metric2=metric2,
                 )
@@ -2118,6 +2204,9 @@ def build_graph(
                 logger.info("router path=metric via=code")
                 return payload
             logger.warning("router path=metric fallback=row")
+            lost = then or (route.then if route is not None else "")
+            if lost:
+                logger.warning("router then dropped reason=metric_fallback_row then=%s", lost)
             kind = "row"
         elif kind == "why":
             if job_id:
@@ -2245,6 +2334,7 @@ def build_graph(
                     owner=owner,
                     config=config,
                     catalog=None,
+                    chosen=True,
                     then=str(forced.get("then") or ""),
                     metric2=str(forced.get("metric2") or ""),
                 )

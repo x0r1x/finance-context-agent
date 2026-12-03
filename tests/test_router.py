@@ -85,13 +85,14 @@ def _graph(
     parser: FakeParser | None = None,
     saver: Any = None,
     router: bool = True,
+    registry: MemoryBookRegistry | None = None,
 ):
     return build_graph(
         parser or _book(),
         model or ScriptedModel(),
         saver or InMemorySaver(),
         Settings(_env_file=None, router_enabled=router),
-        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
+        registry=registry or MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
         ranker=ranker,
         fas=fas,
     )
@@ -687,7 +688,7 @@ async def test_a_second_metric_that_is_not_named_is_a_warning(
     assert "router then_metric skipped reason=second_not_taken" in _warnings(caplog)
 
 
-async def test_a_first_metric_that_asks_says_the_second_is_waiting(
+async def test_a_first_metric_that_asks_keeps_the_second_in_the_pause(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     fas = _fas()
@@ -696,8 +697,11 @@ async def test_a_first_metric_that_asks_says_the_second_is_waiting(
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(_graph(_both(), fas=fas), "DSCR и ICR за 2016")
     assert snap.next == ("ask_user",)
-    assert snap.values["user_question"].endswith("Про icr спросите отдельно после ответа.")
-    assert "router then_metric skipped reason=first_asks metric2=icr" in _warnings(caplog)
+    assert "Про icr" not in snap.values["user_question"]
+    assert snap.values["ask"]["then"] == "metric"
+    assert snap.values["ask"]["metric2"] == "icr"
+    carried = "router then carried_in_pause then=metric metric2=icr kind=concept_pick"
+    assert carried in _lines(caplog)
 
 
 async def test_a_second_metric_without_the_period_keeps_the_numbers_of_the_first() -> None:
@@ -1084,7 +1088,7 @@ async def test_a_second_metric_that_fails_after_the_menu_leaves_the_first_answer
     assert "metric2_failed:icr" in snap.values["gaps"]
 
 
-async def test_a_first_metric_that_asks_after_the_menu_says_the_second_is_waiting(
+async def test_a_first_metric_that_asks_after_the_menu_keeps_the_second_in_the_pause(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     fas = _fas()
@@ -1102,8 +1106,11 @@ async def test_a_first_metric_that_asks_after_the_menu_says_the_second_is_waitin
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _reply(graph, "1")
     assert snap.next == ("ask_user",)
-    assert snap.values["user_question"].endswith("Про icr спросите отдельно после ответа.")
-    assert "router then_metric skipped reason=first_asks metric2=icr" in _warnings(caplog)
+    assert "Про icr" not in snap.values["user_question"]
+    assert snap.values["ask"]["then"] == "metric"
+    assert snap.values["ask"]["metric2"] == "icr"
+    carried = "router then carried_in_pause then=metric metric2=icr kind=concept_pick"
+    assert carried in _lines(caplog)
 
 
 async def test_a_pause_saved_without_the_new_fields_continues_as_before() -> None:
@@ -1340,3 +1347,304 @@ async def test_a_picked_metric_with_an_empty_menu_says_so(
     assert snap.values["draft"] == _NAME_IT
     assert snap.values["gaps"] == ["metric_unchosen:empty_menu"]
     assert "router path=metric reason=empty_menu" in _warnings_only(caplog)
+
+
+# --- Кто выбрал путь: человек или код ------------------------------------------------------
+
+_SINGLE_METRIC = {"metric": 0.40, "row": 0.05, "other": 0.05}
+_ROW_QUESTION = "Покажи Traffic Evolution"
+
+
+@pytest.mark.parametrize(
+    ("name", "fas"), [("no_fas", None), ("empty_catalog", FakeFas())], ids=lambda x: str(x)[:20]
+)
+async def test_an_auto_taken_single_metric_option_without_metrics_gives_the_row(
+    caplog: pytest.LogCaptureFixture, name: str, fas: FakeFas | None
+) -> None:
+    # Единственный вариант меню взял код, а не человек: «показателя нет» — повод для строки.
+    ranker = _ranker("metric", kind_probabilities=_SINGLE_METRIC)
+    graph = _graph(ranker, fas=fas, parser=_traffic_parser())
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(graph, _ROW_QUESTION)
+    assert snap.next == ()
+    assert "1000" in snap.values["draft"]
+    assert not any(str(gap).startswith("metric_unavailable") for gap in snap.values["gaps"])
+    assert "router ask skipped reason=single_option kind=metric kind_top=0.40" in _lines(caplog)
+    assert f"router auto_choice metric unmet reason={name} fallback=row" in _warnings(caplog)
+
+
+async def test_a_person_choosing_the_metric_path_without_the_service_is_refused() -> None:
+    ranker = _ranker("metric", kind_probabilities=_UNSURE)
+    graph = _graph(ranker, fas=None, parser=_traffic_parser())
+    await _ask(graph, _ROW_QUESTION)
+    snap = await _reply(graph, "1")
+    assert snap.values["draft"] == "Сервис анализа не подключён — посчитать показатель нельзя."
+    assert snap.values["gaps"] == ["metric_unavailable:no_fas"]
+    assert snap.values["satisfactory"] is False
+
+
+# --- Вторая часть вопроса доживает до ответа через вопрос сервиса анализа --------------------
+
+
+def _two_metrics() -> FakeFas:
+    fas = (
+        FakeFas()
+        .add_metric("npv", "Чистая приведённая стоимость")
+        .add_metric("irr", "Внутренняя норма доходности")
+    )
+    fas.analyses["npv"] = _missing("npv")
+    fas.analyses["irr"] = _analysis("irr", 0.14, ("Outputs!V1", "Outputs!V2"), ("5", "7"))
+    fas.question_list = [_concept_question("npv")]
+    fas.after_decision["npv"] = _analysis("npv", 77.5, ("Outputs!W1", "Outputs!W2"), ("90", "12"))
+    return fas
+
+
+_NPV_MENU = {"npv": 0.40, "irr": 0.30}
+
+
+async def test_the_second_part_survives_the_metric_menu_and_the_service_question() -> None:
+    fas = _two_metrics()
+    ranker = _ranker(
+        "metric",
+        then="metric",
+        metric="npv",
+        metric_probabilities=_NPV_MENU,
+        metric2="irr",
+        metric2_probabilities={"irr": 0.31, "npv": 0.30},
+    )
+    graph = _graph(ranker, fas=fas)
+    snap = await _ask(graph, "Какой NPV и IRR за 2016?")
+    assert snap.values["ask"]["kind"] == "metric_pick"
+    snap = await _reply(graph, "1")
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["then"] == "metric"
+    snap = await _reply(graph, "1")
+    assert snap.next == ()
+    assert snap.values["draft"].startswith("npv\n\n| Период | Значение |")
+    assert "Второй показатель определить не удалось" in snap.values["draft"]
+    assert "metric2_unclear" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert snap.values["ask"] == {}
+
+
+async def test_a_second_metric_taken_surely_is_counted_after_the_service_question() -> None:
+    fas = _two_metrics()
+    ranker = _ranker(
+        "metric", then="metric", metric="npv", metric_probabilities=_NPV_MENU, metric2="irr"
+    )
+    graph = _graph(ranker, fas=fas)
+    await _ask(graph, "Какой NPV и IRR за 2016?")
+    await _reply(graph, "1")
+    snap = await _reply(graph, "1")
+    text = snap.values["draft"]
+    assert "npv\n\n| Период | Значение |" in text
+    assert "irr\n\n| Период | Значение |" in text
+    assert [call["metrics"] for call in fas.ratio_calls][-1] == ["irr"]
+    assert snap.values["gaps"] == []
+    assert snap.values["satisfactory"] is True
+
+
+async def test_a_second_metric_that_asks_after_the_service_question_is_said_so() -> None:
+    fas = _two_metrics()
+    fas.analyses["irr"] = _missing("irr")
+    fas.question_list = [_concept_question("npv"), _concept_question("irr")]
+    ranker = _ranker(
+        "metric", then="metric", metric="npv", metric_probabilities=_NPV_MENU, metric2="irr"
+    )
+    graph = _graph(ranker, fas=fas)
+    await _ask(graph, "Какой NPV и IRR за 2016?")
+    await _reply(graph, "1")
+    snap = await _reply(graph, "1")
+    assert snap.values["draft"].startswith("npv\n\n| Период | Значение |")
+    assert "metric2_needs_input:irr" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+
+
+async def test_the_second_part_survives_the_path_menu_and_the_service_question() -> None:
+    fas = _two_metrics()
+    ranker = _ranker(
+        "metric", kind_probabilities=_UNSURE, then="metric", metric="npv", metric2="irr"
+    ).push_metric("npv", {"npv": 0.90, "irr": 0.05})
+    graph = _graph(ranker, fas=fas)
+    await _ask(graph, "Какой NPV и IRR за 2016?")
+    snap = await _reply(graph, "1")
+    assert snap.values["ask"]["then"] == "metric"
+    snap = await _reply(graph, "1")
+    assert "npv\n\n| Период | Значение |" in snap.values["draft"]
+    assert "irr\n\n| Период | Значение |" in snap.values["draft"]
+
+
+async def test_an_unnamed_second_metric_after_the_metric_menu_alone_is_said_so() -> None:
+    fas = _fas()
+    ranker = _ranker(
+        "metric",
+        then="metric",
+        metric="dscr",
+        metric_probabilities={"dscr": 0.40, "icr": 0.30},
+        metric2="icr",
+        metric2_probabilities={"icr": 0.31, "dscr": 0.30},
+    )
+    graph = _graph(ranker, fas=fas)
+    await _ask(graph, "Какой DSCR и ICR за 2016?")
+    snap = await _reply(graph, "1")
+    assert "Второй показатель определить не удалось" in snap.values["draft"]
+    assert "metric2_unclear" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+
+
+async def test_a_service_question_answered_without_the_fields_continues_as_before() -> None:
+    fas = _two_metrics()
+    ranker = _ranker(
+        "metric", then="metric", metric="npv", metric_probabilities=_NPV_MENU, metric2="irr"
+    )
+    graph = _graph(ranker, fas=fas)
+    await _ask(graph, "Какой NPV и IRR за 2016?")
+    snap = await _reply(graph, "1")
+    ask = {k: v for k, v in snap.values["ask"].items() if k not in ("then", "metric2")}
+    await graph.aupdate_state(run_config("t"), {"ask": ask})
+    snap = await _reply(graph, "1")
+    assert snap.values["draft"].startswith("npv\n\n| Период | Значение |")
+    assert "irr\n\n|" not in snap.values["draft"]
+    assert snap.values["gaps"] == []
+
+
+async def _recompute_failed(setup) -> Any:
+    fas = _two_metrics()
+    setup(fas)
+    ranker = _ranker(
+        "metric", then="metric", metric="npv", metric_probabilities=_NPV_MENU, metric2="irr"
+    )
+    graph = _graph(ranker, fas=fas)
+    await _ask(graph, "Какой NPV и IRR за 2016?")
+    await _reply(graph, "1")
+    return await _reply(graph, "1")
+
+
+def _not_computed(fas: FakeFas) -> None:
+    fas.after_decision["npv"] = _missing("npv")
+
+
+def _service_error(fas: FakeFas) -> None:
+    fas.ratio_error_after_decision = FasError(500, "internal")
+
+
+@pytest.mark.parametrize("setup", [_not_computed, _service_error])
+async def test_a_failed_recompute_after_the_service_question_names_the_second_part(
+    caplog: pytest.LogCaptureFixture, setup: Any
+) -> None:
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _recompute_failed(setup)
+    assert snap.next == ()
+    assert "Выбор записан." in snap.values["draft"]
+    assert "Про irr спросите отдельно." in snap.values["draft"]
+    assert "then_unanswered:metric" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert (
+        "router then unanswered reason=recompute_failed then=metric metric2=irr"
+        in _warnings(caplog)
+    )
+
+
+async def test_a_failed_recompute_without_a_second_part_adds_nothing() -> None:
+    fas = _two_metrics()
+    fas.ratio_error_after_decision = FasError(500, "internal")
+    ranker = _ranker("metric", metric="npv", metric_probabilities=_NPV_MENU)
+    graph = _graph(ranker, fas=fas)
+    await _ask(graph, "Какой NPV за 2016?")
+    await _reply(graph, "1")
+    snap = await _reply(graph, "1")
+    assert not any(str(gap).startswith("then_unanswered") for gap in snap.values["gaps"])
+
+
+async def _closed_service_question(reason: str):
+    """Пауза вопроса сервиса с `then`; ответ закрывает её по причине `reason`."""
+    fas = _two_metrics()
+    registry = MemoryBookRegistry({owner_key("local", "local"): [JOB]})
+    if reason == "binding_conflict":
+        fas.decision_error = FasError(409, "binding_conflict")
+    if reason == "refused":
+        fas.decision_error = FasError(422, "validation_failed")
+    ranker = _ranker(
+        "metric", then="metric", metric="npv", metric_probabilities=_NPV_MENU, metric2="irr"
+    )
+    graph = _graph(ranker, fas=fas, registry=registry)
+    await _ask(graph, "Какой NPV и IRR за 2016?")
+    await _reply(graph, "1")
+    if reason == "not_owner":
+        # Пока вопрос висит, разметку книги перехватил другой пользователь.
+        registry._owners[JOB] = "someone-else"
+    return await _reply(graph, "1")
+
+
+@pytest.mark.parametrize("reason", ["not_owner", "binding_conflict", "refused"])
+async def test_any_closing_of_the_service_question_names_the_second_part(
+    caplog: pytest.LogCaptureFixture, reason: str
+) -> None:
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _closed_service_question(reason)
+    assert snap.next == ()
+    assert snap.values["draft"].endswith("Про irr спросите отдельно.")
+    assert "then_unanswered:metric" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert (
+        f"router then unanswered reason={reason} then=metric metric2=irr" in _warnings(caplog)
+    )
+
+
+async def test_a_path_menu_answer_that_is_not_a_choice_logs_the_lost_second_part(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = _ranker(
+        "metric", kind_probabilities=_UNSURE, then="metric", metric="dscr", metric2="icr"
+    )
+    graph = _graph(ranker, model=ScriptedModel().push_text("ок"), fas=_fas())
+    await _ask(graph, "Какой DSCR и ICR за 2016?")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await graph.ainvoke(Command(resume="совсем другое"), run_config("t"), durability="sync")
+    assert "router then unanswered reason=not_a_choice then=metric metric2=icr" in _warnings(
+        caplog
+    )
+
+
+async def test_declining_the_metric_menu_logs_the_lost_second_part(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = _ranker(
+        "metric",
+        then="metric",
+        metric="dscr",
+        metric_probabilities={"dscr": 0.40, "icr": 0.30},
+        metric2="icr",
+    )
+    model = ScriptedModel().push_text("ок")
+    graph = _graph(ranker, model=model, fas=_fas(), parser=_traffic_parser())
+    await _ask(graph, "Какой DSCR и ICR за 2016?")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await graph.ainvoke(Command(resume="0"), run_config("t"), durability="sync")
+    assert "router then unanswered reason=declined then=metric metric2=icr" in _warnings(caplog)
+
+
+async def test_a_metric_that_falls_back_to_the_row_logs_the_lost_second_part(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = _ranker("metric", then="metric", metric="dscr", metric2="icr")
+    graph = _graph(ranker, fas=None, parser=_traffic_parser())
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _ask(graph, _ROW_QUESTION)
+    assert "router then dropped reason=metric_fallback_row then=metric" in _warnings(caplog)
+
+
+async def test_an_auto_taken_single_option_does_not_say_chosen_by_user(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("metric", kind_probabilities=_SINGLE_METRIC, metric="dscr",
+                    metric_probabilities={"dscr": 0.10})
+        .push_metric("dscr", {"dscr": 0.40, "icr": 0.30})
+    )
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _ask(_graph(ranker, fas=_fas()), "Какой показатель?")
+    assert "metric ask options=2 reason=single_option" in _lines(caplog)
+    assert "metric ask options=2 reason=chosen_by_user" not in _lines(caplog)
