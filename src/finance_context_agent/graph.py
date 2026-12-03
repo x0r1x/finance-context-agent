@@ -111,6 +111,11 @@ class AgentState(TypedDict, total=False):
     draft: str
     # Текст, который сверка чисел не видит (определение метрики); check приписывает его после неё.
     appendix: str
+    # Строки о невыполненной части вопроса (режим, вторая часть): ``check`` дописывает их
+    # к ответу всегда, в том числе к отказу сверки, в отличие от ``appendix``.
+    unmet_note: str
+    # Режим паузы, от которой человек отказался («0»): ход, который ответит вместо неё, его скажет.
+    unmet_carry: list[str]
     citations: list[dict[str, Any]]
     gaps: list[str]
     # Предупреждения сервисов ({"source", "metric", "code", "message"}) и то, что агент принял сам
@@ -282,8 +287,10 @@ def build_graph(
         config: RunnableConfig,
         force: bool = False,
         chosen: bool = False,
+        mode: str = "",
         then: str = "",
         metric2: str = "",
+        miss: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """Метрика из сервиса анализа: метрику выбирает CLM, значения строит код.
 
@@ -291,19 +298,31 @@ def build_graph(
         меню). Проверка ``kind`` не нужна, а исход (меню или значения) не откладывается за ход
         строки. ``chosen``: путь выбрал именно человек; только тогда отказ без показателя —
         ответ без числа. Автовыбор единственного варианта — решение роутера: отказ уходит
-        в ход строки. ``then`` и ``metric2`` — что роутер понял до меню пути: вторая метрика
-        считается после первой.
+        в ход строки.
+        ``mode``: режим хода (``why`` или ``compare``), известный до уточнения показателя: он
+        идёт в меню и в значения. Правила по словам режима не знают (``""``).
+        ``then`` и ``metric2``: вторая часть вопроса, которую этот ход не ответит сам
+        (``_unanswered_then``), и второй показатель: их несёт пауза, а применяет ``_after_first``.
+        ``miss``: сюда кладётся причина, по которой вернулось ``None`` (``_NOT_DONE``).
         """
         then = second_part(then)
 
         def unmet(reason: str) -> dict[str, Any] | None:
             # Человек выбрал «показатель» сам: ответ строкой без сказанной причины недопустим.
             if not force:
+                _miss(miss, _MISS_REASON.get(reason, reason))
                 return None
             if not chosen and reason != "catalog_unavailable":
                 logger.warning("router auto_choice metric unmet reason=%s fallback=row", reason)
             return _without_metrics(
-                reason, state, messages, job_id=job_id, book_name=book_name, chosen=chosen
+                reason,
+                state,
+                messages,
+                job_id=job_id,
+                book_name=book_name,
+                chosen=chosen,
+                mode=mode,
+                miss=miss,
             )
 
         skip = (
@@ -321,7 +340,10 @@ def build_graph(
             logger.info("metric skip reason=%s", skip)
             # no_ranker и declined при выборе человека не бывает: меню пути строит роутер,
             # а отказ от показателя закрывает ход до меню.
-            return unmet(skip) if skip in ("no_fas", "no_book") else None
+            if skip in ("no_fas", "no_book"):
+                return unmet(skip)
+            _miss(miss, _MISS_REASON.get(skip, skip))
+            return None
         loaded = await _load_metrics(owner)
         if loaded is None:
             return unmet("catalog_unavailable")
@@ -361,6 +383,7 @@ def build_graph(
             kind_decision.get("act") != "take" or kind_decision.get("key") != "metric"
         ):
             logger.info("metric not_chosen reason=kind_not_metric")
+            _miss(miss, "no_leader")
             return None
         if decision.get("act") == "menu":
             menu = [key for key in decision.get("keys") or [] if key in definitions]
@@ -374,8 +397,9 @@ def build_graph(
                 definitions,
                 job_id=job_id,
                 book_name=book_name,
-                then=then if force else "",
-                metric2=metric2 if force else "",
+                mode=mode,
+                then=then,
+                metric2=metric2,
             )
             if force:
                 logger.info(
@@ -402,6 +426,8 @@ def build_graph(
             definition=definitions[metric],
             config=config,
             defer=not force,
+            why=mode == "why",
+            compare=mode == "compare",
         )
         # Показатель выбрала модель, а не человек: это допущение агента.
         reply["assumptions"] = _union(
@@ -413,6 +439,7 @@ def build_graph(
             reply,
             state,
             messages,
+            mode=mode,
             then=then,
             metric=metric,
             second_metric=metric2,
@@ -559,9 +586,6 @@ def build_graph(
                 if after_decision:
                     raise _NotRecomputed(gap, gap_ids, "not_computed", warns)
                 return deferrable("gap", spoken(gap, gaps=gap_ids))
-            if why or compare:
-                # Режим хода живёт в паузе: после ответа человека его возьмёт ``ask_user``.
-                ask = {**ask, "mode": "why" if why else "compare"}
             asked_about = (
                 "Сервис анализа спрашивает, какая строка книги соответствует понятию "
                 f"«{ask['subject']}» (нужно для {metric}). "
@@ -601,6 +625,8 @@ def build_graph(
                 ask["subject"],
                 len(ask["options"]),
             )
+            # Режим хода и вторую часть вопроса в паузу кладёт ``_after_first`` (одно место):
+            # после ответа человека их возьмёт ``ask_user``.
             return deferrable(
                 "concept_ask",
                 {
@@ -1374,9 +1400,19 @@ def build_graph(
             logger.info("ask answered kind=%s choice=%s", ask_kind, picked["kind"])
         if picked is not None and ask.get("kind") in _METRIC_ASKS:
             if picked["kind"] == "absent":
-                logger.info("ask closed reason=declined kind=%s", ask_kind)
+                logger.info(
+                    "ask closed reason=declined kind=%s mode=%s", ask_kind, ask.get("mode") or "-"
+                )
                 _lost_second_part(ask, "declined")
-                # Метрика не нужна: ход строки с исходным вопросом, а не с «0».
+                why, compare, left, _ = _resumed(ask)
+                mode = "why" if why else "compare" if compare else ""
+                raw_mode = str(ask.get("mode") or "")
+                if raw_mode not in _ASK_MODES:
+                    # Неизвестный режим несём как есть: ответ скажет строку и gap с ним.
+                    mode, left = raw_mode, ""
+                # Метрика не нужна: ход строки с исходным вопросом, а не с «0». Режим паузы и
+                # вторая часть не теряются: ход, который ответит вместо неё, скажет, что
+                # их не выполнил.
                 return {
                     **new_turn_input(str(state.get("question") or "")),
                     "messages": messages,
@@ -1384,6 +1420,7 @@ def build_graph(
                     "user_question": "",
                     "asked_questions": [],
                     "metric_declined": True,
+                    "unmet_carry": [mode, left] if mode or left else [],
                 }
             metric = str(picked["option"]["metric"])
             definition = await _card_definition(owner, metric)
@@ -1391,7 +1428,7 @@ def build_graph(
             question = str(state.get("question") or "")
             job_id = str(state.get("job_id") or "")
             book_name = str(state.get("book_name") or "")
-            why, compare, unknown = _ask_mode(ask)
+            why, compare, left, metric2 = _resumed(ask)
             payload = await _metric_reply(
                 state,
                 messages,
@@ -1405,34 +1442,31 @@ def build_graph(
                 why=why,
                 compare=compare,
             )
-            if unknown and not payload.get("ask"):
-                payload = _first_with_note(
-                    payload, messages, _WHY_THEN_LATER, f"then_unanswered:{unknown}"
-                )
-            elif why or compare:
-                # Режим хода (почему / сравнить) отвечает свою часть, вторая остаётся только в логе.
-                _lost_second_part(ask, "mode_first")
-            else:
-                then, second_metric = _second_part(ask)
-                payload = await _after_first(
-                    payload,
-                    state,
-                    messages,
-                    then=then,
-                    metric=metric,
-                    second_metric=second_metric,
-                    definition_of=lambda metric_id: _card_definition(owner, metric_id),
-                    question=question,
-                    job_id=job_id,
-                    book_name=book_name,
-                    owner=owner,
-                    config=config,
-                )
+            payload = await _after_first(
+                payload,
+                state,
+                messages,
+                mode=_mode_name(why, compare),
+                then=left,
+                metric=metric,
+                second_metric=metric2,
+                definition_of=lambda metric_id: _card_definition(owner, metric_id),
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                owner=owner,
+                config=config,
+            )
             return {"ask": {}, "user_question": "", **payload}
         if picked is None:
             # Не ответ на вопрос: пауза закрыта, текст идёт обычным новым вопросом.
             closed_reason = "no_fas" if fas is None else "not_a_choice"
-            logger.info("ask closed reason=%s kind=%s", closed_reason, ask_kind)
+            logger.info(
+                "ask closed reason=%s kind=%s mode=%s",
+                closed_reason,
+                ask_kind,
+                ask.get("mode") or "-",
+            )
             _lost_second_part(ask, closed_reason)
             return {
                 **new_turn_input(text),
@@ -1619,8 +1653,7 @@ def build_graph(
                 outcome.code,
             )
         definition = await _card_definition(owner, metric)
-
-        why, compare, unknown = _ask_mode(ask)
+        why, compare, left, metric2 = _resumed(ask)
         try:
             payload = await _metric_reply(
                 state,
@@ -1636,10 +1669,6 @@ def build_graph(
                 why=why,
                 compare=compare,
             )
-            if unknown and not payload.get("ask"):
-                payload = _first_with_note(
-                    payload, messages, _WHY_THEN_LATER, f"then_unanswered:{unknown}"
-                )
         except _NotRecomputed as exc:
             logger.warning(
                 "fas recompute failed after decision job_id=%s metric=%s code=%s",
@@ -1668,19 +1697,15 @@ def build_graph(
                 list(state.get("warnings") or []), metric, exc.code
             )
             return reply
-        if why or compare or unknown:
-            # Режим хода (почему / сравнить) отвечает свою часть, вторая остаётся только в логе.
-            _lost_second_part(ask, "mode_first")
-            return {**done, **payload}
-        # Вопрос сервиса анализа мог прервать ход, где роутер понял и вторую часть вопроса.
-        then, second_metric = _second_part(ask)
+        # Вопрос сервиса анализа мог прервать ход, где роутер понял режим и вторую часть вопроса.
         payload = await _after_first(
             payload,
             state,
             messages,
-            then=then,
+            mode=_mode_name(why, compare),
+            then=left,
             metric=metric,
-            second_metric=second_metric,
+            second_metric=metric2,
             definition_of=lambda metric_id: _card_definition(owner, metric_id),
             question=str(state.get("question") or ""),
             job_id=job_id,
@@ -1703,6 +1728,18 @@ def build_graph(
                 then,
                 second_metric or "-",
             )
+
+    def _resumed(ask: dict[str, Any]) -> tuple[bool, bool, str, str]:
+        """Из паузы: ``(why, compare, неотвеченная вторая часть, второй показатель)``.
+
+        Единственное место чтения: роутер выключен после паузы — вторая часть и второй
+        показатель не действуют (``_second_part``), режим хода остаётся.
+        """
+        why, compare, left = _ask_mode(ask)
+        then, metric2 = _second_part(ask)
+        if ask.get("then") and not then:
+            left = ""
+        return why, compare, left, metric2
 
     def _second_part(ask: dict[str, Any]) -> tuple[str, str]:
         """``then`` и ``metric2`` из паузы; пауза старого формата — без них."""
@@ -2548,11 +2585,13 @@ def build_graph(
         owner: str,
         config: RunnableConfig,
         assumed: list[dict[str, Any]],
+        rules_gap: list[Unmet],
     ) -> Any:
         """Путь по ответу CLM: ответ хода, ``None`` (цикл модели) или ``_RULES`` (правила).
 
         ``assumed``: допущения пути. Путь может кончиться и без ответа (цикл модели, правила),
         поэтому допущение кладётся сюда, а ``model_node`` дописывает его в итоговое состояние.
+        ``rules_gap``: режим, который путь не выполнил (см. ``_follow``).
         """
         try:
             route = await _route(question, job_id=job_id, owner=owner)
@@ -2593,6 +2632,7 @@ def build_graph(
                 owner=owner,
                 config=config,
                 catalog=None,
+                rules_gap=rules_gap,
             )
         keys = [key for key in route.kind_decision.get("keys") or [] if key in PATH_LABELS]
         if act == "menu" and len(keys) == 1:
@@ -2617,9 +2657,11 @@ def build_graph(
                 owner=owner,
                 config=config,
                 catalog=None,
+                chosen=False,
                 then=route.then,
                 metric2=route.metric2,
                 answered=answered,
+                rules_gap=rules_gap,
             )
             # «Пошёл единственным путём» верно, только если ответил именно он, а не запасной.
             used = answered[-1] if answered else "-"
@@ -2631,7 +2673,11 @@ def build_graph(
                 )
             return followed
         if act == "menu" and keys:
-            ask = path_menu_ask(keys, then=route.then, metric2=route.metric2)
+            ask = path_menu_ask(
+                keys,
+                then=route.then if route.then in _ASK_THENS else "",
+                metric2=route.metric2,
+            )
             logger.info("router ask options=%d", len(keys))
             return _ask_payload(
                 state, messages, ask, path_menu_text(ask), job_id=job_id, book_name=book_name
@@ -2648,6 +2694,8 @@ def build_graph(
         job_id: str,
         book_name: str,
         chosen: bool = False,
+        mode: str = "",
+        miss: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """Вопрос про показатель, а показателя нет: что делать (одно место для всех путей).
 
@@ -2655,12 +2703,15 @@ def build_graph(
         «показатель» выбрал человек, поэтому любая причина из ``_METRIC_UNMET`` — ответ без
         числа, со своим текстом и gap. Иначе (выбор роутера, kind мог быть неверным) остальные
         причины — ``None``: ход строки или цикл модели.
+        ``mode``: режим хода; отказ без числа ещё и говорит, что режим не выполнен.
+        ``miss``: сюда кладётся причина (``_NOT_DONE``), по которой ответа пути нет.
         """
+        _miss(miss, _MISS_REASON.get(reason, reason))
         said = _METRIC_UNMET.get(reason)
         if said is not None and (chosen or reason == "catalog_unavailable"):
             logger.warning("router path=metric reason=%s", reason)
             text, gap = said
-            return _spoken(
+            refusal = _spoken(
                 messages,
                 text,
                 steps=list(state.get("steps") or []),
@@ -2669,6 +2720,15 @@ def build_graph(
                 evidence=list(state.get("evidence") or []),
                 gaps=[gap],
             )
+            if mode:
+                logger.warning("router %s unanswered reason=%s", mode, reason)
+                refusal = _first_with_note(
+                    refusal,
+                    messages,
+                    _not_done_text(mode, _MISS_REASON.get(reason, reason)),
+                    f"then_unanswered:{mode}",
+                )
+            return refusal
         # Причина уже в строке «router metrics skipped reason=…» этого хода.
         logger.info("router path=metric reason=no_metrics")
         return None
@@ -2694,6 +2754,7 @@ def build_graph(
         state: dict[str, Any],
         messages: list[dict[str, Any]],
         *,
+        mode: str,
         then: str,
         metric: str,
         second_metric: str,
@@ -2704,34 +2765,26 @@ def build_graph(
         owner: str,
         config: RunnableConfig,
     ) -> dict[str, Any]:
-        """Что роутер понял в вопросе сверх первого показателя: «ещё один» (``then=metric``).
+        """Что роутер понял в вопросе сверх первого показателя: режим хода и вторая часть.
 
-        Один код для прямого пути и для продолжения любой паузы пути «показатель» (меню пути,
-        меню показателя, вопрос сервиса анализа): ``then`` и ``metric2`` живут в паузе.
+        Единственное место для прямого пути и для продолжения любой паузы пути «показатель»
+        (меню пути, меню показателя, вопрос сервиса анализа): режим ``mode`` (``why`` /
+        ``compare``), ``then`` и ``metric2`` живут в паузе (``_ask_with_mode``).
         ``first`` — ответ по первому показателю ``metric``: посчитанный или новая пауза; новая
         пауза получает эти поля дальше, и вторая часть применяется после неё этой же функцией.
+        ``then`` — вторая часть, которую режим не ответит (``_unanswered_then``); без режима
+        это ``metric``: второй показатель ``second_metric`` считается после первого.
         """
         then = second_part(then)
-        if then not in ("metric", "why", "compare"):
-            return first
         if first.get("ask"):
-            # Первый показатель ещё спрашивает человека: вторая часть ждёт в паузе.
-            ask = dict(first["ask"])
-            ask["then"] = then
-            if second_metric:
-                ask["metric2"] = second_metric
-            first["ask"] = ask
-            logger.info(
-                "router then carried_in_pause then=%s metric2=%s kind=%s",
-                then,
-                second_metric or "-",
-                ask.get("kind"),
-            )
+            # Первый показатель ещё спрашивает человека: режим и вторая часть ждут в паузе.
+            if mode or then:
+                first["ask"] = _ask_with_mode(first["ask"], mode, then, second_metric)
             return first
-        if then in ("why", "compare"):
-            # Пути «почему» и «сравнить» после показателя вводит фаза 6.
-            logger.info("router then skipped then=%s reason=not_in_phase5", then)
-            return _first_with_note(first, messages, _WHY_THEN_LATER, f"then_unanswered:{then}")
+        if mode or then != "metric":
+            # Разложение или разница уже в ответе (или причина, почему их нет, в логе
+            # ``why skipped`` / ``compare skipped``). Вторую часть ход не отвечает: говорим.
+            return _then_note(first, messages, then, f"{mode}_first" if mode else "unknown_mode")
         if not second_metric or second_metric == metric:
             reason = "same_metric" if second_metric else "second_not_taken"
             logger.warning("router then_metric skipped reason=%s", reason)
@@ -2796,10 +2849,11 @@ def build_graph(
         config: RunnableConfig,
         why: bool = False,
         compare: bool = False,
+        miss: list[str] | None = None,
     ) -> PathResult | None:
         """Путь «показатель» по ответу роутера.
 
-        ``None``: показателя нет, дальше ход строки или цикл модели.
+        ``miss``: сюда кладётся причина, по которой вернулось ``None`` (``_NOT_DONE``).
         ``why``: вопрос «почему» по показателю: значения и разложение по входам. Так же идёт
         ``then: why`` после показателя.
         ``compare``: сравнение показателя за два периода. Так же идёт ``then: compare``.
@@ -2809,9 +2863,18 @@ def build_graph(
         asked_compare = (compare or route.then == "compare") and not why
         why = why or (route.then == "why" and not asked_compare)
         compare = asked_compare
+        mode = "why" if why else "compare" if compare else ""
+        # Вторая часть, которую режим не ответит: в паузу и в строку ответа (одно правило).
+        left = _unanswered_then(mode, route.then)
         if not route.definitions:
             return _without_metrics(
-                route.metrics_skipped, state, messages, job_id=job_id, book_name=book_name
+                route.metrics_skipped,
+                state,
+                messages,
+                job_id=job_id,
+                book_name=book_name,
+                mode=mode,
+                miss=miss,
             )
         decision = route.metric_decision
         if decision.get("act") == "menu":
@@ -2819,6 +2882,7 @@ def build_graph(
             menu = [key for key in decision.get("keys") or [] if key in route.definitions]
             if not menu:
                 logger.info("router path=metric reason=empty_menu")
+                _miss(miss, "no_leader")
                 return None
             logger.info("router metric ask options=%d", len(menu))
             return _metric_menu_payload(
@@ -2828,13 +2892,14 @@ def build_graph(
                 route.definitions,
                 job_id=job_id,
                 book_name=book_name,
-                then=route.then,
+                mode=mode,
+                then=left,
                 metric2=route.metric2,
-                mode="why" if why else "compare" if compare else "",
             )
         metric = str(decision.get("key") or "")
         if decision.get("act") != "take" or metric not in route.definitions:
             logger.info("router path=metric reason=no_leader")
+            _miss(miss, "no_leader")
             return None
         first = await _metric_reply(
             state,
@@ -2853,22 +2918,12 @@ def build_graph(
         first["assumptions"] = _union(
             first.get("assumptions"), [_assumption("metric_chosen", "metric", metric)]
         )
-        if why:
-            # Разложение уже в ответе (или причина, почему его нет, в логе ``why skipped``).
-            return first
-        if compare:
-            if route.then not in ("none", "compare") and not first.get("ask"):
-                # Вторую часть вопроса этот ход не отвечает: говорим об этом.
-                logger.info("router then skipped then=%s reason=compare_first", route.then)
-                return _first_with_note(
-                    first, messages, _WHY_THEN_LATER, f"then_unanswered:{route.then}"
-                )
-            return first
         return await _after_first(
             first,
             state,
             messages,
-            then=route.then,
+            mode=mode,
+            then=left,
             metric=metric,
             second_metric=route.metric2,
             definition_of=_known_definition(route.definitions),
@@ -2897,6 +2952,7 @@ def build_graph(
         then: str = "",
         metric2: str = "",
         answered: list[str] | None = None,
+        rules_gap: list[Unmet] | None = None,
     ) -> Any:
         """Идёт по выбранному пути: ответ хода, ``None`` (цикл модели) или ``_RULES`` (правила).
 
@@ -2905,17 +2961,57 @@ def build_graph(
         человек в меню пути, ``False`` — код (единственный вариант меню, решение роутера).
         Это явный признак, а не вывод из ``route``: от него зависит, ответит ли путь
         «показатель» отказом без числа или уйдёт в ход строки.
-        ``then`` и ``metric2`` — что роутер понял до меню (только для пути «показатель»).
+        ``then`` и ``metric2`` — что роутер понял до меню (только для пути «показатель»): их
+        принесла пауза меню видов в ``state.route``, когда путь выбрал человек (``route`` пуст).
         ``answered``: сюда кладётся, чем ответил ход: ключ пути или ``llm`` / ``rules`` — запасной
         путь (``books`` и ``other`` отвечают циклом модели, это их собственный путь).
+        ``rules_gap``: сюда кладётся запись ``(режим, причина, вторая часть)``, когда «почему»
+        ушло в ход строки или сравнение в правила: их ответ режим не выполнил, и он это скажет.
         """
 
         def used(name: str) -> None:
             if answered is not None:
                 answered.append(name)
 
+        # Вторая часть вопроса по роутеру: если путь выбрал человек, её принесла пауза меню видов.
+        router_then = route.then if route is not None else then
+
+        async def by_metric(mode: str, miss: list[str]) -> PathResult | None:
+            """Показатель для хода ``why`` / ``compare``: путь роутера или выбор человека."""
+            if route is None:
+                return await _metric_turn(
+                    state,
+                    messages,
+                    question=question,
+                    job_id=job_id,
+                    book_name=book_name,
+                    owner=owner,
+                    config=config,
+                    force=True,
+                    mode=mode,
+                    then=_unanswered_then(mode, then),
+                    miss=miss,
+                )
+            return await _metric_path(
+                route,
+                state,
+                messages,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                owner=owner,
+                config=config,
+                why=mode == "why",
+                compare=mode == "compare",
+                miss=miss,
+            )
+
+        miss: list[str] = []
         if kind == "metric":
             if route is None:
+                # Как ``_metric_path``: режим берётся из ``then`` (why / compare), а вторая часть
+                # ``metric`` без режима называется строкой.
+                metric_mode = router_then if router_then in ("why", "compare") else ""
                 payload = await _metric_turn(
                     state,
                     messages,
@@ -2926,8 +3022,10 @@ def build_graph(
                     config=config,
                     force=True,
                     chosen=chosen,
-                    then=then,
+                    mode=metric_mode,
+                    then=_unanswered_then(metric_mode, router_then),
                     metric2=metric2,
+                    miss=miss,
                 )
             else:
                 payload = await _metric_path(
@@ -2939,44 +3037,34 @@ def build_graph(
                     book_name=book_name,
                     owner=owner,
                     config=config,
+                    miss=miss,
                 )
             if payload is not None:
                 logger.info("router path=metric via=code")
                 used("metric")
                 return payload
             logger.warning("router path=metric fallback=row")
+            if rules_gap is not None and router_then in ("why", "compare", "metric"):
+                # Вторая часть вопроса (или режим) после показателя без ответа: ход строки её не
+                # выполняет, ответ скажет об этом. «Ещё один показатель» — запись без режима.
+                reason = miss[-1] if miss else "no_payload"
+                rules_gap.append(
+                    (router_then, reason, "") if router_then != "metric" else ("", reason, "metric")
+                )
             lost = second_part(then) or (second_part(route.then) if route is not None else "")
             if lost:
                 logger.warning("router then dropped reason=metric_fallback_row then=%s", lost)
             kind = "row"
         elif kind == "why":
-            decision = route.metric_decision if route is not None else {}
-            if route is None:
-                skip = "no_route"
-            elif not job_id:
-                skip = "no_book"
-            elif decision.get("act") != "take":
-                skip = "not_take"
-            elif decision.get("key") not in route.definitions:
-                skip = "no_definition"
+            why_gap = "no_book"
+            if not job_id:
+                logger.info("router path=why metric=none reason=no_book")
             else:
-                skip = ""
-            if skip:
-                logger.info("router path=why metric=none reason=%s", skip)
-            if not skip and route is not None:
-                # «Почему» про показатель, который роутер выбрал уверенно: значения и входы.
+                # «Почему» про показатель: значения и входы. Меню показателя, «нет лидера» и
+                # «нет определения» решает ``_metric_path`` (или ``_metric_turn``, если путь
+                # выбрал человек): режим ``why`` доживает до ответа.
                 try:
-                    payload = await _metric_path(
-                        route,
-                        state,
-                        messages,
-                        question=question,
-                        job_id=job_id,
-                        book_name=book_name,
-                        owner=owner,
-                        config=config,
-                        why=True,
-                    )
+                    payload = await by_metric("why", miss)
                 except FasError as exc:
                     # Сервис анализа не посчитал: прежний ход зависимостей от него не зависит.
                     logger.warning(
@@ -2985,16 +3073,11 @@ def build_graph(
                         exc.code,
                     )
                     payload = None
+                    why_gap = "fas_error"
+                else:
+                    why_gap = miss[-1] if miss else "no_payload"
                 if payload is not None:
-                    if route.then in ("metric", "compare") and not payload.get("ask"):
-                        # Вторую часть вопроса этот ход не отвечает: говорим об этом.
-                        logger.info(
-                            "router then skipped then=%s reason=why_first", route.then
-                        )
-                        payload = _first_with_note(
-                            payload, messages, _WHY_THEN_LATER, f"then_unanswered:{route.then}"
-                        )
-                    logger.info("router path=why via=code")
+                    logger.info("router path=why via=%s", "code" if route else "metric_turn")
                     used("why")
                     return payload
             if job_id:
@@ -3004,37 +3087,24 @@ def build_graph(
                 if done is not None:
                     logger.info("router path=why via=code")
                     used("why")
-                    return done
+                    # Ход зависимостей отвечает на «почему», но не на вторую часть вопроса.
+                    return _then_note(
+                        done, messages, _unanswered_then("why", router_then), "why_influence"
+                    )
             logger.warning("router path=why fallback=row")
+            if rules_gap is not None:
+                # Ход строки «почему» не объясняет: ответ скажет об этом.
+                rules_gap.append(("why", why_gap, _unanswered_then("why", router_then)))
             kind = "row"
         elif kind == "compare":
-            decision = route.metric_decision if route is not None else {}
-            if route is None:
-                skip = "no_route"
-            elif not job_id:
-                skip = "no_book"
-            elif decision.get("act") != "take":
-                skip = "not_take"
-            elif decision.get("key") not in route.definitions:
-                skip = "no_definition"
+            compare_gap = "no_book"
+            if not job_id:
+                logger.info("router path=compare metric=none reason=no_book")
             else:
-                skip = ""
-            if skip:
-                logger.info("router path=compare metric=none reason=%s", skip)
-            if not skip and route is not None:
-                # Сравнение периодов показателя, который роутер выбрал уверенно.
+                # Сравнение периодов показателя; меню и «нет лидера» решает ``_metric_path``
+                # (или ``_metric_turn``, если путь выбрал человек): режим ``compare`` доживает.
                 try:
-                    payload = await _metric_path(
-                        route,
-                        state,
-                        messages,
-                        question=question,
-                        job_id=job_id,
-                        book_name=book_name,
-                        owner=owner,
-                        config=config,
-                        compare=True,
-                    )
+                    payload = await by_metric("compare", miss)
                 except FasError as exc:
                     logger.warning(
                         "router path=compare fallback=rules reason=fas_error status=%s code=%s",
@@ -3042,11 +3112,15 @@ def build_graph(
                         exc.code,
                     )
                     payload = None
+                    compare_gap = "fas_error"
                 else:
+                    compare_gap = miss[-1] if miss else "no_payload"
                     if payload is None:
-                        logger.warning("router path=compare fallback=rules reason=no_payload")
+                        logger.warning(
+                            "router path=compare fallback=rules reason=%s", compare_gap
+                        )
                 if payload is not None:
-                    logger.info("router path=compare via=code")
+                    logger.info("router path=compare via=%s", "code" if route else "metric_turn")
                     used("compare")
                     return payload
         if kind == "overview":
@@ -3080,6 +3154,11 @@ def build_graph(
             # у модели нет данных сервиса анализа, и сверка забраковала бы её числа.
             logger.info("router path=compare via=rules")
             used("rules")
+            if rules_gap is not None:
+                # Ответ правил не сравнивает: ``_model_step`` скажет об этом в ответе.
+                rules_gap.append(
+                    ("compare", compare_gap, _unanswered_then("compare", router_then))
+                )
             return _RULES
         if kind != "row":
             logger.info("router path=%s via=llm", kind)
@@ -3125,7 +3204,10 @@ def build_graph(
 
     async def model_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
         assumed: list[dict[str, Any]] = []
-        payload = await _model_step(state, config, assumed)
+        llm_gap: list[Unmet] = []
+        payload = await _model_step(state, config, assumed, llm_gap)
+        if llm_gap:
+            payload = _unmet_for_llm(payload, state, llm_gap[-1])
         if assumed:
             # Допущения пути дописываются к тому, что уже в ответе пути или в состоянии.
             payload["assumptions"] = _union(
@@ -3137,7 +3219,10 @@ def build_graph(
         return payload
 
     async def _model_step(
-        state: dict[str, Any], config: RunnableConfig, assumed: list[dict[str, Any]]
+        state: dict[str, Any],
+        config: RunnableConfig,
+        assumed: list[dict[str, Any]],
+        llm_gap: list[Unmet],
     ) -> dict[str, Any]:
         owner = _owner(config)
         messages = list(state.get("messages") or [])
@@ -3150,6 +3235,12 @@ def build_graph(
         prior_user, prior_answer = _previous_exchange(messages, question)
         book_name = str(state.get("book_name") or "")
         job_id = str(state.get("job_id") or "")
+        # Режим хода, который путь не выполнил: ответ пути или цикла модели скажет об этом.
+        rules_gap: list[Unmet] = []
+        carried = list(state.get("unmet_carry") or [])
+        if carried and not turn:
+            # Человек отказался от показателя в паузе с режимом: этот ход его не выполнит.
+            rules_gap.append((carried[0], "declined", carried[1] if len(carried) > 1 else ""))
         if not turn and not state.get("nudged"):
             catalog: list[dict[str, Any]] | None = None
             forced = state.get("route") or {}
@@ -3181,19 +3272,20 @@ def build_graph(
                     config=config,
                     catalog=None,
                     chosen=True,
+                    rules_gap=rules_gap,
                     then=str(forced.get("then") or ""),
                     metric2=str(forced.get("metric2") or ""),
                 )
                 if routed is _RULES:
-                    # Путь, которого в фазе 5 ещё нет (compare): правила по словам.
+                    # Сравнение не вышло: правила по словам.
                     use_rules = True
                     done, catalog = await _rules_prelude(
                         state, messages, question=question, job_id=job_id, book_name=book_name
                     )
                     if done is not None:
-                        return done
+                        return _unmet_answer(done, messages, rules_gap)
                 elif routed is not None:
-                    return routed
+                    return _unmet_answer(routed, messages, rules_gap)
             else:
                 if not router_on and job_id and wants_influence(question, ""):
                     done, catalog = await _influence_path(
@@ -3223,17 +3315,18 @@ def build_graph(
                         owner=owner,
                         config=config,
                         assumed=assumed,
+                        rules_gap=rules_gap,
                     )
                     if routed is _RULES:
                         done, catalog = await _rules_prelude(
                             state, messages, question=question, job_id=job_id, book_name=book_name
                         )
                         if done is not None:
-                            return done
+                            return _unmet_answer(done, messages, rules_gap)
                     else:
                         use_rules = False
                         if routed is not None:
-                            return routed
+                            return _unmet_answer(routed, messages, rules_gap)
             if use_rules:
                 ruled = await _rules_turn(
                     state,
@@ -3248,8 +3341,11 @@ def build_graph(
                     catalog=catalog,
                 )
                 if ruled is not None:
-                    return ruled
+                    return _unmet_answer(ruled, messages, rules_gap)
                 logger.info("rules empty fallback=llm")
+        if rules_gap:
+            # Ответит цикл модели: режим не выполнен, ``model_node`` донесёт это до итога.
+            llm_gap.append(rules_gap[-1])
         result = await model.complete(
             messages=[
                 _system(book_name, job_id, prior_user, prior_answer),
@@ -3450,6 +3546,10 @@ def build_graph(
             citations = []
             gaps = [gap for gap in gaps if not str(gap).startswith("number:")]
             satisfactory = not state.get("gaps")
+        unmet_note = str(state.get("unmet_note") or "").strip()
+        if unmet_note:
+            # Невыполненная часть вопроса названа всегда, и после отказа сверки тоже.
+            draft = f"{draft}\n\n{unmet_note}"
         steps.append({"kind": "verdict", "satisfactory": satisfactory, "gaps": gaps})
         messages = _publish(list(state.get("messages") or []), draft)
         verdict = {
@@ -3888,15 +3988,15 @@ def _metric_menu_payload(
     *,
     job_id: str,
     book_name: str,
+    mode: str = "",
     then: str = "",
     metric2: str = "",
-    mode: str = "",
 ) -> dict[str, Any]:
     """Ход встаёт на вопрос «какой показатель»: меню из ``menu`` или подтверждение одного.
 
     ``mode``: режим хода (``why`` или ``compare``), который доживёт до ответа человека.
-    ``then`` и ``metric2`` — что роутер понял в вопросе сверх первого показателя: они живут в
-    ``ask`` и доживают до выбора человека (``_after_first``).
+    ``then`` и ``metric2``: вторая часть вопроса, которую ход не ответит (см.
+    ``_unanswered_then``), и второй показатель; они живут в ``ask`` до ответа человека.
     """
     ask = {
         # Один вариант: вопрос-подтверждение, а не меню из одного пункта.
@@ -3908,32 +4008,206 @@ def _metric_menu_payload(
         ],
         "allow_none": True,
     }
-    if second_part(then):
-        ask["then"] = then
-    if metric2:
-        ask["metric2"] = metric2
-    if mode:
-        ask["mode"] = mode
     return _ask_payload(
-        state, messages, ask, _metric_ask_text(ask), job_id=job_id, book_name=book_name
+        state,
+        messages,
+        _ask_with_mode(ask, mode, then, metric2),
+        _metric_ask_text(ask),
+        job_id=job_id,
+        book_name=book_name,
     )
 
 
 _ASK_MODES = ("", "why", "compare")
+_ASK_THENS = ("metric", "why", "compare")
+# Вторая часть вопроса, которую режим хода не отвечает: ``then`` роутера по режимам.
+# Без режима ход отвечает значениями, а ``metric`` («и ещё один») считает ``_after_first``.
+_UNANSWERED_THEN = {"": ("metric",), "why": ("metric", "compare"), "compare": ("why", "metric")}
+# Причины, по которым нет показателя (``_METRIC_UNMET``), в названиях ``_NOT_DONE``.
+_MISS_REASON = {
+    "no_fas": "unavailable",
+    "no_ranker": "clm_failed",
+    "catalog_unavailable": "unavailable",
+    "empty_catalog": "unavailable",
+    "too_many_options": "clm_failed",
+    "empty_menu": "no_leader",
+}
+
+
+def _unanswered_then(mode: str, then: str) -> str:
+    """Какую вторую часть вопроса ход в режиме ``mode`` не ответит; пусто, если все отвечены.
+
+    Одно правило для хода без паузы, для паузы и для продолжения после неё.
+    """
+    if then and then != "none" and then not in _ASK_THENS:
+        # Значение пришло от роутера, а не из текста вопроса: его можно писать в лог.
+        logger.warning("router then unknown then=%s", then)
+    return then if then in _UNANSWERED_THEN.get(mode, ()) else ""
+
+
+def _ask_with_mode(
+    ask: dict[str, Any], mode: str, then: str = "", metric2: str = ""
+) -> dict[str, Any]:
+    """Пауза несёт режим хода, вторую часть вопроса и второй показатель.
+
+    После ответа человека их читает ``_ask_mode``. Единственное место, где они пишутся в ``ask``.
+    Без режима живёт только ``then=metric`` с ``metric2``: второй показатель считается после
+    первого. Иная вторая часть без режима в паузе жить не может.
+    """
+    carried = {**ask, "mode": mode} if mode else dict(ask)
+    if not then:
+        return carried
+    if mode:
+        logger.info("router then skipped then=%s reason=paused", then)
+        carried["then"] = then
+        return carried
+    if then != "metric":
+        # Пауза без режима вторую часть не несёт: продолжение её не скажет.
+        logger.warning("router then lost then=%s reason=pause_without_mode", then)
+        return carried
+    carried["then"] = then
+    if metric2:
+        carried["metric2"] = metric2
+    logger.info(
+        "router then carried_in_pause then=%s metric2=%s kind=%s",
+        then,
+        metric2 or "-",
+        carried.get("kind"),
+    )
+    return carried
 
 
 def _ask_mode(ask: dict[str, Any]) -> tuple[bool, bool, str]:
-    """Режим хода из паузы: ``(why, compare, неизвестный режим)``.
+    """Режим хода из паузы: ``(why, compare, неотвеченная вторая часть)``.
 
     Вопрос хода («почему», «сравнить») должен дожить до продолжения после любой паузы
-    показателя. Неизвестное значение не угадываем: ответ значениями и строка о второй части.
+    показателя. Неизвестное значение режима или ``then`` не угадываем: ответ значениями и
+    строка о второй части с этим значением. Паузы старого формата (без ``then``) читаются
+    как раньше.
     """
     mode = str(ask.get("mode") or "")
-    if mode in _ASK_MODES:
-        logger.info("ask resumed mode=%s", mode or "value")
-        return mode == "why", mode == "compare", ""
-    logger.warning("ask mode unknown")
-    return False, False, mode
+    then = str(ask.get("then") or "")
+    if mode not in _ASK_MODES:
+        logger.warning("ask mode unknown mode=%s", mode)
+        return False, False, mode
+    if then and then not in _ASK_THENS:
+        logger.warning("ask then unknown")
+        return mode == "why", mode == "compare", then
+    left = _unanswered_then(mode, then)
+    logger.info("ask resumed mode=%s then=%s", mode or "value", left or "-")
+    return mode == "why", mode == "compare", left
+
+
+def _mode_name(why: bool, compare: bool) -> str:
+    """Режим хода строкой: ``why``, ``compare`` или пусто."""
+    return "why" if why else "compare" if compare else ""
+
+
+# Строка ответа, когда режим хода (сравнение, «почему») не выполнен: режим → причина → текст.
+_NOT_DONE_HEAD = {"compare": "Сравнение не сделал", "why": "Почему — не разобрал"}
+# Показатель не определён: что назвать, зависит от режима.
+_NAME_METRIC = {"compare": "назовите показатель и два периода.", "why": "назовите показатель."}
+# Причины, по которым путь показателя не дал ответа (их кладут ``_metric_path`` и ``_metric_turn``):
+#   no_leader — показатель не определён (нет лидера, пустое меню, вопрос не про показатель);
+#   unavailable — каталог или сервис анализа недоступен (нет клиента, пустой каталог);
+#   clm_failed — выбор показателя не удался (сбой CLM, вопрос не уместился в протокол);
+# плюс declined (человек ответил «0»), fas_error, no_book, no_payload (причина не названа).
+_NOT_DONE_REASONS = {
+    "unavailable": "сервис анализа недоступен.",
+    "clm_failed": "не удалось выбрать показатель.",
+    "declined": "вы не выбрали показатель.",
+    "fas_error": "сервис анализа ответил ошибкой.",
+    "no_book": "книга не открыта.",
+}
+_NOT_DONE = {
+    mode: {
+        "no_payload": f"{head}: {_NAME_METRIC[mode]}",
+        "no_leader": f"{head}: {_NAME_METRIC[mode]}",
+        **{reason: f"{head}: {text}" for reason, text in _NOT_DONE_REASONS.items()},
+    }
+    for mode, head in _NOT_DONE_HEAD.items()
+}
+
+
+def _miss(miss: list[str] | None, reason: str) -> None:
+    """Путь показателя вернул ``None`` по причине ``reason``: вызывающий скажет её в ответе."""
+    if miss is not None:
+        miss.append(reason)
+# Запись о невыполненном режиме: (режим, причина, неотвеченная вторая часть).
+Unmet = tuple[str, str, str]
+
+
+def _not_done_text(mode: str, reason: str) -> str:
+    """Текст строки о невыполненном режиме; неизвестная причина — WARNING и текст ``no_payload``."""
+    table = _NOT_DONE.get(mode)
+    if table is None:
+        # Режим из чужого или старого чекпоинта: причину не угадываем, говорим общей строкой.
+        logger.warning("router unanswered mode unknown mode=%s reason=%s", mode, reason)
+        return _WHY_THEN_LATER
+    if reason not in table:
+        logger.warning("router unanswered reason unknown mode=%s reason=%s", mode, reason)
+        reason = "no_payload"
+    return table[reason]
+
+
+def _unmet_answer(
+    payload: dict[str, Any], messages: list[dict[str, Any]], unmet: list[Unmet]
+) -> dict[str, Any]:
+    """Режим хода не выполнен (``unmet`` не пуст): ответ путей-запасных это говорит.
+
+    Пауза (меню показателя, вопрос сервиса) несёт режим и вторую часть: их выполнит ответ после
+    неё. Остальной ответ получает строку с причиной и gap ``then_unanswered:<режим>``.
+    """
+    if not unmet:
+        return payload
+    mode, reason, then = unmet[-1]
+    ask = payload.get("ask")
+    if ask:
+        logger.info("router %s mode carried reason=%s", mode or "then", reason)
+        return {**payload, "ask": _ask_with_mode(ask, mode, then)}
+    if not mode:
+        # Режима нет, не выполнена только вторая часть вопроса («и ещё один показатель»).
+        logger.warning("router then unanswered then=%s reason=%s", then, reason)
+        return _then_note(payload, messages, then, "row_fallback")
+    logger.warning("router %s unanswered reason=%s", mode, reason)
+    noted = _first_with_note(
+        payload, messages, _not_done_text(mode, reason), f"then_unanswered:{mode}"
+    )
+    return _then_note(noted, messages, then, f"{mode}_rules")
+
+
+def _unmet_for_llm(
+    payload: dict[str, Any], state: dict[str, Any], unmet: Unmet
+) -> dict[str, Any]:
+    """Ответит цикл модели: режим не выполнен, это доходит до итога через ``gaps`` и ``unmet_note``.
+
+    ``check`` ставит ``satisfactory: false`` по ``gaps`` и дописывает ``unmet_note`` к ответу.
+    """
+    mode, reason, then = unmet
+    logger.warning("router %s unanswered reason=%s via=llm", mode or "then", reason)
+    lines = [_not_done_text(mode, reason)] if mode else []
+    gaps = [f"then_unanswered:{mode}"] if mode else []
+    if then:
+        logger.info("router then skipped then=%s reason=%s_llm", then, mode or "row")
+        lines.append(_WHY_THEN_LATER)
+        gaps.append(f"then_unanswered:{then}")
+    old = str(payload.get("unmet_note", state.get("unmet_note")) or "")
+    payload["unmet_note"] = "\n".join(item for item in (old, *lines) if item)
+    payload["gaps"] = _union(payload.get("gaps", state.get("gaps")), gaps)
+    return payload
+
+
+def _then_note(
+    payload: dict[str, Any], messages: list[dict[str, Any]], then: str, reason: str
+) -> dict[str, Any]:
+    """Вторая часть вопроса без ответа: строка и gap, если ход не встал на новую паузу.
+
+    На паузе ``then`` уже в ``ask`` (``_ask_with_mode``), строку скажет ответ после неё.
+    """
+    if not then or payload.get("ask"):
+        return payload
+    logger.info("router then skipped then=%s reason=%s", then, reason)
+    return _first_with_note(payload, messages, _WHY_THEN_LATER, f"then_unanswered:{then}")
 
 
 def _ask_payload(

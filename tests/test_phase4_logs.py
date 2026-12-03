@@ -210,7 +210,7 @@ async def test_an_answer_that_is_not_a_choice_closes_the_pause_with_a_log(
     await ask._ask(graph)
     await ask._reply(graph, f"{SECRET} совсем другое")
     lines = _lines(caplog)
-    assert "ask closed reason=not_a_choice kind=concept_pick" in lines
+    assert "ask closed reason=not_a_choice kind=concept_pick mode=-" in lines
     assert not any(SECRET in line for line in lines)
 
 
@@ -220,7 +220,7 @@ async def test_a_declined_metric_menu_is_logged(caplog: pytest.LogCaptureFixture
     graph = ask._graph(fas, ranker, ask._row_miss().push_text("перевод"))
     await ask._ask(graph)
     await ask._reply(graph, "0")
-    assert "ask closed reason=declined kind=metric_pick" in _lines(caplog)
+    assert "ask closed reason=declined kind=metric_pick mode=-" in _lines(caplog)
 
 
 async def test_a_picked_option_is_logged(caplog: pytest.LogCaptureFixture) -> None:

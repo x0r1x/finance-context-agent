@@ -320,7 +320,7 @@ async def test_the_compare_kind_without_a_metric_goes_to_the_rules(
         snap = await _ask(fas, "Сравни всё", _kind_compare(), model)
     assert snap.values["draft"].startswith("Не понял, какую строку")
     assert fas.ratio_calls == []
-    assert "router path=compare metric=none reason=not_take" in _infos(caplog)
+    assert "router path=metric reason=no_leader" in _infos(caplog)
 
 
 async def test_two_books_in_the_question_go_the_books_way(
@@ -517,7 +517,7 @@ async def test_the_compare_mode_survives_a_concept_question(
         snap = await _reply(graph, "1")
     assert "dscr: 2027 к 2026 — +0.45 (+25.00%)." in snap.values["draft"]
     assert snap.values["satisfactory"] is True
-    assert "ask resumed mode=compare" in _infos(caplog)
+    assert "ask resumed mode=compare then=-" in _infos(caplog)
 
 
 def _menu_graph():
@@ -541,7 +541,7 @@ async def test_the_compare_mode_survives_the_metric_menu(
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _reply(graph, "1")
     assert "dscr: 2027 к 2026 — +0.45 (+25.00%)." in snap.values["draft"]
-    assert "ask resumed mode=compare" in _infos(caplog)
+    assert "ask resumed mode=compare then=-" in _infos(caplog)
 
 
 async def test_an_unknown_ask_mode_gives_values_and_a_note(
@@ -557,4 +557,239 @@ async def test_an_unknown_ask_mode_gives_values_and_a_note(
     assert "| 2027 | 2.25 |" in snap.values["draft"]
     assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
     assert "then_unanswered:weird" in snap.values["gaps"]
-    assert "ask mode unknown" in _warnings(caplog)
+    assert "ask mode unknown mode=weird" in _warnings(caplog)
+
+
+# --- Режим хода, известный до уточнения показателя, доживает до ответа ----------------------
+
+
+COMPARED = "dscr: 2027 к 2026 — +0.45 (+25.00%)."
+NOT_COMPARED = "Сравнение не сделал: назовите показатель и два периода."
+MENU = {"dscr": 0.40, "icr": 0.30}
+UNSURE_KIND = {"compare": 0.40, "row": 0.35, "other": 0.05}
+
+
+def _two_metrics() -> FakeFas:
+    fas = _fas()
+    fas.add_metric("icr", "Коэффициент покрытия процентов")
+    return fas
+
+
+async def _start(graph: Any, question: str) -> Any:
+    await graph.ainvoke(new_turn_input(question, JOB), run_config("t"), durability="sync")
+    return await graph.aget_state(run_config("t"))
+
+
+async def test_the_compare_kind_with_a_metric_menu_keeps_the_mode(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    graph = _graph(_kind_compare(metric=METRIC, metric_probabilities=MENU), _two_metrics())
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        paused = await _start(graph, "Сравни DSCR 2026 и 2027")
+        assert paused.next == ("ask_user",)
+        assert paused.values["ask"]["kind"] == "metric_pick"
+        assert paused.values["ask"]["mode"] == "compare"
+        snap = await _reply(graph, "1")
+    assert COMPARED in snap.values["draft"]
+    assert snap.values["satisfactory"] is True
+    assert "ask resumed mode=compare then=-" in _infos(caplog)
+    # Меню решает один раз `_metric_path`, а не дубль проверки в `_follow`.
+    assert "router path=compare metric=none reason=not_take" not in _infos(caplog)
+
+
+async def test_the_second_part_of_a_compare_survives_the_metric_menu(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = _kind_compare(then="why", metric=METRIC, metric_probabilities=MENU)
+    graph = _graph(ranker, _two_metrics())
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        paused = await _start(graph, "Сравни DSCR 2026 и 2027 и скажи почему")
+        assert paused.values["ask"]["mode"] == "compare"
+        assert paused.values["ask"]["then"] == "why"
+        assert "Вторую часть вопроса" not in paused.values["user_question"]
+        snap = await _reply(graph, "1")
+    assert COMPARED in snap.values["draft"]
+    assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+    assert "then_unanswered:why" in snap.values["gaps"]
+    assert "ask resumed mode=compare then=why" in _infos(caplog)
+
+
+async def test_an_unknown_ask_then_gives_a_note(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = _kind_compare(then="why", metric=METRIC, metric_probabilities=MENU)
+    graph = _graph(ranker, _two_metrics())
+    config = run_config("t")
+    paused = await _start(graph, "Сравни DSCR 2026 и 2027 и скажи почему")
+    await graph.aupdate_state(config, {"ask": {**paused.values["ask"], "then": "weird"}})
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "1")
+    assert COMPARED in snap.values["draft"]
+    assert "then_unanswered:weird" in snap.values["gaps"]
+    assert "ask then unknown" in _warnings(caplog)
+
+
+async def test_the_path_menu_compare_with_a_sure_metric_gives_the_difference(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("compare", kind_probabilities=UNSURE_KIND)
+        .push_metric(METRIC, {METRIC: 0.90})
+    )
+    graph = _graph(ranker, _fas())
+    paused = await _start(graph, "Сравни DSCR 2026 и 2027")
+    assert paused.values["ask"]["kind"] == "route_pick"
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "1")
+    assert COMPARED in snap.values["draft"]
+    assert "router path=compare via=metric_turn" in _infos(caplog)
+
+
+async def test_the_path_menu_compare_with_an_unsure_metric_keeps_the_mode(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("compare", kind_probabilities=UNSURE_KIND)
+        .push_metric(METRIC, MENU)
+    )
+    graph = _graph(ranker, _two_metrics())
+    await _start(graph, "Сравни DSCR 2026 и 2027")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        paused = await _reply(graph, "1")
+        assert paused.values["ask"]["kind"] == "metric_pick"
+        assert paused.values["ask"]["mode"] == "compare"
+        snap = await _reply(graph, "1")
+    assert COMPARED in snap.values["draft"]
+    assert "ask resumed mode=compare then=-" in _infos(caplog)
+
+
+async def test_a_compare_that_ends_in_the_rules_says_it_did_not_compare(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    model = ScriptedModel().push_text("перевод")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(_fas(), "Сравни всё", _kind_compare(), model)
+    assert snap.values["draft"].startswith("Не понял, какую строку")
+    assert snap.values["draft"].endswith(NOT_COMPARED)
+    assert "then_unanswered:compare" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert "router compare unanswered reason=no_leader" in _warnings(caplog)
+
+
+async def test_a_fas_error_in_the_compare_kind_says_it_did_not_compare(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = _fas()
+
+    async def broken(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise FasError(503, "dependency_unavailable", unavailable=True)
+
+    fas.ratios = broken  # type: ignore[method-assign]
+    model = ScriptedModel().push_text("перевод")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, "Сравни DSCR 2026 и 2027", _kind_compare(metric=METRIC), model)
+    assert snap.values["draft"].endswith(
+        "Сравнение не сделал: сервис анализа ответил ошибкой."
+    )
+    assert "then_unanswered:compare" in snap.values["gaps"]
+    assert "router compare unanswered reason=fas_error" in _warnings(caplog)
+
+
+async def test_a_compare_without_an_open_book_goes_to_the_model_with_the_gap(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    graph = _graph(_kind_compare(), _fas(), ScriptedModel().push_text("Откройте книгу."))
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await graph.ainvoke(new_turn_input("Сравни всё", ""), run_config("t"), durability="sync")
+    snap = await graph.aget_state(run_config("t"))
+    assert "Откройте книгу." in snap.values["draft"]
+    assert "Сравнение не сделал: книга не открыта." in snap.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert "router compare unanswered reason=no_book via=llm" in _warnings(caplog)
+
+
+async def test_the_note_survives_a_number_refusal_of_the_model_answer() -> None:
+    # Модель называет число без доказательства: сверка отказывает, строка о сравнении остаётся.
+    model = ScriptedModel().push_text("DSCR равен 2.25.").push_text("DSCR равен 2.25.")
+    graph = _graph(_kind_compare(), _fas(), model)
+    await graph.ainvoke(new_turn_input("Сравни всё", ""), run_config("t"), durability="sync")
+    snap = await graph.aget_state(run_config("t"))
+    assert any(str(gap).startswith("number:") for gap in snap.values["gaps"])
+    assert "Сравнение не сделал: книга не открыта." in snap.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+
+
+@pytest.mark.parametrize(
+    ("reason", "text"),
+    [
+        ("no_payload", "назовите показатель и два периода."),
+        ("no_leader", "назовите показатель и два периода."),
+        ("unavailable", "сервис анализа недоступен."),
+        ("clm_failed", "не удалось выбрать показатель."),
+        ("declined", "вы не выбрали показатель."),
+        ("fas_error", "сервис анализа ответил ошибкой."),
+        ("no_book", "книга не открыта."),
+    ],
+)
+def test_every_reason_has_its_own_compare_and_why_text(reason: str, text: str) -> None:
+    assert graph_module._not_done_text("compare", reason) == f"Сравнение не сделал: {text}"
+    why_text = text.replace(" и два периода", "")
+    assert graph_module._not_done_text("why", reason) == f"Почему — не разобрал: {why_text}"
+
+
+async def test_a_compare_without_the_analysis_service_says_it_is_unavailable() -> None:
+    ranker = _kind_compare(metric=METRIC)
+    parser = FakeParser()
+    parser.rows[JOB] = [catalog_row("traffic", "Traffic Evolution")]
+    graph = build_graph(
+        parser,
+        ScriptedModel().push_text("перевод"),
+        InMemorySaver(),
+        Settings(_env_file=None, router_enabled=True),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
+        ranker=ranker,
+        fas=None,
+    )
+    await graph.ainvoke(
+        new_turn_input("Сравни DSCR 2026 и 2027", JOB), run_config("t"), durability="sync"
+    )
+    snap = await graph.aget_state(run_config("t"))
+    assert "Сравнение не сделал: сервис анализа недоступен." in snap.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
+
+
+async def test_a_compare_with_a_second_part_names_both_in_the_rules_answer() -> None:
+    model = ScriptedModel().push_text("перевод")
+    snap = await _ask(_fas(), "Сравни всё и скажи почему", _kind_compare(then="why"), model)
+    assert NOT_COMPARED in snap.values["draft"]
+    assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
+    assert "then_unanswered:why" in snap.values["gaps"]
+
+
+def test_a_paused_rules_answer_carries_the_mode_and_the_second_part() -> None:
+    payload = {"draft": "", "ask": {"kind": "metric_pick", "options": []}}
+    done = graph_module._unmet_answer(payload, [], [("compare", "no_payload", "why")])
+    assert done["ask"]["mode"] == "compare"
+    assert done["ask"]["then"] == "why"
+
+
+def test_an_unknown_reason_says_the_default_text_and_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
+        text = graph_module._not_done_text("compare", "weird")
+    assert text == NOT_COMPARED
+    assert "router unanswered reason unknown mode=compare reason=weird" in _warnings(caplog)
+
+
+async def test_a_compare_answered_by_the_compare_way_has_no_note() -> None:
+    snap = await _ask(_fas(), "Сравни DSCR 2026 и 2027", _kind_compare(metric=METRIC))
+    assert NOT_COMPARED not in snap.values["draft"]
+    assert "then_unanswered:compare" not in snap.values["gaps"]

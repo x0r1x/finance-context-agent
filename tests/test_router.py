@@ -224,9 +224,14 @@ async def test_the_compare_kind_without_a_metric_goes_to_the_word_rules(
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(_graph(ranker, model=model, fas=_fas()), question)
     assert expected.values["draft"].startswith("dscr\n\n| Период | Значение |")
-    assert snap.values["draft"] == expected.values["draft"]
+    # Ответ правил тот же, но к нему строка: сравнение не сделано.
+    not_compared = "Сравнение не сделал: назовите показатель и два периода."
+    assert not_compared in snap.values["draft"]
+    assert snap.values["draft"].replace(f"\n\n{not_compared}", "") == expected.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
     assert model.seen == []
-    assert "router path=compare metric=none reason=not_take" in _lines(caplog)
+    assert "router path=metric reason=no_leader" in _lines(caplog)
+    assert "router path=compare via=rules" in _lines(caplog)
 
 
 async def test_the_other_kind_goes_to_the_model() -> None:

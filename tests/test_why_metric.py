@@ -17,7 +17,14 @@ from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
-from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel, catalog_row
+from tests.fakes import (
+    FakeFas,
+    FakeParser,
+    FakeRanker,
+    ScriptedModel,
+    catalog_row,
+    observation,
+)
 
 JOB = "job-1"
 METRIC = "net_debt_ebitda"
@@ -656,7 +663,10 @@ async def test_a_why_kind_without_a_metric_keeps_the_dependents_path(
     assert snap.values["draft"].startswith("Не понял, какую строку")
     assert fas.trace_calls == []
     assert fas.ratio_calls == []
-    assert "router path=why metric=none reason=not_take" in _infos(caplog)
+    assert "router path=metric reason=no_leader" in _infos(caplog)
+    # Ход строки «почему» не объясняет: ответ говорит об этом.
+    assert "Почему — не разобрал: назовите показатель." in snap.values["draft"]
+    assert "then_unanswered:why" in snap.values["gaps"]
 
 
 async def test_a_why_kind_falls_back_to_dependents_when_ratios_fail(
@@ -678,6 +688,8 @@ async def test_a_why_kind_falls_back_to_dependents_when_ratios_fail(
         "code=dependency_unavailable"
     ) in _warnings(caplog)
     assert fas.trace_calls == []
+    assert "Почему — не разобрал: сервис анализа ответил ошибкой." in snap.values["draft"]
+    assert "then_unanswered:why" in snap.values["gaps"]
 
 
 async def test_the_why_log_has_no_labels_and_no_values(
@@ -738,4 +750,424 @@ async def test_the_why_mode_survives_a_concept_question(
         await graph.ainvoke(Command(resume="1"), run_config("t"), durability="sync")
     snap = await graph.aget_state(run_config("t"))
     assert f"| Период | {METRIC} | Чистый долг | EBITDA |" in snap.values["draft"]
-    assert "ask resumed mode=why" in _infos(caplog)
+    assert "ask resumed mode=why then=-" in _infos(caplog)
+
+
+def _concept_fas() -> FakeFas:
+    fas = _fas()
+    fas.after_decision[METRIC] = fas.analyses[METRIC]
+    absent = {
+        "metric": METRIC,
+        "axis_id": "Model!r1",
+        "period_id": "2027",
+        "status": "input_absent",
+    }
+    fas.analyses[METRIC] = {
+        "analysis_id": "a0",
+        "result_data": {"ratios": [absent]},
+        "citations": [],
+        "needs_input": [{"kind": "concept", "reason": "concept_unknown", "subject": "cfads"}],
+    }
+    fas.question_list = [
+        {
+            "question_id": "q1",
+            "kind": "concept",
+            "subject": "cfads",
+            "reason": "ambiguous",
+            "needed_by": [METRIC],
+            "status": "open",
+            "candidates": [{"binding_key": "bk1", "row_ref": "DCF|10|DCF!r3", "label": "CFADS"}],
+        }
+    ]
+    return fas
+
+
+async def test_the_second_part_survives_a_concept_question(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = FakeRanker().push("books", BOOKS).push_route("why", then="compare", metric=METRIC)
+    graph = _graph(ranker, _concept_fas())
+    await graph.ainvoke(new_turn_input(NAMED, JOB), run_config("t"), durability="sync")
+    paused = await graph.aget_state(run_config("t"))
+    assert paused.values["ask"]["mode"] == "why"
+    assert paused.values["ask"]["then"] == "compare"
+    assert "Вторую часть вопроса" not in paused.values["user_question"]
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await graph.ainvoke(Command(resume="1"), run_config("t"), durability="sync")
+    snap = await graph.aget_state(run_config("t"))
+    assert f"| Период | {METRIC} | Чистый долг | EBITDA |" in snap.values["draft"]
+    assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
+    assert "ask resumed mode=why then=compare" in _infos(caplog)
+
+
+async def _paused_why_compare(fas: FakeFas) -> tuple[Any, Any]:
+    ranker = FakeRanker().push("books", BOOKS).push_route("why", then="compare", metric=METRIC)
+    graph = _graph(ranker, fas)
+    await graph.ainvoke(new_turn_input(NAMED, JOB), run_config("t"), durability="sync")
+    return graph, run_config("t")
+
+
+async def test_the_second_part_is_named_when_the_recompute_is_not_computed() -> None:
+    fas = _concept_fas()
+    fas.after_decision[METRIC] = fas.analyses[METRIC]  # после решения всё ещё не посчитано
+    graph, config = await _paused_why_compare(fas)
+    await graph.ainvoke(Command(resume="1"), config, durability="sync")
+    snap = await graph.aget_state(config)
+    assert snap.values["draft"].startswith("Выбор записан.")
+    assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
+
+
+async def test_the_second_part_is_named_when_the_recompute_fails() -> None:
+    fas = _concept_fas()
+    graph, config = await _paused_why_compare(fas)
+
+    async def broken(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise FasError(503, "dependency_unavailable", unavailable=True)
+
+    fas.ratios = broken  # type: ignore[method-assign]
+    await graph.ainvoke(Command(resume="1"), config, durability="sync")
+    snap = await graph.aget_state(config)
+    assert "Пересчитать" in snap.values["draft"]
+    assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
+
+
+async def test_an_unknown_then_travels_to_the_next_pause() -> None:
+    fas = _concept_fas()
+    graph, config = await _paused_why_compare(fas)
+    paused = await graph.aget_state(config)
+    await graph.aupdate_state(config, {"ask": {**paused.values["ask"], "then": "weird"}})
+    # После решения сервис снова спрашивает понятие: продолжение — новая пауза.
+    fas.question_list.append({**fas.question_list[0], "question_id": "q2", "subject": "debt"})
+    fas.after_decision[METRIC] = {
+        **fas.analyses[METRIC],
+        "needs_input": [{"kind": "concept", "reason": "concept_unknown", "subject": "debt"}],
+    }
+    await graph.ainvoke(Command(resume="1"), config, durability="sync")
+    snap = await graph.aget_state(config)
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["then"] == "weird"
+    assert snap.values["ask"]["mode"] == "why"
+
+
+async def test_the_foreign_ask_gets_the_note_and_no_paused_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = FakeRanker().push("books", BOOKS).push_route("why", then="compare", metric=METRIC)
+    graph = _graph(ranker, _concept_fas())
+    # Книги нет среди своих: вопрос сервиса — справка, пауза не возвращается.
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await graph.ainvoke(
+            new_turn_input(NAMED, "other-job"), run_config("t"), durability="sync"
+        )
+    snap = await graph.aget_state(run_config("t"))
+    assert snap.next == ()
+    assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
+    assert "router then skipped then=compare reason=paused" not in _infos(caplog)
+
+
+async def test_declining_the_metric_in_a_why_menu_keeps_the_mode_in_the_answer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = FakeRanker().push("books", BOOKS).push_route(
+        "why", metric=METRIC, metric_probabilities=MENU
+    )
+    graph = _graph(ranker, _two_metrics(), ScriptedModel().push_text("перевод"))
+    paused = await _start(graph, NAMED)
+    assert paused.values["ask"]["mode"] == "why"
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "0")
+    assert "Почему — не разобрал: вы не выбрали показатель." in snap.values["draft"]
+    assert "then_unanswered:why" in snap.values["gaps"]
+    assert "ask closed reason=declined kind=metric_pick mode=why" in _infos(caplog)
+
+
+async def test_the_path_menu_keeps_the_second_part_with_a_sure_metric(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("why", then="compare", kind_probabilities=UNSURE_KIND)
+        .push_metric(METRIC, {METRIC: 0.90})
+    )
+    graph = _graph(ranker, _fas())
+    paused = await _start(graph, NAMED)
+    assert paused.values["ask"]["kind"] == "route_pick"
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "1")
+    assert DECOMPOSED in snap.values["draft"]
+    assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
+    assert "router then unknown reason=path_chosen_by_user mode=why" not in _infos(caplog)
+
+
+async def test_the_path_menu_keeps_the_second_part_with_an_unsure_metric() -> None:
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("why", then="compare", kind_probabilities=UNSURE_KIND)
+        .push_metric(METRIC, MENU)
+    )
+    graph = _graph(ranker, _two_metrics())
+    await _start(graph, NAMED)
+    paused = await _reply(graph, "1")
+    assert paused.values["ask"]["kind"] == "metric_pick"
+    assert paused.values["ask"]["mode"] == "why"
+    assert paused.values["ask"]["then"] == "compare"
+    snap = await _reply(graph, "1")
+    assert DECOMPOSED in snap.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
+
+
+KIND_PICK = {"metric": 0.40, "row": 0.35, "other": 0.05}
+
+
+async def test_the_kind_menu_metric_with_a_why_second_part_decomposes() -> None:
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("metric", then="why", kind_probabilities=KIND_PICK)
+        .push_metric(METRIC, {METRIC: 0.90})
+    )
+    graph = _graph(ranker, _fas())
+    paused = await _start(graph, NAMED)
+    assert paused.values["ask"]["kind"] == "route_pick"
+    snap = await _reply(graph, "1")
+    assert DECOMPOSED in snap.values["draft"]
+    assert "then_unanswered:why" not in snap.values["gaps"]
+
+
+async def test_the_kind_menu_metric_with_a_metric_second_part_names_it() -> None:
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("metric", then="metric", kind_probabilities=KIND_PICK)
+        .push_metric(METRIC, {METRIC: 0.90})
+    )
+    graph = _graph(ranker, _fas())
+    await _start(graph, NAMED)
+    snap = await _reply(graph, "1")
+    # Второй показатель считает ``_after_first`` (правка #30); имя не названо — говорим об этом.
+    assert "Второй показатель определить не удалось" in snap.values["draft"]
+    assert "metric2_unclear" in snap.values["gaps"]
+
+
+async def test_the_kind_menu_metric_menu_with_a_metric_second_part_says_so(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("metric", then="metric", kind_probabilities=KIND_PICK)
+        .push_metric(METRIC, MENU)
+    )
+    graph = _graph(ranker, _two_metrics())
+    await _start(graph, NAMED)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        paused = await _reply(graph, "1")
+    assert paused.values["ask"]["kind"] == "metric_pick"
+    # Вторая часть живёт в паузе и считается после ответа человека (правка #30).
+    assert paused.values["ask"]["then"] == "metric"
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert "router then carried_in_pause then=metric metric2=- kind=metric_pick" in infos
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert not [line for line in warnings if line.startswith("router then lost")]
+
+
+async def test_the_influence_answer_to_a_why_names_the_second_part() -> None:
+    from tests.test_graph import _trace, _trace_edge, _trace_node, _value_row
+
+    document = _trace(
+        [_trace_node("EBITDA!C10", "ebitda"), _trace_node("OCF!D20", "ocf", 1)],
+        [_trace_edge("OCF!D20", "EBITDA!C10")],
+    )
+    parser = FakeParser()
+    parser.rows[JOB] = [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF")]
+    parser.traces[(JOB, "ebitda")] = document
+    parser.observations[(JOB, "ocf")] = [observation("ocf", "Y1", "11", "D20", label="OCF")]
+    ranker = FakeRanker().push("books", BOOKS).push_route("why", then="compare")
+    graph = build_graph(
+        parser,
+        ScriptedModel(),
+        InMemorySaver(),
+        Settings(_env_file=None, router_enabled=True),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
+        ranker=ranker,
+        fas=_fas(),
+    )
+    await graph.ainvoke(
+        new_turn_input("На что влияет EBITDA?", JOB), run_config("t"), durability="sync"
+    )
+    snap = await graph.aget_state(run_config("t"))
+    assert "зависимост" in snap.values["draft"]
+    assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
+
+
+async def test_declining_in_a_menu_with_an_unknown_mode_names_the_value(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = FakeRanker().push("books", BOOKS).push_route(
+        "why", metric=METRIC, metric_probabilities=MENU
+    )
+    graph = _graph(ranker, _two_metrics(), ScriptedModel().push_text("перевод"))
+    config = run_config("t")
+    paused = await _start(graph, NAMED)
+    await graph.aupdate_state(config, {"ask": {**paused.values["ask"], "mode": "weird"}})
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "0")
+    assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+    assert "then_unanswered:weird" in snap.values["gaps"]
+    assert "ask mode unknown mode=weird" in [
+        r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING
+    ]
+
+
+def test_an_unknown_router_then_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    from finance_context_agent import graph as graph_module
+
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
+        assert graph_module._unanswered_then("why", "weird") == ""
+    assert "router then unknown then=weird" in [r.getMessage() for r in caplog.records]
+
+
+async def test_the_unavailable_analysis_service_is_named_in_a_why_answer() -> None:
+    ranker = FakeRanker().push("books", BOOKS).push_route("why", metric=METRIC)
+    parser = FakeParser()
+    parser.rows[JOB] = [catalog_row("traffic", "Traffic Evolution")]
+    graph = build_graph(
+        parser,
+        ScriptedModel().push_text("перевод"),
+        InMemorySaver(),
+        Settings(_env_file=None, router_enabled=True),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
+        ranker=ranker,
+        fas=None,
+    )
+    await graph.ainvoke(new_turn_input(NAMED, JOB), run_config("t"), durability="sync")
+    snap = await graph.aget_state(run_config("t"))
+    assert "Почему — не разобрал: сервис анализа недоступен." in snap.values["draft"]
+    assert "then_unanswered:why" in snap.values["gaps"]
+
+
+async def test_a_metric_kind_with_a_why_second_part_and_no_leader_says_so() -> None:
+    ranker = FakeRanker().push("books", BOOKS).push_route("metric", then="why")
+    snap = await _ask(_fas(), NAMED, ranker, ScriptedModel().push_text("перевод"))
+    assert "Почему — не разобрал: назовите показатель." in snap.values["draft"]
+    assert "then_unanswered:why" in snap.values["gaps"]
+
+
+async def test_an_old_ask_without_then_resumes_without_the_note(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = FakeRanker().push("books", BOOKS).push_route("why", then="compare", metric=METRIC)
+    graph = _graph(ranker, _concept_fas())
+    config = run_config("t")
+    await graph.ainvoke(new_turn_input(NAMED, JOB), config, durability="sync")
+    paused = await graph.aget_state(config)
+    old = {key: value for key, value in paused.values["ask"].items() if key != "then"}
+    await graph.aupdate_state(config, {"ask": old})
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await graph.ainvoke(Command(resume="1"), config, durability="sync")
+    snap = await graph.aget_state(config)
+    assert f"| Период | {METRIC} | Чистый долг | EBITDA |" in snap.values["draft"]
+    assert "Вторую часть вопроса" not in snap.values["draft"]
+    assert not [gap for gap in snap.values["gaps"] if gap.startswith("then_unanswered")]
+    assert "ask resumed mode=why then=-" in _infos(caplog)
+
+
+# --- Режим «почему», известный до уточнения показателя, доживает до ответа ------------------
+
+
+MENU = {METRIC: 0.40, "icr": 0.30}
+UNSURE_KIND = {"why": 0.40, "row": 0.35, "other": 0.05}
+DECOMPOSED = f"| Период | {METRIC} | Чистый долг | EBITDA |"
+
+
+def _two_metrics() -> FakeFas:
+    fas = _fas()
+    fas.add_metric("icr", "Коэффициент покрытия процентов")
+    return fas
+
+
+async def _start(graph: Any, question: str) -> Any:
+    await graph.ainvoke(new_turn_input(question, JOB), run_config("t"), durability="sync")
+    return await graph.aget_state(run_config("t"))
+
+
+async def _reply(graph: Any, text: str) -> Any:
+    await graph.ainvoke(Command(resume=text), run_config("t"), durability="sync")
+    return await graph.aget_state(run_config("t"))
+
+
+@pytest.mark.parametrize("then", ["none", "compare"])
+async def test_the_why_kind_with_a_metric_menu_keeps_the_mode(
+    then: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    ranker = FakeRanker().push("books", BOOKS).push_route(
+        "why", then=then, metric=METRIC, metric_probabilities=MENU
+    )
+    graph = _graph(ranker, _two_metrics())
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        paused = await _start(graph, NAMED)
+        assert paused.next == ("ask_user",)
+        assert paused.values["ask"]["kind"] == "metric_pick"
+        assert paused.values["ask"]["mode"] == "why"
+        # Вопрос-меню не получает строку о второй части: её скажет ответ.
+        assert "Вторую часть вопроса" not in paused.values["user_question"]
+        assert paused.values["ask"].get("then", "none") == then
+        snap = await _reply(graph, "1")
+    assert DECOMPOSED in snap.values["draft"]
+    assert "router path=why metric=none reason=not_take" not in _infos(caplog)
+    # Вторая часть, которую ход не ответит, доживает до ответа вместе с режимом.
+    if then == "none":
+        assert "ask resumed mode=why then=-" in _infos(caplog)
+        assert "Вторую часть вопроса" not in snap.values["draft"]
+        assert not [gap for gap in snap.values["gaps"] if gap.startswith("then_unanswered")]
+    else:
+        assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+        assert "then_unanswered:compare" in snap.values["gaps"]
+        assert f"ask resumed mode=why then={then}" in _infos(caplog)
+
+
+async def test_the_path_menu_why_with_a_sure_metric_gives_the_decomposition(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("why", kind_probabilities=UNSURE_KIND)
+        .push_metric(METRIC, {METRIC: 0.90})
+    )
+    graph = _graph(ranker, _fas())
+    paused = await _start(graph, NAMED)
+    assert paused.values["ask"]["kind"] == "route_pick"
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "1")
+    assert DECOMPOSED in snap.values["draft"]
+    assert "then_unanswered:why" not in snap.values["gaps"]
+    assert "router path=why via=metric_turn" in _infos(caplog)
+
+
+async def test_the_path_menu_why_with_an_unsure_metric_keeps_the_mode(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("why", kind_probabilities=UNSURE_KIND)
+        .push_metric(METRIC, MENU)
+    )
+    graph = _graph(ranker, _two_metrics())
+    await _start(graph, NAMED)
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        paused = await _reply(graph, "1")
+        assert paused.values["ask"]["kind"] == "metric_pick"
+        assert paused.values["ask"]["mode"] == "why"
+        snap = await _reply(graph, "1")
+    assert DECOMPOSED in snap.values["draft"]
+    assert "ask resumed mode=why then=-" in _infos(caplog)
