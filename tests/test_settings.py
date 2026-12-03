@@ -55,6 +55,7 @@ _KEYS = (
     "FAS_BASE_URL",
     "FAS_TIMEOUT_SEC",
     "FAS_WAIT_SEC",
+    "COMPARE_BOOKS_MAX",
     "OPENWEBUI_BASE_URL",
     "OPENWEBUI_API_KEY",
     "INTAKE_WAIT_SEC",
@@ -143,6 +144,56 @@ def test_out_of_range_stops_startup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OBSERVATION_CAP", "49")
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
+
+
+def test_compare_books_limit_has_a_default_and_a_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear(monkeypatch)
+    assert Settings(_env_file=None).compare_books_max == 4
+    monkeypatch.setenv("COMPARE_BOOKS_MAX", "0")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+    monkeypatch.setenv("COMPARE_BOOKS_MAX", "")
+    assert Settings(_env_file=None).compare_books_max == 4
+
+
+def test_comparing_books_must_fit_into_the_chat_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear(monkeypatch)
+    monkeypatch.setenv("FAS_WAIT_SEC", "200")
+    monkeypatch.setenv("LOCK_TTL_SEC", "900")
+    # Агент стартует, но лимит урезан: worst(n) = (n+1)*200 + 15 + n*(15+60) + 200 < 900.
+    # n=1: 400 + 15 + 75 + 200 = 690; n=2: 600 + 15 + 150 + 200 = 965. Действует 1.
+    settings = Settings(_env_file=None)
+    assert settings.compare_books_max == 4
+    assert settings.compare_books_limit() == 1
+
+
+def test_the_default_compare_limit_fits_the_lock_and_eight_books_are_cut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear(monkeypatch)
+    # Худший случай: (n + 1) * FAS_WAIT_SEC + список джоб (PARSER_TIMEOUT_SEC) один раз
+    # + n * (поиск «в сборке» PARSER_TIMEOUT_SEC + выбор CLM RANKER_TIMEOUT_SEC)
+    # + карточка метрики FAS_WAIT_SEC. Дефолты, n=4: 300 + 15 + 4 * 75 + 60 = 675 < 900.
+    assert Settings(_env_file=None).compare_books_limit() == 4
+    # n=5: 360 + 15 + 5 * 75 + 60 = 810; n=6: 420 + 15 + 450 + 60 = 945 >= 900. Действует 5.
+    monkeypatch.setenv("COMPARE_BOOKS_MAX", "8")
+    assert Settings(_env_file=None).compare_books_limit() == 5
+
+
+def test_a_slow_ranker_cuts_the_compare_limit_to_two(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear(monkeypatch)
+    monkeypatch.setenv("RANKER_TIMEOUT_SEC", "300")
+    # n=2: 3 * 60 + 15 + 2 * (15 + 300) + 60 = 885 < 900; n=3: 240 + 15 + 945 + 60 = 1260.
+    settings = Settings(_env_file=None)
+    assert settings.compare_books_max == 4
+    assert settings.compare_books_limit() == 2
+    assert settings.compare_books_worst(2) == 885
+
+
+def test_the_compare_limit_can_drop_to_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear(monkeypatch)
+    monkeypatch.setenv("LOCK_TTL_SEC", "100")
+    assert Settings(_env_file=None).compare_books_limit() == 0
 
 
 def test_dependent_depth_stays_between_one_and_three(monkeypatch: pytest.MonkeyPatch) -> None:

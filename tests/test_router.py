@@ -741,15 +741,15 @@ async def test_a_later_part_of_the_question_is_not_lost_silently(
     then: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     ranker = _ranker("metric", then=then, metric="dscr")
-    # Сравнение книг (имя файла) — шаг 5 фазы 6: пока вторая часть остаётся без ответа.
+    # Сравнение книг (имя файла) отвечает вторую часть: книги b.xlsx среди своих нет, и это названо.
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(_graph(ranker, fas=_fas()), "DSCR за 2016 и сравни с b.xlsx")
     text = snap.values["draft"]
     assert "dscr\n\n| Период | Значение |" in text
-    assert "Вторую часть вопроса („почему“ / „сравнить“) спросите отдельно." in text
-    assert f"then_unanswered:{then}" in snap.values["gaps"]
+    assert "Книги b.xlsx нет среди ваших." in text
+    assert "compare_sides:dscr" in snap.values["gaps"]
     assert snap.values["satisfactory"] is False
-    assert "compare skipped reason=two_books" in _lines(caplog)
+    assert "compare skipped reason=book_not_found" in _lines(caplog)
 
 
 # --- Выбор человека живёт один ход -----------------------------------------------------------

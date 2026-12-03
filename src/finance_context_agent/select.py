@@ -37,9 +37,22 @@ def is_summary(question: str) -> bool:
     return any(word in folded for word in _SUMMARY_WORDS)
 
 
+def xlsx_names(question: str) -> list[str]:
+    """Все имена файлов Excel в вопросе: порядок как в тексте, без повторов (без учёта регистра)."""
+    names: dict[str, str] = {}
+    for found in _EXCEL_NAME.finditer(question):
+        names.setdefault(found.group(0).casefold(), found.group(0))
+    return list(names.values())
+
+
+def without_file_names(question: str) -> str:
+    """Вопрос без имён файлов Excel: год или «Q1» в имени книги не период и не вопрос о нём."""
+    return _EXCEL_NAME.sub(" ", question)
+
+
 def first_xlsx(question: str) -> str:
-    found = _EXCEL_NAME.search(question)
-    return found.group(0) if found else ""
+    names = xlsx_names(question)
+    return names[0] if names else ""
 
 
 def is_greeting(question: str) -> bool:

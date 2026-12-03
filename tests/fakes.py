@@ -517,6 +517,9 @@ class FakeFas:
     def __init__(self) -> None:
         self.metrics: dict[str, dict[str, Any]] = {}
         self.analyses: dict[str, dict[str, Any]] = {}
+        # Ответы и сбои ``ratios`` по книге: сравнение книг считает каждую отдельно.
+        self.job_analyses: dict[tuple[str, str], dict[str, Any]] = {}
+        self.job_errors: dict[str, FasError] = {}
         self.question_list: list[dict[str, Any]] = []
         self.pending = 0
         self.error: FasError | None = None
@@ -544,8 +547,11 @@ class FakeFas:
         self.after_decision: dict[str, dict[str, Any]] = {}
         self._decided = False
 
-    def add_metric(self, metric_id: str, definition: str = "") -> FakeFas:
-        self.metrics[metric_id] = {"id": metric_id, "definition": definition or metric_id}
+    def add_metric(self, metric_id: str, definition: str = "", unit: str | None = None) -> FakeFas:
+        card: dict[str, Any] = {"id": metric_id, "definition": definition or metric_id}
+        if unit is not None:
+            card["unit"] = unit
+        self.metrics[metric_id] = card
         return self
 
     def _check(self) -> None:
@@ -585,9 +591,13 @@ class FakeFas:
             {"user": user, "job_id": job_id, "metrics": list(metrics), "key": key}
         )
         self._check()
+        if job_id in self.job_errors:
+            raise self.job_errors[job_id]
         if self._decided and self.ratio_error_after_decision is not None:
             raise self.ratio_error_after_decision
-        analysis = self.analyses.get(metrics[0]) if metrics else None
+        analysis = self.job_analyses.get((job_id, metrics[0])) if metrics else None
+        if analysis is None:
+            analysis = self.analyses.get(metrics[0]) if metrics else None
         if analysis is None:
             return {
                 "analysis_id": "a-empty",

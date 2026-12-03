@@ -153,6 +153,11 @@ def _find(citation: dict[str, Any], observations: list[dict[str, Any]]) -> dict[
             continue
         if observation.get("period_id") != citation.get("period_id"):
             continue
+        # Одинаковый адрес в двух книгах: ячейка книги B не подменяется ячейкой книги A.
+        if (observation.get("job_id") or citation.get("job_id")) and observation.get(
+            "job_id"
+        ) != citation.get("job_id"):
+            continue
         return observation
     return None
 
@@ -266,7 +271,8 @@ def _explicit_zero(citation: dict[str, Any], observation: dict[str, Any]) -> boo
 
 def _sides(matched: list[tuple[dict[str, Any], dict[str, Any]]]) -> int:
     identities = {
-        (citation.get("row_key"), citation.get("period_id")) for citation, _observation in matched
+        (citation.get("job_id"), citation.get("row_key"), citation.get("period_id"))
+        for citation, _observation in matched
     }
     return len(identities)
 
@@ -358,6 +364,8 @@ def _citation_from(observation: dict[str, Any]) -> dict[str, Any]:
     normalized = observation.get("normalized_value")
     if normalized not in (None, ""):
         citation["normalized_value"] = normalized
+    if observation.get("job_id"):
+        citation["job_id"] = observation["job_id"]
     return citation
 
 

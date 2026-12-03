@@ -229,10 +229,35 @@ async def _books(parser: Any, registry: Any, owner: str) -> list[dict[str, str]]
     return books
 
 
-async def _open(parser: Any, registry: Any, owner: str, filename: str) -> dict[str, Any]:
-    jobs = await _own_jobs(parser, registry, owner, "searched")
+async def own_ready_books(parser: Any, registry: Any, owner: str) -> list[dict[str, Any]]:
+    """Готовые книги владельца: список читается один раз и передаётся в ``find_own_book``."""
+    return await _own_jobs(parser, registry, owner, "searched")
+
+
+async def find_own_book(
+    parser: Any,
+    registry: Any,
+    owner: str,
+    filename: str,
+    *,
+    ready: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Свои книги по имени файла без побочных эффектов: реестр и парсер только читаются.
+
+    ``hits``: готовые книги владельца с таким именем. ``building``: готовых нет, но есть
+    своя книга с этим именем в работе. Одно правило поиска для ``open_book`` и сравнения книг.
+    ``ready``: уже прочитанный ``own_ready_books``; без него список читается здесь.
+    """
+    jobs = ready if ready is not None else await own_ready_books(parser, registry, owner)
     hits = _match_jobs(filename, jobs)
-    if not hits and await _building_match(parser, registry, owner, filename):
+    building = not hits and await _building_match(parser, registry, owner, filename)
+    return {"hits": hits, "building": building}
+
+
+async def _open(parser: Any, registry: Any, owner: str, filename: str) -> dict[str, Any]:
+    found = await find_own_book(parser, registry, owner, filename)
+    hits = found["hits"]
+    if found["building"]:
         # Своя книга с таким именем есть, но ещё собирается: то же, что 409 от парсера.
         logger.info("book open owner=%s outcome=building matches=0", owner)
         return {"result": {"error": "report_not_ready", "text": "Книга ещё собирается."}}

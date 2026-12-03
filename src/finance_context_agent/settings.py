@@ -24,6 +24,7 @@ _BLANK_INTS = (
     "dependent_depth",
     "max_dependent_rows",
     "dependent_observation_limit",
+    "compare_books_max",
 )
 _BLANK_FLOATS = (
     "parser_timeout_sec",
@@ -125,6 +126,10 @@ class Settings(BaseSettings):
     # Загрузка большой книги занимала больше 38 с, поэтому общий срок 60 с, как INTAKE_WAIT_SEC.
     fas_timeout_sec: float = Field(default=30, gt=0)
     fas_wait_sec: float = Field(default=60, gt=0)
+    # Сколько других книг сравнивается с открытой за один вопрос. Расчёт по каждой книге
+    # идёт последовательно, до FAS_WAIT_SEC на книгу: если худший случай не укладывается в
+    # LOCK_TTL_SEC, действует урезанный ``compare_books_limit()``, агент всё равно стартует.
+    compare_books_max: int = Field(default=4, ge=1)
     llm_base_url: str = "http://127.0.0.1:1234/v1"
     llm_api_key: str = ""
     llm_model: str = "local"
@@ -178,6 +183,31 @@ class Settings(BaseSettings):
         if _blank(value):
             return cls.model_fields[info.field_name].default
         return value
+
+    def compare_books_worst(self, books: int) -> float:
+        """Худший случай сравнения с ``books`` другими книгами, секунды.
+
+        Слагаемые: ``ratios`` по открытой и каждой другой книге (FAS_WAIT_SEC), список готовых
+        книг парсера один раз (PARSER_TIMEOUT_SEC), на каждую другую книгу поиск «в сборке»
+        (PARSER_TIMEOUT_SEC) и выбор CLM (RANKER_TIMEOUT_SEC), карточка метрики один раз
+        (``FasClient._call`` ждёт до FAS_WAIT_SEC).
+        """
+        return (
+            (books + 1) * self.fas_wait_sec
+            + self.parser_timeout_sec
+            + books * (self.parser_timeout_sec + self.ranker_timeout_sec)
+            + self.fas_wait_sec
+        )
+
+    def compare_books_limit(self) -> int:
+        """Действующий лимит других книг: наибольшее n до ``compare_books_max``, при котором
+        худший случай короче блокировки чата. 0 — сравнение книг выключено."""
+        limit = 0
+        for books in range(1, self.compare_books_max + 1):
+            if self.compare_books_worst(books) >= self.lock_ttl_sec:
+                break
+            limit = books
+        return limit
 
     @model_validator(mode="after")
     def publish_msgpack(self) -> Settings:

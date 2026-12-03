@@ -28,6 +28,31 @@ def test_matching_number_and_period_pass() -> None:
     assert gaps == []
 
 
+def test_the_same_address_in_two_books_is_not_mixed_up() -> None:
+    mine = {**observation("row", "2030", "1.5", "C10"), "job_id": "job-1"}
+    theirs = {**observation("row", "2030", "9.5", "C10"), "job_id": "job-2"}
+    cited = {"row_key": "row", "period_id": "2030", "cell": "C10", "value": "9.5"}
+    # Без книги в цитате первой по адресу берётся ячейка job-1: значение не сходится.
+    text = "В 2030 значение 9.5."
+    assert "cell:C10" in _check(text, [cited], [mine, theirs])
+    assert _check(text, [{**cited, "job_id": "job-2"}], [mine, theirs]) == []
+    assert "cell:C10" in _check(text, [{**cited, "job_id": "job-3"}], [mine, theirs])
+
+
+def test_a_citation_carries_the_job_of_its_observation() -> None:
+    theirs = {**observation("row", "2030", "9.5", "C10"), "job_id": "job-2"}
+    grounded = ground_reply(
+        question="Какой DSCR?", text="В 2030 значение 9.5.", observations=[theirs],
+        calculations=[], brief_values=[],
+    )
+    assert grounded["citations"][0]["job_id"] == "job-2"
+    plain = ground_reply(
+        question="Какой DSCR?", text="В 2030 значение 1.5.",
+        observations=[observation("row", "2030", "1.5", "C10")], calculations=[], brief_values=[],
+    )
+    assert "job_id" not in plain["citations"][0]
+
+
 def test_number_outside_citation_and_period_fails() -> None:
     obs = observation("row", "2030", "1.5", "C10")
     gaps = _check(
@@ -188,6 +213,19 @@ def test_compare_needs_two_sides() -> None:
         question_type="compare",
     )
     assert gaps == ["compare_sides"]
+
+
+def test_the_same_row_and_period_in_two_books_are_two_sides() -> None:
+    mine = {**observation("row", "2030", "1.5", "C10"), "job_id": "job-1"}
+    theirs = {**observation("row", "2030", "1.5", "C10"), "job_id": "job-2"}
+    cited = {"row_key": "row", "period_id": "2030", "cell": "C10", "value": "1.5"}
+    gaps = _check(
+        "1.5 и 1.5",
+        [{**cited, "job_id": "job-1"}, {**cited, "job_id": "job-2"}],
+        [mine, theirs],
+        question_type="compare",
+    )
+    assert "compare_sides" not in gaps
 
 
 def test_explain_label_without_a_why_question_does_not_need_a_precedent() -> None:

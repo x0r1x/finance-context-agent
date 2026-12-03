@@ -41,10 +41,26 @@ def log_auth_mode(settings: Settings) -> None:
         logger.warning("auth disabled: every request runs as client=local user=local")
 
 
+def log_compare_limit(settings: Settings) -> None:
+    """Один раз при старте: действующий лимит сравнения книг; урезанный — WARNING."""
+    effective = settings.compare_books_limit()
+    if effective < settings.compare_books_max:
+        logger.warning(
+            "compare books limit reduced configured=%d effective=%d worst=%g lock_ttl=%d",
+            settings.compare_books_max,
+            effective,
+            settings.compare_books_worst(settings.compare_books_max),
+            settings.lock_ttl_sec,
+        )
+    else:
+        logger.info("compare books limit=%d", effective)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings: Settings = app.state.settings
     log_auth_mode(settings)
+    log_compare_limit(settings)
     parser = ParserClient(settings.resolved_parser_base_url(), timeout=settings.parser_timeout_sec)
     openwebui = OpenWebUIClient(
         settings.resolved_openwebui_base_url(),

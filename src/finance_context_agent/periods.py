@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from finance_context_agent.select import without_file_names
+
 _FIRST_OPERATION = ("первый операцион", "first operational")
 _PHASE_YEAR_ONLY = ("phase year 1", "год 1")
 _REPAYMENT_START = ("начала погашен", "начало погашен", "repayment start")
@@ -15,7 +17,7 @@ _OPERATION_PHASES = {"operation", "operations", "operating"}
 
 def periods_named_in_question(question: str, axes: list[dict[str, Any]]) -> list[dict[str, str]]:
     """Period keys written in the question. Used when the planner leaves periods empty."""
-    folded_question = question.casefold()
+    folded_question = without_file_names(question).casefold()
     found: list[tuple[int, str]] = []
     seen: set[str] = set()
     for axis in axes:
@@ -35,6 +37,7 @@ def periods_named_in_question(question: str, axes: list[dict[str, Any]]) -> list
 
 def periods_from_question(question: str, axes: list[dict[str, Any]]) -> list[dict[str, str]]:
     """Keys and phrases written in the question. A blank planner period is not an input."""
+    question = without_file_names(question)
     named = periods_named_in_question(question, axes)
     if named:
         return named
@@ -58,7 +61,7 @@ def calendar_years_in_question(question: str) -> list[dict[str, str]]:
     """Calendar years written in the question. Phrases such as repayment are not years."""
     years: list[dict[str, str]] = []
     seen: set[str] = set()
-    for match in _CALENDAR_YEAR.finditer(question):
+    for match in _CALENDAR_YEAR.finditer(without_file_names(question)):
         year = match.group(0)
         if year in seen:
             continue

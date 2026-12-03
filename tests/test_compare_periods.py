@@ -323,18 +323,22 @@ async def test_the_compare_kind_without_a_metric_goes_to_the_rules(
     assert "router path=compare metric=none reason=not_take" in _infos(caplog)
 
 
-async def test_two_books_in_the_question_keep_the_rules(
+async def test_two_books_in_the_question_go_the_books_way(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     fas = _fas()
-    model = ScriptedModel().push_text("перевод")
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
-        await _ask(fas, "Сравни DSCR в a.xlsx и b.xlsx", _kind_compare(metric=METRIC), model)
-    assert fas.ratio_calls == []
-    assert "router path=compare metric=none reason=two_books" in _infos(caplog)
+        snap = await _ask(fas, "Сравни DSCR в a.xlsx и b.xlsx", _kind_compare(metric=METRIC))
+    text = snap.values["draft"]
+    # Значения открытой книги считает один ratios; других книг среди своих нет.
+    assert len(fas.ratio_calls) == 1
+    assert "Книги a.xlsx нет среди ваших." in text
+    assert "Книги b.xlsx нет среди ваших." in text
+    assert f"compare_sides:{METRIC}" in snap.values["gaps"]
+    assert "compare skipped reason=two_books" not in _infos(caplog)
 
 
-async def test_a_file_name_after_a_metric_keeps_the_old_note(
+async def test_a_file_name_after_a_metric_goes_the_books_way(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     fas = _fas()
@@ -342,9 +346,10 @@ async def test_a_file_name_after_a_metric_keeps_the_old_note(
         snap = await _ask(fas, "DSCR за 2026 и сравни с b.xlsx")
     text = snap.values["draft"]
     assert "| 2026 | 1.80 |" in text
-    assert "Вторую часть вопроса („почему“ / „сравнить“) спросите отдельно." in text
-    assert "then_unanswered:compare" in snap.values["gaps"]
-    assert "compare skipped reason=two_books" in _infos(caplog)
+    assert "Книги b.xlsx нет среди ваших." in text
+    assert "Вторую часть вопроса" not in text
+    assert "then_unanswered:compare" not in snap.values["gaps"]
+    assert "compare skipped reason=two_books" not in _infos(caplog)
     assert not any(step.get("kind") == "compare" for step in snap.values["steps"])
 
 

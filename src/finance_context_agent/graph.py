@@ -64,10 +64,19 @@ from finance_context_agent.select import (
     labels_named,
     markdown_table,
     summary_text,
+    without_file_names,
+    xlsx_names,
 )
 from finance_context_agent.settings import Settings
 from finance_context_agent.text_numbers import NUMBER, fold_decimal
-from finance_context_agent.tools import _periods, _scalar_figures, run_tool, tool_schemas
+from finance_context_agent.tools import (
+    _periods,
+    _scalar_figures,
+    find_own_book,
+    own_ready_books,
+    run_tool,
+    tool_schemas,
+)
 from finance_context_agent.turn import new_turn_input
 
 logger = logging.getLogger(__name__)
@@ -155,7 +164,8 @@ def build_graph(
         criteria = {name: name for name in names}
         try:
             choice = await ranker.choose(question, criteria)
-        except ModelError:
+        except ModelError as exc:
+            logger.warning("pick filename failed reason=%s", type(exc).__name__)
             return None
         decision = decide_margin(choice.probabilities, set(names), menu_open=False)
         if decision.get("act") == "take":
@@ -475,8 +485,7 @@ def build_graph(
             return deferrable(
                 "pending",
                 spoken(
-                    f"Сервис анализа ещё загружает книгу, посчитать {metric} пока нельзя. "
-                    "Спросите о нём позже.",
+                    _ratios_failure(exc, metric) or "",
                     gaps=[f"fas_pending:{metric}"],
                 ),
             )
@@ -485,7 +494,7 @@ def build_graph(
                 logger.warning("metric ratios shape_rejected code=%s", exc.code)
                 if after_decision:
                     raise _NotRecomputed(
-                        "Метрики для этой книги недоступны: сервис анализа не принял её форму.",
+                        _ratios_failure(exc, metric) or "",
                         [f"recompute_failed:{metric}"],
                         exc.code,
                         _drop_metric_warnings(warns, metric, exc.code),
@@ -493,8 +502,7 @@ def build_graph(
                 return deferrable(
                     "shape",
                     spoken(
-                        "Метрики для этой книги недоступны: сервис анализа не принял её форму. "
-                        "По строкам книги отвечаю как обычно.",
+                        f"{_ratios_failure(exc, metric)} По строкам книги отвечаю как обычно.",
                         gaps=[f"fas_shape_rejected:{metric}"],
                     ),
                 )
@@ -639,18 +647,42 @@ def build_graph(
             calculations.append(_literals_calculation(label for label, _why in absent))
         why_gaps: list[str] = []
         if compare:
-            pair = _compare_section(
-                metric,
-                question,
-                targets=targets,
-                computed=computed,
-                shown=shown,
-                absent=bool(absent),
-                unconfirmed=unconfirmed,
-            )
+            # Имя открытой книги среди названных — не «другая» книга.
+            others = [
+                name
+                for name in xlsx_names(question)
+                if name.casefold() != book_name.strip().casefold()
+            ]
+            if others:
+                pair = await _compare_books(
+                    metric,
+                    question,
+                    owner=owner,
+                    config=config,
+                    messages=messages,
+                    job_id=job_id,
+                    book_name=book_name,
+                    names=others,
+                    analysis=analysis,
+                    computed=computed,
+                    shown=shown,
+                    unconfirmed=unconfirmed,
+                )
+            else:
+                pair = _compare_section(
+                    metric,
+                    question,
+                    targets=targets,
+                    computed=computed,
+                    shown=shown,
+                    absent=bool(absent),
+                    unconfirmed=unconfirmed,
+                )
             text += pair["text"]
             calculations = [*calculations, *pair["calculations"]]
             why_gaps = pair["gaps"]
+            cited = _union(cited, pair.get("cited"))
+            warns = _union(warns, pair.get("warnings"))
             if pair["step"]:
                 steps.append(pair["step"])
         if why:
@@ -688,6 +720,377 @@ def build_graph(
             period_all = _assumption("period_all", "metric", metric, periods=len(shown))
             assumed = _union(assumed, [period_all])
         return spoken(text, **extra)
+
+    async def _other_book(
+        question: str,
+        name: str,
+        *,
+        owner: str,
+        job_id: str,
+        ready: list[dict[str, Any]],
+    ) -> tuple[dict[str, str] | None, str, str]:
+        """Другая книга по названному имени: ``(книга, причина, текст)``.
+
+        Ищет только среди книг этого пользователя и ничего не открывает (реестр и состояние
+        чата не меняются). Книги нет: ``None``, код причины и строка для ответа. Открытая
+        книга из совпадений убирается до выбора, точное имя берётся без CLM.
+        """
+        try:
+            found = await find_own_book(parser, registry, owner, name, ready=ready)
+        except ParserError as exc:
+            logger.warning(
+                "compare other failed reason=parser status=%s code=%s", exc.status, exc.code
+            )
+            return None, "parser_failed", _book_check_failed(name)
+        hits: list[dict[str, str]] = found["hits"]
+        if not hits:
+            if found["building"]:
+                return None, "book_building", f"Книга {name} ещё собирается."
+            return None, "book_not_found", f"Книги {name} нет среди ваших."
+        hits = [item for item in hits if item["job_id"] != job_id]
+        if not hits:
+            return None, "same_book", "Это та же книга."
+        exact = [item for item in hits if item["source_filename"].casefold() == name.casefold()]
+        if len(exact) == 1:
+            return exact[0], "", ""
+        pick = hits[0]
+        if len(hits) > 1:
+            listed = [item["source_filename"] for item in hits]
+            chosen = await _pick_filename(question, listed)
+            picked = next((item for item in hits if item["source_filename"] == chosen), None)
+            if picked is None:
+                text = f"Под это имя подходят несколько книг: {', '.join(listed)}. Назовите одну."
+                return None, "several_books", text
+            pick = picked
+        return pick, "", ""
+
+    async def _compare_books(
+        metric: str,
+        question: str,
+        *,
+        owner: str,
+        config: RunnableConfig,
+        messages: list[dict[str, Any]],
+        job_id: str,
+        book_name: str,
+        names: list[str],
+        analysis: dict[str, Any],
+        computed: list[dict[str, Any]],
+        shown: list[dict[str, Any]],
+        unconfirmed: list[str],
+    ) -> dict[str, Any]:
+        """Показатель открытой книги (A) и названных других: ``text``, ``calculations``, ``gaps``,
+        ``step``, ``cited``, ``warnings``.
+
+        Каждая другая книга проходит поиск, расчёт и проверки пары отдельно: сбой или блок
+        одной не отменяет остальные. Разницу «другая − A» считает ``calculate`` (``_pair_delta``).
+        Книги B ищутся только среди своих; открытая книга чата не меняется.
+        """
+        limit = settings.compare_books_limit()
+        if limit == 0:
+            return _compare_skipped(
+                metric,
+                "books_off",
+                "Сравнение с другими книгами выключено: при текущих таймаутах оно не "
+                "укладывается в блокировку чата.",
+            )
+        if len(names) > limit:
+            return _compare_skipped(
+                metric,
+                f"too_many_books count={len(names)}",
+                f"Сравниваю не больше {limit} книг с открытой: назовите не больше {limit}.",
+                [_literals_calculation([str(limit)])],
+            )
+        name_a = book_name.strip() or "открытая книга"
+        shown_ids = list(dict.fromkeys(str(row.get("period_id")) for row in shown))
+        a_ids = {str(row.get("period_id")) for row in computed}
+        a_cells = {
+            period: _compare_cell(
+                metric,
+                period,
+                [row for row in shown if str(row.get("period_id")) == period],
+                unconfirmed,
+            )
+            for period in shown_ids
+        }
+        literals: list[str] = [name_a, *shown_ids]
+        lines: list[str] = []
+        gaps: list[str] = []
+        calculations: list[dict[str, Any]] = []
+        cited: list[dict[str, Any]] = []
+        entries: list[dict[str, Any]] = []
+        used = {name_a}
+        seen_jobs = {job_id}
+
+        def skip(name: str, reason: str, text: str) -> None:
+            logger.info("compare skipped reason=%s", reason)
+            lines.append(text)
+            gaps.append(f"compare_sides:{metric}")
+            entries.append({"col": name, "cells": {}, "diffs": {}, "pairs": 0, "done": False})
+
+        # Список готовых книг читается один раз на ход, а не на каждое имя.
+        try:
+            ready: list[dict[str, Any]] | None = await own_ready_books(parser, registry, owner)
+        except ParserError as exc:
+            logger.warning(
+                "compare other failed reason=parser status=%s code=%s", exc.status, exc.code
+            )
+            ready = None
+        named_as: dict[str, str] = {}
+        warnings: list[dict[str, Any]] = []
+        for asked in names:
+            literals.append(asked)
+            if ready is None:
+                other, reason, said = None, "parser_failed", _book_check_failed(asked)
+            else:
+                other, reason, said = await _other_book(
+                    question, asked, owner=owner, job_id=job_id, ready=ready
+                )
+            if other is None:
+                if reason == "parser_failed":
+                    gaps.append(f"compare_failed:{metric}")
+                    lines.append(said)
+                    entries.append(
+                        {"col": asked, "cells": {}, "diffs": {}, "pairs": 0, "done": False}
+                    )
+                else:
+                    skip(asked, reason, said)
+                continue
+            job_b = other["job_id"]
+            if job_b in seen_jobs:
+                skip(asked, "duplicate_book", f"{asked} — та же книга, что {named_as[job_b]}.")
+                entries.pop()  # столбца у повтора нет: книга уже в таблице под первым именем
+                continue
+            seen_jobs.add(job_b)
+            named_as[job_b] = asked
+            col = other["source_filename"] or asked
+            if col in used:
+                col = f"{col} ({job_b})"
+            used.add(col)
+            literals.append(col)
+            entry: dict[str, Any] = {
+                "col": col,
+                "job_id": job_b,
+                "cells": {},
+                "diffs": {},
+                "pairs": 0,
+                "delta": 0,
+                "blocked": None,
+                "done": False,
+            }
+            entries.append(entry)
+            try:
+                action = f"ratios:{metric}:other:{job_b}"
+                analysis_b = await fas.ratios(
+                    owner,
+                    job_b,
+                    [metric],
+                    key=_action_key(config, messages, action, job_id=job_b),
+                )
+            except FasError as exc:
+                logger.warning("compare other failed status=%s code=%s", exc.status, exc.code)
+                lines.append(
+                    _ratios_failure(exc, metric, col)
+                    or f"Посчитать {metric} по книге {col} не удалось: сервис ответил ошибкой."
+                )
+                gaps.append(f"compare_failed:{metric}")
+                continue
+            rows_b, broken = _metric_rows(analysis_b, metric)
+            if broken:
+                logger.warning("compare other failed reason=bad_response field=%s", broken)
+                failed_line = f"Посчитать {metric} по книге {col} не удалось"
+                lines.append(f"{failed_line}: сервис ответил ошибкой.")
+                gaps.append(f"compare_failed:{metric}")
+                continue
+            # Предупреждения сервиса по книге B не теряются: от своих они отличаются ``job_id``.
+            warnings.extend(
+                {**item, "job_id": job_b} for item in _metric_warnings(analysis_b, metric)
+            )
+            computed_b = [
+                row for row in rows_b if row.get("status") == "computed" and _has_value(row)
+            ]
+            if not computed_b:
+                subjects = _missing_subjects(analysis_b.get("needs_input"))
+                if subjects:
+                    literals.extend(subjects)
+                    lines.append(f"Для книги {col} сервису не хватает {', '.join(subjects)}.")
+                else:
+                    why_not, _ids = _metric_gap(metric, rows_b, analysis_b.get("needs_input"))
+                    lines.append(f"{col}: {why_not}")
+                logger.info("compare blocked reason=other_not_computed job_id=%s", job_b)
+                gaps.append(f"compare_blocked:{metric}:other_not_computed")
+                continue
+            b_ids = list(dict.fromkeys(str(row.get("period_id")) for row in computed_b))
+            common = [period for period in shown_ids if period in b_ids]
+            entry["done"] = True
+            entry["build"] = analysis_b.get("build_key")
+            if not common:
+                literals.extend(b_ids)
+                lines.append(
+                    f"Периоды книг не совпадают: {name_a}: {', '.join(shown_ids)}; "
+                    f"{col}: {', '.join(b_ids)}."
+                )
+                gaps.append(f"compare_blocked:{metric}:periods")
+                entry["blocked"] = "periods"
+                continue
+            only_b = [period for period in b_ids if period not in a_ids]
+            if only_b:
+                literals.extend(only_b)
+                lines.append(f"В {col} есть ещё периоды: {', '.join(only_b)}.")
+            rows_pairs = [row for row in computed_b if str(row.get("period_id")) in common]
+            _text, cited_b, calc_b, unconfirmed_b = _metric_table(
+                metric, rows_pairs, analysis_b.get("citations"), job_id=job_b
+            )
+            cited.extend(cited_b)
+            calculations.extend(calc_b)
+            entry["pairs"] = len(common)
+            missing = [period for period in shown_ids if period not in common]
+            if missing:
+                lines.append(f"В книге {col} {metric} не рассчитан за: {', '.join(missing)}.")
+                gaps.append(f"compare_blocked:{metric}:period_missing")
+            codes: list[str] = []
+            no_percent = False
+            for period in shown_ids:
+                if period not in common:
+                    continue
+                rows_a = [row for row in shown if str(row.get("period_id")) == period]
+                rows_x = [row for row in rows_pairs if str(row.get("period_id")) == period]
+                entry["cells"][period] = _compare_cell(metric, period, rows_x, unconfirmed_b)
+                if len(rows_a) != 1 or len(rows_x) != 1:
+                    blocks = [
+                        (
+                            "many_rows",
+                            f"За {period} {metric} посчитан несколькими вариантами или строками: "
+                            "сравнение по одному пока не поддерживается.",
+                        )
+                    ]
+                else:
+                    whats = []
+                    if f"unconfirmed:{metric}:{period}" in unconfirmed:
+                        whats.append(f"{period} в книге {name_a}")
+                    if f"unconfirmed:{metric}:{period}" in unconfirmed_b:
+                        whats.append(period)
+                    blocks = _pair_blocks(metric, rows_a[0], rows_x[0], whats)
+                    literals.extend(_pair_tags([rows_a[0], rows_x[0]]))
+                if blocks:
+                    for code, line in blocks:
+                        codes.append(code)
+                        lines.append(f"{col}: {line}")
+                    continue
+                delta = _pair_delta(
+                    _full_value(rows_a[0].get("value_f")),
+                    _full_value(rows_x[0].get("value_f")),
+                    period,
+                    period,
+                )
+                calculations.extend(delta["calculations"])
+                if delta["failed"]:
+                    lines.append(
+                        f"{col}: Разницу за {period} посчитать не удалось: {delta['failed']}."
+                    )
+                    gaps.append(f"compare_failed:{metric}")
+                    continue
+                percent = delta["percent"]
+                no_percent = no_percent or percent is None
+                entry["diffs"][period] = (
+                    _signed(delta["delta"]),
+                    f"{_signed(percent)}%" if percent is not None else "—",
+                )
+            if no_percent:
+                lines.append(f"{col}: процент не считаю там, где открытая книга не больше нуля.")
+            entry["delta"] = len(entry["diffs"])
+            entry["blocked"] = codes[0] if codes else None
+            for code in dict.fromkeys(codes):
+                logger.info("compare blocked reason=%s job_id=%s", code, job_b)
+                gaps.append(f"compare_blocked:{metric}:{code}")
+            logger.info(
+                "compare other job_id=%s pairs=%d delta=%d blocked=%s",
+                job_b,
+                entry["pairs"],
+                entry["delta"],
+                entry["blocked"] or "-",
+            )
+        done = [entry for entry in entries if entry["done"]]
+        total_delta = sum(int(entry["delta"]) for entry in done)
+        unit = "-"
+        if total_delta:
+            unit, unchecked = await _metric_unit(owner, metric)
+            if unchecked:
+                lines.append(_UNITS_LINE)
+                gaps.append(f"units_unchecked:{metric}")
+                warnings.append(
+                    {
+                        "source": "agent",
+                        "metric": metric,
+                        "code": "units_unchecked",
+                        "message": None,
+                    }
+                )
+        text = ""
+        if any(entry["pairs"] for entry in entries):
+            order = ["Период", name_a]
+            records = [{"Период": period, name_a: a_cells[period]} for period in shown_ids]
+            for entry in entries:
+                col = str(entry["col"])
+                order.extend([col, f"{col} − A", f"% {col}"])
+                for record, period in zip(records, shown_ids, strict=True):
+                    delta_cell, percent_cell = entry["diffs"].get(period, ("—", "—"))
+                    record[col] = entry["cells"].get(period, "—")
+                    record[f"{col} − A"] = delta_cell
+                    record[f"% {col}"] = percent_cell
+            table = markdown_table(records, order=order)
+            text = f"\n\nСравнение {metric} с книгой {name_a} (A)\n\n{table}"
+        if lines:
+            text += "\n\n" + "\n\n".join(dict.fromkeys(lines))
+        calculations.append(_literals_calculation(literals))
+        step = None
+        if done:
+            step = {
+                "kind": "compare",
+                "metric": metric,
+                "base_job": job_id,
+                "base_build": analysis.get("build_key"),
+                "others": [
+                    {
+                        "job_id": entry["job_id"],
+                        "build": entry.get("build"),
+                        "pairs": entry["pairs"],
+                        "delta": entry["delta"],
+                        "blocked": entry["blocked"],
+                    }
+                    for entry in done
+                ],
+            }
+            logger.info(
+                "compare books metric=%s base_job=%s others=%d pairs=%d delta=%d unit=%s",
+                metric,
+                job_id,
+                len(done),
+                sum(int(entry["pairs"]) for entry in done),
+                total_delta,
+                unit,
+            )
+        return {
+            "text": text,
+            "calculations": calculations,
+            "gaps": list(dict.fromkeys(gaps)),
+            "step": step,
+            "cited": cited,
+            "warnings": warnings,
+        }
+
+    async def _metric_unit(owner: str, metric: str) -> tuple[str, bool]:
+        """Единица метрики из карточки сервиса и «единицы не проверены» (деньги или не знаем)."""
+        try:
+            card = await fas.metric(owner, metric)
+        except FasError as exc:
+            logger.warning("compare unit unknown status=%s code=%s", exc.status, exc.code)
+            return "unknown", True
+        unit = card.get("unit") if isinstance(card, dict) else None
+        if not isinstance(unit, str):
+            logger.warning("compare unit malformed")
+            return "unknown", True
+        return unit, unit == "money"
 
     async def _metric_why(
         owner: str,
@@ -2313,7 +2716,7 @@ def build_graph(
         if then in ("why", "compare"):
             # Пути «почему» и «сравнить» после показателя вводит фаза 6.
             logger.info("router then skipped then=%s reason=not_in_phase5", then)
-            return _first_with_note(first, messages, _THEN_LATER, f"then_unanswered:{then}")
+            return _first_with_note(first, messages, _WHY_THEN_LATER, f"then_unanswered:{then}")
         if not second_metric or second_metric == metric:
             reason = "same_metric" if second_metric else "second_not_taken"
             logger.warning("router then_metric skipped reason=%s", reason)
@@ -2391,10 +2794,6 @@ def build_graph(
         asked_compare = (compare or route.then == "compare") and not why
         why = why or (route.then == "why" and not asked_compare)
         compare = asked_compare
-        if compare and first_xlsx(question):
-            # Сравнение книг — отдельный шаг: здесь сравниваются периоды одной книги.
-            logger.info("compare skipped reason=two_books")
-            compare = False
         if not route.definitions:
             return _without_metrics(
                 route.metrics_skipped, state, messages, job_id=job_id, book_name=book_name
@@ -2450,13 +2849,6 @@ def build_graph(
                     first, messages, _WHY_THEN_LATER, f"then_unanswered:{route.then}"
                 )
             return first
-        if asked_compare:
-            # Сравнение книг (в вопросе имя файла): значения показаны, сравнения нет.
-            if first.get("ask"):
-                return first
-            return _first_with_note(
-                first, messages, _THEN_LATER, f"then_unanswered:{route.then}"
-            )
         return await _after_first(
             first,
             state,
@@ -2610,8 +3002,6 @@ def build_graph(
                 skip = "not_take"
             elif decision.get("key") not in route.definitions:
                 skip = "no_definition"
-            elif first_xlsx(question):
-                skip = "two_books"
             else:
                 skip = ""
             if skip:
@@ -3239,7 +3629,6 @@ _METRIC_UNMET = {
 _SECOND_UNCLEAR = "Второй показатель определить не удалось: назовите его по имени."
 # Исходы ``_metric_reply``, после которых разложения «почему» нет: причина в логе.
 _WHY_SKIPPED = {"gap": "not_computed", "concept_ask": "ask", "foreign_ask": "ask"}
-_THEN_LATER = "Вторую часть вопроса („почему“ / „сравнить“) спросите отдельно."
 # Ответ роутера «идти правилами по словам»: сбой CLM, нет лидера и нет меню.
 _RULES = object()
 # Вариантов в одной части списка метрик; частей из них набирается не больше MAX_OPTIONS.
@@ -3771,6 +4160,7 @@ def _periods_in_question(question: str, rows: list[dict[str, Any]]) -> list[tupl
     или диапазон лет. Пустой список — ни один период не назван. Подпись без строк —
     названный период, которого в ответе сервиса нет.
     """
+    question = without_file_names(question)
     ids = list(dict.fromkeys(str(row.get("period_id")) for row in rows if row.get("period_id")))
     targets: dict[str, tuple[str, set[str]]] = {}
 
@@ -3860,11 +4250,15 @@ def _metric_table(
     metric: str,
     rows: list[dict[str, Any]],
     citations: Any,
+    *,
+    job_id: str = "",
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     """Таблица значений метрики, цитаты входов как наблюдения парсера, числа для проверки, gaps.
 
     Строка подтверждена, если у каждой её ячейки есть цитата того же периода (или окна строки).
     Неподтверждённая строка числа не получает: ни в таблице, ни в ``calculations``.
+    ``job_id``: книга, не равная открытой (сравнение книг): её наблюдения несут ``job_id``,
+    чтобы ячейку с тем же адресом в открытой книге не спутать с этой.
     """
     by_cell = _citations_by_cell(citations)
     records: list[dict[str, Any]] = []
@@ -3915,7 +4309,7 @@ def _metric_table(
             inputs.append(f"{cell_id} = {shown_input}")
             if cell_id not in seen:
                 seen.add(cell_id)
-                cited.append(_metric_observation(item))
+                cited.append(_metric_observation(item, job_id=job_id))
         no_cells = not inputs
         if missing or foreign or no_cells:
             # Значение без единой ячейки входов ничем не доказано (§5).
@@ -3995,6 +4389,115 @@ def _signed(rounded: str) -> str:
     return rounded if rounded.startswith("-") or Decimal(rounded) == 0 else f"+{rounded}"
 
 
+_UNITS_LINE = "Валюту книг сервис анализа не отдаёт: сопоставимость сумм по валюте не проверена."
+
+
+def _book_check_failed(name: str) -> str:
+    return f"Книгу {name} проверить не удалось: парсер ответил ошибкой."
+
+
+def _ratios_failure(exc: FasError, metric: str, book: str = "") -> str | None:
+    """Текст по сбою ``ratios``: одно правило «код сервиса → строка» для открытой книги
+    (``book`` пуст) и для другой (с её именем). ``None``: кода с особым текстом нет."""
+    if isinstance(exc, FasPending):
+        if not book:
+            return (
+                f"Сервис анализа ещё загружает книгу, посчитать {metric} пока нельзя. "
+                "Спросите о нём позже."
+            )
+        return f"Сервис анализа ещё загружает книгу {book}, посчитать {metric} по ней пока нельзя."
+    if exc.status == 409 and exc.code == "unsupported_builder_shape":
+        if not book:
+            return "Метрики для этой книги недоступны: сервис анализа не принял её форму."
+        return f"Метрики книги {book} недоступны: сервис анализа не принял её форму."
+    return None
+
+
+def _pair_tags(rows: list[dict[str, Any]]) -> list[str]:
+    """Вариант и маркер периода каждой строки пары: их код показывает в тексте как данные."""
+    return [
+        *(str(row.get("variant") or "") for row in rows),
+        *(str(row.get("period_marker") or "") for row in rows),
+    ]
+
+
+def _pair_blocks(
+    metric: str, first: dict[str, Any], second: dict[str, Any], unconfirmed: list[str]
+) -> list[tuple[str, str]]:
+    """Что мешает считать разницу пары строк: ``(код, строка)``. Пусто: сравнивать можно.
+
+    Общая часть сравнения двух периодов и сравнения книг. ``unconfirmed``: чем названы стороны
+    без подтверждения цитатами (период, при необходимости с книгой).
+    """
+    blocked: list[tuple[str, str]] = []
+    variants = [str(row.get("variant") or "") for row in (first, second)]
+    if variants[0] != variants[1]:
+        shown_variants = " и ".join(item or _COMPARE_NO_VARIANT for item in variants)
+        blocked.append(
+            ("variant", f"В этих периодах {metric} считается по-разному: {shown_variants}.")
+        )
+    markers = [str(row.get("period_marker") or "") for row in (first, second)]
+    if markers[0] != markers[1]:
+        shown_markers = " с ".join(item or _COMPARE_NO_MARKER for item in markers)
+        blocked.append(("marker", f"Сравнивается {shown_markers}, разницу не считаю."))
+    for what in unconfirmed:
+        blocked.append(
+            ("unconfirmed", f"Значение за {what} не подтверждено цитатами, разницу не считаю.")
+        )
+    return blocked
+
+
+def _pair_delta(
+    first: str | None, second: str | None, base_id: str, other_id: str
+) -> dict[str, Any]:
+    """Разница ``second − first`` и процент к ``first`` через ``calculate``, не кодом.
+
+    ``failed``: причина, если посчитать не вышло (WARNING с кодом в логе). Процент не считается,
+    когда база не положительная: ``percent`` — ``None``.
+    """
+    literals = _literals_calculation([base_id, other_id])
+    if first is None or second is None:
+        logger.warning("compare calc failed reason=no_value")
+        return {"failed": "нет значения", "calculations": [literals], "delta": "", "percent": None}
+    cells = {
+        "a": {"value": first, "value_status": "cached", "period_id": base_id},
+        "b": {"value": second, "value_status": "cached", "period_id": other_id},
+    }
+    results = [calculate("b-a", cells)]
+    if Decimal(first) > 0:
+        results.append(calculate("(b-a)/a*100", cells))
+    failed = next((item for item in results if not item.get("ok")), None)
+    if failed is not None:
+        reason = str(failed.get("reason") or "")
+        logger.warning("compare calc failed reason=%s", reason)
+        return {"failed": reason, "calculations": [literals], "delta": "", "percent": None}
+    calculations: list[dict[str, Any]] = [literals]
+    rounded: list[str] = []
+    for item in results:
+        short = _rounded_value(str(item["result"]))
+        rounded.append(short)
+        calculations.append(item)
+        calculations.append({"ok": True, "result": short, "literals": []})
+    return {
+        "failed": "",
+        "calculations": calculations,
+        "delta": rounded[0],
+        "percent": rounded[1] if len(rounded) > 1 else None,
+    }
+
+
+def _compare_cell(
+    metric: str, period: str, rows: list[dict[str, Any]], unconfirmed: list[str]
+) -> str:
+    """Значение одной стороны для таблицы сравнения: число, «не подтверждено» или «—»."""
+    if len(rows) != 1:
+        return "—"
+    if f"unconfirmed:{metric}:{period}" in unconfirmed:
+        return _NOT_CONFIRMED
+    full = _full_value(rows[0].get("value_f"))
+    return _rounded_value(full) if full is not None else "—"
+
+
 def _compare_section(
     metric: str,
     question: str,
@@ -4069,24 +4572,14 @@ def _compare_section(
             f"Оба названия указывают на один период ({base_id}): назовите два разных.",
             [_literals_calculation([base_id])],
         )
-    blocked: list[tuple[str, str]] = []
-    variants = [str(row.get("variant") or "") for row in picked]
-    if variants[0] != variants[1]:
-        shown_variants = " и ".join(item or _COMPARE_NO_VARIANT for item in variants)
-        line = f"В этих периодах {metric} считается по-разному: {shown_variants}."
-        blocked.append(("variant", line))
-    markers = [str(row.get("period_marker") or "") for row in picked]
-    if markers[0] != markers[1]:
-        shown_markers = " с ".join(item or _COMPARE_NO_MARKER for item in markers)
-        blocked.append(("marker", f"Сравнивается {shown_markers}, разницу не считаю."))
-    for period in (base_id, other_id):
-        if f"unconfirmed:{metric}:{period}" in unconfirmed:
-            line = f"Значение за {period} не подтверждено цитатами, разницу не считаю."
-            blocked.append(("unconfirmed", line))
+    weak = [
+        period for period in (base_id, other_id) if f"unconfirmed:{metric}:{period}" in unconfirmed
+    ]
+    blocked = _pair_blocks(metric, base, other, weak)
     if blocked:
         for code, _line in blocked:
             logger.info("compare blocked reason=%s", code)
-        literals = [_literals_calculation([base_id, other_id, *variants, *markers])]
+        literals = [_literals_calculation([base_id, other_id, *_pair_tags(picked)])]
         return {
             "text": "\n\n" + " ".join(line for _code, line in blocked),
             "calculations": literals,
@@ -4096,42 +4589,20 @@ def _compare_section(
             ],
             "step": None,
         }
-    first, second = _full_value(base.get("value_f")), _full_value(other.get("value_f"))
-    if first is None or second is None:
-        logger.warning("compare calc failed reason=no_value")
+    delta = _pair_delta(
+        _full_value(base.get("value_f")), _full_value(other.get("value_f")), base_id, other_id
+    )
+    if delta["failed"]:
         return {
-            "text": "\n\nРазницу посчитать не удалось: нет значения.",
-            "calculations": [_literals_calculation([base_id, other_id])],
+            "text": f"\n\nРазницу посчитать не удалось: {delta['failed']}.",
+            "calculations": delta["calculations"],
             "gaps": [f"compare_failed:{metric}"],
             "step": None,
         }
-    cells = {
-        "a": {"value": first, "value_status": "cached", "period_id": base_id},
-        "b": {"value": second, "value_status": "cached", "period_id": other_id},
-    }
-    results = [calculate("b-a", cells)]
-    with_percent = Decimal(first) > 0
-    if with_percent:
-        results.append(calculate("(b-a)/a*100", cells))
-    failed = next((item for item in results if not item.get("ok")), None)
-    if failed is not None:
-        reason = str(failed.get("reason") or "")
-        logger.warning("compare calc failed reason=%s", reason)
-        return {
-            "text": f"\n\nРазницу посчитать не удалось: {reason}.",
-            "calculations": [_literals_calculation([base_id, other_id])],
-            "gaps": [f"compare_failed:{metric}"],
-            "step": None,
-        }
-    calculations: list[dict[str, Any]] = [_literals_calculation([base_id, other_id])]
-    rounded: list[str] = []
-    for item in results:
-        short = _rounded_value(str(item["result"]))
-        rounded.append(short)
-        calculations.append(item)
-        calculations.append({"ok": True, "result": short, "literals": []})
-    change = f"{_signed(rounded[0])} ({_signed(rounded[1])}%)" if with_percent else (
-        f"{_signed(rounded[0])} (процент не считаю: база не положительная)"
+    calculations = delta["calculations"]
+    with_percent = delta["percent"] is not None
+    change = f"{_signed(delta['delta'])} ({_signed(delta['percent'])}%)" if with_percent else (
+        f"{_signed(delta['delta'])} (процент не считаю: база не положительная)"
     )
     logger.info(
         "compare metric=%s base=%s other=%s delta=yes pct=%s",
@@ -4338,10 +4809,11 @@ def _why_finding_line(item: dict[str, Any], titles: dict[str, str]) -> tuple[str
     return title, f"- {title} — {item.get('severity') or '—'}, ячейка {cell}", cell
 
 
-def _metric_observation(item: dict[str, Any]) -> dict[str, Any]:
-    """Цитата сервиса анализа в форме наблюдения парсера."""
+def _metric_observation(item: dict[str, Any], *, job_id: str = "") -> dict[str, Any]:
+    """Цитата сервиса анализа в форме наблюдения парсера. ``job_id`` — только у другой книги."""
     cell = str(item.get("cell") or "")
     return {
+        **({"job_id": job_id} if job_id else {}),
         "row_key": item.get("row_key"),
         "period_id": item.get("period_id") or "",
         "label": item.get("label") or "",

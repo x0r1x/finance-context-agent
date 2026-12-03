@@ -92,6 +92,21 @@ def test_disabled_auth_is_announced(caplog: pytest.LogCaptureFixture) -> None:
     assert lines == ["auth disabled: every request runs as client=local user=local"]
 
 
+def test_the_compare_limit_is_announced_and_a_cut_is_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app_module.log_compare_limit(Settings(_env_file=None))
+    app_module.log_compare_limit(Settings(_env_file=None, ranker_timeout_sec=300))
+    records = [r for r in caplog.records if r.getMessage().startswith("compare books limit")]
+    assert [(r.levelname, r.getMessage()) for r in records] == [
+        ("INFO", "compare books limit=4"),
+        (
+            "WARNING",
+            "compare books limit reduced configured=4 effective=2 worst=1635 lock_ttl=900",
+        ),
+    ]
+
+
 # ---- реестр ----
 
 
