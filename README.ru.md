@@ -240,6 +240,8 @@ curl -sS http://127.0.0.1:8090/v1/chat/completions \
   "awaiting_user": false,
   "satisfactory": true,
   "gaps": [],
+  "warnings": [],
+  "assumptions": [],
   "citations": [
     {
       "row_key": "row-dscr",
@@ -287,6 +289,8 @@ curl -sS http://127.0.0.1:8090/v1/chat/completions \
 Книга, которая ещё собирается, — обычный ответ 200. Текст ассистента: `Книга ещё собирается.`, `satisfactory` ложно. Неизвестный id джобы — `Книга не найдена.`, тоже 200. У пользователя нет книг для выбора: `У вас пока нет книг.` Сеть, таймаут или HTTP 5xx парсера или модели — 503 `upstream_unavailable`. Клиент парсера ждёт 15 секунд (`PARSER_TIMEOUT_SEC`). Клиент модели ждёт 60 секунд (`LLM_TIMEOUT_SEC`).
 
 `gaps` называет, что не сошлось. Примеры: `report_not_ready`, `not_found`, `number:…`, `cell:…`, `scale:…`, `precedent`, `compare_sides`, `schema`, `clarify`. Цитата несёт `row_key`, `period_id`, `cell` и, когда они есть, `value` и `value_status` (`cached`, `empty`, `zero_explicit`, `not_applicable`). `steps` записывает поиск и вызовы наблюдений этого хода.
+
+`warnings` несёт предупреждения сервиса анализа к метрике: `{"source": "fas", "metric", "code", "message"}`, например `dscr_reported`, когда показан DSCR строки книги, потому что вариант формулы не посчитан. `assumptions` — что агент принял сам: `metric_chosen` (метрику выбрала модель, а не человек), `period_all` (период не назван, показаны все посчитанные), `path_single_option` (у роутера был один путь, и он по нему пошёл). Новый ход начинает с пустых, в сверку чисел они не входят.
 
 ## Чаты
 

@@ -97,6 +97,10 @@ class AgentState(TypedDict, total=False):
     appendix: str
     citations: list[dict[str, Any]]
     gaps: list[str]
+    # Предупреждения сервисов ({"source", "metric", "code", "message"}) и то, что агент принял сам
+    # ({"kind": ...}). Это доказательства хода, как gaps: следующий вопрос начинает с пустых.
+    warnings: list[dict[str, Any]]
+    assumptions: list[dict[str, Any]]
     satisfactory: bool
     steps: list[dict[str, Any]]
     nudged: bool
@@ -375,6 +379,10 @@ def build_graph(
             config=config,
             defer=not force,
         )
+        # Показатель выбрала модель, а не человек: это допущение агента.
+        reply["assumptions"] = _union(
+            reply.get("assumptions"), [_assumption("metric_chosen", "metric", metric)]
+        )
         if not force:
             return reply
         return await _after_first(
@@ -415,6 +423,9 @@ def build_graph(
         """
         steps = list(state.get("steps") or [])
         evidence = list(state.get("evidence") or [])
+        # Накопленное в ходе: предупреждения и допущения идут в каждый ответ по этому анализу.
+        warns = list(state.get("warnings") or [])
+        assumed = list(state.get("assumptions") or [])
 
         def spoken(text: str, **extra: Any) -> dict[str, Any]:
             payload = _spoken(
@@ -425,6 +436,8 @@ def build_graph(
                 book_name=book_name,
                 evidence=evidence,
             )
+            payload["warnings"] = list(warns)
+            payload["assumptions"] = list(assumed)
             payload.update(extra)
             return payload
 
@@ -463,6 +476,7 @@ def build_graph(
                         "Метрики для этой книги недоступны: сервис анализа не принял её форму.",
                         [f"recompute_failed:{metric}"],
                         exc.code,
+                        _drop_metric_warnings(warns, metric, exc.code),
                     ) from exc
                 return deferrable(
                     "shape",
@@ -485,8 +499,22 @@ def build_graph(
             steps.append({"kind": "metric", "metric": metric, "periods": []})
             bad = f"Сервис анализа вернул ответ не по формату, посчитать {metric} не удалось."
             if after_decision:
-                raise _NotRecomputed(bad, [f"recompute_failed:{metric}"], "fas_bad_response")
+                raise _NotRecomputed(
+                    bad,
+                    [f"recompute_failed:{metric}"],
+                    "fas_bad_response",
+                    _drop_metric_warnings(warns, metric, "fas_bad_response"),
+                )
             return deferrable("bad_response", spoken(bad, gaps=["fas_bad_response"]))
+        # Предупреждения этого анализа заменяют прежние того же показателя (пересчёт после решения).
+        warns = _union(
+            [
+                item
+                for item in warns
+                if not (item.get("source") == "fas" and item.get("metric") == metric)
+            ],
+            _metric_warnings(analysis, metric),
+        )  # итоговый список: его же несёт _NotRecomputed, даже пустой
         computed = [row for row in rows if row.get("status") == "computed" and _has_value(row)]
         if not computed:
             steps.append({"kind": "metric", "metric": metric, "periods": []})
@@ -496,7 +524,7 @@ def build_graph(
             if ask is None:
                 gap, gap_ids = _metric_gap(metric, rows, analysis.get("needs_input"))
                 if after_decision:
-                    raise _NotRecomputed(gap, gap_ids, "not_computed")
+                    raise _NotRecomputed(gap, gap_ids, "not_computed", warns)
                 return deferrable("gap", spoken(gap, gaps=gap_ids))
             asked_about = (
                 "Сервис анализа спрашивает, какая строка книги соответствует понятию "
@@ -520,6 +548,7 @@ def build_graph(
                         asked_about + "Разметку этой книги ведёт другой пользователь.",
                         [f"recompute_failed:{metric}"],
                         "not_owner",
+                        warns,
                     )
                 return deferrable(
                     "foreign_ask",
@@ -551,6 +580,8 @@ def build_graph(
                     "ask": ask,
                     "asked_questions": [*asked, ask["question_id"]],
                     "nudge_now": False,
+                    "warnings": list(warns),
+                    "assumptions": list(assumed),
                 },
             )
         targets = _periods_in_question(question, rows)
@@ -581,7 +612,7 @@ def build_graph(
             have_list = ", ".join(dict.fromkeys(str(row.get("period_id")) for row in computed))
             said = f"{lines} Есть значения за: {have_list}."
             if after_decision:
-                raise _NotRecomputed(said, absent_gaps, "period_absent")
+                raise _NotRecomputed(said, absent_gaps, "period_absent", warns)
             return deferrable("period_absent", spoken(said, gaps=absent_gaps))
         text, cited, calculations, unconfirmed = _metric_table(
             metric, shown, analysis.get("citations")
@@ -605,6 +636,10 @@ def build_graph(
         gaps = [*unconfirmed, *absent_gaps]
         if gaps:
             extra["gaps"] = gaps
+        if not targets and len(shown) > 1:
+            # Период не назван: из нескольких показали все (при одном выбора не было).
+            period_all = _assumption("period_all", "metric", metric, periods=len(shown))
+            assumed = _union(assumed, [period_all])
         return spoken(text, **extra)
 
     async def _concept_ask(
@@ -957,7 +992,9 @@ def build_graph(
                 metric,
                 exc.code,
             )
-            return closed(f"Выбор записан. {exc.text}", exc.gaps, reason="recompute_failed")
+            reply = closed(f"Выбор записан. {exc.text}", exc.gaps, reason="recompute_failed")
+            reply["warnings"] = exc.warnings
+            return reply
         except FasError as exc:
             # Решение уже записано: второй раз его не шлём, пауза закрыта.
             logger.warning(
@@ -966,11 +1003,16 @@ def build_graph(
                 metric,
                 exc.code,
             )
-            return closed(
+            reply = closed(
                 f"Выбор записан. Пересчитать {metric} не удалось — спросите о ней ещё раз.",
                 [f"recompute_failed:{metric}"],
                 reason="recompute_failed",
             )
+            # Анализа нет, а книга после решения уже другая: старые предупреждения не к месту.
+            reply["warnings"] = _drop_metric_warnings(
+                list(state.get("warnings") or []), metric, exc.code
+            )
+            return reply
         # Вопрос сервиса анализа мог прервать ход, где роутер понял и вторую часть вопроса.
         then, second_metric = _second_part(ask)
         payload = await _after_first(
@@ -1838,8 +1880,13 @@ def build_graph(
         prior_answer: str,
         owner: str,
         config: RunnableConfig,
+        assumed: list[dict[str, Any]],
     ) -> Any:
-        """Путь по ответу CLM: ответ хода, ``None`` (цикл модели) или ``_RULES`` (правила)."""
+        """Путь по ответу CLM: ответ хода, ``None`` (цикл модели) или ``_RULES`` (правила).
+
+        ``assumed``: допущения пути. Путь может кончиться и без ответа (цикл модели, правила),
+        поэтому допущение кладётся сюда, а ``model_node`` дописывает его в итоговое состояние.
+        """
         try:
             route = await _route(question, job_id=job_id, owner=owner)
         except TooManyOptionsError:
@@ -1889,7 +1936,8 @@ def build_graph(
                 keys[0],
                 route.kind_top,
             )
-            return await _follow(
+            answered: list[str] = []
+            followed = await _follow(
                 keys[0],
                 None,
                 state,
@@ -1904,7 +1952,17 @@ def build_graph(
                 catalog=None,
                 then=route.then,
                 metric2=route.metric2,
+                answered=answered,
             )
+            # «Пошёл единственным путём» верно, только если ответил именно он, а не запасной.
+            used = answered[-1] if answered else "-"
+            if used == keys[0]:
+                assumed.append(_assumption("path_single_option", "path", keys[0]))
+            else:
+                logger.info(
+                    "assumption dropped kind=path_single_option path=%s used=%s", keys[0], used
+                )
+            return followed
         if act == "menu" and keys:
             ask = path_menu_ask(keys, then=route.then, metric2=route.metric2)
             logger.info("router ask options=%d", len(keys))
@@ -2017,6 +2075,8 @@ def build_graph(
             "steps": first["steps"],
             "evidence": first["evidence"],
             "calculations": first.get("calculations") or list(state.get("calculations") or []),
+            "warnings": first.get("warnings") or [],
+            "assumptions": first.get("assumptions") or [],
         }
         try:
             second = await _metric_reply(
@@ -2051,6 +2111,9 @@ def build_graph(
                 f"понятию «{subject}»: спросите про {second_metric} отдельно.",
                 f"metric2_needs_input:{second_metric}",
             )
+        second["assumptions"] = _union(
+            second.get("assumptions"), [_assumption("metric_chosen", "metric", second_metric)]
+        )
         logger.info("router then_metric merged metrics=2")
         return _merge_metric_replies(first, second, messages)
 
@@ -2106,6 +2169,10 @@ def build_graph(
             definition=route.definitions[metric],
             config=config,
         )
+        # Показатель выбрал роутер, а не человек: допущение агента.
+        first["assumptions"] = _union(
+            first.get("assumptions"), [_assumption("metric_chosen", "metric", metric)]
+        )
         return await _after_first(
             first,
             state,
@@ -2138,6 +2205,7 @@ def build_graph(
         chosen: bool = False,
         then: str = "",
         metric2: str = "",
+        answered: list[str] | None = None,
     ) -> Any:
         """Идёт по выбранному пути: ответ хода, ``None`` (цикл модели) или ``_RULES`` (правила).
 
@@ -2147,7 +2215,14 @@ def build_graph(
         Это явный признак, а не вывод из ``route``: от него зависит, ответит ли путь
         «показатель» отказом без числа или уйдёт в ход строки.
         ``then`` и ``metric2`` — что роутер понял до меню (только для пути «показатель»).
+        ``answered``: сюда кладётся, чем ответил ход: ключ пути или ``llm`` / ``rules`` — запасной
+        путь (``books`` и ``other`` отвечают циклом модели, это их собственный путь).
         """
+
+        def used(name: str) -> None:
+            if answered is not None:
+                answered.append(name)
+
         if kind == "metric":
             if route is None:
                 payload = await _metric_turn(
@@ -2176,6 +2251,7 @@ def build_graph(
                 )
             if payload is not None:
                 logger.info("router path=metric via=code")
+                used("metric")
                 return payload
             logger.warning("router path=metric fallback=row")
             lost = second_part(then) or (second_part(route.then) if route is not None else "")
@@ -2189,6 +2265,7 @@ def build_graph(
                 )
                 if done is not None:
                     logger.info("router path=why via=code")
+                    used("why")
                     return done
             logger.warning("router path=why fallback=row")
             kind = "row"
@@ -2209,19 +2286,24 @@ def build_graph(
                 done = any(step.get("name") == "book_brief" for step in state.get("steps") or [])
                 reason = "already_done" if done else "no_book"
                 logger.warning("router path=overview via=llm reason=%s", reason)
+                used("llm")
                 return None
             logger.info("router path=overview via=code")
+            used("overview")
             return summary
         if kind == "books":
             logger.info("router path=books via=llm")
+            used("books")
             return None
         if kind == "compare":
             # Путь сравнения вводит фаза 6: до неё вопрос отвечают правила по словам (§8),
             # у модели нет данных сервиса анализа, и сверка забраковала бы её числа.
             logger.info("router path=compare via=rules reason=not_in_phase5")
+            used("rules")
             return _RULES
         if kind != "row":
             logger.info("router path=%s via=llm", kind)
+            used(kind)
             return None
         picked = await _row_turn(
             state,
@@ -2235,10 +2317,12 @@ def build_graph(
         )
         if picked is None:
             logger.warning("router path=row via=llm reason=no_row")
+            used("llm")
             return None
         # Роутер уверен, что это строка: «не нашёл строку» — ответ, а не повод для меню метрик.
         picked.pop("row_not_found", None)
         logger.info("router path=row via=code")
+        used("row")
         return picked
 
     async def _rules_prelude(
@@ -2260,13 +2344,21 @@ def build_graph(
         return None, None
 
     async def model_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
-        payload = await _model_step(state, config)
+        assumed: list[dict[str, Any]] = []
+        payload = await _model_step(state, config, assumed)
+        if assumed:
+            # Допущения пути дописываются к тому, что уже в ответе пути или в состоянии.
+            payload["assumptions"] = _union(
+                payload.get("assumptions", state.get("assumptions")), assumed
+            )
         if state.get("route"):
             # Выбор человека из меню пути действует один ход: следующий вопрос идёт через роутер.
             payload["route"] = {}
         return payload
 
-    async def _model_step(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+    async def _model_step(
+        state: dict[str, Any], config: RunnableConfig, assumed: list[dict[str, Any]]
+    ) -> dict[str, Any]:
         owner = _owner(config)
         messages = list(state.get("messages") or [])
         question = str(state.get("question") or "")
@@ -2350,6 +2442,7 @@ def build_graph(
                         prior_answer=prior_answer,
                         owner=owner,
                         config=config,
+                        assumed=assumed,
                     )
                     if routed is _RULES:
                         done, catalog = await _rules_prelude(
@@ -2582,14 +2675,16 @@ def build_graph(
         elif appendix:
             logger.warning("appendix dropped reason=answer_replaced")
         satisfactory = bool(grounded["satisfactory"]) and not state.get("gaps")
+        replaced = False
         if state.get("outside") and not saw_numbers and NUMBER.findall(draft):
+            replaced = True
             draft = SCOPE_REPLY
             citations = []
             gaps = [gap for gap in gaps if not str(gap).startswith("number:")]
             satisfactory = not state.get("gaps")
         steps.append({"kind": "verdict", "satisfactory": satisfactory, "gaps": gaps})
         messages = _publish(list(state.get("messages") or []), draft)
-        return {
+        verdict = {
             "draft": draft,
             "citations": citations,
             "gaps": gaps,
@@ -2600,6 +2695,17 @@ def build_graph(
             "pending_tools": [],
             "nudge_now": False,
         }
+        if replaced:
+            # Ответа пути больше нет: его предупреждения и допущения к SCOPE_REPLY не относятся.
+            logger.info(
+                "check answer replaced reason=outside warnings=%d assumptions=%d",
+                len(state.get("warnings") or []),
+                len(state.get("assumptions") or []),
+            )
+            verdict["warnings"] = []
+            verdict["assumptions"] = []
+        # Иначе warnings и assumptions не трогаем: это не текст ответа, сверка чисел их не видит.
+        return verdict
 
     def route_model(state: dict[str, Any]) -> str:
         if state.get("ask"):
@@ -2896,11 +3002,22 @@ _AGENT_FAULT_CODES = frozenset(
 
 
 class _NotRecomputed(Exception):
-    """После записанного решения метрика не посчитана: ``text`` — ответ, ``gaps`` — причина."""
+    """После записанного решения метрика не посчитана: ``text`` — ответ, ``gaps`` — причина.
 
-    def __init__(self, text: str, gaps: list[str], code: str) -> None:
+    ``warnings``: итоговый список предупреждений ответа, всегда явный (пустой тоже): после
+    записанного решения старые предупреждения не остаются.
+    """
+
+    def __init__(
+        self,
+        text: str,
+        gaps: list[str],
+        code: str,
+        warnings: list[dict[str, Any]],
+    ) -> None:
         super().__init__(text)
         self.text = text
+        self.warnings = list(warnings)
         self.gaps = gaps
         self.code = code
 
@@ -3063,6 +3180,65 @@ def _union(*groups: Any) -> list[Any]:
     return merged
 
 
+def _assumption(kind: str, field: str, value: str, **extra: Any) -> dict[str, Any]:
+    """Допущение агента: что он принял сам. Строка INFO без текстов вопроса и ответа."""
+    logger.info("assumption kind=%s %s=%s", kind, field, value)
+    return {"kind": kind, field: value, **extra}
+
+
+def _drop_metric_warnings(
+    warns: list[dict[str, Any]], metric: str, reason: str
+) -> list[dict[str, Any]]:
+    """Предупреждения без тех, что относятся к ``metric``: нового анализа нет, старые не к месту.
+
+    Снятие непустых пишется в лог с причиной.
+    """
+    kept = [
+        item
+        for item in warns
+        if not (item.get("source") == "fas" and item.get("metric") == metric)
+    ]
+    if len(kept) != len(warns):
+        logger.info("metric warnings dropped metric=%s reason=%s", metric, reason)
+    return kept
+
+
+def _metric_warnings(analysis: dict[str, Any], metric: str) -> list[dict[str, Any]]:
+    """Предупреждения сервиса анализа к метрике: ``[{source, metric, code, message}]``.
+
+    Элемент не объект или без строкового ``code`` пропускается (WARNING с номером). Текст
+    ``message`` в лог не пишется: в нём подписи строк книги.
+    """
+    raw = analysis.get("warnings")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        logger.warning("metric warnings malformed metric=%s index=-1", metric)
+        return []
+    found: list[dict[str, Any]] = []
+    for index, item in enumerate(raw):
+        code = item.get("code") if isinstance(item, dict) else None
+        if not isinstance(code, str) or not code:
+            logger.warning("metric warnings malformed metric=%s index=%d", metric, index)
+            continue
+        params = item.get("params")
+        message = params.get("message") if isinstance(params, dict) else None
+        if not isinstance(message, str) or not message.strip():
+            message = None
+        found.append({"source": "fas", "metric": metric, "code": code, "message": message})
+    if found:
+        codes = ",".join(sorted({entry["code"] for entry in found}))
+        bare = sum(1 for entry in found if entry["message"] is None)
+        logger.info(
+            "metric warnings metric=%s count=%d codes=%s without_message=%d",
+            metric,
+            len(found),
+            codes,
+            bare,
+        )
+    return found
+
+
 def _first_with_note(
     first: dict[str, Any], messages: list[dict[str, Any]], note: str, gap: str
 ) -> dict[str, Any]:
@@ -3104,6 +3280,9 @@ def _merge_metric_replies(
     gaps = [*list(first.get("gaps") or []), *list(second.get("gaps") or [])]
     if gaps:
         merged["gaps"] = gaps
+    # Повтор — одинаковые source, metric, code, message (словари равны).
+    merged["warnings"] = _union(first.get("warnings"), second.get("warnings"))
+    merged["assumptions"] = _union(first.get("assumptions"), second.get("assumptions"))
     return merged
 
 

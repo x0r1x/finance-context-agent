@@ -21,6 +21,8 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
         "appendix": "",
         "citations": [],
         "gaps": [],
+        "warnings": [],
+        "assumptions": [],
         "satisfactory": False,
         "nudged": False,
         "nudge_now": False,

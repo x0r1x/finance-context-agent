@@ -240,6 +240,8 @@ A finished completion looks like this. `id` and `created` vary.
   "awaiting_user": false,
   "satisfactory": true,
   "gaps": [],
+  "warnings": [],
+  "assumptions": [],
   "citations": [
     {
       "row_key": "row-dscr",
@@ -287,6 +289,8 @@ The last message must be `user`. `content` is a string, or a list of parts whose
 A book that is still building is a normal 200. The assistant text is `Книга ещё собирается.` and `satisfactory` is false. An unknown job id is `Книга не найдена.`, also 200. The user has no book to choose from: `У вас пока нет книг.` A network error, a timeout, or an HTTP 5xx from the parser or the model is 503 `upstream_unavailable`. The parser client waits 15 seconds (`PARSER_TIMEOUT_SEC`). The model client waits 60 seconds (`LLM_TIMEOUT_SEC`).
 
 `gaps` names what failed. Examples: `report_not_ready`, `not_found`, `number:…`, `cell:…`, `scale:…`, `precedent`, `compare_sides`, `schema`, `clarify`. A citation carries `row_key`, `period_id`, `cell`, and when present `value` and `value_status` (`cached`, `empty`, `zero_explicit`, `not_applicable`). `steps` records the search and the observation calls of the turn.
+
+`warnings` carries the analysis service warnings for a metric: `{"source": "fas", "metric", "code", "message"}`, for example `dscr_reported` when the book's own DSCR row is shown because the variant was not computed. `assumptions` lists what the agent took on itself: `metric_chosen` (the model picked the metric, not the user), `period_all` (no period named, all computed periods shown), `path_single_option` (the router had one path to offer and took it). Both are empty on a new turn and are not part of the number check.
 
 ## Chat clients
 
