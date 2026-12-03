@@ -3,23 +3,44 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
 from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.settings import field_default
+from finance_context_agent.settings import Settings, field_default
 
 HOLD_FLOOR = 0.80
 LIST_FLOOR = 0.75
-PICK_FLOOR = 0.55
-PICK_GAP = 0.15
-MENU_FLOOR = 0.25
-MENU_CAP = 8
 # Не больше вариантов в одном вопросе-выборе протокола /v1/systemone.
 MAX_OPTIONS = 26
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Margins:
+    """Пороги решений по ответу CLM: единственное место, где они лежат.
+
+    Значений по умолчанию нет: числа и их проверки живут только в ``Settings``
+    (RANKER_PICK_FLOOR, RANKER_PICK_GAP, RANKER_MENU_FLOOR, RANKER_MENU_CAP), ``Margins``
+    строится через ``from_settings``. Агент и скрипт оценки берут пороги из одного ``Settings``.
+    """
+
+    pick_floor: float
+    pick_gap: float
+    menu_floor: float
+    menu_cap: int
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> Margins:
+        return cls(
+            pick_floor=settings.ranker_pick_floor,
+            pick_gap=settings.ranker_pick_gap,
+            menu_floor=settings.ranker_menu_floor,
+            menu_cap=settings.ranker_menu_cap,
+        )
 
 
 class TooManyOptionsError(ModelError):
@@ -57,8 +78,10 @@ class RankerClient:
         model: str,
         client: httpx.AsyncClient | None = None,
         *,
+        margins: Margins,
         timeout: float | None = None,
     ) -> None:
+        self._margins = margins
         self._url = base_url.rstrip("/")
         self._model = model
         self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
@@ -106,7 +129,7 @@ class RankerClient:
         logged = choice.key
         if ask_act and choice.sheets is not None and choice.sheets >= LIST_FLOOR:
             logged = "sheets"
-        elif _prints_hold(ask_hold, choice):
+        elif _prints_hold(ask_hold, choice, self._margins):
             logged = "hold"
         logger.info("ranker post %s %s", self._url, logged)
         return choice
@@ -171,6 +194,7 @@ def decide_margin(
     keys: set[str],
     *,
     menu_open: bool,
+    margins: Margins,
 ) -> dict[str, Any]:
     """Take a winner, keep an open menu, or offer the rows that cleared the floor."""
     if not probabilities:
@@ -178,21 +202,21 @@ def decide_margin(
     ordered = sorted(probabilities.items(), key=lambda item: item[1], reverse=True)
     winner, best = ordered[0]
     second = ordered[1][1] if len(ordered) > 1 else 0.0
-    if best >= PICK_FLOOR and best - second >= PICK_GAP:
+    if best >= margins.pick_floor and best - second >= margins.pick_gap:
         return {"act": "take", "key": str(winner)}
     if menu_open:
         return {"act": "again"}
-    ranked = [str(key) for key, score in ordered if key in keys and score >= MENU_FLOOR]
+    ranked = [str(key) for key, score in ordered if key in keys and score >= margins.menu_floor]
     if ranked:
-        return {"act": "menu", "keys": ranked[:MENU_CAP]}
+        return {"act": "menu", "keys": ranked[: margins.menu_cap]}
     return {"act": "miss"}
 
 
-def _prints_hold(ask_hold: bool, choice: Choice) -> bool:
+def _prints_hold(ask_hold: bool, choice: Choice, margins: Margins) -> bool:
     """The introduction is printed only when the row choice itself missed."""
     if not ask_hold or choice.hold is None or choice.hold < HOLD_FLOOR:
         return False
-    decision = decide_margin(choice.probabilities, set(), menu_open=False)
+    decision = decide_margin(choice.probabilities, set(), menu_open=False, margins=margins)
     return decision.get("act") == "miss"
 
 

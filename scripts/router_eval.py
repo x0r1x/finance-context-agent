@@ -6,9 +6,13 @@
 и один раз перед мержем (docs/roadmap.md, фаза 5, шаг 6). Неверная строка набора — код выхода 2,
 в сообщении номер строки и поле, но не текст вопроса.
 
-Переменные окружения: RANKER_BASE_URL, RANKER_API_KEY, RANKER_MODEL (как в Settings),
-FAS_BASE_URL (пусто — без метрик), EVAL_USER_ID (по умолчанию ``router-eval``, уходит в сервис
-анализа как ``X-User-Id``), OUT_DIR (по умолчанию ``out`` в корне репозитория).
+Настройки: один ``Settings()``, как у агента. Он читает окружение и файл ``.env`` из текущего
+каталога, окружение важнее файла, поэтому скрипт запускают из корня репозитория (там же, где
+``.env`` агента). Отсюда RANKER_BASE_URL, RANKER_API_KEY, RANKER_MODEL, RANKER_TIMEOUT_SEC,
+FAS_BASE_URL (пусто — без метрик) и пороги RANKER_PICK_FLOOR, RANKER_PICK_GAP,
+RANKER_MENU_FLOOR, RANKER_MENU_CAP; пороги печатаются в начале прогона и пишутся в файл как
+``margins``. Неверная настройка — код выхода 2. Ещё: EVAL_USER_ID (по умолчанию ``router-eval``,
+уходит в сервис анализа как ``X-User-Id``), OUT_DIR (по умолчанию ``out`` в корне репозитория).
 
 Выход: markdown в stdout (только id, без текстов вопросов) и
 ``OUT_DIR/router-eval-<часть>-<время>.json`` с ответами роутера по id.
@@ -31,17 +35,41 @@ import logging
 import os
 import sys
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
+# Пакет агента читает Settings() при импорте (finance_context_agent/__init__.py), поэтому
+# неверный порог или другая ошибка настроек всплывает здесь, раньше main(): ловим её тут,
+# чтобы был код выхода 2 и одна строка, а не traceback. Импорты ниже идут после этой защиты.
+# ruff: noqa: E402
+
+
+def _settings_error(exc: ValidationError) -> str:
+    """Строка ошибки настроек: имена полей и причины, значения из окружения не печатаем."""
+    problems = "; ".join(
+        f"{'.'.join(str(part) for part in item['loc']) or 'settings'}: {item['msg']}"
+        for item in exc.errors()
+    )
+    scope = "ranker margins" if "ranker_" in problems else "settings"
+    return f"error: {scope}: {problems}"
+
+
+try:
+    import finance_context_agent  # noqa: F401
+except ValidationError as _exc:
+    print(_settings_error(_exc), file=sys.stderr)
+    raise SystemExit(2) from _exc
+
 from finance_context_agent.clients.fas import FasClient
 from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.clients.ranker import RankerClient
+from finance_context_agent.clients.ranker import Margins, RankerClient
 from finance_context_agent.graph import load_metrics, route_question
 from finance_context_agent.routing import KIND_CRITERIA, THEN_CRITERIA, RouteChoice
-from finance_context_agent.settings import field_default
+from finance_context_agent.settings import Settings
 
 logger = logging.getLogger("router_eval")
 
@@ -515,12 +543,21 @@ def format_report(
     return "\n".join(lines) + "\n"
 
 
+def load_settings() -> Settings:
+    """Настройки так же, как у агента: окружение и ``.env`` из текущего каталога, те же проверки.
+
+    Пороги и адрес CLM прогона берутся отсюда же, поэтому оценка видит то, что агент.
+    """
+    return Settings()
+
+
 async def run_routes(
     records: list[dict[str, Any]],
     *,
     ranker: Any,
     fas: Any,
     user: str,
+    margins: Margins,
     extra: list[dict[str, Any]] | None = None,
 ) -> Run:
     """Роутер по каждому вопросу из ``records`` и ``extra`` (исходные для устойчивости).
@@ -551,6 +588,7 @@ async def run_routes(
                 record["question"],
                 criteria if with_metrics else {},
                 definitions if with_metrics else {},
+                margins,
             )
             answers[record["id"]] = Answer(route, ROUTED, found)
         except ModelError as exc:
@@ -610,23 +648,28 @@ def _unscored(record: dict[str, Any], state: str, definitions: dict[str, str]) -
 
 
 async def evaluate(
-    records: list[dict[str, Any]], extra: list[dict[str, Any]] | None = None
+    records: list[dict[str, Any]],
+    extra: list[dict[str, Any]] | None = None,
+    *,
+    settings: Settings,
 ) -> Run:
-    """Клиенты из окружения, прогон, закрытие клиентов."""
+    """Клиенты из настроек, прогон, закрытие клиентов."""
+    margins = Margins.from_settings(settings)
     ranker = RankerClient(
-        os.environ.get("RANKER_BASE_URL") or field_default("ranker_base_url"),
-        os.environ.get("RANKER_API_KEY", ""),
-        os.environ.get("RANKER_MODEL") or field_default("ranker_model"),
-        timeout=field_default("ranker_timeout_sec"),
+        settings.resolved_ranker_base_url(),
+        settings.ranker_api_key,
+        settings.ranker_model,
+        margins=margins,
+        timeout=settings.ranker_timeout_sec,
     )
-    fas_url = os.environ.get("FAS_BASE_URL", "").strip()
-    fas = FasClient(fas_url) if fas_url else None
+    fas = FasClient(settings.resolved_fas_base_url()) if settings.fas_base_url else None
     try:
         return await run_routes(
             records,
             ranker=ranker,
             fas=fas,
             user=os.environ.get("EVAL_USER_ID") or "router-eval",
+            margins=margins,
             extra=extra,
         )
     finally:
@@ -642,12 +685,16 @@ def write_json(
     result: dict[str, Any],
     extra_answers: dict[str, dict[str, Any]] | None = None,
     metrics_failed: str = "",
+    *,
+    margins: Margins,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     path = out_dir / f"router-eval-{part}-{stamp}.json"
     document = {
         "part": part,
+        # Пороги, на которых считали: по файлу видно, с чем сравнивать следующий прогон.
+        "margins": asdict(margins),
         "metrics_failed": metrics_failed,
         "score": result,
         "answers": answers,
@@ -670,12 +717,25 @@ def main(argv: list[str] | None = None) -> int:
     if not chosen:
         print(f"error: no questions in part {args.part}", file=sys.stderr)
         return 2
+    try:
+        settings = load_settings()
+    except ValidationError as exc:
+        print(_settings_error(exc), file=sys.stderr)
+        return 2
+    margins = Margins.from_settings(settings)
+    logger.info(
+        "router_eval margins pick=%g gap=%g menu_floor=%g menu_cap=%d",
+        margins.pick_floor,
+        margins.pick_gap,
+        margins.menu_floor,
+        margins.menu_cap,
+    )
     if args.part == "control":
         print(_CONTROL_WARNING, file=sys.stderr)
     extra = extra_originals(records, chosen)
     if extra:
         logger.info("router_eval extra originals count=%d part=%s", len(extra), args.part)
-    run = asyncio.run(evaluate(chosen, extra))
+    run = asyncio.run(evaluate(chosen, extra, settings=settings))
     result = score(chosen, run.answers, extra)
     answers = answers_by_id(chosen, run.answers)
     print(format_report(result, args.part, answers, chosen, run.metrics_failed))
@@ -689,6 +749,7 @@ def main(argv: list[str] | None = None) -> int:
             result,
             answers_by_id(extra, run.answers),
             run.metrics_failed,
+            margins=margins,
         )
         print(str(path), file=sys.stderr)
     except OSError as exc:

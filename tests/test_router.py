@@ -809,10 +809,10 @@ async def test_an_empty_metric_menu_is_not_no_leader(
 
     real = routing.decide_margin
 
-    def ghost(probabilities, keys, *, menu_open):
+    def ghost(probabilities, keys, *, menu_open, margins):
         if "dscr" in keys:
             return {"act": "menu", "keys": ["ghost"]}
-        return real(probabilities, keys, menu_open=menu_open)
+        return real(probabilities, keys, menu_open=menu_open, margins=margins)
 
     monkeypatch.setattr(routing, "decide_margin", ghost)
     ranker = _ranker("metric", metric="dscr")
@@ -1337,10 +1337,10 @@ async def test_a_picked_metric_with_an_empty_menu_says_so(
 
     real = graph_module.decide_margin
 
-    def ghost(probabilities, keys, *, menu_open):
+    def ghost(probabilities, keys, *, menu_open, margins):
         if "dscr" in keys:
             return {"act": "menu", "keys": ["ghost"]}
-        return real(probabilities, keys, menu_open=menu_open)
+        return real(probabilities, keys, menu_open=menu_open, margins=margins)
 
     monkeypatch.setattr(graph_module, "decide_margin", ghost)
     snap = await _picked_metric(

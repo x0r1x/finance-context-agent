@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.clients.ranker import decide_margin
+from finance_context_agent.clients.ranker import Margins, decide_margin
 
 SCOPE_REPLY = (
     "Я разбираю только готовые книги: открыть файл, саммари, подписи строк, "
@@ -35,7 +35,9 @@ _BOOKS = (
 _OTHER = "Арифметика, погода и посторонний разговор."
 
 
-async def outside(ranker: Any, question: str, book_name: str, prior: str) -> bool:
+async def outside(
+    ranker: Any, question: str, book_name: str, prior: str, *, margins: Margins
+) -> bool:
     """True only when CLM takes ``other``. A miss or a failure stays inside."""
     if ranker is None:
         return False
@@ -44,7 +46,9 @@ async def outside(ranker: Any, question: str, book_name: str, prior: str) -> boo
         choice = await ranker.choose(topic_query(question, book_name, prior), criteria)
     except ModelError:
         return False
-    decision = decide_margin(choice.probabilities, set(criteria), menu_open=False)
+    decision = decide_margin(
+        choice.probabilities, set(criteria), menu_open=False, margins=margins
+    )
     return decision.get("act") == "take" and decision.get("key") == "other"
 
 

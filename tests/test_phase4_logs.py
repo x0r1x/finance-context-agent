@@ -11,7 +11,8 @@ from langgraph.types import Command
 
 from finance_context_agent.clients.fas import FasClient, FasError, FasPending
 from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.clients.ranker import RankerClient
+from finance_context_agent.clients.ranker import Margins, RankerClient
+from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
 from tests import test_ask_user as ask
 from tests import test_metric_turn as metric
@@ -306,7 +307,8 @@ async def test_a_failed_operation_is_logged(caplog: pytest.LogCaptureFixture) ->
 
 async def test_choose_many_failure_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500)))
-    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    margins = Margins.from_settings(Settings(_env_file=None))
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http, margins=margins)
     with pytest.raises(ModelError):
         await ranker.choose_many("вопрос", {"kind": ("?", {"a": "a"}), "metric": ("?", {"b": "b"})})
     assert any(

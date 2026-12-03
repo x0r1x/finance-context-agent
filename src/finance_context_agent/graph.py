@@ -22,8 +22,8 @@ from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserClient, ParserError
 from finance_context_agent.clients.ranker import (
     MAX_OPTIONS,
-    MENU_CAP,
     Choice,
+    Margins,
     TooManyOptionsError,
     decide_margin,
 )
@@ -136,6 +136,7 @@ def build_graph(
     fas: Any = None,
 ) -> Any:
     settings = settings or Settings()
+    margins = Margins.from_settings(settings)
 
     def _owner(config: RunnableConfig) -> str:
         """Владелец книг из config; без него (тесты, прямой вызов графа) — local:local."""
@@ -167,7 +168,9 @@ def build_graph(
         except ModelError as exc:
             logger.warning("pick filename failed reason=%s", type(exc).__name__)
             return None
-        decision = decide_margin(choice.probabilities, set(names), menu_open=False)
+        decision = decide_margin(
+            choice.probabilities, set(names), menu_open=False, margins=margins
+        )
         if decision.get("act") == "take":
             return str(decision.get("key") or "") or None
         return None
@@ -332,8 +335,12 @@ def build_graph(
                 "metric clm failed error=%s:%s", type(exc).__name__, str(exc)[:120]
             )
             return unmet("clm_failed")
-        kind_decision = decide_margin(kind.probabilities, set(_KIND_CRITERIA), menu_open=False)
-        decision = decide_margin(choice.probabilities, set(criteria), menu_open=False)
+        kind_decision = decide_margin(
+            kind.probabilities, set(_KIND_CRITERIA), menu_open=False, margins=margins
+        )
+        decision = decide_margin(
+            choice.probabilities, set(criteria), menu_open=False, margins=margins
+        )
         scores = sorted(choice.probabilities.values(), reverse=True)
         logger.info(
             "metric pick kind=%s kind_top=%.2f choice=%s act=%s top=%.2f second=%.2f",
@@ -1260,11 +1267,11 @@ def build_graph(
             logger.warning("why rule_titles failed status=%s code=%s", exc.status, exc.code)
             titles = {}
         lines = ["Замечания сервиса анализа по строкам входа:"]
-        for item in matched[:_WHY_FINDINGS_SHOWN]:
+        for item in matched[: settings.why_findings_shown]:
             title, line, cell = _why_finding_line(item, titles)
             lines.append(line)
             words.extend([title, cell])
-        rest = len(matched) - _WHY_FINDINGS_SHOWN
+        rest = len(matched) - settings.why_findings_shown
         if rest > 0:
             lines.append(f"- и ещё {rest}")
             words.append(str(rest))
@@ -1298,7 +1305,7 @@ def build_graph(
             needed = metric in (item.get("needed_by") or [])
             if not needed or (subjects and subject not in subjects):
                 continue
-            options = _ask_options(item.get("candidates"))
+            options = _ask_options(item.get("candidates"), margins.menu_cap)
             if not options:
                 continue
             periods = list(dict.fromkeys(str(row.get("period_id") or "") for row in rows))
@@ -2186,7 +2193,9 @@ def build_graph(
                 choice = await ranker.choose(f"{text}\nФраза: {phrase}", criteria)
             except ModelError:
                 continue
-            decision = decide_margin(choice.probabilities, set(criteria), menu_open=False)
+            decision = decide_margin(
+                choice.probabilities, set(criteria), menu_open=False, margins=margins
+            )
             taken = str(decision.get("key") or "")
             if decision.get("act") == "take" and taken in criteria:
                 decided[phrase] = taken
@@ -2232,7 +2241,9 @@ def build_graph(
                 choice = await ranker.choose(question, menu)
             except ModelError:
                 return "values"
-            decision = decide_margin(choice.probabilities, set(menu), menu_open=False)
+            decision = decide_margin(
+                choice.probabilities, set(menu), menu_open=False, margins=margins
+            )
             taken = str(decision.get("key") or "")
             if decision.get("act") == "take" and taken in menu:
                 return taken
@@ -2519,7 +2530,9 @@ def build_graph(
                     skipped = "empty_catalog"
         if skipped:
             logger.info("router metrics skipped reason=%s", skipped)
-        return await route_question(ranker, question, criteria, definitions, skipped)
+        return await route_question(
+            ranker, question, criteria, definitions, margins, skipped
+        )
 
     async def _router_turn(
         state: dict[str, Any],
@@ -3186,7 +3199,7 @@ def build_graph(
                     )
                     if done is not None:
                         return done
-                if await outside(ranker, question, book_name, prior_answer):
+                if await outside(ranker, question, book_name, prior_answer, margins=margins):
                     messages = [*messages, {"role": "assistant", "content": SCOPE_REPLY}]
                     return {
                         "messages": messages,
@@ -3731,6 +3744,7 @@ async def route_question(
     question: str,
     criteria: dict[str, str],
     definitions: dict[str, str],
+    margins: Margins,
     metrics_skipped: str = "",
 ) -> RouteChoice:
     """Один запрос CLM: ``kind``, ``then`` и, если есть ``criteria``, показатели.
@@ -3748,7 +3762,7 @@ async def route_question(
         criteria,
         {"metric": _METRIC_INSTRUCTIONS, "metric2": _METRIC2_INSTRUCTIONS},
     )
-    return build_route(answers, definitions, metrics_skipped)
+    return build_route(answers, definitions, margins, metrics_skipped)
 
 
 # Предел длины X-User-Id у сервиса анализа.
@@ -3819,8 +3833,8 @@ def _missing_subjects(needs_input: Any) -> list[str]:
     )
 
 
-def _ask_options(candidates: Any) -> list[dict[str, Any]]:
-    """Варианты ответа: подпись строки, её ``row_ref`` и ``binding_key`` для решения."""
+def _ask_options(candidates: Any, cap: int) -> list[dict[str, Any]]:
+    """Варианты ответа (не больше ``cap``): подпись строки, её ``row_ref`` и ``binding_key``."""
     options: list[dict[str, Any]] = []
     for item in candidates if isinstance(candidates, list) else []:
         if not isinstance(item, dict) or not item.get("binding_key"):
@@ -3833,7 +3847,7 @@ def _ask_options(candidates: Any) -> list[dict[str, Any]]:
                 "binding_key": str(item["binding_key"]),
             }
         )
-        if len(options) >= MENU_CAP:
+        if len(options) >= cap:
             break
     return options
 
@@ -4345,8 +4359,6 @@ def _citations_by_cell(citations: Any) -> dict[str, dict[str, Any]]:
     }
 
 
-# Сколько замечаний сервиса показывает ответ «почему»; остальные считаются строкой «и ещё N».
-_WHY_FINDINGS_SHOWN = 5
 # Строки ответа «почему» про замечания сервиса.
 _WHY_NO_AUDIT = (
     "Проверку книги (аудит) сервис анализа ещё не делал, поэтому замечаний по строкам у него нет."

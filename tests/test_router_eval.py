@@ -12,8 +12,10 @@ from typing import Any
 import pytest
 
 from finance_context_agent.clients.fas import FasError
+from finance_context_agent.clients.ranker import Margins
 from finance_context_agent.graph import load_metrics, route_question
 from finance_context_agent.routing import KIND_CRITERIA, THEN_CRITERIA, RouteChoice
+from finance_context_agent.settings import Settings
 from tests.fakes import FakeFas, FakeRanker
 from tests.test_router import _ask, _fas, _graph, _lines, _ranker
 
@@ -26,6 +28,7 @@ sys.modules["router_eval"] = router_eval
 _SPEC.loader.exec_module(router_eval)
 
 SAMPLE = ROOT / "tests" / "fixtures" / "router_eval_sample.jsonl"
+_MARGINS = Margins.from_settings(Settings(_env_file=None))
 
 
 def _write(tmp_path: Path, *rows: dict[str, Any]) -> Path:
@@ -317,7 +320,7 @@ async def test_route_question_matches_the_route_of_the_graph(
     assert len(logged) == 1
     criteria, definitions = await load_metrics(_fas(), "eval") or ({}, {})
     ranker = FakeRanker().push_route("metric", then="metric", metric="dscr", metric2="icr")
-    route = await route_question(ranker, "Вопрос про DSCR и ICR", criteria, definitions)
+    route = await route_question(ranker, "Вопрос про DSCR и ICR", criteria, definitions, _MARGINS)
     assert logged[0] == (
         f"router choice kind={route.kind} kind_top={route.kind_top:.2f} "
         f"kind_second={route.kind_second:.2f} then={route.then} metric={route.metric or '-'} "
@@ -331,7 +334,7 @@ async def test_route_question_matches_the_route_of_the_graph(
 
 async def test_route_question_without_metrics_asks_only_kind_and_then() -> None:
     ranker = FakeRanker().push_route("books")
-    route = await route_question(ranker, "Какие книги?", {}, {})
+    route = await route_question(ranker, "Какие книги?", {}, {}, _MARGINS)
     assert route.kind == "books" and route.metric == "" and route.metric2 == ""
     assert set(ranker.calls[0]["questions"]) == {"kind", "then"}
 
@@ -339,7 +342,9 @@ async def test_route_question_without_metrics_asks_only_kind_and_then() -> None:
 async def test_run_routes_continues_after_a_clm_error() -> None:
     ranker = FakeRanker().fail().push_route("other")
     records = [_record("r1", "other", book=""), _record("r2", "other", book="")]
-    run = await router_eval.run_routes(records, ranker=ranker, fas=None, user="eval")
+    run = await router_eval.run_routes(
+        records, ranker=ranker, fas=None, user="eval", margins=_MARGINS
+    )
     assert run.answers["r1"].status == "clm_error" and run.answers["r1"].route is None
     assert run.answers["r2"].status == "routed" and run.answers["r2"].route.kind == "other"
 
@@ -348,11 +353,11 @@ async def test_no_book_means_no_metric_questions_even_with_a_catalog() -> None:
     ranker = FakeRanker().push_route("other")
     fas = _fas()
     records = [_record("r1", "other", book="")]
-    await router_eval.run_routes(records, ranker=ranker, fas=fas, user="eval")
+    await router_eval.run_routes(records, ranker=ranker, fas=fas, user="eval", margins=_MARGINS)
     assert set(ranker.calls[0]["questions"]) == {"kind", "then"}
     ranker = FakeRanker().push_route("metric", metric="dscr")
     records = [_record("r1", "metric", book="b")]
-    await router_eval.run_routes(records, ranker=ranker, fas=fas, user="u")
+    await router_eval.run_routes(records, ranker=ranker, fas=fas, user="u", margins=_MARGINS)
     assert "metric" in ranker.calls[0]["questions"]
     assert fas.metric_ids_calls == ["u"]
 
@@ -376,7 +381,9 @@ async def test_a_crash_is_its_own_outcome_and_the_run_goes_on(
 ) -> None:
     records = [_record("r1", "other", book=""), _record("r2", "other", book="")]
     with caplog.at_level(logging.INFO, logger="router_eval"):
-        run = await router_eval.run_routes(records, ranker=_BrokenRanker(), fas=None, user="e")
+        run = await router_eval.run_routes(
+            records, ranker=_BrokenRanker(), fas=None, user="e", margins=_MARGINS
+        )
     assert run.answers["r1"].status == "crash" and run.answers["r1"].route is None
     assert run.answers["r2"].status == "routed"
     assert "router_eval crashed id=r1 error=RuntimeError" in _lines(caplog)
@@ -401,7 +408,9 @@ async def test_an_unmeetable_metric_expectation_is_not_a_router_miss(
         .push_route("metric", then="metric", metric="dscr", metric2="icr")
     )
     with caplog.at_level(logging.INFO, logger="router_eval"):
-        run = await router_eval.run_routes(records, ranker=ranker, fas=_fas(), user="u")
+        run = await router_eval.run_routes(
+            records, ranker=ranker, fas=_fas(), user="u", margins=_MARGINS
+        )
     got = {key: item.unscored for key, item in run.answers.items()}
     assert got == {
         "a": {"metric": "no_book"},
@@ -432,7 +441,7 @@ async def test_metrics_that_did_not_load_are_named(fas_kind: str, reason: str) -
         fas = FakeFas()
     records = [_record("r1", "metric", book="b", metric="dscr")]
     run = await router_eval.run_routes(
-        records, ranker=FakeRanker().push_route("metric"), fas=fas, user="u"
+        records, ranker=FakeRanker().push_route("metric"), fas=fas, user="u", margins=_MARGINS
     )
     assert run.metrics_failed == reason
     assert run.answers["r1"].unscored == {"metric": reason}
@@ -445,7 +454,7 @@ async def test_metrics_that_did_not_load_are_named(fas_kind: str, reason: str) -
 async def test_without_any_book_the_metrics_are_not_a_failure() -> None:
     records = [_record("r1", "other", book="")]
     run = await router_eval.run_routes(
-        records, ranker=FakeRanker().push_route("other"), fas=None, user="u"
+        records, ranker=FakeRanker().push_route("other"), fas=None, user="u", margins=_MARGINS
     )
     assert run.metrics_failed == ""
 

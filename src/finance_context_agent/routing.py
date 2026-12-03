@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from finance_context_agent.clients.ranker import Choice, decide_margin
+from finance_context_agent.clients.ranker import Choice, Margins, decide_margin
 
 # Тексты выбраны прогоном scripts/router_eval.py на настроечной части набора
 # (docs/roadmap.md, фаза 5, шаг 6); менять — только с новым прогоном.
@@ -67,7 +67,10 @@ def _top_two(choice: Choice) -> tuple[float, float]:
 
 
 def build_route(
-    answers: dict[str, Choice], definitions: dict[str, str], metrics_skipped: str = ""
+    answers: dict[str, Choice],
+    definitions: dict[str, str],
+    margins: Margins,
+    metrics_skipped: str = "",
 ) -> RouteChoice:
     """Собирает ``RouteChoice`` из ответов CLM; вопросов про метрики может не быть.
 
@@ -75,26 +78,32 @@ def build_route(
     """
     kind = answers["kind"]
     kind_top, kind_second = _top_two(kind)
-    then = decide_margin(answers["then"].probabilities, set(THEN_CRITERIA), menu_open=False)
+    then = decide_margin(
+        answers["then"].probabilities, set(THEN_CRITERIA), menu_open=False, margins=margins
+    )
     metric_answer = answers.get("metric")
     metric_decision: dict[str, Any] = {"act": "miss"}
     metric_key = ""
     metric_top = 0.0
     if metric_answer is not None:
         metric_decision = decide_margin(
-            metric_answer.probabilities, set(definitions), menu_open=False
+            metric_answer.probabilities, set(definitions), menu_open=False, margins=margins
         )
         metric_key = metric_answer.key
         metric_top = _top_two(metric_answer)[0]
     metric2 = ""
     second_answer = answers.get("metric2")
     if second_answer is not None:
-        taken = decide_margin(second_answer.probabilities, set(definitions), menu_open=False)
+        taken = decide_margin(
+            second_answer.probabilities, set(definitions), menu_open=False, margins=margins
+        )
         if taken.get("act") == "take":
             metric2 = str(taken.get("key") or "")
     return RouteChoice(
         kind=kind.key,
-        kind_decision=decide_margin(kind.probabilities, set(KIND_CRITERIA), menu_open=False),
+        kind_decision=decide_margin(
+            kind.probabilities, set(KIND_CRITERIA), menu_open=False, margins=margins
+        ),
         kind_top=kind_top,
         kind_second=kind_second,
         then=str(then["key"]) if then.get("act") == "take" else "none",

@@ -25,6 +25,8 @@ _BLANK_INTS = (
     "max_dependent_rows",
     "dependent_observation_limit",
     "compare_books_max",
+    "ranker_menu_cap",
+    "why_findings_shown",
 )
 _BLANK_FLOATS = (
     "parser_timeout_sec",
@@ -33,6 +35,9 @@ _BLANK_FLOATS = (
     "llm_timeout_sec",
     "llm_temperature",
     "ranker_timeout_sec",
+    "ranker_pick_floor",
+    "ranker_pick_gap",
+    "ranker_menu_floor",
     "intake_wait_sec",
     "intake_poll_sec",
 )
@@ -154,6 +159,15 @@ class Settings(BaseSettings):
     ranker_api_key: str = ""
     ranker_model: str = "clm-latest"
     ranker_timeout_sec: float = Field(default=60, gt=0)
+    # Пороги решений по ответу CLM (docs/architecture.md §8): ручки поведения, подстраиваются
+    # на банковской CLM после прогона scripts/router_eval.py без релиза. Значения по умолчанию.
+    ranker_pick_floor: float = Field(default=0.55, ge=0, le=1)
+    ranker_pick_gap: float = Field(default=0.15, ge=0, le=1)
+    ranker_menu_floor: float = Field(default=0.25, ge=0, le=1)
+    # Верхний предел — MAX_OPTIONS (клиент CLM), он проверяется в ``check_ranker_margins``.
+    ranker_menu_cap: int = Field(default=8, ge=1)
+    # Сколько замечаний сервиса анализа показано в ответе «почему»; остальные считаются.
+    why_findings_shown: int = Field(default=5, ge=1)
     # Путь вопроса выбирает CLM (docs/architecture.md §8). Выключен: работают правила по словам.
     router_enabled: bool = False
     # Ключи клиентов чата. Пустой ключ клиента не принимается.
@@ -208,6 +222,24 @@ class Settings(BaseSettings):
                 break
             limit = books
         return limit
+
+    @model_validator(mode="after")
+    def check_ranker_margins(self) -> Settings:
+        """Противоречивые пороги и число вариантов сверх протокола — ошибка конфигурации."""
+        # Импорт здесь: клиент CLM сам читает умолчания из этого модуля.
+        from finance_context_agent.clients.ranker import MAX_OPTIONS
+
+        if self.ranker_menu_floor > self.ranker_pick_floor:
+            raise ValueError(
+                "ranker_menu_floor must not exceed ranker_pick_floor: "
+                f"{self.ranker_menu_floor} > {self.ranker_pick_floor}"
+            )
+        if self.ranker_menu_cap > MAX_OPTIONS:
+            raise ValueError(
+                f"ranker_menu_cap must not exceed {MAX_OPTIONS} (the CLM protocol limit): "
+                f"{self.ranker_menu_cap}"
+            )
+        return self
 
     @model_validator(mode="after")
     def publish_msgpack(self) -> Settings:
