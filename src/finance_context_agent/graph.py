@@ -2108,10 +2108,23 @@ def build_graph(
         routed: bool = False,
     ) -> dict[str, Any] | None:
         # routed: путь «строка» выбрал роутер, правила по словам его не отменяют.
-        if not routed and (is_greeting(question) or is_summary(question) or is_book_list(question)):
-            return None
+        if not routed:
+            # Три проверки как раньше; в лог идёт та, что сработала первой.
+            skipped = (
+                "greeting"
+                if is_greeting(question)
+                else "summary"
+                if is_summary(question)
+                else "book_list"
+                if is_book_list(question)
+                else ""
+            )
+            if skipped:
+                logger.info("row skip reason=%s", skipped)
+                return None
         filename = first_xlsx(question)
         if not job_id and not filename:
+            logger.info("row skip reason=no_book")
             return None
         steps = list(state.get("steps") or [])
         evidence = list(state.get("evidence") or [])
@@ -2127,6 +2140,7 @@ def build_graph(
                 owner=owner,
             )
             if opened.get("reply"):
+                logger.info("row skip reason=open_reply")
                 return _spoken(
                     messages,
                     str(opened["reply"]),
@@ -2156,6 +2170,7 @@ def build_graph(
             catalog = _plain_rows(loaded)
         asked = dual_clarification(question, catalog) if catalog else ""
         if asked:
+            logger.info("row ask reason=dual stage=question")
             return _spoken(
                 messages,
                 asked,
@@ -2169,13 +2184,17 @@ def build_graph(
         if catalog:
             roles.update(explicit_roles(question, catalog))
         matched = labels_named(question, catalog, roles)
+        found_via = "labels"
         if not matched and catalog:
             matched = _named_section_children(question, catalog)
+            found_via = "section"
+        translated = ""
         if not matched and catalog:
             translated = await _translate(question)
             if translated:
                 asked = dual_clarification(translated, catalog)
                 if asked:
+                    logger.info("row ask reason=dual stage=translated")
                     return _spoken(
                         messages,
                         asked,
@@ -2188,9 +2207,17 @@ def build_graph(
                 roles = await _phrase_choices(translated, catalog)
                 roles.update(explicit_roles(translated, catalog))
                 matched = labels_named(translated, catalog, roles)
+                found_via = "translated_labels"
                 if not matched:
                     matched = _named_section_children(translated, catalog)
+                    found_via = "translated_section"
             if not matched:
+                logger.info(
+                    "row not_found catalog=%d roles=%d translated=%s",
+                    len(catalog),
+                    len(roles),
+                    "yes" if translated else "empty",
+                )
                 unclear = _spoken(
                     messages,
                     _UNCLEAR,
@@ -2203,7 +2230,9 @@ def build_graph(
                 unclear["row_not_found"] = True
                 return unclear
         if not matched:
+            logger.info("row skip reason=empty_catalog")
             return None
+        logger.info("row matched count=%d via=%s", len(matched), found_via)
         aspect = await _aspect(question)
         return await _read_row(
             matched,
@@ -2219,10 +2248,13 @@ def build_graph(
     async def _phrase_choices(
         text: str, catalog: list[dict[str, Any]]
     ) -> dict[str, str]:
+        phrases = ambiguous_phrases(text, catalog)
         if ranker is None:
+            if phrases:
+                logger.info("row phrase skip reason=no_ranker")
             return {}
         decided: dict[str, str] = {}
-        for phrase, options in ambiguous_phrases(text, catalog).items():
+        for phrase, options in phrases.items():
             if options <= {"header", "label"}:
                 continue
             criteria = {role: _ROLE_TEXT[role] for role in sorted(options) if role in _ROLE_TEXT}
@@ -2230,14 +2262,28 @@ def build_graph(
                 continue
             try:
                 choice = await ranker.choose(f"{text}\nФраза: {phrase}", criteria)
-            except ModelError:
+            except ModelError as exc:
+                logger.warning(
+                    "row phrase choice failed code=%s status=%s fallback=unresolved",
+                    type(exc).__name__,
+                    exc.status,
+                )
                 continue
             decision = decide_margin(
                 choice.probabilities, set(criteria), menu_open=False, margins=margins
             )
             taken = str(decision.get("key") or "")
-            if decision.get("act") == "take" and taken in criteria:
+            if decision.get("act") != "take":
+                logger.info(
+                    "row phrase undecided act=%s options=%d", decision.get("act"), len(criteria)
+                )
+            elif taken in criteria:
                 decided[phrase] = taken
+            else:
+                logger.warning(
+                    "row phrase choice ignored reason=key_outside_criteria options=%d",
+                    len(criteria),
+                )
         return decided
 
     async def _aspect(question: str) -> str:
@@ -5575,9 +5621,12 @@ _EMPTY_GRAPH = "В доступном графе не найдено подтв�
 
 def _catalog_failure(exc: ParserError) -> tuple[str, list[str]]:
     code = exc.code
+    # Оба известных кода — штатный исход (книга собирается или её нет), не сбой: INFO.
     if code == "report_not_ready":
+        logger.info("catalog read skipped code=%s", code)
         return "Книга ещё собирается.", [code]
     if code == "not_found":
+        logger.info("catalog read skipped code=%s", code)
         return "Книга не найдена.", [code]
     logger.warning("catalog read failed status=%s code=%s", exc.status, exc.code)
     return "Не удалось прочитать каталог книги.", ["catalog:error"]
