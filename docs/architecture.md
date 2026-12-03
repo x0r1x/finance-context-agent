@@ -33,7 +33,7 @@
 | Реестр | Redis агента, база 0 | `reg:user:{client}:{user_id}` (ZSET `job_id` → время), `reg:entry:{client}:{user_id}:{job_id}` (HASH `added_at`, `last_used_at`), `reg:job:{job_id}:owner` (строка `{client}:{user_id}`) | человек |
 | Книга сервиса анализа | сервис анализа | привязки строк, решения, анализы | общая на `job_id` |
 
-**Поля чекпоинта** (`AgentState`, `graph.py`). Новый ход (`new_turn_input`, `turn.py`) сбрасывает всё, кроме `messages`, `job_id` и `book_name`, а с фазы 7 ещё и `pending_op`. Сбрасываются доказательства хода (`evidence`, `calculations`, `citations`, `draft`, `gaps`, `satisfactory`, `steps`) открытый вопрос (`ask`, `asked_questions`) и выбор пути из меню роутера (`route`).
+**Поля чекпоинта** (`AgentState`, `graph.py`). Новый ход (`new_turn_input`, `turn.py`) сбрасывает всё, кроме `messages`, `job_id` и `book_name`, а с фазы 7 ещё и `pending_op`. Сбрасываются доказательства хода (`evidence`, `calculations`, `citations`, `draft`, `gaps`, `warnings`, `assumptions`, `satisfactory`, `steps`) открытый вопрос (`ask`, `asked_questions`) и выбор пути из меню роутера (`route`).
 
 - `ask` — открытый вопрос к человеку: `{kind, question_id, options: [{n, label, value}], allow_none, source}`. Записывается в чекпоинт до `interrupt()` и живёт, пока граф стоит на паузе. Продолжение паузы (`Command(resume=…)`) состояние не сбрасывает, поэтому ответ «2» сверяется с этим списком. Не похоже на выбор — `ask` стирается, и текст идёт новым ходом. С фазы 4 так сделано для вопросов сервиса анализа и меню метрик.
 - `route` — путь, выбранный человеком в меню роутера: `{kind, question, then, metric2}` (§8). Действует один ход и только для вопроса, на который отвечали.
@@ -137,13 +137,13 @@
 | facts | `evidence` (наблюдения), `calculations` (`calculate`, значения метрик) | факты, на которые опирается текст |
 | citations | `citations` | ячейки: `cell_id`, `sheet`, `address`, `value`, `period_id` |
 | calculation_trace | `steps[]` с `kind: metric` | метрика, период, `analysis_id`, `cell_ids` входов, `binding_key` понятий |
-| assumptions | `assumptions` (новое, фаза 6) | что агент принял сам: период по умолчанию, метрику при единственном кандидате |
-| warnings | `warnings` (новое, фаза 6) | предупреждения сервисов: `warnings` анализа, джоба `degraded` |
+| assumptions | `assumptions` | что агент принял сам: `metric_chosen` (метрику выбрала модель, а не человек), `period_all` (период не назван — показаны все посчитанные), `path_single_option` (меню пути из одного варианта) |
+| warnings | `warnings` | предупреждения сервиса анализа к метрике: `{source: "fas", metric, code, message}` из `warnings` ответа `ratios`. Предупреждения джобы парсера (`degraded`, `needs_input`, §4) — сюда же, когда такая книга станет готовой; сейчас к чату привязывается только `succeeded` (`api/routes/chat.py`) |
 | gaps | `gaps` | чего не хватило: `missing_input:<понятие>`, `period_absent:<id>`, `fas_bad_response`, `fas_unavailable:catalog`, `metric_unavailable:<причина>` (`empty_catalog`, `no_fas`, `no_book`), `metric_unchosen:<причина>` (`clm_failed`, `too_many_options`, `no_leader`, `empty_menu`) |
 | satisfactory | `satisfactory` | хватило ли данных (§5) |
 | steps | `steps` | что сделал ход, по шагу на путь |
 
-Клиенту, как и сейчас, уходят `thread_id`, `awaiting_user`, `citations`, `steps` и `gaps`. `assumptions` и `warnings` добавятся в тот же ответ отдельными полями.
+Клиенту уходят `thread_id`, `awaiting_user`, `citations`, `steps`, `gaps`, `warnings` и `assumptions`. `warnings` и `assumptions` не текст ответа: сверка чисел (§5) их не видит, `check` их не меняет, даже когда сверка убрала из текста неподтверждённые числа: предупреждение относится к метрике, а не к тексту. Исключение — ответ заменён на `SCOPE_REPLY`: поля пути обнуляются. После записанного решения по вопросу сервиса ответ всегда несёт предупреждения нового расчёта этой метрики; расчёта нет (сбой, книга не принята) — прежние предупреждения метрики снимаются, книга уже другая. `path_single_option` пишется, только если ответил именно этот путь, а не запасной; `period_all` — только если периодов больше одного.
 
 ## §7. HTTP
 
