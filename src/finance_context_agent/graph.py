@@ -14,7 +14,13 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from finance_context_agent.citations import direct_precedents, ground_reply, wants_influence
+from finance_context_agent.citations import (
+    direct_precedents,
+    gap_kinds,
+    ground_reply,
+    satisfactory_of,
+    wants_influence,
+)
 from finance_context_agent.clients.fas import FasError, FasPending
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserClient, ParserError
@@ -78,6 +84,9 @@ class AgentState(TypedDict, total=False):
     evidence: list[dict[str, Any]]
     calculations: list[dict[str, Any]]
     brief_values: list[str]
+    # Подписи (периоды, строки, метрики, понятия), которые код сам вписал в текст ответа.
+    # Сверка чисел вырезает их целиком, прежде чем искать числа без источника.
+    shown_labels: list[str]
     draft: str
     # Текст, который сверка чисел не видит (определение метрики); check приписывает его после неё.
     appendix: str
@@ -205,6 +214,7 @@ def build_graph(
         brief_values: list[str] | None = None,
         evidence: list[dict[str, Any]] | None = None,
         gaps: list[str] | None = None,
+        labels: list[str] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "messages": [*messages, {"role": "assistant", "content": text}],
@@ -216,6 +226,7 @@ def build_graph(
             "book_name": book_name,
             "brief_values": list(brief_values or []),
             "evidence": list(evidence or []),
+            "shown_labels": list(labels or []),
             "nudge_now": False,
             "outside": False,
             "summary_nudged": True,
@@ -372,7 +383,7 @@ def build_graph(
         steps = list(state.get("steps") or [])
         evidence = list(state.get("evidence") or [])
 
-        def spoken(text: str, **extra: Any) -> dict[str, Any]:
+        def spoken(text: str, labels: list[str] | None = None, **extra: Any) -> dict[str, Any]:
             payload = _spoken(
                 messages,
                 text,
@@ -380,6 +391,7 @@ def build_graph(
                 job_id=job_id,
                 book_name=book_name,
                 evidence=evidence,
+                labels=labels,
             )
             payload.update(extra)
             return payload
@@ -403,13 +415,14 @@ def build_graph(
             if after_decision:
                 raise
             logger.warning("metric ratios pending code=%s", exc.code)
+            pending_text, pending_labels = _say(
+                "Сервис анализа ещё загружает книгу, посчитать {metric} пока нельзя. "
+                "Спросите о нём позже.",
+                metric=metric,
+            )
             return deferrable(
                 "pending",
-                spoken(
-                    f"Сервис анализа ещё загружает книгу, посчитать {metric} пока нельзя. "
-                    "Спросите о нём позже.",
-                    gaps=[f"fas_pending:{metric}"],
-                ),
+                spoken(pending_text, pending_labels, gaps=[f"fas_pending:{metric}"]),
             )
         except FasError as exc:
             if exc.status == 409 and exc.code == "unsupported_builder_shape":
@@ -439,10 +452,15 @@ def build_graph(
             # Тело не по контракту: это сбой сервиса, а не «метрика не посчитана».
             logger.warning("metric bad response metric=%s field=%s", metric, broken)
             steps.append({"kind": "metric", "metric": metric, "periods": []})
-            bad = f"Сервис анализа вернул ответ не по формату, посчитать {metric} не удалось."
+            bad, bad_labels = _say(
+                "Сервис анализа вернул ответ не по формату, посчитать {metric} не удалось.",
+                metric=metric,
+            )
             if after_decision:
-                raise _NotRecomputed(bad, [f"recompute_failed:{metric}"], "fas_bad_response")
-            return deferrable("bad_response", spoken(bad, gaps=["fas_bad_response"]))
+                raise _NotRecomputed(
+                    bad, [f"recompute_failed:{metric}"], "fas_bad_response", bad_labels
+                )
+            return deferrable("bad_response", spoken(bad, bad_labels, gaps=["fas_bad_response"]))
         computed = [row for row in rows if row.get("status") == "computed" and _has_value(row)]
         if not computed:
             steps.append({"kind": "metric", "metric": metric, "periods": []})
@@ -450,40 +468,45 @@ def build_graph(
             needs = analysis.get("needs_input")
             ask = await _concept_ask(owner, job_id, metric, rows, needs, asked)
             if ask is None:
-                gap, gap_ids = _metric_gap(metric, rows, analysis.get("needs_input"))
+                gap, gap_ids, gap_labels = _metric_gap(
+                    metric, rows, analysis.get("needs_input")
+                )
                 if after_decision:
-                    raise _NotRecomputed(gap, gap_ids, "not_computed")
-                return deferrable("gap", spoken(gap, gaps=gap_ids))
+                    raise _NotRecomputed(gap, gap_ids, "not_computed", gap_labels)
+                return deferrable("gap", spoken(gap, gap_labels, gaps=gap_ids))
             asked_about = (
                 "Сервис анализа спрашивает, какая строка книги соответствует понятию "
-                f"«{ask['subject']}» (нужно для {metric}). "
+                "«{subject}» (нужно для {metric}). "
             )
+            about = {"subject": str(ask["subject"]), "metric": metric}
             if job_id not in await registry.jobs(owner):
                 # Книги нет среди своих: владельцем её не делаем, выбрать строку нельзя.
                 logger.info("fas ask skipped job_id=%s reason=book_not_in_registry", job_id)
+                text, labels = _say(
+                    asked_about + "Этой книги нет среди ваших, поэтому выбрать строку нельзя.",
+                    **about,
+                )
                 return deferrable(
                     "foreign_ask",
-                    spoken(
-                        asked_about + "Этой книги нет среди ваших, поэтому выбрать строку нельзя.",
-                        gaps=[f"book_not_in_registry:{metric}"],
-                    ),
+                    spoken(text, labels, gaps=[f"book_not_in_registry:{metric}"]),
                 )
             if await registry.claim_owner(job_id, owner) != owner:
                 # Решения по книге шлёт её владелец (§2): остальным вопрос сервиса — как справка.
                 logger.info("fas ask skipped job_id=%s reason=not_owner", job_id)
                 if after_decision:
-                    raise _NotRecomputed(
-                        asked_about + "Разметку этой книги ведёт другой пользователь.",
-                        [f"recompute_failed:{metric}"],
-                        "not_owner",
+                    text, labels = _say(
+                        asked_about + "Разметку этой книги ведёт другой пользователь.", **about
                     )
+                    raise _NotRecomputed(
+                        text, [f"recompute_failed:{metric}"], "not_owner", labels
+                    )
+                text, labels = _say(
+                    asked_about + "Разметку этой книги ведёт другой пользователь, "
+                    "поэтому выбрать строку вы не можете.",
+                    **about,
+                )
                 return deferrable(
-                    "foreign_ask",
-                    spoken(
-                        asked_about + "Разметку этой книги ведёт другой пользователь, "
-                        "поэтому выбрать строку вы не можете.",
-                        gaps=[f"not_owner:{metric}"],
-                    ),
+                    "foreign_ask", spoken(text, labels, gaps=[f"not_owner:{metric}"])
                 )
             logger.info(
                 "fas ask job_id=%s question_id=%s subject=%s options=%d",
@@ -533,18 +556,21 @@ def build_graph(
             # Названный период не подменяется другими: говорим, что его нет и что есть.
             logger.info("metric periods absent metric=%s absent=%d shown=0", metric, len(absent))
             steps.append({"kind": "metric", "metric": metric, "periods": []})
+            have = list(dict.fromkeys(str(row.get("period_id")) for row in computed))
             lines = " ".join(f"{metric} за {label} не рассчитан{why}." for label, why in absent)
-            have_list = ", ".join(dict.fromkeys(str(row.get("period_id")) for row in computed))
-            said = f"{lines} Есть значения за: {have_list}."
+            said = f"{lines} Есть значения за: {', '.join(have)}."
+            # Подписи: метрика и сами периоды, названные в вопросе и имеющиеся в ответе сервиса.
+            said_labels = [metric, *(label for label, _why in absent), *have]
             if after_decision:
-                raise _NotRecomputed(said, absent_gaps, "period_absent")
-            return deferrable("period_absent", spoken(said, gaps=absent_gaps))
-        text, cited, calculations, unconfirmed = _metric_table(
+                raise _NotRecomputed(said, absent_gaps, "period_absent", said_labels)
+            return deferrable("period_absent", spoken(said, said_labels, gaps=absent_gaps))
+        text, cited, calculations, unconfirmed, table_labels = _metric_table(
             metric, shown, analysis.get("citations")
         )
         if absent:
             text += "\n\n" + " ".join(f"За {label} не рассчитан{why}." for label, why in absent)
             calculations.append(_literals_calculation(label for label, _why in absent))
+            table_labels = [*table_labels, *(label for label, _why in absent)]
         steps.append(
             {
                 "kind": "metric",
@@ -561,7 +587,7 @@ def build_graph(
         gaps = [*unconfirmed, *absent_gaps]
         if gaps:
             extra["gaps"] = gaps
-        return spoken(text, **extra)
+        return spoken(text, table_labels, **extra)
 
     async def _concept_ask(
         owner: str,
@@ -680,7 +706,9 @@ def build_graph(
         question_id = str(ask.get("question_id") or "")
         done = {"ask": {}, "user_question": ""}
 
-        def closed(reply_text: str, gaps: list[str] | None = None) -> dict[str, Any]:
+        def closed(
+            reply_text: str, gaps: list[str] | None = None, labels: list[str] | None = None
+        ) -> dict[str, Any]:
             return {
                 **done,
                 **_spoken(
@@ -691,6 +719,7 @@ def build_graph(
                     book_name=book_name,
                     evidence=list(state.get("evidence") or []),
                     gaps=gaps,
+                    labels=labels,
                 ),
             }
 
@@ -848,7 +877,7 @@ def build_graph(
                 metric,
                 exc.code,
             )
-            return closed(f"Выбор записан. {exc.text}", gaps=exc.gaps)
+            return closed(f"Выбор записан. {exc.text}", gaps=exc.gaps, labels=exc.labels)
         except FasError as exc:
             # Решение уже записано: второй раз его не шлём, пауза закрыта.
             logger.warning(
@@ -857,10 +886,11 @@ def build_graph(
                 metric,
                 exc.code,
             )
-            return closed(
-                f"Выбор записан. Пересчитать {metric} не удалось — спросите о ней ещё раз.",
-                gaps=[f"recompute_failed:{metric}"],
+            text, labels = _say(
+                "Выбор записан. Пересчитать {metric} не удалось — спросите о ней ещё раз.",
+                metric=metric,
             )
+            return closed(text, gaps=[f"recompute_failed:{metric}"], labels=labels)
         return {**done, **payload}
 
     async def _summary_turn(
@@ -1418,6 +1448,7 @@ def build_graph(
             gaps: list[str],
             *,
             step: dict[str, Any] | None = None,
+            shown: list[str] | None = None,
         ) -> dict[str, Any]:
             if step is not None:
                 steps.append(step)
@@ -1429,6 +1460,7 @@ def build_graph(
                 book_name=book_name,
                 evidence=evidence,
                 gaps=gaps,
+                labels=shown,
             )
 
         try:
@@ -1507,6 +1539,8 @@ def build_graph(
             text,
             gaps,
             step=_influence_step(depth, stopped, origin, walked["rows"], labels),
+            # Подписи строк берутся из каталога и вписаны в текст кодом.
+            shown=[*labels.values(), *labels],
         )
 
     async def model_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
@@ -1538,7 +1572,7 @@ def build_graph(
                         gaps=gaps,
                     )
                 catalog = _plain_rows(loaded)
-                origin, clarification = _influence_choice(question, catalog)
+                origin, clarification, clarified = _influence_choice(question, catalog)
                 if origin:
                     return await _influence_turn(
                         state,
@@ -1558,6 +1592,7 @@ def build_graph(
                         book_name=book_name,
                         evidence=list(state.get("evidence") or []),
                         gaps=[],
+                        labels=clarified,
                     )
             if await outside(ranker, question, book_name, prior_answer):
                 messages = [*messages, {"role": "assistant", "content": SCOPE_REPLY}]
@@ -1824,6 +1859,7 @@ def build_graph(
             observations=list(state.get("evidence") or []),
             calculations=list(state.get("calculations") or []),
             brief_values=list(state.get("brief_values") or []),
+            shown_labels=list(state.get("shown_labels") or []),
             enforce_numbers=saw_cells
             or saw_metric
             or model_brief
@@ -1831,11 +1867,9 @@ def build_graph(
         )
         draft = str(grounded["draft"])
         citations = list(grounded["citations"])
-        gaps = [*list(state.get("gaps") or []), *list(grounded["gaps"])]
-        others = [gap for gap in gaps if gap != "citation:none"]
-        if others:
-            # Причина уже названа (unconfirmed:*, missing_input:*): «без цитат» её только дублирует.
-            gaps = others
+        # Причины независимы: по имени одной нельзя понять, что она объясняет именно это число.
+        # Убираем только точные дубли (state.gaps и grounded["gaps"]), порядок сохраняем.
+        gaps = list(dict.fromkeys([*list(state.get("gaps") or []), *list(grounded["gaps"])]))
         appendix = str(state.get("appendix") or "").strip()
         if appendix and not any(str(gap).startswith("number:") for gap in grounded["gaps"]):
             draft = f"{draft}\n\n{appendix}"
@@ -1847,13 +1881,12 @@ def build_graph(
             # Причины сверки (grounded["gaps"]) относились к заменённому тексту.
             gaps = list(state.get("gaps") or [])
             logger.info("check answer replaced reason=outside_with_numbers")
-        # satisfactory выводится из итогового списка gaps: false всегда с причиной.
-        satisfactory = not gaps
+        satisfactory = satisfactory_of(gaps)
         logger.info(
             "check verdict satisfactory=%s gaps=%d gap_kinds=%s",
             satisfactory,
             len(gaps),
-            ",".join(sorted({str(gap).split(":", 1)[0] for gap in gaps})),
+            gap_kinds(gaps),
         )
         steps.append({"kind": "verdict", "satisfactory": satisfactory, "gaps": gaps})
         messages = _publish(list(state.get("messages") or []), draft)
@@ -2067,11 +2100,15 @@ _AGENT_FAULT_CODES = frozenset(
 class _NotRecomputed(Exception):
     """После записанного решения метрика не посчитана: ``text`` — ответ, ``gaps`` — причина."""
 
-    def __init__(self, text: str, gaps: list[str], code: str) -> None:
+    def __init__(
+        self, text: str, gaps: list[str], code: str, labels: list[str] | None = None
+    ) -> None:
         super().__init__(text)
         self.text = text
         self.gaps = gaps
         self.code = code
+        # Подписи, вписанные в text: сверка чисел не считает их числами без источника.
+        self.labels = list(labels or [])
 
 
 def _action_key(
@@ -2297,6 +2334,15 @@ def _absence_reason(rows: list[dict[str, Any]], period_ids: list[str]) -> str:
     return f" ({', '.join(dict.fromkeys(reasons))})" if reasons else ""
 
 
+def _say(template: str, **labels: str) -> tuple[str, list[str]]:
+    """Текст с подписями из данных и список этих подписей: форматирование и объявление вместе.
+
+    Подпись, вписанная в текст ответа, который пишет код, объявляется здесь же; тогда сверка чисел
+    (``ground_reply``) вырезает её целиком и не принимает её цифры за числа без источника.
+    """
+    return template.format(**labels), [str(value) for value in labels.values()]
+
+
 def _literals_calculation(labels: Any) -> dict[str, Any]:
     """Названия периодов, которые код показал сам: их цифры сверка принимает как данные сервиса."""
     literals: list[str] = []
@@ -2338,8 +2384,8 @@ def _metric_table(
     metric: str,
     rows: list[dict[str, Any]],
     citations: Any,
-) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    """Таблица значений метрики, цитаты входов как наблюдения парсера, числа для проверки, gaps.
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[str], list[str]]:
+    """Таблица значений метрики, цитаты входов, числа для проверки, gaps и подписи периодов.
 
     Строка подтверждена, если у каждой её ячейки есть цитата того же периода (или окна строки).
     Неподтверждённая строка числа не получает: ни в таблице, ни в ``calculations``.
@@ -2425,7 +2471,10 @@ def _metric_table(
     # Id периодов и окон показывает код по данным сервиса; их цифры сверка принимает.
     calculations.append(_literals_calculation(dict.fromkeys(period_names)))
     table = markdown_table(records, order=["Период", "Значение", "Ячейки входов"])
-    return (f"{metric}\n\n{table}" if table else metric), cited, calculations, unconfirmed
+    text = f"{metric}\n\n{table}" if table else metric
+    # Подписи: метрика и id периодов, показанные кодом (в том числе в «цитата за …»).
+    labels = [metric, *dict.fromkeys(period_names)]
+    return text, cited, calculations, unconfirmed, labels
 
 
 def _metric_observation(item: dict[str, Any]) -> dict[str, Any]:
@@ -2447,22 +2496,28 @@ def _metric_observation(item: dict[str, Any]) -> dict[str, Any]:
 
 def _metric_gap(
     metric: str, rows: list[dict[str, Any]], needs_input: Any
-) -> tuple[str, list[str]]:
-    """Текст «не посчитано» и gaps: ``missing_input:<понятие>`` или ``not_computed:<метрика>``."""
+) -> tuple[str, list[str], list[str]]:
+    """Текст «не посчитано», gaps и подписи в тексте.
+
+    Gaps: ``missing_input:<понятие>`` или ``not_computed:<метрика>``.
+    """
     subjects = _missing_subjects(needs_input)
     not_computed = [f"not_computed:{metric}"]
     if subjects or any(row.get("status") == "input_absent" for row in rows):
         what = ", ".join(subjects) or "входных данных"
         gaps = [f"missing_input:{subject}" for subject in subjects] or not_computed
-        return f"Чтобы посчитать {metric}, сервису анализа не хватает: {what}.", gaps
+        text = f"Чтобы посчитать {metric}, сервису анализа не хватает: {what}."
+        return text, gaps, [metric, *(subjects or [what])]
     reasons = [
         str(row.get("reason"))
         for row in rows
         if row.get("status") == "not_computed" and row.get("reason")
     ]
     if reasons:
-        return f"{metric} не посчитан: {', '.join(dict.fromkeys(reasons))}.", not_computed
-    return f"Сервис анализа не посчитал {metric} по этой книге.", not_computed
+        unique = list(dict.fromkeys(reasons))
+        return f"{metric} не посчитан: {', '.join(unique)}.", not_computed, [metric, *unique]
+    text, labels = _say("Сервис анализа не посчитал {metric} по этой книге.", metric=metric)
+    return text, not_computed, labels
 
 
 def _values_table(observations: list[dict[str, Any]]) -> str:
@@ -2976,14 +3031,14 @@ def _covered(question: str, short: str, longer: list[str]) -> bool:
 
 def _influence_row_key(question: str, catalog: list[dict[str, Any]]) -> str | None:
     """One value-row label named in the question. A section child does not qualify."""
-    origin, _clarification = _influence_choice(question, catalog)
+    origin, _clarification, _labels = _influence_choice(question, catalog)
     return origin
 
 
 def _influence_choice(
     question: str, catalog: list[dict[str, Any]]
-) -> tuple[str | None, str | None]:
-    """A single origin, a clarification, or neither when the ordinary path should run."""
+) -> tuple[str | None, str | None, list[str]]:
+    """A single origin, a clarification with its row labels, or neither (the ordinary path)."""
     folded = _folded(question)
     facts = _fact_rows_named(question, catalog)
     labels = [_folded(str(row.get("label") or "")) for row in facts]
@@ -3000,10 +3055,27 @@ def _influence_choice(
     ]
     headers = _with_shared_headers(facts, headers, catalog)
     if not facts and not headers:
-        return None, None
+        return None, None, []
     if len(facts) == 1 and not headers:
-        return str(facts[0].get("row_key") or "") or None, None
-    return None, _influence_clarification(facts, headers, catalog)
+        return str(facts[0].get("row_key") or "") or None, None, []
+    text = _influence_clarification(facts, headers, catalog)
+    return None, text, _row_labels([*facts, *headers, *_children_of(headers, catalog)])
+
+
+def _children_of(
+    headers: list[dict[str, Any]], catalog: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    return [child for row in headers for child in _header_children(row, catalog)]
+
+
+def _row_labels(rows: list[dict[str, Any]]) -> list[str]:
+    """Подписи строк, листов и разделов, которые код вписывает в текст ответа из каталога."""
+    found: list[str] = []
+    for row in rows:
+        found.append(str(row.get("label") or ""))
+        found.append(str(row.get("sheet") or ""))
+        found.extend(str(item) for item in (row.get("label_path") or []))
+    return list(dict.fromkeys(item.strip() for item in found if item.strip()))
 
 
 def _fact_rows_named(question: str, catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:

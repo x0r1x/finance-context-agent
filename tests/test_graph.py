@@ -593,6 +593,59 @@ async def test_a_summary_calls_book_brief() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        pytest.param(ParserError(404, "not_found"), "not_found", id="not-found"),
+        pytest.param(
+            ParserError(409, "report_not_ready"), "report_not_ready", id="report-not-ready"
+        ),
+    ],
+)
+async def test_a_failed_read_does_not_hide_a_number_without_a_source(
+    error: ParserError, code: str
+) -> None:
+    # Число из book_brief осталось в ответе без цитаты, а другое чтение упало:
+    # обе причины независимы, и «нет источника» не теряется из-за сбоя соседа.
+    parser = _brief_parser()
+    parser.observation_errors[("job-1", "other")] = error
+    model = (
+        ScriptedModel()
+        .push_tools([{"name": "book_brief", "arguments": {}}])
+        .push_tools(
+            [{"name": "read_cells", "arguments": {"row_keys": ["other"], "periods": ["Y1"]}}]
+        )
+        .push_text("Долг начинается с 2.")
+    )
+    snap = await _turn(_graph(parser, model), "что в книге")
+    assert snap.values["gaps"] == [code, "citation:none"]
+    assert snap.values["satisfactory"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_beside_a_cited_number_names_only_the_failure() -> None:
+    parser = FakeParser()
+    parser.observations[("job-1", "ebitda")] = [
+        observation("ebitda", "Y1", "10", "C1", label="EBITDA")
+    ]
+    parser.observation_errors[("job-1", "other")] = ParserError(404, "not_found")
+    model = (
+        ScriptedModel()
+        .push_tools(
+            [{"name": "read_cells", "arguments": {"row_keys": ["ebitda"], "periods": ["Y1"]}}]
+        )
+        .push_tools(
+            [{"name": "read_cells", "arguments": {"row_keys": ["other"], "periods": ["Y1"]}}]
+        )
+        .push_text("EBITDA в Y1 равен 10.")
+    )
+    snap = await _turn(_graph(parser, model), "Какой EBITDA в Y1?")
+    assert snap.values["citations"]
+    assert snap.values["gaps"] == ["not_found"]
+    assert snap.values["satisfactory"] is False
+
+
+@pytest.mark.asyncio
 async def test_the_verdict_is_logged_without_the_numbers_of_the_answer(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -3533,6 +3586,7 @@ async def test_several_equal_facts_are_listed() -> None:
     assert "Одной строки для обхода нет." in draft
     assert "Коэффициенты" in draft
     assert "Для Стратегии 2017" in draft
+    assert snap.values["gaps"] == []
 
 
 @pytest.mark.asyncio

@@ -55,6 +55,16 @@ def verify_answer(
     return gaps
 
 
+def satisfactory_of(gaps: list[str]) -> bool:
+    """Вердикт ответа: false всегда с причиной в ``gaps``. Единственное место правила."""
+    return not gaps
+
+
+def gap_kinds(gaps: list[str]) -> str:
+    """Виды причин для лога без имён и периодов: ``missing_input:cfads`` -> ``missing_input``."""
+    return ",".join(sorted({str(gap).split(":", 1)[0] for gap in gaps}))
+
+
 def asks_how(question: str) -> bool:
     """True when the sentence asks how a row is calculated."""
     folded = question.casefold()
@@ -69,6 +79,7 @@ def ground_reply(
     calculations: list[dict[str, Any]],
     brief_values: list[str],
     enforce_numbers: bool = True,
+    shown_labels: list[str] | None = None,
 ) -> dict[str, Any]:
     """Keep numbers that this turn proved. A foreign number replaces the sentence."""
     allowed: set[str] = set()
@@ -114,14 +125,15 @@ def ground_reply(
     if asks_how(question) and _explanation_missing(draft, explained):
         gaps.append("precedent")
     citations = [citation for _observation, citation in cited]
-    if NUMBER.findall(draft) and not citations:
+    # Подписи, которые код вписал в текст сам, числами без источника не считаются: вырезаем целиком.
+    unsourced = NUMBER.findall(_without_labels(draft, shown_labels or []))
+    if unsourced and not citations:
         gaps.append("citation:none")
-    # satisfactory выводится из gaps в одном месте: false всегда с причиной.
     return {
         "draft": draft,
         "gaps": gaps,
         "citations": citations,
-        "satisfactory": not gaps,
+        "satisfactory": satisfactory_of(gaps),
     }
 
 
@@ -360,6 +372,13 @@ def _citation_from(observation: dict[str, Any]) -> dict[str, Any]:
     if normalized not in (None, ""):
         citation["normalized_value"] = normalized
     return citation
+
+
+def _without_labels(text: str, labels: list[str]) -> str:
+    """Убирает объявленные подписи целиком (самые длинные первыми), как целые значения."""
+    for label in sorted({item.strip() for item in labels if item.strip()}, key=len, reverse=True):
+        text = re.sub(rf"(?<![\w.]){re.escape(label)}(?!\w|[.,]\d)", " ", text)
+    return text
 
 
 def _without_whole_values(text: str, allowed: set[str]) -> str:

@@ -911,3 +911,50 @@ async def test_a_missing_concept_after_a_decision_names_it_in_the_gaps() -> None
     snap = await _reply(graph, "1")
     assert snap.values["gaps"] == ["missing_input:cfads"]
     assert snap.values["draft"].startswith("Выбор записан. Чтобы посчитать dscr")
+
+
+# --- Подписи с цифрами в ответах, которые пишет код: числами без источника они не считаются ---
+
+
+async def test_a_period_label_after_a_decision_is_not_a_number_without_a_source() -> None:
+    fas = _fas()
+    later = _computed()
+    later["result_data"]["ratios"][0]["period_id"] = "2016"
+    later["citations"][0]["period_id"] = "2016"
+    fas.after_decision["dscr"] = later
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    snap = await _reply(graph, "1")
+    assert "Есть значения за: 2016." in snap.values["draft"]
+    assert snap.values["gaps"] == ["period_absent:2015"]
+
+
+async def test_a_concept_with_digits_in_a_service_question_is_not_a_number_without_a_source() -> (
+    None
+):
+    fas = _fas()
+    fas.question_list = [_question(subject="CFADS 2024")]
+    fas.analyses["dscr"]["needs_input"] = [
+        {"kind": "concept", "reason": "concept_unknown", "subject": "CFADS 2024"}
+    ]
+    graph = _graph(fas, _ranker(), registry=MemoryBookRegistry())
+    snap = await _ask(graph)
+    assert "«CFADS 2024»" in snap.values["draft"]
+    assert snap.values["gaps"] == ["book_not_in_registry:dscr"]
+
+
+async def test_the_second_user_text_with_a_label_with_digits_has_only_its_reason() -> None:
+    fas = _fas()
+    fas.question_list = [_question(subject="CFADS 2024")]
+    fas.analyses["dscr"]["needs_input"] = [
+        {"kind": "concept", "reason": "concept_unknown", "subject": "CFADS 2024"}
+    ]
+    registry = _two_users()
+    graph = _graph(fas, _ranker(), registry=registry)
+    await _ask(graph, _config("alice"))
+    await _reply(graph, "2", _config("alice"))
+    fas.analyses["dscr"] = {**_missing(), "needs_input": fas.analyses["dscr"]["needs_input"]}
+    ranker = FakeRanker().push("books", BOOKS).push_metric("dscr", DSCR)
+    snap = await _ask(_graph(fas, ranker, registry=registry), _config("bob", "t-bob"))
+    assert "другой пользователь" in snap.values["draft"]
+    assert snap.values["gaps"] == ["not_owner:dscr"]

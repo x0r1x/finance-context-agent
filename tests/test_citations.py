@@ -416,6 +416,52 @@ def test_a_brief_number_without_a_citation_is_not_satisfactory() -> None:
     assert grounded["satisfactory"] is False
 
 
+def test_a_declared_label_is_not_a_number_without_a_source() -> None:
+    declared = ground_reply(
+        question="DSCR за Q1 2024",
+        text="dscr за Q1 2024 не рассчитан.",
+        observations=[],
+        calculations=[],
+        brief_values=[],
+        enforce_numbers=False,
+        shown_labels=["Q1 2024"],
+    )
+    assert declared["gaps"] == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Q1 2024: рост 12.",
+        "Q1 2024 не рассчитан, выручка 2024 тыс.",
+        "Q1 2024 не рассчитан, а в Q1 вырос на 1.",
+    ],
+)
+def test_a_digit_beside_a_declared_label_is_still_a_number_without_a_source(text: str) -> None:
+    # Цифра, совпавшая с куском подписи, но стоящая вне подписи, источника не имеет.
+    grounded = ground_reply(
+        question="DSCR",
+        text=text,
+        observations=[],
+        calculations=[],
+        brief_values=["12", "2024", "1"],
+        shown_labels=["Q1 2024"],
+    )
+    assert grounded["gaps"] == ["citation:none"]
+
+
+def test_a_calculation_without_a_result_does_not_declare_labels() -> None:
+    # Подписи объявляет код отдельным полем, а не пустой результат калькуляции.
+    grounded = ground_reply(
+        question="DSCR",
+        text="dscr за 2015 не рассчитан.",
+        observations=[],
+        calculations=[{"ok": True, "result": "", "literals": ["2015"]}],
+        brief_values=[],
+    )
+    assert grounded["gaps"] == ["citation:none"]
+
+
 def test_a_number_with_a_citation_has_no_gap() -> None:
     row = observation("debt", "Y1", "2", "C10", label="Долг")
     grounded = ground_reply(
