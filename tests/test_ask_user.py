@@ -911,3 +911,86 @@ async def test_a_missing_concept_after_a_decision_names_it_in_the_gaps() -> None
     snap = await _reply(graph, "1")
     assert snap.values["gaps"] == ["missing_input:cfads"]
     assert snap.values["draft"].startswith("Выбор записан. Чтобы посчитать dscr")
+
+
+# --- Подписи с цифрами в ответах, которые пишет код: числами без источника они не считаются ---
+
+
+async def test_a_period_label_after_a_decision_is_not_a_number_without_a_source() -> None:
+    fas = _fas()
+    later = _computed()
+    later["result_data"]["ratios"][0]["period_id"] = "2016"
+    later["citations"][0]["period_id"] = "2016"
+    fas.after_decision["dscr"] = later
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    snap = await _reply(graph, "1")
+    assert "Есть значения за: 2016." in snap.values["draft"]
+    assert snap.values["gaps"] == ["period_absent:2015"]
+
+
+async def test_a_concept_with_digits_in_a_service_question_is_not_a_number_without_a_source() -> (
+    None
+):
+    fas = _fas()
+    fas.question_list = [_question(subject="CFADS 2024")]
+    fas.analyses["dscr"]["needs_input"] = [
+        {"kind": "concept", "reason": "concept_unknown", "subject": "CFADS 2024"}
+    ]
+    graph = _graph(fas, _ranker(), registry=MemoryBookRegistry())
+    snap = await _ask(graph)
+    assert "«CFADS 2024»" in snap.values["draft"]
+    assert snap.values["gaps"] == ["book_not_in_registry:dscr"]
+
+
+async def test_the_second_user_text_with_a_label_with_digits_has_only_its_reason() -> None:
+    fas = _fas()
+    fas.question_list = [_question(subject="CFADS 2024")]
+    fas.analyses["dscr"]["needs_input"] = [
+        {"kind": "concept", "reason": "concept_unknown", "subject": "CFADS 2024"}
+    ]
+    registry = _two_users()
+    graph = _graph(fas, _ranker(), registry=registry)
+    await _ask(graph, _config("alice"))
+    await _reply(graph, "2", _config("alice"))
+    fas.analyses["dscr"] = {**_missing(), "needs_input": fas.analyses["dscr"]["needs_input"]}
+    ranker = FakeRanker().push("books", BOOKS).push_metric("dscr", DSCR)
+    snap = await _ask(_graph(fas, ranker, registry=registry), _config("bob", "t-bob"))
+    assert "другой пользователь" in snap.values["draft"]
+    assert snap.values["gaps"] == ["not_owner:dscr"]
+
+
+@pytest.mark.parametrize(
+    ("case", "gap"),
+    [
+        ("binding_conflict", "decision_refused:binding_conflict"),
+        ("unprocessable", "decision_refused:unprocessable"),
+        ("not_found", "decision_refused:not_found"),
+        ("not_owner", "decision_refused:not_owner"),
+        ("book_not_in_registry", "decision_refused:book_not_in_registry"),
+        ("user_id_too_long", "decision_refused:user_id_too_long"),
+    ],
+)
+async def test_a_refused_decision_is_never_satisfactory(case: str, gap: str) -> None:
+    # Решение не записано, метрика не пересчитана: ход не дал спрошенное и называет причину.
+    fas = _fas()
+    registry = _two_users()
+    graph = _graph(fas, _ranker(), registry=registry)
+    config = _config("alice")
+    await _ask(graph, config)
+    if case == "binding_conflict":
+        fas.decision_error = FasError(409, "binding_conflict")
+    elif case in ("unprocessable", "not_found"):
+        status = 422 if case == "unprocessable" else 404
+        fas.decision_error = FasError(status, case)
+    elif case == "not_owner":
+        registry._owners[JOB] = owner_key("librechat", "bob")
+    elif case == "book_not_in_registry":
+        registry._used.clear()
+    else:
+        config = _config("x" * 200)
+    snap = await _reply(graph, "1", config)
+    assert snap.next == ()
+    assert fas.decisions == []
+    assert snap.values["gaps"] == [gap]
+    assert snap.values["satisfactory"] is False

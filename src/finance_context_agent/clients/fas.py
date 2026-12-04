@@ -225,7 +225,7 @@ class FasClient:
             source = "catalog"
         except (FasError, TimeoutError) as exc:
             code = exc.code if isinstance(exc, FasError) else "timeout"
-            logger.warning("fas metric catalog fallback code=%s", code)
+            logger.warning("fas metric catalog fallback code=%s", code or "-")
             catalog, dropped, missing, total = await self._catalog_from_cards(user, deadline)
             complete = missing == 0
             source = "cards"
@@ -291,7 +291,10 @@ class FasClient:
                 status = 504 if timed_out else result.status
                 code = "timeout" if timed_out else result.code
                 logger.warning(
-                    "fas metric card skipped metric=%s status=%s code=%s", metric_id, status, code
+                    "fas metric card skipped metric=%s status=%s code=%s",
+                    metric_id,
+                    status,
+                    code or "-",
                 )
             elif isinstance(result, BaseException):
                 raise result
@@ -442,7 +445,7 @@ class FasClient:
                 "fas decision journal snapshot failed job_id=%s status=%s code=%s",
                 job_id,
                 exc.status,
-                exc.code,
+                exc.code or "-",
             )
             return None
         seqs = [
@@ -560,7 +563,7 @@ class FasClient:
                 "fas decision journal unreadable job_id=%s status=%s code=%s",
                 job_id,
                 exc.status,
-                exc.code,
+                exc.code or "-",
             )
             if exc.status == 404:
                 # Нет книги или журнала: решения в нём быть не может.

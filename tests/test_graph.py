@@ -588,7 +588,99 @@ async def test_a_summary_calls_book_brief() -> None:
     assert "Сделаю" not in snap.values["draft"]
     assert "2" in snap.values["draft"]
     assert any(step["name"] == "book_brief" for step in snap.values["steps"])
+    assert "citation:none" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        pytest.param(ParserError(404, "not_found"), "not_found", id="not-found"),
+        pytest.param(
+            ParserError(409, "report_not_ready"), "report_not_ready", id="report-not-ready"
+        ),
+    ],
+)
+async def test_a_failed_read_does_not_hide_a_number_without_a_source(
+    error: ParserError, code: str
+) -> None:
+    # Число из book_brief осталось в ответе без цитаты, а другое чтение упало:
+    # обе причины независимы, и «нет источника» не теряется из-за сбоя соседа.
+    parser = _brief_parser()
+    parser.observation_errors[("job-1", "other")] = error
+    model = (
+        ScriptedModel()
+        .push_tools([{"name": "book_brief", "arguments": {}}])
+        .push_tools(
+            [{"name": "read_cells", "arguments": {"row_keys": ["other"], "periods": ["Y1"]}}]
+        )
+        .push_text("Долг начинается с 2.")
+    )
+    snap = await _turn(_graph(parser, model), "что в книге")
+    assert snap.values["gaps"] == [code, "citation:none"]
+    assert snap.values["satisfactory"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_beside_a_cited_number_names_only_the_failure() -> None:
+    parser = FakeParser()
+    parser.observations[("job-1", "ebitda")] = [
+        observation("ebitda", "Y1", "10", "C1", label="EBITDA")
+    ]
+    parser.observation_errors[("job-1", "other")] = ParserError(404, "not_found")
+    model = (
+        ScriptedModel()
+        .push_tools(
+            [{"name": "read_cells", "arguments": {"row_keys": ["ebitda"], "periods": ["Y1"]}}]
+        )
+        .push_tools(
+            [{"name": "read_cells", "arguments": {"row_keys": ["other"], "periods": ["Y1"]}}]
+        )
+        .push_text("EBITDA в Y1 равен 10.")
+    )
+    snap = await _turn(_graph(parser, model), "Какой EBITDA в Y1?")
+    assert snap.values["citations"]
+    assert snap.values["gaps"] == ["not_found"]
+    assert snap.values["satisfactory"] is False
+
+
+@pytest.mark.asyncio
+async def test_the_verdict_is_logged_without_the_numbers_of_the_answer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    model = ScriptedModel().push_text("EBITDA равен 7777.").push_text("EBITDA равен 7777.")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(FakeParser(), model), "Какой EBITDA?")
+    assert snap.values["satisfactory"] is False
+    assert "check verdict satisfactory=False gaps=1 gap_kinds=number" in caplog.text
+    assert "7777" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_an_outside_turn_drops_the_gaps_of_the_replaced_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    graph = _graph(FakeParser(), ScriptedModel())
+    config = run_config("thread-outside")
+    await graph.aupdate_state(
+        config,
+        {
+            **new_turn_input("Расскажи 2+2", "job-1"),
+            "draft": "Будет 4.",
+            "outside": True,
+            "gaps": ["missing_input:cfads"],
+        },
+        as_node="model",
+    )
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await graph.ainvoke(None, config, durability="sync")
+    snap = await graph.aget_state(config)
+    assert snap.values["draft"] == SCOPE_REPLY
+    assert snap.values["citations"] == []
+    assert snap.values["gaps"] == ["missing_input:cfads"]
+    assert snap.values["satisfactory"] is False
+    assert "check answer replaced reason=outside_with_numbers" in caplog.text
 
 @pytest.mark.asyncio
 async def test_the_next_turn_sees_the_open_book() -> None:
@@ -693,6 +785,31 @@ def _brief_parser() -> FakeParser:
         ]
     }
     return parser
+
+
+@pytest.mark.asyncio
+async def test_a_brief_read_failure_with_an_empty_code_is_not_a_success(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Парсер ответил 503 {"error": ""}: пустой код при статусе 503 всё равно сбой чтения.
+    parser = _brief_parser()
+    parser.error = ParserError(503, "")
+    with caplog.at_level(logging.WARNING):
+        snap = await _turn(_graph(parser, ScriptedModel()), "Сделай саммари")
+    assert snap.values["satisfactory"] is False
+    assert snap.values["gaps"] == ["brief_failed"]
+    assert snap.values["draft"] == "Не удалось прочитать сводку книги."
+    assert "status=503 code=-" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_brief_read_failure_with_a_code_keeps_its_reason() -> None:
+    parser = _brief_parser()
+    parser.error = ParserError(500, "upstream")
+    snap = await _turn(_graph(parser, ScriptedModel()), "Сделай саммари")
+    assert snap.values["satisfactory"] is False
+    assert snap.values["gaps"] == ["upstream"]
+    assert snap.values["draft"] == "Не удалось прочитать сводку книги."
 
 
 @pytest.mark.asyncio
@@ -1558,6 +1675,9 @@ async def test_an_empty_series_does_not_read_unrelated_children() -> None:
         "growth",
     ]
     assert draft == "не нашёл"
+    # Значений не дали: ответ не удовлетворительный, причина названа.
+    assert snap.values["gaps"] == ["no_values"]
+    assert snap.values["satisfactory"] is False
     assert "Maintenance Capex" not in draft
     assert "not_applicable" not in draft
     assert "| --- |" not in draft
@@ -2716,6 +2836,39 @@ async def test_a_depth_stop_keeps_an_observation_failure() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_failed_dependent_read_is_logged_with_status_and_code(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    document = _trace(
+        [_trace_node("Model!C10", "ebitda"), _trace_node("OCF!D20", "ocf", 1)],
+        [_trace_edge("OCF!D20", "Model!C10")],
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF")],
+        document,
+    )
+    parser.observation_errors[("job-1", "ocf")] = ParserError(500, "boom")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("status=500 code=boom" in line and "dependent read" in line for line in warnings)
+
+
+@pytest.mark.asyncio
+async def test_an_empty_model_answer_is_a_gap_and_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    model = ScriptedModel().push_text("").push_text("")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(FakeParser(), model), "Что-нибудь")
+    assert snap.values["draft"] == "Не удалось получить ответ."
+    assert "empty_answer" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(line.startswith("model answer empty") for line in warnings)
+
+
+@pytest.mark.asyncio
 async def test_a_failed_read_is_not_replaced_with_an_empty_walk() -> None:
     document = _trace(
         [_trace_node("Model!C10", "ebitda"), _trace_node("OCF!D20", "ocf", 1)],
@@ -3494,6 +3647,7 @@ async def test_several_equal_facts_are_listed() -> None:
     assert "Одной строки для обхода нет." in draft
     assert "Коэффициенты" in draft
     assert "Для Стратегии 2017" in draft
+    assert snap.values["gaps"] == []
 
 
 @pytest.mark.asyncio
@@ -3545,3 +3699,12 @@ async def test_a_named_own_book_that_is_still_building_gets_the_building_reply()
     assert not snap.values.get("job_id")
     assert model.seen == []
     assert not any(step.get("name") == "book_brief" for step in snap.values["steps"])
+
+
+def test_say_declares_a_label_once_per_place_it_is_written() -> None:
+    from finance_context_agent.graph import _say
+
+    template = "{metric} за {period}. {metric} не рассчитан."
+    text, declared = _say(template, metric="DSCR", period="2028")
+    assert text == "DSCR за 2028. DSCR не рассчитан."
+    assert sorted(declared) == ["2028", "DSCR", "DSCR"]

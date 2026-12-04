@@ -635,6 +635,9 @@ async def test_a_second_metric_that_asks_leaves_the_first_answer(
         "спросите про icr отдельно."
     ) in text
     assert "metric2_needs_input:icr" in snap.values["gaps"]
+    # Имя метрики и понятие вписал код: оба названия объявлены, по вхождению на каждое.
+    assert snap.values["shown_labels"].count("icr") >= 2
+    assert snap.values["shown_labels"].count("cfads") == 1
     assert snap.values["satisfactory"] is False
     assert "router then_metric second_asks metric2=icr" in _warnings(caplog)
 
@@ -657,6 +660,7 @@ async def test_a_second_metric_that_fails_leaves_the_first_answer(
     assert "dscr\n\n| Период | Значение |" in text
     assert "Посчитать icr не удалось: сервис анализа ответил ошибкой." in text
     assert "metric2_failed:icr" in snap.values["gaps"]
+    assert snap.values["shown_labels"].count("icr") == 1
     assert snap.values["satisfactory"] is False
     failed = "router then_metric failed status=500 code=internal"
     assert any(w.startswith(failed) for w in _warnings(caplog))
@@ -1023,6 +1027,29 @@ async def test_the_second_metric_survives_the_path_menu() -> None:
     snap = await _reply(graph, "1")
     assert _both_tables(snap.values["draft"])
     assert [call["metrics"] for call in fas.ratio_calls] == [["dscr"], ["icr"]]
+    assert snap.values["gaps"] == []
+    assert snap.values["satisfactory"] is True
+
+
+async def test_merged_metrics_keep_the_labels_of_the_first_one_declared() -> None:
+    # Подписи первой метрики (имя, период с цифрами) доходят до сверки вместе с подписями второй.
+    fas = _fas()
+    fas.analyses["dscr"]["result_data"]["ratios"][0]["period_id"] = "2031 H2"
+    for cited in fas.analyses["dscr"]["citations"]:
+        cited["period_id"] = "2031 H2"
+    ranker = _ranker(
+        "metric", kind_probabilities=_UNSURE, then="metric", metric="dscr", metric2="icr"
+    )
+    ranker.push_metric("dscr", {"dscr": 0.90, "icr": 0.05})
+    graph = _graph(ranker, fas=fas)
+    await _ask(graph, "Какой DSCR и ICR?")
+    snap = await _reply(graph, "1")
+    assert _both_tables(snap.values["draft"])
+    labels = snap.values["shown_labels"]
+    assert "dscr" in labels
+    assert "icr" in labels
+    assert "2031 H2" in labels
+    assert "2016" in labels
     assert snap.values["gaps"] == []
     assert snap.values["satisfactory"] is True
 
@@ -1584,11 +1611,29 @@ async def test_any_closing_of_the_service_question_names_the_second_part(
         snap = await _closed_service_question(reason)
     assert snap.next == ()
     assert snap.values["draft"].endswith("Про irr спросите отдельно.")
+    assert "irr" in snap.values["shown_labels"]
     assert "then_unanswered:metric" in snap.values["gaps"]
     assert snap.values["satisfactory"] is False
     assert (
         f"router then unanswered reason={reason} then=metric metric2=irr" in _warnings(caplog)
     )
+
+
+@pytest.mark.parametrize(
+    ("reason", "refusal"),
+    [
+        ("binding_conflict", "decision_refused:binding_conflict"),
+        ("refused", "decision_refused:validation_failed"),
+        ("not_owner", "decision_refused:not_owner"),
+    ],
+)
+async def test_a_refused_decision_keeps_both_the_refusal_and_the_lost_second_part(
+    reason: str, refusal: str
+) -> None:
+    # Отказ сервиса не должен вытеснить вторую часть вопроса из gaps, и наоборот.
+    snap = await _closed_service_question(reason)
+    assert snap.values["gaps"] == [refusal, "then_unanswered:metric"]
+    assert snap.values["satisfactory"] is False
 
 
 async def test_a_path_menu_answer_that_is_not_a_choice_logs_the_lost_second_part(
