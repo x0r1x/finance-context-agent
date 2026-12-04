@@ -2360,7 +2360,9 @@ async def test_influence_lists_a_direct_row_before_an_indirect_one() -> None:
     assert ranker.calls == []
     assert snap.values["draft"] != SCOPE_REPLY
     assert snap.values["satisfactory"] is True
-    assert parser.trace_calls == [{"job_id": "job-1", "origin": "ebitda", "depth": 2}]
+    assert parser.trace_calls == [
+        {"job_id": "job-1", "origin": "ebitda", "direction": "dependents", "depth": 2}
+    ]
     assert parser.list_row_calls == ["job-1"]
 
 
@@ -3323,7 +3325,9 @@ async def test_a_shorter_label_inside_a_longer_one_does_not_block_the_trace() ->
         _graph(parser, ScriptedModel()),
         "На что влияет Total Costs (k£)?",
     )
-    assert parser.trace_calls == [{"job_id": "job-1", "origin": "total", "depth": 2}]
+    assert parser.trace_calls == [
+        {"job_id": "job-1", "origin": "total", "direction": "dependents", "depth": 2}
+    ]
     assert "подтверждённые зависимости" in snap.values["draft"]
 
 
@@ -3347,7 +3351,9 @@ async def test_a_parenthetical_label_traces_the_long_row() -> None:
         _graph(parser, ScriptedModel()),
         "На что влияет Operating Income or Loss (EBITDA)?",
     )
-    assert parser.trace_calls == [{"job_id": "job-1", "origin": "long", "depth": 2}]
+    assert parser.trace_calls == [
+        {"job_id": "job-1", "origin": "long", "direction": "dependents", "depth": 2}
+    ]
     assert "подтверждённые зависимости" in snap.values["draft"]
 
 

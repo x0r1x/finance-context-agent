@@ -18,6 +18,8 @@ from finance_context_agent.settings import field_default
 logger = logging.getLogger(__name__)
 
 _CATALOG_PAGE = 1000
+# Направления трассы парсера: из чего считается строка и что читает её.
+TRACE_DIRECTIONS = ("precedents", "dependents")
 _CATALOG_PAGES = 50
 
 
@@ -191,10 +193,19 @@ class ParserClient:
         body, _etag = await self._get(f"/v1/context-jobs/{job_id}/observations", params)
         return body
 
-    async def trace_dependents(self, job_id: str, origin: str, *, depth: int = 2) -> dict[str, Any]:
+    async def trace(
+        self, job_id: str, origin: str, *, direction: str, depth: int = 2
+    ) -> dict[str, Any]:
+        """Трасса графа: ``precedents`` — из чего считается строка, ``dependents`` — что её читает.
+
+        Контракт: ``finance_context/graph/trace.py`` парсера. Другое направление парсер молча
+        заменил бы на ``precedents``, поэтому проверяем его здесь, а не по ответу.
+        """
+        if direction not in TRACE_DIRECTIONS:
+            raise ValueError(f"unknown trace direction: {direction}")
         body, _etag = await self._get(
             f"/v1/context-jobs/{job_id}/graph/trace",
-            [("from", origin), ("direction", "dependents"), ("depth", str(depth))],
+            [("from", origin), ("direction", direction), ("depth", str(depth))],
         )
         return body
 

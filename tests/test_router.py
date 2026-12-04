@@ -275,14 +275,43 @@ def _influence_parser() -> FakeParser:
     return parser
 
 
-async def test_the_why_kind_walks_the_dependents_without_the_trigger_words() -> None:
-    ranker = _ranker("why")
+def _direction_answer(key: str) -> dict[str, tuple[str, dict[str, float]]]:
+    """Ответ CLM на вопрос направления «почему» про строку (tests/test_why_direction.py)."""
+    other = "dependents" if key == "precedents" else "precedents"
+    return {"direction": (key, {key: 0.9, other: 0.1})}
+
+
+async def test_the_why_kind_walks_the_dependents_when_the_model_says_so() -> None:
+    # Раньше «почему» без показателя всегда шло по зависимым строкам; направление решает CLM.
+    ranker = _ranker("why").push_answers(_direction_answer("dependents"))
     model = ScriptedModel()
     snap = await _ask(
         _graph(ranker, model=model, parser=_influence_parser()), "Почему EBITDA такая?"
     )
     assert "Прямые зависимости" in snap.values["draft"]
     assert any(step.get("name") == "trace_dependents" for step in snap.values["steps"])
+    assert model.seen == []
+
+
+async def test_the_why_kind_walks_the_inputs_when_the_model_says_so() -> None:
+    parser = _influence_parser()
+    parser.direction_traces[(JOB, "ebitda", "precedents")] = {
+        "origin": "ebitda",
+        "direction": "precedents",
+        "depth": 2,
+        "nodes": [
+            {"node_id": "EBITDA!C10", "depth": 0, "row_key": "ebitda"},
+            {"node_id": "OCF!D20", "depth": 1, "row_key": "ocf"},
+        ],
+        "edges": [{"source": "EBITDA!C10", "target": "OCF!D20", "kind": "ref"}],
+        "stopped": "complete",
+    }
+    ranker = _ranker("why").push_answers(_direction_answer("precedents"))
+    model = ScriptedModel()
+    snap = await _ask(_graph(ranker, model=model, parser=parser), "Почему EBITDA такая?")
+    assert "Прямые входы" in snap.values["draft"]
+    assert "Прямые зависимости" not in snap.values["draft"]
+    assert any(step.get("name") == "trace_precedents" for step in snap.values["steps"])
     assert model.seen == []
 
 

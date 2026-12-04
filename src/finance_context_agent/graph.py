@@ -20,7 +20,7 @@ from finance_context_agent.calculate import calculate
 from finance_context_agent.citations import direct_precedents, ground_reply, wants_influence
 from finance_context_agent.clients.fas import FINDINGS_PAGE_SIZE, FasError, FasPending
 from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.clients.parser import ParserClient, ParserError
+from finance_context_agent.clients.parser import TRACE_DIRECTIONS, ParserClient, ParserError
 from finance_context_agent.clients.ranker import (
     MAX_OPTIONS,
     Choice,
@@ -59,6 +59,9 @@ from finance_context_agent.routing import (
     ROUTE_PICK,
     THEN_CRITERIA,
     THEN_INSTRUCTIONS,
+    WHY_DIRECTION_ASK,
+    WHY_DIRECTION_CRITERIA,
+    WHY_DIRECTION_INSTRUCTIONS,
     RouteChoice,
     bounded_label,
     build_route,
@@ -72,6 +75,9 @@ from finance_context_agent.routing import (
     prior_texts,
     router_state,
     second_part,
+    why_direction_ask,
+    why_direction_state,
+    why_direction_text,
 )
 from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
 from finance_context_agent.select import (
@@ -1428,6 +1434,62 @@ def build_graph(
         )
         return None if by_words is None else {**by_words, "via": "words"}
 
+    async def _why_direction_reply(
+        state: dict[str, Any], ask: dict[str, Any], text: str, messages: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Ответ человека на меню направления: ход по трассе выбранного направления.
+
+        Не ответ на меню (новый вопрос, номер вне меню) закрывает паузу, текст идёт новым вопросом
+        (``new_turn_input`` сбрасывает пункты меню, как у меню пути).
+        """
+        chosen = await _pick_reply(text, ask, state)
+        if chosen is None or chosen["kind"] != "set":
+            logger.info("ask closed reason=not_a_choice kind=%s", WHY_DIRECTION_ASK)
+            _lost_second_part(ask, "not_a_choice")
+            return {
+                **new_turn_input(text),
+                "messages": messages,
+                "ask": {},
+                "user_question": "",
+                "asked_questions": [],
+            }
+        direction = str(chosen["option"]["kind"])
+        logger.info(
+            "ask answered kind=%s choice=%s via=%s",
+            WHY_DIRECTION_ASK,
+            direction,
+            chosen.get("via", "-"),
+        )
+        messages.append({"role": "user", "content": text})
+        job_id = str(state.get("job_id") or "")
+        book_name = str(state.get("book_name") or "")
+        catalog, failed = await _influence_catalog(
+            state, messages, job_id=job_id, book_name=book_name
+        )
+        if failed is not None:
+            payload: dict[str, Any] = failed
+        else:
+            payload = await _influence_turn(
+                state,
+                messages,
+                question=str(state.get("question") or ""),
+                job_id=job_id,
+                book_name=book_name,
+                origin=str(ask.get("origin") or ""),
+                catalog=catalog,
+                direction=direction,
+            )
+        # Вторая часть вопроса, которую ход «почему» не отвечает, называется и после меню.
+        _why, _compare, left, _metric2 = _resumed(ask)
+        payload = _then_note(payload, messages, left, "why_influence")
+        return {
+            "ask": {},
+            "user_question": "",
+            **payload,
+            # Ход без показателя и строки в прошлые ходы не пишется (как путь «почему» без меню).
+            "prior_turns": _next_priors(state.get("prior_turns"), {}, settings.prior_turns),
+        }
+
     async def ask_user(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
         # interrupt() первой строкой: LangGraph повторяет узел с начала при продолжении.
         reply = interrupt(state.get("user_question") or "")
@@ -1494,6 +1556,9 @@ def build_graph(
                     "row": str(chosen.get("option", {}).get("row") or ""),
                 },
             }
+        if ask.get("kind") == WHY_DIRECTION_ASK:
+            # Направление «почему» про строку не зависит от сервиса анализа: разбор идёт и без него.
+            return await _why_direction_reply(state, ask, text, messages)
         picked = await _pick_reply(text, ask, state) if fas is not None else None
         ask_kind = str(ask.get("kind") or "-")
         if picked is not None:
@@ -2706,7 +2771,9 @@ def build_graph(
         book_name: str,
         origin: str,
         catalog: list[dict[str, Any]],
+        direction: str,
     ) -> dict[str, Any]:
+        """Ход по трассе: ``precedents`` — входы строки, ``dependents`` — строки, что её читают."""
         del question
         depth = settings.dependent_depth
         steps = list(state.get("steps") or [])
@@ -2731,14 +2798,15 @@ def build_graph(
             )
 
         try:
-            document = await parser.trace_dependents(job_id, origin, depth=depth)
+            document = await parser.trace(job_id, origin, direction=direction, depth=depth)
         except ParserError as exc:
             if exc.code == "report_not_ready":
                 return finish("Книга ещё собирается.", ["report_not_ready"])
             if exc.code == "not_found":
                 return finish("Книга не найдена.", ["not_found"])
             logger.warning(
-                "trace dependents failed job_id=%s origin=%s depth=%s status=%s code=%s",
+                "trace %s failed job_id=%s origin=%s depth=%s status=%s code=%s",
+                direction,
                 job_id,
                 origin,
                 depth,
@@ -2746,22 +2814,40 @@ def build_graph(
                 exc.code,
             )
             return finish("Не удалось прочитать граф зависимостей.", ["trace:error"])
-        walked = walk_dependents(document, origin=origin, depth=depth)
+        walked = walk_trace(document, origin=origin, depth=depth, direction=direction)
         if walked["schema"]:
+            logger.warning(
+                "trace walk direction=%s outcome=schema job_id=%s origin=%s",
+                direction,
+                job_id,
+                origin,
+            )
             return finish("Не удалось прочитать граф зависимостей.", ["schema"])
         stopped = walked["stopped"]
+        logger.info(
+            "trace walk direction=%s nodes=%d edges=%d stopped=%s rows=%d blank=%d unexpanded=%d",
+            direction,
+            len(document["nodes"]),
+            len(document["edges"]),
+            stopped,
+            len(walked["rows"]),
+            walked["blank"],
+            walked["unexpanded"],
+        )
         if stopped == "empty":
             return finish(
                 "Исходная строка в графе не найдена.",
                 ["trace:empty"],
-                step=_influence_step(depth, stopped, origin, []),
+                step=_influence_step(depth, stopped, origin, [], direction=direction),
             )
-        if stopped == "input":
+        if stopped == "input" and direction == "dependents":
+            # Обход зависимых не останавливается на вводе: такой статус — не по контракту парсера.
             return finish(
                 "Ответ обхода зависимостей помечен статусом обхода входов.",
                 ["trace:input"],
-                step=_influence_step(depth, stopped, origin, []),
+                step=_influence_step(depth, stopped, origin, [], direction=direction),
             )
+        # У ``precedents`` ``stopped=input`` — норма: обход дошёл до введённых значений.
         labels = _influence_labels(catalog, walked)
         blocks: dict[str, str] = {}
         failures: dict[str, str] = {}
@@ -2801,12 +2887,51 @@ def build_graph(
             blocks=blocks,
             failures=failures,
             max_rows=settings.max_dependent_rows,
+            direction=direction,
+            origin_label=_catalog_label(catalog, origin) or origin,
         )
         return finish(
             text,
             gaps,
-            step=_influence_step(depth, stopped, origin, walked["rows"], labels),
+            step=_influence_step(depth, stopped, origin, walked["rows"], labels, direction),
         )
+
+    async def _influence_catalog(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        job_id: str,
+        book_name: str,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """Каталог строк для хода по трассе; не прочитан — ответ об этом (``_catalog_failure``)."""
+        try:
+            loaded = await parser.list_rows(job_id)
+        except ParserError as exc:
+            text, gaps = _catalog_failure(exc)
+            return [], _spoken(
+                messages,
+                text,
+                steps=list(state.get("steps") or []),
+                job_id=job_id,
+                book_name=book_name,
+                evidence=list(state.get("evidence") or []),
+                gaps=gaps,
+            )
+        return _plain_rows(loaded), None
+
+    async def _trace_direction(question: str, label: str) -> str:
+        """Направление трассы для «почему» про строку; пусто — человеку меню.
+
+        Слова «на что влияет» (``wants_influence``) однозначны: зависимые строки, CLM не зовём.
+        Остальное решает один вопрос CLM (``why_direction``); сбой CLM — меню, не угадка.
+        """
+        if wants_influence(question, ""):
+            logger.info("why direction outcome=words chosen=dependents via=words")
+            return "dependents"
+        direction, _outcome = await why_direction(
+            ranker, question, label, settings.why_direction_floor
+        )
+        return direction
 
     async def _influence_path(
         state: dict[str, Any],
@@ -2815,27 +2940,35 @@ def build_graph(
         question: str,
         job_id: str,
         book_name: str,
+        then: str = "",
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None]:
-        """Путь «на что влияет»: ответ хода (``None``, если строка не названа) и каталог строк."""
-        try:
-            loaded = await parser.list_rows(job_id)
-        except ParserError as exc:
-            text, gaps = _catalog_failure(exc)
-            return (
-                _spoken(
-                    messages,
-                    text,
-                    steps=list(state.get("steps") or []),
-                    job_id=job_id,
-                    book_name=book_name,
-                    evidence=list(state.get("evidence") or []),
-                    gaps=gaps,
-                ),
-                None,
-            )
-        catalog = _plain_rows(loaded)
+        """Путь «почему про строку»: ответ хода (``None``, если строка не названа) и каталог строк.
+
+        Ход идёт по трассе в направлении, которое выбрал ``_trace_direction``; выбрать не вышло —
+        меню ``why_direction`` (``then`` — вторая часть вопроса, её скажет ответ после меню).
+        """
+        catalog, failed = await _influence_catalog(
+            state, messages, job_id=job_id, book_name=book_name
+        )
+        if failed is not None:
+            return failed, None
         origin, clarification = _influence_choice(question, catalog)
         if origin:
+            label = _catalog_label(catalog, origin) or origin
+            direction = await _trace_direction(question, label)
+            if not direction:
+                ask = _ask_with_mode(why_direction_ask(origin, label), "why", then)
+                return (
+                    _ask_payload(
+                        state,
+                        messages,
+                        ask,
+                        why_direction_text(ask),
+                        job_id=job_id,
+                        book_name=book_name,
+                    ),
+                    catalog,
+                )
             return (
                 await _influence_turn(
                     state,
@@ -2845,6 +2978,7 @@ def build_graph(
                     book_name=book_name,
                     origin=origin,
                     catalog=catalog,
+                    direction=direction,
                 ),
                 catalog,
             )
@@ -3608,7 +3742,7 @@ def build_graph(
                 try:
                     payload = await by_metric("why", miss)
                 except FasError as exc:
-                    # Сервис анализа не посчитал: прежний ход зависимостей от него не зависит.
+                    # Сервис анализа не посчитал: ход по строке книги от него не зависит.
                     logger.warning(
                         "router path=why fallback=influence reason=fas_error status=%s code=%s",
                         exc.status,
@@ -3624,7 +3758,12 @@ def build_graph(
                     return payload
             if job_id:
                 done, catalog = await _influence_path(
-                    state, messages, question=question, job_id=job_id, book_name=book_name
+                    state,
+                    messages,
+                    question=question,
+                    job_id=job_id,
+                    book_name=book_name,
+                    then=_unanswered_then("why", router_then),
                 )
                 if done is not None:
                     logger.info("router path=why via=code")
@@ -4566,6 +4705,45 @@ async def prior_follows(
     return prior_texts(priors, criteria, with_kind=False), "prior"
 
 
+async def why_direction(
+    ranker: Any, question: str, label: str, floor: float
+) -> tuple[str, str]:
+    """Один вопрос CLM «что спросили про строку»: ``(направление, исход)``.
+
+    Направление: ``precedents`` (из чего считается строка) или ``dependents`` (на что она влияет);
+    пустое, если выбрать нельзя. Исход: ``chosen`` (вероятность выбранного варианта не ниже
+    ``floor``), ``menu`` (ниже порога: человеку меню из двух пунктов), ``failed`` (нет CLM, сбой,
+    неизвестный ключ: тоже меню). Вероятность приходит только для выбранного варианта клиента CLM.
+    Каждый исход — строка лога без текста вопроса и подписи строки; сбой — WARNING.
+    """
+    if ranker is None:
+        logger.warning("why direction outcome=failed chosen=- p=0.00 reason=no_ranker")
+        return "", "failed"
+    try:
+        answers = await ranker.choose_many(
+            why_direction_state(question, label),
+            {"direction": (WHY_DIRECTION_INSTRUCTIONS, WHY_DIRECTION_CRITERIA)},
+        )
+    except ModelError as exc:
+        logger.warning(
+            "why direction outcome=failed chosen=- p=0.00 error=%s",
+            type(exc.__cause__ or exc).__name__,
+        )
+        return "", "failed"
+    choice = answers["direction"]
+    p_choice = choice.probabilities.get(choice.key, 0.0)
+    if choice.key not in WHY_DIRECTION_CRITERIA:
+        logger.warning(
+            "why direction outcome=failed chosen=- p=%.2f reason=unknown_key", p_choice
+        )
+        return "", "failed"
+    if p_choice < floor:
+        logger.info("why direction outcome=menu chosen=- p=%.2f floor=%.2f", p_choice, floor)
+        return "", "menu"
+    logger.info("why direction outcome=chosen chosen=%s p=%.2f", choice.key, p_choice)
+    return choice.key, "chosen"
+
+
 async def pick_by_words(
     ranker: Any,
     menu_text: str,
@@ -4753,10 +4931,11 @@ def _option_line(option: dict[str, Any]) -> str:
 
 
 _METRIC_ASKS = ("metric_pick", "metric_confirm")
-# Меню, ответ на которое можно сказать словами (``pick_by_words``): путь и показатель. Не в
+# Меню, ответ на которое можно сказать словами (``pick_by_words``): путь, показатель и направление
+# «почему» про строку. Не в
 # списке: ``metric_confirm`` (один вариант, «нет» значит своё) и ``concept_pick`` (ответ словами
 # пишет решение в сервис анализа по угадке модели: нужно подтверждение, это будущая задача).
-_WORDS_ASKS = (ROUTE_PICK, "metric_pick")
+_WORDS_ASKS = (ROUTE_PICK, "metric_pick", WHY_DIRECTION_ASK)
 _YES_WORDS = frozenset({"да", "yes"})
 _NO_WORDS = frozenset({"нет", "no"})
 
@@ -6470,6 +6649,8 @@ _EMPTY_BLOCKERS = frozenset(
         "trace:edge",
         "trace:range",
         "trace:cap",
+        "trace:members",
+        "trace:blank",
         "trace:kind",
         "trace:addr",
         "trace:stopped",
@@ -6485,6 +6666,13 @@ _PREFACE = (
     "Полнота этого списка контрактом парсера не гарантируется."
 )
 _EMPTY_GRAPH = "В доступном графе не найдено подтверждённых зависимостей."
+# Ход «из чего считается строка» (трасса ``precedents``): заголовки и пометки.
+_PREFACE_INPUTS = (
+    "Ниже перечислены подтверждённые входы строки в доступном графе. "
+    "Полнота этого списка контрактом парсера не гарантируется."
+)
+_EMPTY_INPUTS = "В доступном графе не найдено подтверждённых входов строки."
+_INPUT_MARK = "введённое значение"
 
 
 def _catalog_failure(exc: ParserError) -> tuple[str, list[str]]:
@@ -6898,6 +7086,16 @@ def _range_shaped(target: str) -> bool:
     return ":" in body
 
 
+def _members_cut(edge: dict[str, Any]) -> tuple[int, int] | None:
+    """Ребро в диапазон показало не все ячейки: ``(всего, показано)``; иначе ``None``."""
+    total = edge.get("members_total")
+    shown = edge.get("members_shown")
+    for item in (total, shown):
+        if type(item) is not int or item < 0:
+            return None
+    return (total, shown) if shown < total else None
+
+
 def _membership(bounds: tuple[str, int, int, int, int], cell: tuple[str, int, int]) -> str:
     sheet, c1, c2, r1, r2 = bounds
     cell_sheet, column, row = cell
@@ -6930,14 +7128,27 @@ def _compress(path: tuple[str, ...], nodes: dict[str, dict[str, Any]]) -> list[s
 
 
 def walk_dependents(document: Any, *, origin: str, depth: int) -> dict[str, Any]:
-    """Confirm dependents from a parser trace. Adjacency is target to source."""
+    return walk_trace(document, origin=origin, depth=depth, direction="dependents")
+
+
+def walk_trace(document: Any, *, origin: str, depth: int, direction: str) -> dict[str, Any]:
+    """Confirm a parser trace in one direction.
+
+    ``dependents``: adjacency is target to source (a reader of the cell comes next).
+    ``precedents``: adjacency is source to target (an input of the formula comes next).
+    A precedents range edge lists its members as nodes without edges to them; the members
+    inside its bounds are linked to the formula, as in the dependents walk.
+    """
+    if direction not in TRACE_DIRECTIONS:
+        return _schema_walk()
+    precedents = direction == "precedents"
     if not isinstance(document, dict):
         return _schema_walk()
     nodes = document.get("nodes")
     edges = document.get("edges")
     if not isinstance(nodes, list) or not isinstance(edges, list):
         return _schema_walk()
-    if document.get("origin") != origin or document.get("direction") != "dependents":
+    if document.get("origin") != origin or document.get("direction") != direction:
         return _schema_walk()
     reported = document.get("depth")
     if type(reported) is not int or reported != depth:
@@ -6971,6 +7182,7 @@ def walk_dependents(document: Any, *, origin: str, depth: int) -> dict[str, Any]
     gaps: list[str] = []
     explained: set[str] = set()
     cap_groups: list[tuple[str, str, list[str]]] = []
+    blank = 0
 
     def remember(gap: str, text: str) -> None:
         if text not in texts:
@@ -6989,9 +7201,12 @@ def walk_dependents(document: Any, *, origin: str, depth: int) -> dict[str, Any]
         kind = edge.get("kind")
         kind_text = kind if isinstance(kind, str) else None
         if target in index:
-            link(target, source)
+            if precedents:
+                link(source, target)
+            else:
+                link(target, source)
             continue
-        if kind_text == "range":
+        if kind_text == "range" or (precedents and _range_shaped(target)):
             bounds = _range_bounds(target)
             if bounds is None:
                 remember(
@@ -7023,7 +7238,12 @@ def walk_dependents(document: Any, *, origin: str, depth: int) -> dict[str, Any]
                 if cell is None:
                     continue
                 place = _membership(bounds, cell)
-                if place == "hop":
+                if place == "out":
+                    continue
+                if precedents:
+                    # Парсер развернул диапазон сам (``range_members``): узел в границах — его член.
+                    link(source, node_id)
+                elif place == "hop":
                     link(node_id, source)
                 elif place == "cap":
                     refused.append(node_id)
@@ -7031,6 +7251,18 @@ def walk_dependents(document: Any, *, origin: str, depth: int) -> dict[str, Any]
                 explained.add(source)
             if refused:
                 cap_groups.append((source, target, refused))
+            if precedents:
+                cut = _members_cut(edge)
+                if cut is not None:
+                    remember(
+                        "trace:members",
+                        f"Диапазон {target}: показано {cut[1]} из {cut[0]} ячеек. "
+                        "Остальные входы по нему не показаны.",
+                    )
+            continue
+        if precedents and kind_text in _EXACT_KINDS and not _range_shaped(target):
+            # Пустая ячейка: парсер называет ребро к ней, узла не создаёт. Входа-строки в ней нет.
+            blank += 1
             continue
         if _range_shaped(target) or kind_text not in _EXACT_KINDS:
             remember(
@@ -7093,6 +7325,7 @@ def walk_dependents(document: Any, *, origin: str, depth: int) -> dict[str, Any]
             unreached.append(key)
             continue
         chosen = min(candidates, key=lambda item: (len(item) - 1, item))
+        reached = [node_id for node_id in ids if node_id in best]
         rows.append(
             {
                 "row_key": key,
@@ -7100,9 +7333,23 @@ def walk_dependents(document: Any, *, origin: str, depth: int) -> dict[str, Any]
                 "chain": _compress(chosen, by_id),
                 "path": list(chosen),
                 "node_index": index[chosen[-1]],
+                # Введённое значение: все достигнутые ячейки строки — вводы (``node_type``).
+                "input": all(by_id[node_id].get("node_type") == "input" for node_id in reached),
             }
         )
     rows.sort(key=lambda item: (item["depth"] != 1, item["node_index"]))
+    unexpanded = 0
+    if precedents:
+        # Парсер ставит ``stopped=input`` на любом вводе и ``depth`` не пишет. Узел на границе
+        # глубины, не ввод и без рёбер вниз — обход его не раскрыл: это обрыв по глубине.
+        has_inputs = {str(edge["source"]) for edge in parsed_edges}
+        unexpanded = sum(
+            1
+            for node in parsed_nodes
+            if node["depth"] == depth
+            and node.get("node_type") != "input"
+            and str(node["node_id"]) not in has_inputs
+        )
     return {
         "schema": False,
         "rows": rows,
@@ -7110,6 +7357,8 @@ def walk_dependents(document: Any, *, origin: str, depth: int) -> dict[str, Any]
         "gaps": gaps,
         "texts": texts,
         "stopped": document.get("stopped"),
+        "blank": blank,
+        "unexpanded": unexpanded,
     }
 
 
@@ -7170,11 +7419,13 @@ def _influence_step(
     origin: str,
     rows: list[dict[str, Any]],
     labels: dict[str, str] | None = None,
+    direction: str = "dependents",
 ) -> dict[str, Any]:
     names = labels or {}
     return {
         "kind": "tool",
-        "name": "trace_dependents",
+        "name": f"trace_{direction}",
+        "direction": direction,
         "dependent_depth": depth,
         "stopped": stopped,
         "origin": origin,
@@ -7209,16 +7460,21 @@ def _compose_influence(
     blocks: dict[str, str],
     failures: dict[str, str],
     max_rows: int,
+    direction: str = "dependents",
+    origin_label: str = "",
 ) -> tuple[str, list[str]]:
     rows = list(walked["rows"])
     shown = rows[:max_rows]
     found = len(rows)
     gaps = list(walked["gaps"])
     stopped = walked["stopped"]
+    inputs = direction == "precedents"
     sections: list[str] = []
     extras: list[str] = []
 
-    def add_section(title: str, group: list[dict[str, Any]]) -> None:
+    def add_section(
+        title: str, group: list[dict[str, Any]], *, via_in_title: bool = False
+    ) -> None:
         if not group:
             return
         chunks = [title]
@@ -7226,17 +7482,39 @@ def _compose_influence(
             key = str(row["row_key"])
             chunks.append(labels.get(key) or key)
             mids = [str(item) for item in row["chain"][1:-1] if item]
+            if via_in_title:
+                mids = mids[1:]
             if mids:
                 rendered = ", ".join(labels.get(item) or item for item in mids)
                 chunks.append(f"через {rendered}")
+            if inputs and row.get("input"):
+                chunks.append(_INPUT_MARK)
             if key in failures:
                 chunks.append(failures[key])
             elif blocks.get(key):
                 chunks.append(blocks[key])
         sections.append("\n\n".join(chunks))
 
-    add_section("Прямые зависимости", [row for row in shown if row["depth"] == 1])
-    add_section("Косвенные зависимости", [row for row in shown if row["depth"] != 1])
+    if inputs:
+        add_section("Прямые входы", [row for row in shown if row["depth"] == 1])
+        # Вход глубже первого шага — под строкой, через которую он достигнут.
+        via_groups: dict[str, list[dict[str, Any]]] = {}
+        for row in shown:
+            if row["depth"] == 1:
+                continue
+            chain = row["chain"]
+            via = str(chain[1]) if len(chain) >= 3 and chain[1] else ""
+            via_groups.setdefault(via, []).append(row)
+        for via, group in via_groups.items():
+            if via:
+                add_section(
+                    f"Входы через {labels.get(via) or via}", group, via_in_title=True
+                )
+            else:
+                add_section("Косвенные входы", group)
+    else:
+        add_section("Прямые зависимости", [row for row in shown if row["depth"] == 1])
+        add_section("Косвенные зависимости", [row for row in shown if row["depth"] != 1])
     for key in failures:
         gaps.append(f"observation:{key}")
     if len(shown) < found:
@@ -7244,11 +7522,17 @@ def _compose_influence(
         extras.append(
             f"Показаны {len(shown)} из {found} найденных в пределах выполненного обхода."
         )
-    if stopped == "depth":
+    unexpanded = int(walked.get("unexpanded") or 0)
+    blank = int(walked.get("blank") or 0)
+    if stopped == "depth" or unexpanded:
         gaps.append("trace:depth")
+        what = "входов" if inputs else "зависимостей"
         extras.append(
-            "Обход зависимостей остановлен на глубине. Строки за этой границей не показаны."
+            f"Обход {what} остановлен на глубине. Строки за этой границей не показаны."
         )
+    if blank:
+        gaps.append("trace:blank")
+        extras.append(f"Ссылок на пустые ячейки: {blank}.")
     if stopped == "cycle":
         gaps.append("trace:cycle")
         extras.append("Обход встретил повторное достижение узла. Результат может быть неполным.")
@@ -7262,12 +7546,17 @@ def _compose_influence(
             extras.append(f"Связь со строкой {label} в рёбрах графа не подтверждена.")
     extras.extend(str(text) for text in walked["texts"])
     known = stopped in _KNOWN_STOPPED
-    honest = found == 0 and known and stopped != "depth" and not _blocks_empty(gaps)
+    honest = (
+        found == 0 and known and stopped != "depth" and not unexpanded and not _blocks_empty(gaps)
+    )
     parts: list[str] = []
     if found or honest:
-        parts.append(_PREFACE)
+        if inputs:
+            parts.append(f"Из чего считается строка «{origin_label}». {_PREFACE_INPUTS}")
+        else:
+            parts.append(_PREFACE)
     if honest:
-        parts.append(_EMPTY_GRAPH)
+        parts.append(_EMPTY_INPUTS if inputs else _EMPTY_GRAPH)
     parts.extend(sections)
     parts.extend(extra for extra in extras if extra)
     return "\n\n".join(parts), _unique(gaps)

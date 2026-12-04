@@ -172,6 +172,7 @@ class FakeParser:
         self.pages: dict[tuple[str, str], dict[str, Any]] = {}
         self.observations: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.traces: dict[tuple[str, str], dict[str, Any]] = {}
+        self.direction_traces: dict[tuple[str, str, str], dict[str, Any]] = {}
         self.observation_calls: list[dict[str, Any]] = []
         self.observation_errors: dict[tuple[str, str], ParserError] = {}
         self.trace_calls: list[dict[str, Any]] = []
@@ -325,8 +326,12 @@ class FakeParser:
         truncated = self.force_truncated or len(rows) > limit
         return {"observations": rows[:limit], "truncated": truncated}
 
-    async def trace_dependents(self, job_id: str, origin: str, *, depth: int = 2) -> dict[str, Any]:
-        self.trace_calls.append({"job_id": job_id, "origin": origin, "depth": depth})
+    async def trace(
+        self, job_id: str, origin: str, *, direction: str, depth: int = 2
+    ) -> dict[str, Any]:
+        self.trace_calls.append(
+            {"job_id": job_id, "origin": origin, "direction": direction, "depth": depth}
+        )
         error = self.trace_error
         if isinstance(error, dict):
             found = error.get((job_id, origin))
@@ -335,6 +340,10 @@ class FakeParser:
         elif error is not None:
             raise error
         self._raise()
+        # Трассы по направлениям: ключ с третьим элементом; без него — трасса зависимых (как было).
+        found = self.direction_traces.get((job_id, origin, direction))
+        if found is not None:
+            return found
         return self.traces.get((job_id, origin), {"nodes": []})
 
     async def ready(self) -> bool:

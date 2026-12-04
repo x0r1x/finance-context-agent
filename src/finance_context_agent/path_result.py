@@ -49,7 +49,8 @@ class PathStep(TypedDict, total=False):
     base_job: str
     base_build: Any
     others: list[dict[str, Any]]
-    # Шаг «на что влияет».
+    # Шаг хода по трассе строки: ``trace_precedents`` (входы) или ``trace_dependents`` (зависимые).
+    direction: str
     dependent_depth: int
     stopped: Any
     origin: str
