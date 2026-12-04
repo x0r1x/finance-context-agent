@@ -203,7 +203,9 @@ class FasClient:
         Каталог не меняется за жизнь процесса. Ответила ошибка (в том числе 503 на старых
         сборках сервиса) — запасной путь: карточки по одной, но параллельно и под одним
         общим сроком ``min(FAS_WAIT_SEC, 15 с)`` на всё. Недошедшая карточка пропускается;
-        неполный каталог не запоминаем, чтобы пропущенные получили новую попытку.
+        неполный каталог не запоминаем, чтобы пропущенные получили новую попытку. Пустой из-за
+        недошедших запросов — ``FasError(503, "catalog_unavailable")``; пустой по существу
+        (все метрики неактивны или без определения) — ``{}``.
         """
         if self._catalog is not None:
             return dict(self._catalog)
@@ -229,6 +231,10 @@ class FasClient:
             source = "cards"
         if not complete:
             logger.warning("fas metric catalog partial missing=%d total=%d", missing, total)
+        if not catalog and missing:
+            # Пусто, потому что запросы не дошли: это сбой сервиса, а не «показателей нет».
+            logger.warning("fas metric catalog failed missing=%d total=%d", missing, total)
+            raise FasError(503, "catalog_unavailable", unavailable=True)
         if not catalog:
             # Пустой каталог не запоминаем: сервис мог отдать его по сбою, а не по существу.
             logger.warning(

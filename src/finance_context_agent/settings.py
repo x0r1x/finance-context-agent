@@ -35,7 +35,12 @@ _BLANK_FLOATS = (
     "intake_wait_sec",
     "intake_poll_sec",
 )
-_BLANK_BOOLS = ("checkpoint_refresh_on_read", "langgraph_strict_msgpack", "auth_disabled")
+_BLANK_BOOLS = (
+    "checkpoint_refresh_on_read",
+    "langgraph_strict_msgpack",
+    "auth_disabled",
+    "router_enabled",
+)
 _BLANK_STRINGS = (
     "redis_url",
     "parser_base_url",
@@ -144,6 +149,8 @@ class Settings(BaseSettings):
     ranker_api_key: str = ""
     ranker_model: str = "clm-latest"
     ranker_timeout_sec: float = Field(default=60, gt=0)
+    # Путь вопроса выбирает CLM (docs/architecture.md §8). Выключен: работают правила по словам.
+    router_enabled: bool = False
     # Ключи клиентов чата. Пустой ключ клиента не принимается.
     client_key_openwebui: str = ""
     client_key_librechat: str = ""

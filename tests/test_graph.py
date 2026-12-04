@@ -2836,6 +2836,39 @@ async def test_a_depth_stop_keeps_an_observation_failure() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_failed_dependent_read_is_logged_with_status_and_code(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    document = _trace(
+        [_trace_node("Model!C10", "ebitda"), _trace_node("OCF!D20", "ocf", 1)],
+        [_trace_edge("OCF!D20", "Model!C10")],
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF")],
+        document,
+    )
+    parser.observation_errors[("job-1", "ocf")] = ParserError(500, "boom")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("status=500 code=boom" in line and "dependent read" in line for line in warnings)
+
+
+@pytest.mark.asyncio
+async def test_an_empty_model_answer_is_a_gap_and_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    model = ScriptedModel().push_text("").push_text("")
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _turn(_graph(FakeParser(), model), "Что-нибудь")
+    assert snap.values["draft"] == "Не удалось получить ответ."
+    assert "empty_answer" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(line.startswith("model answer empty") for line in warnings)
+
+
+@pytest.mark.asyncio
 async def test_a_failed_read_is_not_replaced_with_an_empty_walk() -> None:
     document = _trace(
         [_trace_node("Model!C10", "ebitda"), _trace_node("OCF!D20", "ocf", 1)],

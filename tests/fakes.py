@@ -347,6 +347,12 @@ class FakeParser:
             raise self.error
 
 
+def _spread(leader: str, keys: list[str], top: float) -> dict[str, float]:
+    """Вероятности: у лидера ``top``, остаток поровну между остальными."""
+    rest = (1.0 - top) / max(len(keys) - 1, 1)
+    return {key: (top if key == leader else rest) for key in keys}
+
+
 class FakeRanker:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
@@ -396,6 +402,41 @@ class FakeRanker:
             first[f"metric_{number}"] = part
         self._queue.append(first)
         self._queue.append({"metric": winner})
+        return self
+
+    def push_answers(self, answers: dict[str, tuple[str, dict[str, float]]]) -> FakeRanker:
+        """Сырой ответ на один запрос ``choose_many``: ``{имя вопроса: (выбор, вероятности)}``."""
+        self._queue.append(answers)
+        return self
+
+    def push_route(
+        self,
+        kind: str,
+        *,
+        kind_top: float = 0.90,
+        kind_probabilities: dict[str, float] | None = None,
+        then: str = "none",
+        metric: str | None = None,
+        metric_probabilities: dict[str, float] | None = None,
+        metric2: str | None = None,
+        metric2_probabilities: dict[str, float] | None = None,
+    ) -> FakeRanker:
+        """Ответ роутера (один запрос ``kind`` + ``then`` + ``metric`` + ``metric2``).
+
+        Вероятности ``kind`` и ``then``: лидер получает ``kind_top``, остаток делится поровну.
+        ``metric``/``metric2`` не заданы: этих вопросов в ответе нет (нет сервиса анализа).
+        """
+        kinds = ["metric", "why", "compare", "row", "overview", "books", "other"]
+        thens = ["none", "metric", "why", "compare"]
+        answers: dict[str, tuple[str, dict[str, float]]] = {
+            "kind": (kind, kind_probabilities or _spread(kind, kinds, kind_top)),
+            "then": (then, _spread(then, thens, 0.90)),
+        }
+        if metric is not None:
+            answers["metric"] = (metric, metric_probabilities or {metric: 0.90})
+        if metric2 is not None:
+            answers["metric2"] = (metric2, metric2_probabilities or {metric2: 0.90})
+        self._queue.append(answers)
         return self
 
     async def choose_many(

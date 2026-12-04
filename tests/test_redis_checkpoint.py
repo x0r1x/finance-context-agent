@@ -78,6 +78,59 @@ async def _asleep() -> None:
     await asyncio.sleep(0.2)
 
 
+async def test_live_redis_keeps_the_route_pause_across_a_restart(redis_url: str) -> None:
+    from langgraph.checkpoint.redis.aio import AsyncRedisSaver
+    from langgraph.types import Command
+
+    from tests.fakes import FakeRanker, catalog_row
+
+    parser = FakeParser()
+    parser.rows["job-1"] = [catalog_row("traffic", "Traffic Evolution")]
+    parser.axes = [{"id": "forecast", "periods": [{"period_key": "2015"}]}]
+    parser.observations[("job-1", "traffic")] = [
+        observation("traffic", "2015", "1000", "B5", label="Traffic Evolution")
+    ]
+    # Проверка темы, затем роутер: CLM не уверен между «показателем» и «строкой».
+    ranker = FakeRanker().push("books", {"books": 0.95, "other": 0.01}).push_route(
+        "metric",
+        kind_probabilities={"metric": 0.40, "row": 0.35, "overview": 0.10, "other": 0.05},
+    )
+    settings = Settings(_env_file=None, router_enabled=True)
+    config = run_config("thread-route")
+    ttl = settings.saver_ttl()
+
+    async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
+        await saver.asetup()
+        graph = build_graph(
+            parser, ScriptedModel(), saver, settings, registry=MemoryBookRegistry(), ranker=ranker
+        )
+        await graph.ainvoke(
+            new_turn_input("Покажи Traffic Evolution", "job-1"), config, durability="sync"
+        )
+        paused = await graph.aget_state(config)
+        assert paused.next == ("ask_user",)
+        assert paused.values["ask"]["kind"] == "route_pick"
+
+    # «Рестарт»: новый сохранитель и новый граф, ранкер без очереди.
+    async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
+        await saver.asetup()
+        graph = build_graph(
+            parser,
+            ScriptedModel(),
+            saver,
+            settings,
+            registry=MemoryBookRegistry(),
+            ranker=FakeRanker(),
+        )
+        resumed = await graph.aget_state(config)
+        assert resumed.next == ("ask_user",)
+        await graph.ainvoke(Command(resume="2"), config, durability="sync")
+        done = await graph.aget_state(config)
+    assert done.next == ()
+    assert "1000" in done.values["draft"]
+    assert done.values["ask"] == {}
+
+
 async def test_live_redis_keeps_the_book_and_the_lock(redis_url: str) -> None:
     from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 

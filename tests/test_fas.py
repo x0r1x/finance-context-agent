@@ -1273,7 +1273,9 @@ async def test_the_deadline_is_shared_by_the_catalog_request_and_the_cards() -> 
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     fas = FasClient("http://fas", client=http, wait=0.5)
     started = time.monotonic()
-    assert await fas.metric_catalog("u") == {}
+    # Карточки не уложились в срок: пустой каталог из-за недошедших запросов — сбой, не «пусто».
+    with pytest.raises(FasError, match="catalog_unavailable"):
+        await fas.metric_catalog("u")
     # 0,3 с на каталог + остаток 0,2 с на карточки; раздельные сроки дали бы 0,8 с.
     assert time.monotonic() - started < 0.7
 
@@ -1336,3 +1338,24 @@ async def test_a_catalog_that_always_answers_503_is_asked_once_and_the_cards_fol
     assert asked.count("/v1/metrics") == 1
     assert set(catalog) == {"dscr", "icr"}
     assert time.monotonic() - started < 1.0
+
+
+async def test_a_catalog_empty_because_every_request_failed_is_an_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Каталог и все карточки отвечают 503: это сбой сервиса, а не «показателей нет».
+    script = (
+        _Script()
+        .push("GET", "/v1/metrics", _problem(503, "dependency_unavailable", retryable=True))
+        .push("GET", "/v1/capabilities", httpx.Response(200, json={"metrics": ["dscr", "icr"]}))
+        .push("GET", "/v1/metrics/dscr", _problem(503, "dependency_unavailable", retryable=True))
+        .push("GET", "/v1/metrics/icr", _problem(503, "dependency_unavailable", retryable=True))
+    )
+    fas, _ = _client(script, wait=1.0)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
+        with pytest.raises(FasError) as raised:
+            await fas.metric_catalog("u")
+    assert (raised.value.status, raised.value.code) == (503, "catalog_unavailable")
+    assert "fas metric catalog failed missing=2 total=2" in [
+        r.getMessage() for r in caplog.records
+    ]
