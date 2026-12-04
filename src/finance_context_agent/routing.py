@@ -102,6 +102,11 @@ def build_route(
     )
 
 
+def second_part(then: str) -> str:
+    """Вторая часть вопроса: ``none`` («больше ничего не спрашивают») значит, что её нет."""
+    return "" if then == "none" else then
+
+
 def path_menu_ask(keys: list[str], *, then: str = "", metric2: str = "") -> dict[str, Any]:
     """Вопрос человеку, когда CLM не выбрал путь: ``keys`` — варианты не ниже порога меню.
 
@@ -117,7 +122,7 @@ def path_menu_ask(keys: list[str], *, then: str = "", metric2: str = "") -> dict
         ],
         "allow_none": True,
     }
-    if then and then != "none":
+    if second_part(then):
         ask["then"] = then
     if metric2:
         ask["metric2"] = metric2

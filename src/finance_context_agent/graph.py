@@ -49,6 +49,7 @@ from finance_context_agent.routing import (
     build_route,
     path_menu_ask,
     path_menu_text,
+    second_part,
 )
 from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
 from finance_context_agent.select import (
@@ -288,6 +289,7 @@ def build_graph(
         в ход строки. ``then`` и ``metric2`` — что роутер понял до меню пути: вторая метрика
         считается после первой.
         """
+        then = second_part(then)
 
         def unmet(reason: str) -> dict[str, Any] | None:
             # Человек выбрал «показатель» сам: ответ строкой без сказанной причины недопустим.
@@ -2013,6 +2015,7 @@ def build_graph(
         ``first`` — ответ по первому показателю ``metric``: посчитанный или новая пауза; новая
         пауза получает эти поля дальше, и вторая часть применяется после неё этой же функцией.
         """
+        then = second_part(then)
         if then not in ("metric", "why", "compare"):
             return first
         if first.get("ask"):
@@ -2204,7 +2207,7 @@ def build_graph(
                 logger.info("router path=metric via=code")
                 return payload
             logger.warning("router path=metric fallback=row")
-            lost = then or (route.then if route is not None else "")
+            lost = second_part(then) or (second_part(route.then) if route is not None else "")
             if lost:
                 logger.warning("router then dropped reason=metric_fallback_row then=%s", lost)
             kind = "row"
@@ -2989,7 +2992,7 @@ def _metric_menu_payload(
         ],
         "allow_none": True,
     }
-    if then:
+    if second_part(then):
         ask["then"] = then
     if metric2:
         ask["metric2"] = metric2

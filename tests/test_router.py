@@ -1634,6 +1634,59 @@ async def test_a_metric_that_falls_back_to_the_row_logs_the_lost_second_part(
     assert "router then dropped reason=metric_fallback_row then=metric" in _warnings(caplog)
 
 
+async def test_a_metric_that_falls_back_to_the_row_without_a_second_part_logs_no_drop(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # then=none: второй части не было, терять нечего, строки «then dropped» быть не должно.
+    ranker = _ranker("metric", metric="dscr")
+    graph = _graph(ranker, fas=None, parser=_traffic_parser())
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _ask(graph, _ROW_QUESTION)
+    assert "router path=metric fallback=row" in _warnings(caplog)
+    assert not any("then dropped" in line for line in _lines(caplog))
+
+
+async def test_a_metric_menu_without_a_second_part_keeps_no_then_in_the_pause() -> None:
+    # then=none не должен попасть в паузу: иначе закрытие меню назовёт «then_unanswered:none».
+    ranker = _ranker("metric", metric="dscr", metric_probabilities={"dscr": 0.40, "icr": 0.30})
+    graph = _graph(ranker, model=ScriptedModel().push_text("ок"), fas=_fas())
+    snap = await _ask(graph, "Какой показатель?")
+    assert "then" not in snap.values["ask"]
+    snap = await _reply(graph, "0")
+    assert not any(str(gap).startswith("then_unanswered") for gap in snap.values["gaps"])
+
+
+async def test_a_single_path_option_without_a_second_part_carries_no_then(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # then=none идёт через единственный вариант меню пути: ни в паузе, ни в логе его быть не должно.
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("metric", kind_probabilities=_SINGLE_METRIC, metric="dscr",
+                    metric_probabilities={"dscr": 0.10})
+        .push_metric("dscr", {"dscr": 0.40, "icr": 0.30})
+    )
+    graph = _graph(ranker, model=ScriptedModel().push_text("ок"), fas=_fas())
+    snap = await _ask(graph, "Какой показатель?")
+    assert snap.values["ask"]["kind"] == "metric_pick"
+    assert "then" not in snap.values["ask"]
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "0")
+    assert not any(str(gap).startswith("then_unanswered") for gap in snap.values["gaps"])
+    assert not any("then=none" in line for line in _lines(caplog))
+
+
+async def test_a_single_path_option_row_fallback_logs_no_then_drop(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = _ranker("metric", kind_probabilities=_SINGLE_METRIC)
+    graph = _graph(ranker, fas=None, parser=_traffic_parser())
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        await _ask(graph, _ROW_QUESTION)
+    assert not any("then dropped" in line for line in _lines(caplog))
+
+
 async def test_an_auto_taken_single_option_does_not_say_chosen_by_user(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
