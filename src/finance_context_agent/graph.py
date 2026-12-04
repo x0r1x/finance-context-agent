@@ -778,7 +778,9 @@ def build_graph(
             found = await find_own_book(parser, registry, owner, name, ready=ready)
         except ParserError as exc:
             logger.warning(
-                "compare other failed reason=parser status=%s code=%s", exc.status, exc.code
+                "compare other failed reason=parser status=%s code=%s",
+                exc.status,
+                exc.code or "-",
             )
             return None, "parser_failed", _book_check_failed(name)
         hits: list[dict[str, str]] = found["hits"]
@@ -872,7 +874,9 @@ def build_graph(
             ready: list[dict[str, Any]] | None = await own_ready_books(parser, registry, owner)
         except ParserError as exc:
             logger.warning(
-                "compare other failed reason=parser status=%s code=%s", exc.status, exc.code
+                "compare other failed reason=parser status=%s code=%s",
+                exc.status,
+                exc.code or "-",
             )
             ready = None
         named_as: dict[str, str] = {}
@@ -927,7 +931,9 @@ def build_graph(
                     key=_action_key(config, messages, action, job_id=job_b),
                 )
             except FasError as exc:
-                logger.warning("compare other failed status=%s code=%s", exc.status, exc.code)
+                logger.warning(
+                    "compare other failed status=%s code=%s", exc.status, exc.code or "-"
+                )
                 lines.append(
                     _ratios_failure(exc, metric, col)
                     or f"Посчитать {metric} по книге {col} не удалось: сервис ответил ошибкой."
@@ -1123,7 +1129,7 @@ def build_graph(
         try:
             card = await fas.metric(owner, metric)
         except FasError as exc:
-            logger.warning("compare unit unknown status=%s code=%s", exc.status, exc.code)
+            logger.warning("compare unit unknown status=%s code=%s", exc.status, exc.code or "-")
             return "unknown", True
         unit = card.get("unit") if isinstance(card, dict) else None
         if not isinstance(unit, str):
@@ -1157,7 +1163,7 @@ def build_graph(
         except FasError as exc:
             # Значения показателя уже есть: сбой трассы не отменяет их, но называется.
             logger.warning(
-                "why trace failed metric=%s status=%s code=%s", metric, exc.status, exc.code
+                "why trace failed metric=%s status=%s code=%s", metric, exc.status, exc.code or "-"
             )
             logger.info("why findings skipped reason=no_trace")
             if isinstance(exc, FasPending):
@@ -1256,9 +1262,11 @@ def build_graph(
                 logger.info("why findings skipped reason=no_audit")
                 return [_WHY_NO_AUDIT], 0, "no", [], False
             if isinstance(exc, FasPending):
-                logger.warning("why findings pending status=%s code=%s", exc.status, exc.code)
+                logger.warning(
+                    "why findings pending status=%s code=%s", exc.status, exc.code or "-"
+                )
                 return [_WHY_FINDINGS_PENDING], 0, "pending", [], False
-            logger.warning("why findings failed status=%s code=%s", exc.status, exc.code)
+            logger.warning("why findings failed status=%s code=%s", exc.status, exc.code or "-")
             return [_WHY_FINDINGS_FAILED], 0, "failed", [], False
         page = str(FINDINGS_PAGE_SIZE)
         cut = bool(body.get("next_page_token"))
@@ -1296,7 +1304,7 @@ def build_graph(
             titles = await fas.rule_titles(owner)
         except FasError as exc:
             # Без названий остаётся код правила: он тоже ответ сервиса.
-            logger.warning("why rule_titles failed status=%s code=%s", exc.status, exc.code)
+            logger.warning("why rule_titles failed status=%s code=%s", exc.status, exc.code or "-")
             titles = {}
         lines = ["Замечания сервиса анализа по строкам входа:"]
         for item in matched[: settings.why_findings_shown]:
@@ -1700,7 +1708,7 @@ def build_graph(
             )
             # Анализа нет, а книга после решения уже другая: старые предупреждения не к месту.
             reply["warnings"] = _drop_metric_warnings(
-                list(state.get("warnings") or []), metric, exc.code
+                list(state.get("warnings") or []), metric, exc.code or "-"
             )
             return reply
         # Вопрос сервиса анализа мог прервать ход, где роутер понял режим и вторую часть вопроса.
@@ -1743,13 +1751,13 @@ def build_graph(
         """
         why, compare, left = _ask_mode(ask)
         then, metric2 = _second_part(ask)
-        if ask.get("then") and not then:
+        if second_part(str(ask.get("then") or "")) and not then:
             left = ""
         return why, compare, left, metric2
 
     def _second_part(ask: dict[str, Any]) -> tuple[str, str]:
         """``then`` и ``metric2`` из паузы; пауза старого формата — без них."""
-        then = str(ask.get("then") or "")
+        then = second_part(str(ask.get("then") or ""))
         if then and not settings.router_enabled:
             # Роутер выключен после паузы: «и ещё» — его понимание вопроса, оно не действует.
             logger.info("router then dropped reason=router_off then=%s", then)
@@ -2060,7 +2068,7 @@ def build_graph(
             logger.warning(
                 "row scalar context failed status=%s code=%s fallback=no_scalar",
                 exc.status,
-                exc.code,
+                exc.code or "-",
             )
             return "", []
         by_key: dict[str, dict[str, Any]] = {}
@@ -2875,7 +2883,10 @@ def build_graph(
             return str((await fas.metric(owner, metric_id)).get("definition") or "")
         except FasError as exc:
             logger.warning(
-                "metric card skipped metric=%s status=%s code=%s", metric_id, exc.status, exc.code
+                "metric card skipped metric=%s status=%s code=%s",
+                metric_id,
+                exc.status,
+                exc.code or "-",
             )
             return ""
 
@@ -2943,7 +2954,7 @@ def build_graph(
         except FasError as exc:
             # Первый ответ уже посчитан: сбой второго его не отменяет.
             logger.warning(
-                "router then_metric failed status=%s code=%s", exc.status, exc.code
+                "router then_metric failed status=%s code=%s", exc.status, exc.code or "-"
             )
             return _first_with_note(
                 first,
@@ -3200,7 +3211,7 @@ def build_graph(
                     logger.warning(
                         "router path=why fallback=influence reason=fas_error status=%s code=%s",
                         exc.status,
-                        exc.code,
+                        exc.code or "-",
                     )
                     payload = None
                     why_gap = "fas_error"
@@ -3239,7 +3250,7 @@ def build_graph(
                     logger.warning(
                         "router path=compare fallback=rules reason=fas_error status=%s code=%s",
                         exc.status,
-                        exc.code,
+                        exc.code or "-",
                     )
                     payload = None
                     compare_gap = "fas_error"
@@ -4258,6 +4269,7 @@ def _ask_with_mode(
     Без режима живёт только ``then=metric`` с ``metric2``: второй показатель считается после
     первого. Иная вторая часть без режима в паузе жить не может.
     """
+    then = second_part(then)
     carried = {**ask, "mode": mode} if mode else dict(ask)
     if not then:
         return carried
@@ -4290,7 +4302,7 @@ def _ask_mode(ask: dict[str, Any]) -> tuple[bool, bool, str]:
     как раньше.
     """
     mode = str(ask.get("mode") or "")
-    then = str(ask.get("then") or "")
+    then = second_part(str(ask.get("then") or ""))
     if mode not in _ASK_MODES:
         logger.warning("ask mode unknown mode=%s", mode)
         return False, False, mode
@@ -4388,6 +4400,7 @@ def _unmet_for_llm(
     ``check`` ставит ``satisfactory: false`` по ``gaps`` и дописывает ``unmet_note`` к ответу.
     """
     mode, reason, then = unmet
+    then = second_part(then)
     logger.warning("router %s unanswered reason=%s via=llm", mode or "then", reason)
     lines = [_not_done_text(mode, reason)] if mode else []
     gaps = [f"then_unanswered:{mode}"] if mode else []
@@ -4408,6 +4421,7 @@ def _then_note(
 
     На паузе ``then`` уже в ``ask`` (``_ask_with_mode``), строку скажет ответ после неё.
     """
+    then = second_part(then)
     if not then or payload.get("ask"):
         return payload
     logger.info("router then skipped then=%s reason=%s", then, reason)

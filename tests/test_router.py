@@ -1747,3 +1747,55 @@ async def test_a_metric_that_falls_back_to_the_row_names_the_second_part_in_the_
     assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
     assert "then_unanswered:metric" in snap.values["gaps"]
     assert snap.values["satisfactory"] is False
+
+
+# --- then="none" в приёмниках кода фазы 6 (класс ошибок из ревью #30) ---
+
+
+async def test_a_paused_ask_with_then_none_closes_without_a_then_gap(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Пауза со старым или чужим значением then=none: второй части нет, закрытие её не называет.
+    ranker = _ranker("metric", metric="dscr", metric_probabilities={"dscr": 0.40, "icr": 0.30})
+    graph = _graph(ranker, model=ScriptedModel().push_text("ок"), fas=_fas())
+    snap = await _ask(graph, "Какой показатель?")
+    await graph.aupdate_state(run_config("t"), {"ask": {**snap.values["ask"], "then": "none"}})
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "0")
+    assert not any(str(gap).startswith("then_unanswered") for gap in snap.values["gaps"])
+    assert "Вторую часть вопроса спросите отдельно." not in snap.values["draft"]
+    assert not any("then=none" in line for line in _lines(caplog))
+
+
+def test_ask_with_mode_drops_then_none(caplog: pytest.LogCaptureFixture) -> None:
+    from finance_context_agent.graph import _ask_with_mode
+
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        with_mode = _ask_with_mode({"kind": "metric_pick"}, "why", "none")
+        without_mode = _ask_with_mode({"kind": "metric_pick"}, "", "none", "icr")
+    assert "then" not in with_mode and "then" not in without_mode
+    assert "metric2" not in without_mode
+    assert not any("then=none" in line for line in _lines(caplog))
+
+
+def test_ask_mode_reads_a_saved_then_none_as_no_second_part(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from finance_context_agent.graph import _ask_mode
+
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        assert _ask_mode({"mode": "why", "then": "none"}) == (True, False, "")
+    assert not any("ask then unknown" in line for line in _lines(caplog))
+
+
+def test_then_note_and_unmet_for_llm_say_nothing_about_then_none(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from finance_context_agent.graph import _then_note, _unmet_for_llm
+
+    payload: dict[str, Any] = {"draft": "ответ"}
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        assert _then_note(payload, [], "none", "why_first") is payload
+        noted = _unmet_for_llm({}, {}, ("why", "no_book", "none"))
+    assert noted["gaps"] == ["then_unanswered:why"]
+    assert not any("then=none" in line for line in _lines(caplog))
