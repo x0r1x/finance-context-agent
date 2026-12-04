@@ -473,7 +473,7 @@ def metric_or_row_ask(
     }
     if len(labels) > cap:
         ask["more"] = len(labels) - cap
-    if then and then != "none":
+    if second_part(then):
         ask["then"] = then
     if second_metric(then, metric2):
         ask["metric2"] = metric2

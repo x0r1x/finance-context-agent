@@ -3159,7 +3159,7 @@ def build_graph(
                 origin,
                 depth,
                 exc.status,
-                exc.code,
+                exc.code or "-",
             )
             return finish("Не удалось прочитать граф зависимостей.", ["trace:error"])
         walked = walk_trace(document, origin=origin, depth=depth, direction=direction)
@@ -3595,7 +3595,7 @@ def build_graph(
                 "router metric_or_row skipped reason=rows_unavailable status=%s code=%s "
                 "catalog=0 named=0",
                 exc.status,
-                exc.code,
+                exc.code or "-",
             )
             return None, None
         except (httpx.HTTPError, ValueError) as exc:
