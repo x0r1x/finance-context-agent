@@ -283,12 +283,11 @@ async def test_the_metric_by_its_name_is_a_choice() -> None:
     assert snap.values["draft"].startswith("dscr\n\n| Период | Значение |")
 
 
-async def test_zero_goes_to_the_model_like_in_the_path_menu() -> None:
-    model = ScriptedModel().push_text("Расскажу своими словами.")
-    graph = _graph(_router(), model=model, fas=_fas(), parser=_book(DSCR_ROW))
+async def test_zero_closes_the_menu_like_the_path_menu() -> None:
+    graph = _graph(_router(), fas=_fas(), parser=_book(DSCR_ROW))
     await _ask(graph, ASK_ROW)
     snap = await _reply(graph, "0")
-    assert snap.values["draft"] == "Расскажу своими словами."
+    assert snap.values["draft"].startswith("Понял: ни один вариант не подходит.")
 
 
 async def test_the_choice_lives_one_turn(caplog: pytest.LogCaptureFixture) -> None:
@@ -589,12 +588,55 @@ async def test_a_raw_network_error_of_the_catalog_is_a_warning_and_the_metric_an
     ) in warnings
 
 
-async def test_zero_in_the_menu_is_declined_not_a_path_without_a_metric() -> None:
-    model = ScriptedModel().push_text("Расскажу своими словами.")
+async def test_a_filled_metric2_without_then_metric_is_not_a_second_part(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Роутер заполняет ``metric2`` почти всегда (64 из 74 на tune3): без ``then=metric`` это не
+    # вторая часть вопроса, и выбор строки ничего не теряет.
+    ranker = _router(then="none", metric2="icr")
+    graph = _graph(ranker, fas=_fas(), parser=_book(DSCR_ROW))
+    snap = await _ask(graph, ASK_ROW)
+    assert "metric2" not in snap.values["ask"]
+    snap = await _reply(graph, "2")
+    assert "1.25" in snap.values["draft"]
+    assert "спросите отдельно" not in snap.values["draft"]
+    assert not any(gap.startswith("then_unanswered") for gap in snap.values["gaps"])
+    assert not any("then unanswered" in line for line in _lines(caplog))
+
+
+async def test_a_filled_metric2_in_the_ordinary_path_menu_is_not_a_second_part() -> None:
+    unsure = {"metric": 0.40, "row": 0.35, "overview": 0.10, "other": 0.05}
+    ranker = _router(kind_probabilities=unsure, then="none", metric2="icr")
+    graph = _graph(ranker, fas=_fas(), parser=_book(DSCR_ROW))
+    snap = await _ask(graph, ASK_ROW)
+    assert "metric2" not in snap.values["ask"]
+    snap = await _reply(graph, "2")
+    assert not any(gap.startswith("then_unanswered") for gap in snap.values["gaps"])
+    assert "спросите отдельно" not in snap.values["draft"]
+
+
+def test_the_second_part_is_a_then_of_the_known_kinds_only() -> None:
+    from finance_context_agent.graph import _path_unmet
+
+    assert _path_unmet("row", "none") is None
+    assert _path_unmet("row", "") is None
+    assert _path_unmet("row", "metric") == ("", "path_chosen", "metric")
+    assert _path_unmet("row", "why") == ("why", "path_chosen", "")
+    assert _path_unmet("row", "compare") == ("compare", "path_chosen", "")
+
+
+async def test_zero_in_the_menu_closes_it_without_a_path() -> None:
     ranker = _router(then="why")
-    graph = _graph(ranker, model=model, fas=_fas(), parser=_book(DSCR_ROW))
+    fas = _fas()
+    parser = _book(DSCR_ROW)
+    model = ScriptedModel()
+    graph = _graph(ranker, model=model, fas=fas, parser=parser)
     await _ask(graph, ASK_ROW + " и почему")
+    calls = len(fas.ratio_calls)
     snap = await _reply(graph, "0")
-    assert "Почему — не разобрал: вы не выбрали показатель." in snap.values["unmet_note"]
-    assert "вы выбрали путь без показателя" not in snap.values["unmet_note"]
-    assert "then_unanswered:why" in snap.values["gaps"]
+    assert snap.values["draft"].startswith("Понял: ни один вариант не подходит.")
+    assert snap.values["satisfactory"] is False
+    assert "declined:route_pick" in snap.values["gaps"]
+    assert snap.values["ask"] == {}
+    assert model.seen == []
+    assert len(fas.ratio_calls) == calls

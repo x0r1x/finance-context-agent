@@ -1411,20 +1411,22 @@ def build_graph(
         """
         picked = _parse_pick(text, ask)
         if picked is not None:
-            return picked
+            return {**picked, "via": "code"}
         folded = _fold(text).rstrip(".!")
         if not folded or folded.isdigit():
             return None
         if ask.get("kind") not in _WORDS_ASKS:
             logger.info("pick by_words skipped words_not_for=%s", ask.get("kind") or "-")
             return None
-        return await pick_by_words(
+        by_words = await pick_by_words(
             ranker,
             str(state.get("user_question") or ""),
             text,
             ask,
             settings.pick_words_floor,
+            settings.pick_zero_floor,
         )
+        return None if by_words is None else {**by_words, "via": "words"}
 
     async def ask_user(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
         # interrupt() первой строкой: LangGraph повторяет узел с начала при продолжении.
@@ -1449,7 +1451,29 @@ def build_graph(
                     "user_question": "",
                     "asked_questions": [],
                 }
-            path = "other" if chosen["kind"] == "absent" else str(chosen["option"]["kind"])
+            if chosen["kind"] == "absent":
+                # «0» (ничего из этого): ни один путь не запускаем и модель не зовём.
+                logger.info(
+                    "ask closed reason=declined kind=%s via=%s", ROUTE_PICK, chosen.get("via", "-")
+                )
+                _lost_second_part(ask, "declined")
+                return {
+                    "ask": {},
+                    "user_question": "",
+                    "asked_questions": [],
+                    "route": {},
+                    **_spoken(
+                        messages,
+                        _MENU_DECLINED,
+                        steps=list(state.get("steps") or []),
+                        job_id=str(state.get("job_id") or ""),
+                        book_name=str(state.get("book_name") or ""),
+                        evidence=list(state.get("evidence") or []),
+                        gaps=[f"declined:{ROUTE_PICK}"],
+                    ),
+                    "prior_turns": [],
+                }
+            path = str(chosen["option"]["kind"])
             logger.info("ask answered kind=%s choice=%s", ROUTE_PICK, path)
             question = str(state.get("question") or "")
             # Исходный вопрос идёт выбранным путём; меню и номер в историю модели не попадают.
@@ -1466,8 +1490,6 @@ def build_graph(
                     "then": str(ask.get("then") or ""),
                     "metric2": str(ask.get("metric2") or ""),
                     # Меню «показатель или строка»: что выбрал человек, явными полями.
-                    # «0» (ничего из этого) — не выбор пути: ответ скажет «не выбрали показатель».
-                    "declined": chosen["kind"] == "absent",
                     "metric": str(chosen.get("option", {}).get("metric") or ""),
                     "row": str(chosen.get("option", {}).get("row") or ""),
                 },
@@ -3796,12 +3818,7 @@ def build_graph(
             if forced_kind:
                 # Человек выбрал путь в меню: тема и роутер этим ходом уже пройдены.
                 use_rules = False
-                unmet = _path_unmet(
-                    forced_kind,
-                    str(forced.get("then") or ""),
-                    str(forced.get("metric2") or ""),
-                    declined=forced.get("declined") is True,
-                )
+                unmet = _path_unmet(forced_kind, str(forced.get("then") or ""))
                 if unmet:
                     # Путь без показателя не выполнит режим и вторую часть: ответ это скажет.
                     rules_gap.append(unmet)
@@ -4550,16 +4567,23 @@ async def prior_follows(
 
 
 async def pick_by_words(
-    ranker: Any, menu_text: str, reply: str, ask: dict[str, Any], floor: float
+    ranker: Any,
+    menu_text: str,
+    reply: str,
+    ask: dict[str, Any],
+    floor: float,
+    zero_floor: float,
 ) -> dict[str, Any] | None:
-    """Ответ на меню словами: CLM выбирает пункт; ``set`` или ``None`` (новый вопрос).
+    """Ответ на меню словами: CLM выбирает пункт; ``set``, ``absent`` или ``None`` (новый вопрос).
 
     Зовётся, когда номер и точная подпись не подошли (``_parse_pick``): «строку», «первое».
     Один запрос CLM с вариантами — подписи пунктов, «0» (если он в меню) и «это новый вопрос».
-    Пункт принимается при вероятности не ниже ``floor``. «0» словами не принимается никогда:
-    замер на d1-3B (84 ответа) — 15 из 16 неверных выборов это «0», в который CLM сваливает
-    новые вопросы и неоднозначные ответы. «0» остаётся вариантом, чтобы она не навязывала им
-    другой пункт; «0» цифрой и словами кода (``_NO_ROW_WORDS``) разбирает ``_parse_pick``.
+    Пункт принимается при вероятности не ниже ``floor``. «0» (``absent``) — только не ниже
+    ``zero_floor``: замер на d1-3B (84 ответа) — 15 из 16 неверных выборов это «0», в который CLM
+    сваливает новые вопросы и неоднозначные ответы (ложные «0» до 0,885), а настоящие «ни один»
+    идут с p от 0,9. Ниже порога «0» — новый вопрос (``zero_not_taken``). «0» остаётся вариантом,
+    чтобы CLM не навязывала таким ответам другой пункт. «0» цифрой и словами кода
+    (``_NO_ROW_WORDS``) разбирает ``_parse_pick``.
     Всё остальное (``new_question``, ``below_floor``, сбой CLM) — новый вопрос, как раньше.
     Каждый исход — строка лога с видом меню и выбранным ключом, без текста ответа; сбой — WARNING.
     """
@@ -4587,8 +4611,11 @@ async def pick_by_words(
         logger.info("pick by_words outcome=new_question %s", where)
         return None
     if choice.key == PICK_NONE:
-        logger.info("pick by_words outcome=zero_not_taken %s", where)
-        return None
+        if p_choice < zero_floor:
+            logger.info("pick by_words outcome=zero_not_taken %s floor=%.2f", where, zero_floor)
+            return None
+        logger.info("pick by_words outcome=chosen %s", where)
+        return {"kind": "absent"}
     if p_choice < floor:
         logger.info("pick by_words outcome=below_floor %s floor=%.2f", where, floor)
         return None
@@ -5009,22 +5036,22 @@ def _not_done_text(mode: str, reason: str) -> str:
     return table[reason]
 
 
-def _path_unmet(path: str, then: str, metric2: str, *, declined: bool = False) -> Unmet | None:
+def _path_unmet(path: str, then: str) -> Unmet | None:
     """Что роутер понял до меню, а выбранный человеком путь без показателя не выполнит.
 
     Путь ``metric`` / ``why`` / ``compare`` вторую часть выполняет (``_metric_turn``). Остальные
     (``row``, ``overview``, ``books``, ``other``) нет: «почему» и «сравни» становятся режимом
-    невыполненного, «и ещё один показатель» — второй частью. Нечего терять — ``None``. Одно место
-    для обычного меню пути и меню «показатель или строка». ``declined``: человек ответил «0»
-    (ничего из этого), причина ``declined``, а не ``path_chosen``.
+    невыполненного, «и ещё один показатель» (``then=metric``) — второй частью. ``metric2`` без
+    ``then=metric`` второй частью не считается (``routing.second_metric``). Нечего терять —
+    ``None``. Одно место для обычного меню пути и меню «показатель или строка».
     """
     if path in ("metric", "why", "compare"):
         return None
     mode = then if then in ("why", "compare") else ""
-    second = "metric" if then == "metric" or metric2 else ""
+    second = "metric" if then == "metric" else ""
     if not mode and not second:
         return None
-    return (mode, "declined" if declined else "path_chosen", second)
+    return (mode, "path_chosen", second)
 
 
 def _unmet_answer(
@@ -5512,6 +5539,10 @@ _WHY_NO_FINDINGS = "Замечаний сервиса анализа по стр
 _WHY_NO_BINDING = "Сопоставить замечания сервиса со строками входа нельзя: у входов нет привязки."
 _WHY_STALE = "Сервис анализа не подтвердил, что замечания относятся к текущему состоянию книги."
 _WHY_THEN_LATER = "Вторую часть вопроса спросите отдельно."
+_MENU_DECLINED = (
+    "Понял: ни один вариант не подходит. "
+    "Задайте вопрос иначе — например, назовите строку книги или показатель."
+)
 _NOT_CONFIRMED = "не подтверждено"
 _COMPARE_ABSENT = "Разницу не считаю."
 _COMPARE_NO_MARKER = "без маркера"

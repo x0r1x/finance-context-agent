@@ -199,6 +199,15 @@ def second_part(then: str) -> str:
     return "" if then == "none" else then
 
 
+def second_metric(then: str, metric2: str) -> str:
+    """Второй показатель — часть вопроса, только если ``then=metric``; иначе пусто.
+
+    Роутер заполняет ``metric2`` почти всегда (64 из 74 вопросов tune3 без второго показателя):
+    без ``then=metric`` это не вторая часть. Единственное место правила для меню и пауз.
+    """
+    return metric2 if then == "metric" else ""
+
+
 def path_menu_ask(keys: list[str], *, then: str = "", metric2: str = "") -> dict[str, Any]:
     """Вопрос человеку, когда CLM не выбрал путь: ``keys`` — варианты не ниже порога меню.
 
@@ -216,7 +225,7 @@ def path_menu_ask(keys: list[str], *, then: str = "", metric2: str = "") -> dict
     }
     if second_part(then):
         ask["then"] = then
-    if metric2:
+    if second_metric(then, metric2):
         ask["metric2"] = metric2
     return ask
 
@@ -335,7 +344,7 @@ def metric_or_row_ask(
         ask["more"] = len(labels) - cap
     if then and then != "none":
         ask["then"] = then
-    if metric2:
+    if second_metric(then, metric2):
         ask["metric2"] = metric2
     return ask
 

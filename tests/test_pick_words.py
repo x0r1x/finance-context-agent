@@ -23,6 +23,7 @@ from tests.test_metric_or_row import ASK_ROW, DSCR_ROW, _book, _router
 from tests.test_router import BOOKS, _ask, _fas, _graph, _reply
 
 FLOOR = Settings(_env_file=None).pick_words_floor
+ZERO_FLOOR = Settings(_env_file=None).pick_zero_floor
 
 
 @pytest.fixture(autouse=True)
@@ -84,41 +85,90 @@ async def test_words_choose_the_item_of_the_metric_or_row_menu(
     assert snap.values["ask"] == {}
 
 
-async def test_zero_by_words_is_not_taken(caplog: pytest.LogCaptureFixture) -> None:
-    # d1 сваливает неуверенные ответы в «0» (замер: 15 из 16 неверных): словами «0» не берём.
+ZERO_TEXT = "Понял: ни один вариант не подходит."
+
+
+async def test_a_sure_zero_by_words_closes_the_path_menu(caplog: pytest.LogCaptureFixture) -> None:
+    ranker = _router()
+    fas = _fas()
+    model = ScriptedModel()
+    graph = _graph(ranker, model=model, fas=fas, parser=_book(DSCR_ROW))
+    await _ask(graph, ASK_ROW)
+    _says(ranker, "0", 0.97, "1", "2", "new")
+    snap = await _reply(graph, "ничего из этого")
+    assert snap.values["draft"].startswith(ZERO_TEXT)
+    assert "Задайте вопрос иначе" in snap.values["draft"]
+    assert snap.values["satisfactory"] is False
+    assert "declined:route_pick" in snap.values["gaps"]
+    assert model.seen == []
+    assert fas.ratio_calls == []
+    assert "pick by_words outcome=chosen p=0.97 kind=route_pick key=0" in _lines(caplog)
+    assert "ask closed reason=declined kind=route_pick via=words" in _lines(caplog)
+
+
+async def test_an_unsure_zero_by_words_is_a_new_question(caplog: pytest.LogCaptureFixture) -> None:
+    # Ложные «0» у d1 доходят до 0,885 («показатель»): ниже ``PICK_ZERO_FLOOR`` это не выбор.
     ranker = _router()
     graph = _graph(ranker, fas=_fas(), parser=_book(DSCR_ROW))
     await _ask(graph, ASK_ROW)
-    _says(ranker, "0", 0.9, "1", "2", "new")
+    _says(ranker, "0", 0.885, "1", "2", "new")
     ranker.push("books", BOOKS).push_route("metric", metric="icr")
-    snap = await _reply(graph, "а ICR за 2030?")
-    # Новый вопрос, а не путь «other» из меню.
-    assert snap.values["question"] == "а ICR за 2030?"
-    assert snap.values["route"] == {}
-    assert snap.values["draft"].startswith("icr")
-    assert "pick by_words outcome=zero_not_taken p=0.90 kind=route_pick key=0" in _lines(caplog)
-    assert "ask closed reason=not_a_choice kind=route_pick" in _lines(caplog)
+    snap = await _reply(graph, "показатель")
+    assert snap.values["question"] == "показатель"
+    assert ZERO_TEXT not in snap.values["draft"]
+    line = "pick by_words outcome=zero_not_taken p=0.89 kind=route_pick key=0 floor=0.90"
+    assert line in _lines(caplog)
 
 
-async def test_pick_by_words_never_returns_absent() -> None:
+async def test_the_digit_zero_closes_the_path_menu_with_the_same_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = _router()
+    graph = _graph(ranker, fas=_fas(), parser=_book(DSCR_ROW))
+    await _ask(graph, ASK_ROW)
+    snap = await _reply(graph, "0")
+    assert snap.values["draft"].startswith(ZERO_TEXT)
+    assert "declined:route_pick" in snap.values["gaps"]
+    assert _words(ranker) == []
+    assert "ask closed reason=declined kind=route_pick via=code" in _lines(caplog)
+
+
+async def test_the_code_words_for_none_close_the_path_menu_too() -> None:
+    graph = _graph(_router(), fas=_fas(), parser=_book(DSCR_ROW))
+    await _ask(graph, ASK_ROW)
+    snap = await _reply(graph, "ни одна")
+    assert snap.values["draft"].startswith(ZERO_TEXT)
+
+
+async def test_a_sure_zero_by_words_declines_the_metric_menu(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fas = ask._menu_fas()
+    ranker = ask._menu_ranker()
+    graph = ask._graph(fas, ranker, ask._row_miss().push_text("перевод"))
+    await ask._ask(graph)
+    _says(ranker, "0", 0.95, "1", "2", "3", "new")
+    ranker.push("books", ask.BOOKS)
+    await ask._reply(graph, "ничего не подходит")
+    assert fas.ratio_calls == []
+    assert "ask closed reason=declined kind=metric_pick mode=-" in _lines(caplog)
+
+
+async def test_pick_by_words_returns_absent_for_a_sure_zero_only() -> None:
     options = [{"n": 1, "label": "a"}]
     menu: dict[str, Any] = {"kind": "route_pick", "options": options, "allow_none": True}
-    ranker = FakeRanker().push_answers({"words": ("0", {"0": 0.95, "1": 0.03, "new": 0.02})})
-    assert await pick_by_words(ranker, "меню", "ни то ни это", menu, FLOOR) is None
-    # Из criteria «0» остаётся вариантом, чтобы CLM не навязывала им другой пункт.
-    assert "0" in ranker.calls[0]["questions"]["words"]
+    sure = FakeRanker().push_answers({"words": ("0", {"0": 0.9, "1": 0.05, "new": 0.05})})
+    got = await pick_by_words(sure, "меню", "никакой", menu, FLOOR, ZERO_FLOOR)
+    assert got is not None and got["kind"] == "absent"
+    unsure = FakeRanker().push_answers({"words": ("0", {"0": 0.89, "1": 0.05, "new": 0.06})})
+    assert await pick_by_words(unsure, "меню", "никакой", menu, FLOOR, ZERO_FLOOR) is None
 
 
-async def test_the_digit_zero_and_the_code_words_still_work() -> None:
-    model = ScriptedModel().push_text("Расскажу своими словами.")
-    for reply in ("0", "ни одна"):
-        ranker = _router()
-        graph = _graph(ranker, model=model, fas=_fas(), parser=_book(DSCR_ROW))
-        await _ask(graph, ASK_ROW)
-        snap = await _reply(graph, reply)
-        assert _words(ranker) == [], reply
-        assert snap.values["ask"] == {}
-        model = ScriptedModel().push_text("Расскажу своими словами.")
+def test_the_zero_floor_is_a_setting_with_a_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PICK_ZERO_FLOOR", raising=False)
+    assert Settings(_env_file=None).pick_zero_floor == 0.9
+    monkeypatch.setenv("PICK_ZERO_FLOOR", "0.8")
+    assert Settings(_env_file=None).pick_zero_floor == 0.8
 
 
 async def test_a_number_and_a_label_do_not_ask_the_clm() -> None:
@@ -187,13 +237,13 @@ async def test_the_floor_is_included() -> None:
     menu: dict[str, Any] = {"kind": "route_pick", "options": options, "allow_none": True}
     sure = {"2": FLOOR, "1": 0.3, "0": 0.1, "new": 0.1}
     ranker = FakeRanker().push_answers({"words": ("2", sure)})
-    assert await pick_by_words(ranker, "меню", "строку", menu, FLOOR) == {
+    assert await pick_by_words(ranker, "меню", "строку", menu, FLOOR, ZERO_FLOOR) == {
         "kind": "set",
         "option": options[1],
     }
     unsure = {"2": FLOOR - 0.01, "1": 0.4, "0": 0.1}
     ranker = FakeRanker().push_answers({"words": ("2", unsure)})
-    assert await pick_by_words(ranker, "меню", "строку", menu, FLOOR) is None
+    assert await pick_by_words(ranker, "меню", "строку", menu, FLOOR, ZERO_FLOOR) is None
 
 
 async def test_a_failed_clm_is_a_warning_and_a_new_question(
@@ -225,7 +275,7 @@ async def test_an_unknown_key_from_the_clm_is_a_warning(
         async def choose_many(self, state: str, questions: dict[str, Any]) -> Any:
             return {"words": Choice("9", {"9": 0.9})}
 
-    assert await pick_by_words(Odd(), "меню", "а", menu, FLOOR) is None
+    assert await pick_by_words(Odd(), "меню", "а", menu, FLOOR, ZERO_FLOOR) is None
     assert "pick by_words outcome=failed p=0.90 kind=route_pick key=9 reason=unknown_key" in _lines(
         caplog, logging.WARNING
     )
@@ -233,7 +283,7 @@ async def test_an_unknown_key_from_the_clm_is_a_warning(
 
 async def test_no_ranker_is_a_warning(caplog: pytest.LogCaptureFixture) -> None:
     menu: dict[str, Any] = {"kind": "route_pick", "options": [{"n": 1, "label": "a"}]}
-    assert await pick_by_words(None, "меню", "а", menu, FLOOR) is None
+    assert await pick_by_words(None, "меню", "а", menu, FLOOR, ZERO_FLOOR) is None
     assert "pick by_words outcome=failed p=0.00 kind=route_pick key=- reason=no_ranker" in _lines(
         caplog, logging.WARNING
     )

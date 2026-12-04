@@ -449,13 +449,16 @@ async def test_the_metric_number_from_the_path_menu_runs_the_metric_path() -> No
     assert snap.values["draft"].startswith("dscr\n\n| Период | Значение |")
 
 
-async def test_zero_from_the_path_menu_goes_to_the_model() -> None:
+async def test_zero_from_the_path_menu_closes_it_without_the_model() -> None:
     ranker = _ranker("metric", kind_probabilities=_UNSURE)
-    model = ScriptedModel().push_text("Расскажу своими словами.")
+    model = ScriptedModel()
     graph = _graph(ranker, model=model)
     await _ask(graph, "Странный вопрос")
     snap = await _reply(graph, "0")
-    assert snap.values["draft"] == "Расскажу своими словами."
+    assert snap.values["draft"].startswith("Понял: ни один вариант не подходит.")
+    assert snap.values["satisfactory"] is False
+    assert "declined:route_pick" in snap.values["gaps"]
+    assert model.seen == []
     assert len(_router_calls(ranker)) == 1
 
 
@@ -1208,7 +1211,7 @@ async def test_a_zero_from_the_path_menu_after_the_switch_off_runs_the_rules() -
     saver = InMemorySaver()
     ranker = _ranker("metric", kind_probabilities=_UNSURE)
     await _ask(_graph(ranker, saver=saver, parser=_traffic_parser()), "Покажи Traffic Evolution")
-    # «0» дал бы путь other (цикл модели); правила по словам читают строку.
+    # «0» закрывает меню и при выключенном роутере: путь не запускается, правила не читают строку.
     off = _graph(
         _RulesRanker(),
         saver=saver,
@@ -1216,7 +1219,8 @@ async def test_a_zero_from_the_path_menu_after_the_switch_off_runs_the_rules() -
         router=False,
     )
     snap = await _reply(off, "0")
-    assert "1000" in snap.values["draft"]
+    assert snap.values["draft"].startswith("Понял: ни один вариант не подходит.")
+    assert "1000" not in snap.values["draft"]
 
 
 async def test_a_route_kept_in_the_state_is_not_run_when_the_router_is_off(
