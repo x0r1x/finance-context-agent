@@ -276,6 +276,37 @@ class Settings(BaseSettings):
             limit = books
         return limit
 
+    def metric_list_worst(self, metrics: int, steps: int = 1, free: int = 1) -> float:
+        """Худший случай хода с ``metrics`` показателями в вопросе, секунды.
+
+        Основа — ход с одним показателем (``compare_books_worst(0)``: его ``ratios``, прошлый ход,
+        пакет проверки «назван ли», меню словами, карточка метрики, страница строк). Сверх неё:
+        - ``ratios`` остальных: один вызов на список и, если сервис спрашивает понятие (его
+          ``needs_input`` не привязан к показателю), ещё по вызову на каждый из них —
+          ``metrics`` вызовов (FAS_WAIT_SEC);
+        - запрос роутера и шаги цикла CLM «какой ещё показатель» (RANKER_TIMEOUT_SEC). Роутер и
+          каждый шаг цикла — ``steps`` запросов: два, если каталог с «больше нет» не влезает в
+          один вопрос (``MAX_OPTIONS``), иначе один. Показатели, найденные кодом (названные в
+          вопросе дословно, первый среди них; ``free`` — их число), шагов цикла не стоят: шаг
+          нужен на каждый остальной и один на «больше нет», то есть ``max(metrics - free + 1, 0)``
+          шагов.
+        """
+        loops = max(metrics - free + 1, 0)
+        calls = metrics if metrics > 1 else 0
+        return (
+            self.compare_books_worst(0)
+            + calls * self.fas_wait_sec
+            + (loops * steps + steps) * self.ranker_timeout_sec
+        )
+
+    def metric_list_limit(self, steps: int = 1, free: int = 1) -> int:
+        """Потолок показателей в одном вопросе: наибольшее n, при котором худший случай короче
+        блокировки чата (минимум 1: первый показатель считается всегда). Числа в настройках нет."""
+        limit = 1
+        while self.metric_list_worst(limit + 1, steps, free) < self.lock_ttl_sec:
+            limit += 1
+        return limit
+
     @model_validator(mode="after")
     def check_ranker_margins(self) -> Settings:
         """Противоречивые пороги и число вариантов сверх протокола — ошибка конфигурации."""

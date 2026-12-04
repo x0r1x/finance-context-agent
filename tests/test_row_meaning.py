@@ -52,13 +52,17 @@ def _verify(p_yes: float) -> dict[str, tuple[str, dict[str, float]]]:
     return {"verify": ("yes" if p_yes >= 0.5 else "no", {"yes": p_yes, "no": 1 - p_yes})}
 
 
-def _ranker(pick: str | None, p_yes: float | None = None) -> FakeRanker:
+def _ranker(
+    pick: str | None, p_yes: float | None = None, *, values: bool = True
+) -> FakeRanker:
     ranker = FakeRanker().push("books", BOOKS)
     if pick is not None:
         ranker.push_answers(_pick(pick))
     if p_yes is not None:
         ranker.push_answers(_verify(p_yes))
-        ranker.push("values", _VALUES)
+        if p_yes >= 0.6 and values:
+            # Строка принята без вопроса (``row_verify_sure``): дальше спрашивают значения.
+            ranker.push("values", _VALUES)
     return ranker
 
 
@@ -235,7 +239,8 @@ async def test_the_absent_reply_says_it_looked_among_rows_with_values() -> None:
 async def test_a_failed_clm_falls_back_to_translation_with_a_warning(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    ranker = FakeRanker().push("books", BOOKS).fail().push("values", _VALUES)
+    # Ответа на «строку по смыслу» тест не задал: для ``FakeRanker`` это сбой CLM.
+    ranker = FakeRanker().push("books", BOOKS)
     model = ScriptedModel().push_text("Occupancy rate")
     snap = await _turn(_graph(_hotel(), model, ranker), "загрузка номерного фонда")
     assert "71" in snap.values["draft"]
@@ -247,7 +252,6 @@ async def test_a_failed_verify_falls_back_to_translation(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     ranker = FakeRanker().push("books", BOOKS).push_answers(_pick("Occupancy rate")).fail()
-    ranker.push("values", _VALUES)
     model = ScriptedModel().push_text("Occupancy rate")
     snap = await _turn(_graph(_hotel(), model, ranker), "загрузка номерного фонда")
     assert "71" in snap.values["draft"]
@@ -256,7 +260,7 @@ async def test_a_failed_verify_falls_back_to_translation(
 
 
 async def test_a_failed_clm_and_an_unreadable_translation_stay_unclear() -> None:
-    ranker = FakeRanker().push("books", BOOKS).fail()
+    ranker = FakeRanker().push("books", BOOKS)
     model = ScriptedModel().push_text("zzz")
     snap = await _turn(_graph(_hotel(), model, ranker), "абракадабра")
     assert snap.values["draft"].startswith("Не понял, какую строку")

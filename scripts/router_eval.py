@@ -67,7 +67,7 @@ except ValidationError as _exc:
 from finance_context_agent.clients.fas import FasClient
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.ranker import Margins, RankerClient
-from finance_context_agent.graph import load_metrics, prior_follows, route_question
+from finance_context_agent.graph import load_metrics, metrics_limit, prior_follows, route_question
 from finance_context_agent.routing import KIND_CRITERIA, THEN_CRITERIA, RouteChoice
 from finance_context_agent.settings import Settings, field_default
 
@@ -202,7 +202,8 @@ _METRICS_FAILED = ("no_fas", "catalog_unavailable", "catalog_error", "empty_cata
 class Answer:
     """Исход одного вопроса: ``route`` есть только при ``routed``.
 
-    ``unscored`` — ожидания метрики, которые выполнить нельзя: ``metric``/``metric2`` → причина.
+    ``unscored`` — ожидания метрики, которые выполнить нельзя: ``metric``/``metric2`` → причина
+    (``metric2`` — второй ожидаемый показатель набора; роутер ищет их списком ``rest.more``).
     """
 
     route: RouteChoice | None
@@ -337,8 +338,8 @@ def _count(records: list[dict[str, Any]], views: dict[str, _View]) -> dict[str, 
             "menu_right",
             "metric_n",
             "metric_ok",
-            "metric2_n",
-            "metric2_ok",
+            "more_n",
+            "more_ok",
             "metric_unscored",
             "then_ok",
         ),
@@ -370,9 +371,9 @@ def _count(records: list[dict[str, Any]], views: dict[str, _View]) -> dict[str, 
             row["metric_n"] += 1
             row["metric_ok"] += _metric_taken(route, record["metric"])
         if record["then"] == "metric" and record["metric2"] and "metric2" not in answer.unscored:
-            # build_route кладёт metric2 только при act=take: непустое значение — явное принятие.
-            row["metric2_n"] += 1
-            row["metric2_ok"] += route.metric2 == record["metric2"]
+            # Ожидаемый второй показатель — среди названных, взятых циклом «какой ещё».
+            row["more_n"] += 1
+            row["more_ok"] += record["metric2"] in route.rest.more
         if same and record["kind"] == "metric":
             # Ждали «показатель + then», получили вид-режим (``why``): режим уже в самом виде, а
             # остаток ``then`` (``compare``, ``metric``) он не выполнит. ``route.then`` здесь —
@@ -500,7 +501,9 @@ def answers_by_id(
             "metric": route.metric,
             "metric_act": route.metric_decision.get("act"),
             "metric_top": route.metric_top,
-            "metric2": route.metric2,
+            "metrics_more": list(route.rest.more),
+            "metrics_unshown": list(route.rest.unshown),
+            "metrics_stop": route.rest.stop or "none_left",
         }
         if answer.follow:
             saved[record["id"]]["follow"] = answer.follow
@@ -519,7 +522,7 @@ _COLUMNS = (
     "верное меню",
     "нет лидера",
     "метрика",
-    "метрика 2",
+    "остальные показатели",
     "метрика не оценена",
     "then",
     "ошибки CLM",
@@ -541,7 +544,7 @@ def _table(title: str, rows: dict[str, dict[str, int]], total: dict[str, int]) -
             _ratio(row["menu_right"], row["clarify_true"]),
             str(row["miss"]),
             _ratio(row["metric_ok"], row["metric_n"]),
-            _ratio(row["metric2_ok"], row["metric2_n"]),
+            _ratio(row["more_ok"], row["more_n"]),
             str(row["metric_unscored"]),
             _ratio(row["then_ok"], row["routed"]),
             str(row["clm_errors"]),
@@ -637,8 +640,11 @@ async def run_routes(
     follow_floor: float | None = None,
     named_floor: float | None = None,
     ask_floor: float | None = None,
+    settings: Settings | None = None,
 ) -> Run:
     """Роутер по каждому вопросу из ``records`` и ``extra`` (исходные для устойчивости).
+
+    ``settings``: из них потолок показателей в вопросе (``metrics_limit``); нет — умолчания.
 
     Вопрос с прошлым ходом (``prior``, ``prior_kind``, ``prior_metric``, ``prior_row``) идёт как у
     агента: сначала «продолжает ли» (``prior_follows``, порог ``follow_floor``), потом роутер.
@@ -698,6 +704,7 @@ async def run_routes(
                 prior=prior,
                 named_floor=named_floor,
                 ask_floor=ask_floor,
+                metrics_limit=metrics_limit(settings or Settings.model_construct(), len(shown)),
             )
             answers[record["id"]] = Answer(route, ROUTED, found, follow)
         except ModelError as exc:
@@ -783,6 +790,7 @@ async def evaluate(
             follow_floor=settings.follow_floor,
             named_floor=settings.metric_named_floor,
             ask_floor=settings.metric_ask_floor,
+            settings=settings,
         )
     finally:
         await ranker.aclose()

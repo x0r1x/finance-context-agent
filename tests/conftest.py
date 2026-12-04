@@ -24,3 +24,21 @@ def _tests_ignore_the_dotenv() -> Iterator[None]:
     with pytest.MonkeyPatch.context() as patch:
         patch.setitem(Settings.model_config, "env_file", None)
         yield
+
+
+@pytest.fixture(autouse=True)
+def _the_more_loop_asked_exactly_what_the_test_planned() -> Iterator[None]:
+    """Код спросил у ``FakeRanker`` ровно запланированное: ни больше, ни меньше.
+
+    Лишний вызов цикла роняет ``FakeRanker`` на месте (пустая очередь и израсходованное сверх
+    плана «больше нет» — не молчаливое согласие), а любой запланированный и не спрошенный ответ
+    (``push``, ``push_metric``, ``push_answers``, шаги цикла) — здесь, в конце теста: иначе тест
+    молча закрепляет вызовы, которых код не делает.
+    """
+    from tests.fakes import FakeRanker
+
+    FakeRanker.instances.clear()
+    yield
+    unused = [ranker.unused() for ranker in FakeRanker.instances]
+    FakeRanker.instances.clear()
+    assert not any(unused), f"запланированные ответы FakeRanker не спрошены: {unused}"

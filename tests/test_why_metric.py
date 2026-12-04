@@ -958,7 +958,7 @@ async def test_the_kind_menu_metric_with_a_metric_second_part_names_it() -> None
     snap = await _reply(graph, "1")
     # Второй показатель считает ``_after_first`` (правка #30); имя не названо — говорим об этом.
     assert "Второй показатель определить не удалось" in snap.values["draft"]
-    assert "metric2_unclear" in snap.values["gaps"]
+    assert "metrics_unclear" in snap.values["gaps"]
 
 
 async def test_the_kind_menu_metric_menu_with_a_metric_second_part_says_so(
@@ -978,7 +978,8 @@ async def test_the_kind_menu_metric_menu_with_a_metric_second_part_says_so(
     # Вторая часть живёт в паузе и считается после ответа человека (правка #30).
     assert paused.values["ask"]["then"] == "metric"
     infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
-    assert "router then carried_in_pause then=metric metric2=- kind=metric_pick" in infos
+    carried = "router then carried_in_pause then=metric metrics=- kind=metric_pick"
+    assert carried in infos
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert not [line for line in warnings if line.startswith("router then lost")]
 
@@ -1061,7 +1062,10 @@ async def test_the_unavailable_analysis_service_is_named_in_a_why_answer() -> No
 
 async def test_a_metric_kind_with_a_why_second_part_and_no_leader_says_so() -> None:
     ranker = FakeRanker().push("books", BOOKS).push_route("metric", then="why")
-    snap = await _ask(_fas(), NAMED, ranker, ScriptedModel().push_text("перевод"))
+    # Показатель в вопросе по имени не назван (иначе его взял бы код): лидера нет.
+    snap = await _ask(
+        _fas(), "Почему такой долг в 2027?", ranker, ScriptedModel().push_text("перевод")
+    )
     assert "Почему — не разобрал: назовите показатель." in snap.values["draft"]
     assert "then_unanswered:why" in snap.values["gaps"]
 

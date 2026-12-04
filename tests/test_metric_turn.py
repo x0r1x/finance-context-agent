@@ -620,7 +620,7 @@ def _lead(ids: list[str], leader: str) -> tuple[str, dict[str, float]]:
     return leader, {key: (0.90 if key == leader else 0.01) for key in ids}
 
 
-def _parted_ranker(fas: FakeFas, sizes: list[int]) -> FakeRanker:
+def _parted_ranker(fas: FakeFas, sizes: list[int], *, winner: bool = True) -> FakeRanker:
     """Ответы по частям: лидер каждой части — её первый id, а победитель — dscr."""
     ids = list(fas.metrics)
     parts: list[tuple[str, dict[str, float]]] = []
@@ -631,7 +631,8 @@ def _parted_ranker(fas: FakeFas, sizes: list[int]) -> FakeRanker:
         parts.append(_lead(chunk, leader))
         start += size
     winners = [key for key, _ in parts]
-    return FakeRanker().push("books", BOOKS).push_metric_parts(parts, _lead(winners, "dscr"))
+    second = _lead(winners, "dscr") if winner else None
+    return FakeRanker().push("books", BOOKS).push_metric_parts(parts, second)
 
 
 async def test_the_catalog_is_one_request_and_no_cards() -> None:
@@ -697,7 +698,7 @@ async def test_too_many_winners_is_an_agent_error_not_a_clm_failure(
     fas = _many_fas(651, dscr_at=1)
     ids = list(fas.metrics)
     sizes = [25] * 26 + [1]
-    ranker = _parted_ranker(fas, sizes)
+    ranker = _parted_ranker(fas, sizes, winner=False)
     model = ScriptedModel().push_text("Привет.")
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _turn(_graph(fas, ranker, model), "Привет")

@@ -90,8 +90,9 @@ async def test_the_menu_is_asked_without_the_model_and_without_a_second_clm_ques
     graph = _graph(ranker, model=model, fas=_fas(), parser=_book(DSCR_ROW))
     await _ask(graph, ASK_ROW)
     assert model.seen == []
-    # Проверка темы и роутер: больше CLM не спрашивали.
-    assert _calls(ranker) == 2
+    # Проверка темы, роутер и шаг цикла «какой ещё показатель» («больше нет»): меню строится без
+    # вопросов CLM сверх них.
+    assert _calls(ranker) == 3
 
 
 async def test_two_named_rows_with_the_name_are_two_lines_and_the_metric() -> None:
@@ -151,9 +152,7 @@ async def test_a_metric_without_a_row_of_that_name_is_answered_at_once(
     snap = await _ask(graph, "Какой DSCR за 2016?")
     assert snap.next == ()
     assert snap.values["draft"].startswith("dscr\n\n| Период | Значение |")
-    assert "router metric_or_row skipped reason=no_named_row catalog=1 named=0" in _lines(
-        caplog
-    )
+    assert "router metric_or_row skipped reason=no_named_row catalog=1 named=0" in _lines(caplog)
     assert _MENU % ("dscr", 1) not in _lines(caplog)
 
 
@@ -164,9 +163,7 @@ async def test_a_row_with_the_name_that_the_question_does_not_name_is_not_asked(
     snap = await _ask(graph, "Какой DSCR за 2016?")
     assert snap.next == ()
     assert snap.values["draft"].startswith("dscr\n\n| Период | Значение |")
-    assert "router metric_or_row skipped reason=no_named_row catalog=1 named=0" in _lines(
-        caplog
-    )
+    assert "router metric_or_row skipped reason=no_named_row catalog=1 named=0" in _lines(caplog)
 
 
 async def test_a_named_row_without_the_metric_name_is_not_asked(
@@ -272,7 +269,6 @@ async def test_choosing_the_metric_answers_with_that_metric_without_asking_the_c
 async def test_the_metric_chosen_by_the_router_is_kept_even_if_the_question_names_another() -> None:
     # Роутер взял dscr; человек выбрал «показатель»: считается dscr, а не то, что назвал бы CLM.
     ranker = _router()
-    ranker.push_metric("icr", {"icr": 0.99})
     graph = _graph(ranker, fas=_fas(), parser=_book(DSCR_ROW))
     await _ask(graph, ASK_ROW)
     snap = await _reply(graph, "1")
@@ -326,7 +322,7 @@ async def test_a_second_part_lost_by_choosing_the_row_is_named_and_the_answer_is
 
 
 async def test_a_second_metric_lost_by_choosing_the_row_is_named() -> None:
-    ranker = _router(then="metric", metric2="icr")
+    ranker = _router(then="metric")
     graph = _graph(ranker, fas=_fas(), parser=_book(DSCR_ROW))
     await _ask(graph, ASK_ROW + " и ICR")
     snap = await _reply(graph, "2")
@@ -592,15 +588,15 @@ async def test_a_raw_network_error_of_the_catalog_is_a_warning_and_the_metric_an
     ) in warnings
 
 
-async def test_a_filled_metric2_without_then_metric_is_not_a_second_part(
+async def test_an_extra_metric_nobody_named_is_not_a_second_part(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # Роутер заполняет ``metric2`` почти всегда (64 из 74 на tune3): без ``then=metric`` это не
-    # вторая часть вопроса, и выбор строки ничего не теряет.
-    ranker = _router(then="none", metric2="icr")
+    # Цикл «какой ещё» дописал ICR, которого в вопросе нет: проверка названности его отбросила,
+    # и выбор строки ничего не теряет.
+    ranker = _router(then="none")
     graph = _graph(ranker, fas=_fas(), parser=_book(DSCR_ROW))
     snap = await _ask(graph, ASK_ROW)
-    assert "metric2" not in snap.values["ask"]
+    assert "metrics" not in snap.values["ask"]
     snap = await _reply(graph, "2")
     assert "1.25" in snap.values["draft"]
     assert "спросите отдельно" not in snap.values["draft"]
@@ -608,12 +604,12 @@ async def test_a_filled_metric2_without_then_metric_is_not_a_second_part(
     assert not any("then unanswered" in line for line in _lines(caplog))
 
 
-async def test_a_filled_metric2_in_the_ordinary_path_menu_is_not_a_second_part() -> None:
+async def test_an_extra_metric_nobody_named_in_the_path_menu_is_not_a_second_part() -> None:
     unsure = {"metric": 0.40, "row": 0.35, "overview": 0.10, "other": 0.05}
-    ranker = _router(kind_probabilities=unsure, then="none", metric2="icr")
+    ranker = _router(kind_probabilities=unsure, then="none")
     graph = _graph(ranker, fas=_fas(), parser=_book(DSCR_ROW))
     snap = await _ask(graph, ASK_ROW)
-    assert "metric2" not in snap.values["ask"]
+    assert "metrics" not in snap.values["ask"]
     snap = await _reply(graph, "2")
     assert not any(gap.startswith("then_unanswered") for gap in snap.values["gaps"])
     assert "спросите отдельно" not in snap.values["draft"]

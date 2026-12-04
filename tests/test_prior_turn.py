@@ -13,7 +13,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import ValidationError
 
 from finance_context_agent.clients.ranker import Margins
-from finance_context_agent.graph import prior_follows, route_question
+from finance_context_agent.graph import metrics_limit, prior_follows, route_question
 from finance_context_agent.routing import prior_text
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
@@ -34,6 +34,7 @@ _MARGINS = Margins.from_settings(Settings(_env_file=None))
 _FLOORS = {
     "named_floor": Settings(_env_file=None).metric_named_floor,
     "ask_floor": Settings(_env_file=None).metric_ask_floor,
+    "metrics_limit": metrics_limit(Settings(_env_file=None), 36),
 }
 _LIST = (
     "Показатели, которые считает сервис анализа: "
@@ -595,8 +596,6 @@ async def test_another_book_dropped_at_write_is_logged(caplog: pytest.LogCapture
 async def test_malformed_saved_entries_are_dropped_with_a_warning(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    ranker = _ranker("metric", metric="dscr")
-    ranker.calls.clear()
     bad = [{**DSCR_PRIOR, "metric": ["dscr"]}, "строка", DSCR_PRIOR]
     ranker = FakeRanker().push("books", BOOKS).push_answers(_follow(0.6))
     ranker.push_route("metric", metric="dscr")

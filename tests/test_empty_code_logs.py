@@ -114,13 +114,17 @@ async def test_a_why_kind_fas_error_fallback_prints_a_dash(
         raise FasError(503, "", unavailable=True)
 
     fas.ratios = broken  # type: ignore[method-assign]
-    ranker = FakeRanker().push("books", why.BOOKS).push_route("why", metric=why.METRIC)
+    # Показатель назван (CLM подтвердил): без этого шаг «назван ли» бросил бы его до вызова сервиса.
+    ranker = (
+        FakeRanker()
+        .push("books", why.BOOKS)
+        .push_route("why", metric=why.METRIC)
+        .push_answers({"named": ("yes", {"yes": 0.9, "no": 0.1})})
+    )
     model = ScriptedModel().push_text("перевод")
     with caplog.at_level(logging.INFO, logger=GRAPH_LOGGER):
         await why._ask(fas, "Почему всё так?", ranker, model)
-    assert (
-        "router path=why fallback=influence reason=fas_error status=503 code=-" in _lines(caplog)
-    )
+    assert "router path=why fallback=influence reason=fas_error status=503 code=-" in _lines(caplog)
 
 
 async def test_a_compare_kind_fas_error_fallback_prints_a_dash(
@@ -140,9 +144,7 @@ async def test_a_compare_kind_fas_error_fallback_prints_a_dash(
             periods._kind_compare(metric=periods.METRIC),
             model,
         )
-    assert (
-        "router path=compare fallback=rules reason=fas_error status=503 code=-" in _lines(caplog)
-    )
+    assert "router path=compare fallback=rules reason=fas_error status=503 code=-" in _lines(caplog)
 
 
 async def test_a_failed_scalar_context_read_prints_a_dash(
@@ -239,7 +241,7 @@ async def test_a_failed_second_metric_prints_a_dash(caplog: pytest.LogCaptureFix
     fas.analyses = router._fas().analyses
     with caplog.at_level(logging.INFO, logger=GRAPH_LOGGER):
         await router._ask(router._graph(router._both(), fas=fas), "DSCR и ICR за 2016")
-    assert "router then_metric failed status=500 code=-" in _lines(caplog)
+    assert "router then_metric failed metric=icr status=500 code=-" in _lines(caplog)
 
 
 async def test_a_failed_trace_prints_a_dash(caplog: pytest.LogCaptureFixture) -> None:
@@ -272,8 +274,7 @@ async def test_a_rows_catalog_failure_with_an_empty_code_prints_a_dash(
     parser.list_rows = broken  # type: ignore[method-assign]
     await mor._ask(mor._graph(mor._router(), fas=mor._fas(), parser=parser), mor.ASK_ROW)
     assert (
-        "router metric_or_row skipped reason=rows_unavailable status=500 code=- "
-        "catalog=0 named=0"
+        "router metric_or_row skipped reason=rows_unavailable status=500 code=- catalog=0 named=0"
     ) in _lines(caplog)
 
 

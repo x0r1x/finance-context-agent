@@ -211,8 +211,87 @@ PICK_NONE = "0"
 PICK_NONE_TEXT = "ничего из этого: ни один пункт меню не подходит"
 PICK_NEW = "new"
 PICK_NEW_TEXT = "это не ответ на меню, а новый вопрос"
+# Цикл «какой ещё показатель» (фаза 6в, шаг 2; docs/architecture.md §8, «Сколько угодно
+# показателей»): после первого показателя CLM спрашивают про ещё один, пока ответ не «больше нет».
+# Тексты не замерены отдельным прогоном: менять — только с новым прогоном tune6v.
+MORE_INSTRUCTIONS = "Какой ещё показатель спрошен в вопросе, кроме уже найденных?"
+MORE_NONE = "none_left"
+MORE_NONE_TEXT = "больше показателей в вопросе нет: все спрошенные уже найдены"
+# Почему цикл встал: нет ещё показателей / упёрлись в потолок шагов / сбой CLM.
+STOP_NONE_LEFT = "none_left"
+STOP_CEILING = "ceiling"
+STOP_CLM_FAILED = "clm_failed"
+STOP_UNSURE = "unsure"
 # Длина названия показателя в списке для роутера.
 _METRIC_LIST_WIDTH = 80
+
+
+@dataclass
+class MetricRest:
+    """Показатели вопроса после первого: список, который доживает до ответа и до паузы.
+
+    ``more`` — названные показатели, которые ещё предстоит посчитать; ``unshown`` — названные,
+    но не поместившиеся в потолок шагов (их ответ называет и даёт gap); ``stop`` — почему цикл
+    встал, если не от «больше нет» (``STOP_CEILING`` / ``STOP_CLM_FAILED`` / ``STOP_UNSURE``).
+    Единственное место формата: пауза (``ask``) и выбор человека (``state.route``) читают и пишут
+    его только здесь.
+    """
+
+    more: list[str] = field(default_factory=list)
+    unshown: list[str] = field(default_factory=list)
+    stop: str = ""
+
+    def __bool__(self) -> bool:
+        return bool(self.more or self.unshown or self.stop)
+
+    def without(self, metric: str) -> MetricRest:
+        """Список без показателя, выбранного первым (в меню человек взял один из названных)."""
+        return MetricRest(
+            more=[key for key in self.more if key != metric],
+            unshown=[key for key in self.unshown if key != metric],
+            stop=self.stop,
+        )
+
+    def to_ask(self) -> dict[str, Any]:
+        """Поля для ``ask`` и ``state.route``; пустое не пишется."""
+        fields: dict[str, Any] = {}
+        if self.more:
+            fields["metrics"] = list(self.more)
+        if self.unshown:
+            fields["metrics_unshown"] = list(self.unshown)
+        if self.stop:
+            fields["metrics_stop"] = self.stop
+        return fields
+
+    @classmethod
+    def from_ask(cls, ask: dict[str, Any]) -> MetricRest:
+        """Читает ``to_ask``; пауза старого формата (``metric2``) — один элемент списка.
+
+        Старый формат вызывающий отличает через ``legacy_metric2`` и пишет в лог.
+        """
+        more = [str(item) for item in ask.get("metrics") or [] if item]
+        if not more and ask.get("metric2"):
+            more = [str(ask["metric2"])]
+        return cls(
+            more=more,
+            unshown=[str(item) for item in ask.get("metrics_unshown") or [] if item],
+            stop=str(ask.get("metrics_stop") or ""),
+        )
+
+
+def legacy_metric2(ask: dict[str, Any]) -> bool:
+    """Пауза старого формата: один показатель лежит в ``metric2``, а не в списке ``metrics``."""
+    return bool(ask.get("metric2")) and not ask.get("metrics")
+
+
+def metric_then(then: str, rest: MetricRest) -> str:
+    """Вторая часть вопроса с учётом списка: показатели в списке — это ``then=metric``.
+
+    Роутер мог ответить на вопрос «есть ли вторая просьба» «нет», а цикл «какой ещё показатель»
+    нашёл названный: список сильнее. Режимы ``why`` / ``compare`` список не отменяет.
+    """
+    then = second_part(then)
+    return "metric" if not then and rest.more else then
 
 
 def metric_name(criteria: dict[str, str], metric: str) -> str:
@@ -243,10 +322,13 @@ def prior_texts(
     return "\n".join(prior_text(prior, criteria, with_kind=with_kind) for prior in priors)
 
 
-def router_state(question: str, criteria: dict[str, str], prior: str = "") -> str:
+def router_state(
+    question: str, criteria: dict[str, str], prior: str = "", found: list[str] | None = None
+) -> str:
     """Текст состояния для CLM: список показателей, прошлый ход (без вида) и вопрос.
 
-    Ни списка, ни прошлого хода нет — состояние равно вопросу.
+    Ни списка, ни прошлого хода нет — состояние равно вопросу. ``found`` — показатели, которые
+    цикл «какой ещё» уже нашёл (``MORE_INSTRUCTIONS``): они называются перед вопросом.
     """
     lines = []
     if criteria:
@@ -256,6 +338,9 @@ def router_state(question: str, criteria: dict[str, str], prior: str = "") -> st
         lines.append(f"Показатели, которые считает сервис анализа: {names}.")
     if prior:
         lines.append(prior)
+    if found:
+        names = "; ".join(metric_name(criteria, key) for key in found)
+        lines.append(f"Уже найдены показатели: {names}.")
     if not lines:
         return question
     return "\n".join([*lines, f"Вопрос: {question}"])
@@ -273,15 +358,16 @@ class RouteChoice:
     metric: str
     metric_decision: dict[str, Any]
     metric_top: float
-    metric2: str
     definitions: dict[str, str] = field(default_factory=dict)
     # Почему вопросов про показатели нет: no_fas / no_book / catalog_unavailable / empty_catalog.
     metrics_skipped: str = ""
     # Второй по вероятности показатель каталога после ``metric``: пара для меню, если ``metric``
     # не назван в вопросе (``metric_named``). Пусто: второго нет.
     metric_runner_up: str = ""
-    # ``metric`` не назван, его место занял ``metric2``: потеря первого говорит об этом.
+    # ``metric`` не назван, его место занял следующий названный: потеря первого говорит об этом.
     metric_promoted: bool = False
+    # Показатели вопроса после ``metric`` (цикл «какой ещё», ``check_metrics_named``).
+    rest: MetricRest = field(default_factory=MetricRest)
 
 
 def _top_two(choice: Choice) -> tuple[float, float]:
@@ -319,14 +405,6 @@ def build_route(
         runner_up = next(
             (key for key, _p in ranked if key != metric_key and key in definitions), ""
         )
-    metric2 = ""
-    second_answer = answers.get("metric2")
-    if second_answer is not None:
-        taken = decide_margin(
-            second_answer.probabilities, set(definitions), menu_open=False, margins=margins
-        )
-        if taken.get("act") == "take":
-            metric2 = str(taken.get("key") or "")
     return RouteChoice(
         kind=kind.key,
         kind_decision=decide_margin(
@@ -338,7 +416,6 @@ def build_route(
         metric=metric_key,
         metric_decision=metric_decision,
         metric_top=metric_top,
-        metric2=metric2,
         definitions=definitions,
         metrics_skipped=metrics_skipped,
         metric_runner_up=runner_up,
@@ -350,21 +427,15 @@ def second_part(then: str) -> str:
     return "" if then == "none" else then
 
 
-def second_metric(then: str, metric2: str) -> str:
-    """Второй показатель — часть вопроса, только если ``then=metric``; иначе пусто.
-
-    Роутер заполняет ``metric2`` почти всегда (64 из 74 вопросов tune3 без второго показателя):
-    без ``then=metric`` это не вторая часть. Единственное место правила для меню и пауз.
-    """
-    return metric2 if then == "metric" else ""
-
-
-def path_menu_ask(keys: list[str], *, then: str = "", metric2: str = "") -> dict[str, Any]:
+def path_menu_ask(
+    keys: list[str], *, then: str = "", rest: MetricRest | None = None
+) -> dict[str, Any]:
     """Вопрос человеку, когда CLM не выбрал путь: ``keys`` — варианты не ниже порога меню.
 
-    ``then`` и ``metric2`` — что роутер понял в вопросе («и ICR»): пауза хранит это, чтобы
-    выбранный путь «показатель» посчитал и вторую метрику.
+    ``then`` и ``rest`` — что роутер понял в вопросе («и ICR»): пауза хранит это, чтобы
+    выбранный путь «показатель» посчитал и остальные показатели.
     """
+    rest = rest or MetricRest()
     ask: dict[str, Any] = {
         "kind": ROUTE_PICK,
         "source": "clm",
@@ -376,8 +447,7 @@ def path_menu_ask(keys: list[str], *, then: str = "", metric2: str = "") -> dict
     }
     if second_part(then):
         ask["then"] = then
-    if second_metric(then, metric2):
-        ask["metric2"] = metric2
+    ask.update(rest.to_ask())
     return ask
 
 
@@ -390,25 +460,32 @@ def path_menu_text(ask: dict[str, Any]) -> str:
     return _menu_text("Не уверен, о чём вопрос.", ask)
 
 
-def bounded_label(haystack: str, needle: str) -> bool:
-    """``needle`` входит в ``haystack`` целым словом: до и после нет буквы или цифры.
+def bounded_spans(haystack: str, needle: str) -> list[tuple[int, int]]:
+    """Все вхождения ``needle`` в ``haystack`` целым словом: до и после нет буквы или цифры.
 
     Единственное место правила «имя — слово, а не кусок слова»: «EV» не в «Revenue», «DSCR» есть
     в «DSCR-P50», «DSCR_min» и «(DSCR)». Обе строки приводит к одному регистру вызывающий.
+    Возвращает ``(начало, конец)`` каждого вхождения.
     """
+    spans: list[tuple[int, int]] = []
     if not needle:
-        return False
+        return spans
     start = 0
     while True:
         found = haystack.find(needle, start)
         if found < 0:
-            return False
+            return spans
         end = found + len(needle)
         before = found == 0 or not haystack[found - 1].isalnum()
         after = end == len(haystack) or not haystack[end].isalnum()
         if before and after:
-            return True
+            spans.append((found, end))
         start = found + 1
+
+
+def bounded_label(haystack: str, needle: str) -> bool:
+    """``needle`` входит в ``haystack`` целым словом (``bounded_spans``)."""
+    return bool(bounded_spans(haystack, needle))
 
 
 def _words(text: str) -> str:
@@ -429,6 +506,33 @@ def metric_names(criteria: dict[str, str], metric: str, known: Iterable[str] = (
     if first != name and _words(first) in {_words(key) for key in known}:
         parts.append(first)
     return list(dict.fromkeys(_words(part) for part in parts if part))
+
+
+def verbatim_metrics(criteria: dict[str, str], question: str) -> list[str]:
+    """Показатели, чей id стоит в вопросе целым словом, в порядке появления.
+
+    Правило то же, что в ``judge_named`` (``bounded_label``), но только полное имя: у
+    ``DSCR_MIN`` короткое «DSCR» его не называет. Имя внутри более длинного совпадения («DSCR»
+    в «DSCR min») отдельным показателем не считается. Только вопрос, без прошлого хода: «а за
+    2028?» не должно возвращать в список всё, о чём спрашивали раньше.
+    """
+    haystack = _words(question)
+    hits: list[tuple[int, int, str]] = []
+    for key in criteria:
+        name = _words(metric_name(criteria, key))
+        hits.extend((start, end, key) for start, end in bounded_spans(haystack, name))
+    kept = [
+        hit
+        for hit in hits
+        if not any(
+            other[1] - other[0] > hit[1] - hit[0] and other[0] <= hit[0] and hit[1] <= other[1]
+            for other in hits
+        )
+    ]
+    first_seen: dict[str, int] = {}
+    for start, _end, key in sorted(kept):
+        first_seen.setdefault(key, start)
+    return sorted(first_seen, key=first_seen.__getitem__)
 
 
 def metric_named_in(
@@ -488,7 +592,7 @@ def metric_or_row_ask(
     *,
     cap: int,
     then: str = "",
-    metric2: str = "",
+    rest: MetricRest | None = None,
 ) -> dict[str, Any]:
     """Меню пути ``route_pick`` из показателя и названных строк (``metric_or_row_labels``).
 
@@ -516,10 +620,10 @@ def metric_or_row_ask(
     }
     if len(labels) > cap:
         ask["more"] = len(labels) - cap
+    rest = rest or MetricRest()
     if second_part(then):
         ask["then"] = then
-    if second_metric(then, metric2):
-        ask["metric2"] = metric2
+    ask.update(rest.to_ask())
     return ask
 
 

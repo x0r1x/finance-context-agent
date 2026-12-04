@@ -2318,7 +2318,7 @@ async def test_influence_lists_a_direct_row_before_an_indirect_one() -> None:
     parser.observations[("job-1", "ocf")] = [observation("ocf", "Y1", "11", "D20", label="OCF")]
     parser.observations[("job-1", "dscr")] = [observation("dscr", "Y1", "22", "E30", label="DSCR")]
     model = ScriptedModel()
-    ranker = FakeRanker().push("other", {"other": 0.9, "books": 0.1})
+    ranker = FakeRanker()
     snap = await _turn(_graph(parser, model, ranker), "На что влияет EBITDA?")
     text = snap.values["draft"]
     assert text.startswith(_PREFACE)
@@ -3000,7 +3000,7 @@ async def test_influence_runs_before_the_ranker_for_one_value_label() -> None:
     document = _trace([_trace_node("Model!C10", "ebitda")], [], stopped="leaf")
     parser = _influence_parser([_value_row("ebitda", "EBITDA")], document)
     model = ScriptedModel()
-    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    ranker = FakeRanker()
     snap = await _turn(_graph(parser, model, ranker), "На что влияет EBITDA?")
     assert ranker.calls == []
     assert model.seen == []
@@ -3027,7 +3027,7 @@ async def test_a_section_child_does_not_take_the_influence_fast_path() -> None:
         [],
         origin="margin",
     )
-    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    ranker = FakeRanker()
     snap = await _turn(
         _graph(parser, ScriptedModel(), ranker),
         "На что влияет EBITDA?",
@@ -3208,7 +3208,7 @@ async def test_an_early_catalog_error_does_not_call_the_ranker() -> None:
     parser = FakeParser()
     parser.rows["job-1"] = [_value_row("ebitda", "EBITDA")]
     parser.error = ParserError(409, "report_not_ready")
-    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    ranker = FakeRanker()
     snap = await _turn(_graph(parser, ScriptedModel(), ranker), "На что влияет EBITDA?")
     assert ranker.calls == []
     assert parser.trace_calls == []
@@ -3223,7 +3223,7 @@ async def test_an_unknown_catalog_error_is_not_a_missing_book(
     parser = FakeParser()
     parser.rows["job-1"] = [_value_row("ebitda", "EBITDA")]
     parser.error = ParserError(500, "upstream")
-    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    ranker = FakeRanker()
     with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
         snap = await _turn(_graph(parser, ScriptedModel(), ranker), "На что влияет EBITDA?")
     assert ranker.calls == []
@@ -3251,7 +3251,7 @@ async def test_a_fact_row_without_a_mapped_disposition_traces() -> None:
         ],
         document,
     )
-    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    ranker = FakeRanker()
     snap = await _turn(
         _graph(parser, ScriptedModel(), ranker),
         "На что влияет EBITDA?",

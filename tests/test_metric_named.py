@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from finance_context_agent.clients.ranker import Margins
-from finance_context_agent.graph import route_question
+from finance_context_agent.graph import metrics_limit, route_question
 from finance_context_agent.routing import (
     METRIC_NAMED_INSTRUCTIONS,
     metric_named_criteria,
@@ -27,6 +27,7 @@ _MARGINS = Margins.from_settings(_SETTINGS)
 _FLOORS = {
     "named_floor": _SETTINGS.metric_named_floor,
     "ask_floor": _SETTINGS.metric_ask_floor,
+    "metrics_limit": metrics_limit(_SETTINGS, 36),
 }
 _DEFINITIONS = {
     "dscr": "Коэффициент покрытия обслуживания долга. Второе предложение.",
@@ -101,7 +102,9 @@ async def test_the_id_must_be_a_whole_word() -> None:
     ranker = FakeRanker().push_route("metric", metric="dscr").push_answers(_named(0.1))
     route = await _route(ranker, "Покажи ADSCR за 2028")
     assert len(_named_calls(ranker)) == 1
-    assert route.metric_decision == {"act": "miss", "reason": "not_named"}
+    # DSCR не назван и отброшен; ADSCR в вопросе стоит целым словом, его берёт код.
+    assert route.metric_decision == {"act": "take", "key": "adscr"}
+    assert not route.rest
 
 
 # --- имени нет: один вопрос CLM ---------------------------------------------------------------
@@ -113,12 +116,12 @@ async def test_a_metric_not_named_and_not_asked_is_dropped(
     # Ловушка базового прогона: «почему выручка упала» → роутер взял DSCR.
     ranker = (
         FakeRanker()
-        .push_route("why", metric="dscr", metric2="icr")
-        .push_answers(_named(0.1))
+        .push_route("why", metric="dscr")
+        .push_answers({**_named(0.1), **_named(0.1, "named_more_1")})
     )
     route = await _route(ranker, "Почему выручка упала в 2029?")
     assert route.metric_decision == {"act": "miss", "reason": "not_named"}
-    assert route.metric2 == ""
+    assert not route.rest
     assert "metric named outcome=dropped slot=metric metric=dscr p=0.10" in _lines_of(caplog)
 
 
@@ -181,36 +184,40 @@ async def test_the_second_metric_without_a_name_is_dropped(
     ranker = (
         FakeRanker()
         .push_route("metric", then="metric", metric="dscr", metric2="icr")
-        .push_answers(_named(0.1, "named2"))
+        .push_answers(_named(0.1, "named_more_1"))
     )
     route = await _route(ranker, "Покажи DSCR и ещё покрытие процентов")
     assert route.metric_decision == {"act": "take", "key": "dscr"}
-    assert route.metric2 == ""
+    assert not route.rest
     (call,) = _named_calls(ranker)
-    assert set(call["questions"]) == {"named2"}
-    assert "metric named outcome=dropped slot=metric2 metric=icr p=0.10" in _lines_of(caplog)
+    assert set(call["questions"]) == {"named_more_1"}
+    assert "metric named outcome=dropped slot=more_1 metric=icr p=0.10" in _lines_of(caplog)
 
 
 async def test_both_metrics_are_asked_in_one_clm_request() -> None:
     ranker = (
         FakeRanker()
         .push_route("metric", then="metric", metric="npv", metric2="icr")
-        .push_answers({**_named(0.8), **_named(0.7, "named2")})
+        .push_answers({**_named(0.8), **_named(0.7, "named_more_1")})
     )
     route = await _route(ranker, "Приведённая стоимость и покрытие процентов?")
     assert len(_named_calls(ranker)) == 1
     assert route.metric_decision == {"act": "take", "key": "npv"}
-    assert route.metric2 == "icr"
+    assert route.rest.more == ["icr"]
 
 
-async def test_a_second_metric_that_the_kind_does_not_wait_for_is_not_asked() -> None:
+async def test_an_extra_metric_is_checked_whatever_the_then_says() -> None:
+    # Роутер ответил «второй части нет», а цикл нашёл ещё показатель: его проверяют, как любой.
     ranker = (
         FakeRanker()
         .push_route("metric", then="none", metric="dscr", metric2="icr")
+        .push_answers(_named(0.1, "named_more_1"))
     )
     route = await _route(ranker, "Покажи DSCR")
-    assert _named_calls(ranker) == []
+    (call,) = _named_calls(ranker)
+    assert set(call["questions"]) == {"named_more_1"}
     assert route.metric_decision == {"act": "take", "key": "dscr"}
+    assert not route.rest
 
 
 async def test_a_kind_that_does_not_use_the_metric_is_not_asked(
@@ -243,10 +250,7 @@ async def test_the_graph_does_not_answer_about_a_metric_nobody_named(
 ) -> None:
     fas = _fas()
     ranker = (
-        FakeRanker()
-        .push("books", BOOKS)
-        .push_route("why", metric="dscr")
-        .push_answers(_named(0.1))
+        FakeRanker().push("books", BOOKS).push_route("why", metric="dscr").push_answers(_named(0.1))
     )
     model = ScriptedModel().push_text("Revenue").push_text("Выручка за 2029: 100.")
     graph = _graph(ranker, model=model, fas=fas, parser=_revenue_book())
@@ -257,8 +261,9 @@ async def test_the_graph_does_not_answer_about_a_metric_nobody_named(
     # Человек получает строку «Revenue» и строку о том, чего ответ не сделал, а не DSCR.
     assert "Revenue" in snap.values["draft"]
     assert "dscr" not in snap.values["draft"].lower()
-    assert "Почему — не разобрал: показатель в вопросе не назван, назовите его." in (
-        snap.values["draft"]
+    assert (
+        "Почему — не разобрал: показатель в вопросе не назван, назовите его."
+        in (snap.values["draft"])
     )
 
 
@@ -284,12 +289,11 @@ async def test_a_dropped_second_metric_is_a_gap() -> None:
     ranker = (
         FakeRanker()
         .push("books", BOOKS)
-        .push_route("metric", then="metric", metric="dscr", metric2="icr")
-        .push_answers(_named(0.1, "named2"))
+        .push_route("metric", then="metric", metric="dscr")
     )
     graph = _graph(ranker, fas=fas, parser=_revenue_book())
     snap = await _ask(graph, "Покажи DSCR за 2016 и ещё покрытие процентов")
-    assert "metric2_unclear" in snap.values["gaps"]
+    assert "metrics_unclear" in snap.values["gaps"]
 
 
 async def test_a_metric_named_inside_a_row_label_still_asks_metric_or_row() -> None:
@@ -369,14 +373,13 @@ async def test_the_path_menu_does_not_carry_a_second_metric_nobody_named() -> No
             kind_probabilities=_UNSURE_KIND,
             then="metric",
             metric="dscr",
-            metric2="icr",
         )
-        .push_answers(_named(0.1, "named2"))
+        .push_answers(_named(0.1, "named_more_1"))
     )
     graph = _graph(ranker, fas=_fas(), parser=_revenue_book())
     snap = await _ask(graph, "Как у проекта с окупаемостью и ещё что-то?")
     assert snap.values["ask"]["kind"] == "route_pick"
-    assert "metric2" not in snap.values["ask"]
+    assert "metrics" not in snap.values["ask"]
 
 
 # --- отброшенный показатель и названный второй ---------------------------------------------------
@@ -391,9 +394,10 @@ async def test_a_second_metric_named_by_its_id_replaces_a_dropped_first(
         .push_answers(_named(0.1))
     )
     route = await _route(ranker, "Покажи ICR и NPV")
-    assert route.metric_decision == {"act": "take", "key": "npv"}
-    assert route.metric2 == ""
-    assert "metric named promoted=metric2 metric=npv" in _lines_of(caplog)
+    # Оба названы целым словом: ICR первый по порядку в вопросе, NPV остаётся в списке.
+    assert route.metric_decision == {"act": "take", "key": "icr"}
+    assert route.rest.more == ["npv"]
+    assert "metric named promoted=more metric=icr" in _lines_of(caplog)
 
 
 async def test_the_menu_puts_the_metric_named_in_the_question_first() -> None:
@@ -454,29 +458,30 @@ async def test_a_second_metric_confirmed_by_the_clm_replaces_a_dropped_first(
     ranker = (
         FakeRanker()
         .push_route("metric", then="metric", metric="dscr", metric2="npv")
-        .push_answers({**_named(0.1), **_named(0.8, "named2")})
+        .push_answers({**_named(0.1), **_named(0.8, "named_more_1")})
     )
     route = await _route(ranker, "покрытие процентов и чистая приведённая стоимость")
     assert route.metric_decision == {"act": "take", "key": "npv"}
-    assert route.metric2 == ""
+    assert not route.rest
     assert route.metric_promoted
-    assert "metric named promoted=metric2 metric=npv" in _lines_of(caplog)
+    assert "metric named promoted=more metric=npv" in _lines_of(caplog)
 
 
 async def test_the_lost_metric_after_a_promotion_is_not_called_the_second() -> None:
     ranker = (
         FakeRanker()
         .push("books", BOOKS)
-        .push_route("metric", then="metric", metric="dscr", metric2="icr")
+        .push_route("metric", then="metric", metric="dscr")
         .push_answers(_named(0.1))
     )
     graph = _graph(ranker, fas=_fas(), parser=_revenue_book())
     snap = await _ask(graph, "Покажи ICR и покрытие обслуживания")
-    assert "Один из показателей определить не удалось: назовите его по имени." in (
-        snap.values["draft"]
+    assert (
+        "Один из показателей определить не удалось: назовите его по имени."
+        in (snap.values["draft"])
     )
     assert "Второй показатель определить не удалось" not in snap.values["draft"]
-    assert "metric2_unclear" in snap.values["gaps"]
+    assert "metrics_unclear" in snap.values["gaps"]
 
 
 async def test_a_clm_timeout_names_its_reason(caplog: pytest.LogCaptureFixture) -> None:
@@ -492,6 +497,4 @@ async def test_a_clm_timeout_names_its_reason(caplog: pytest.LogCaptureFixture) 
 
     ranker = Slow().push_route("metric", metric="npv")
     await _route(ranker, "Что с окупаемостью проекта?")
-    assert any(
-        "reason=timeout error=ReadTimeout:slow" in line for line in _warnings(caplog)
-    )
+    assert any("reason=timeout error=ReadTimeout:slow" in line for line in _warnings(caplog))

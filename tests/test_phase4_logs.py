@@ -49,13 +49,13 @@ async def test_skip_reason_without_the_ranker(caplog: pytest.LogCaptureFixture) 
 
 
 async def test_skip_reason_without_a_book(caplog: pytest.LogCaptureFixture) -> None:
-    graph = metric._graph(metric._fas(), metric._ranker(), ScriptedModel().push_text("Привет."))
+    graph = metric._graph(metric._fas(), FakeRanker(), ScriptedModel().push_text("Привет."))
     await graph.ainvoke(new_turn_input("Привет", None), run_config("t"), durability="sync")
     assert "metric skip reason=no_book" in _lines(caplog)
 
 
 async def test_skip_reason_after_a_declined_menu(caplog: pytest.LogCaptureFixture) -> None:
-    graph = metric._graph(metric._fas(), metric._ranker(), ScriptedModel().push_text("Привет."))
+    graph = metric._graph(metric._fas(), FakeRanker(), ScriptedModel().push_text("Привет."))
     payload = {**new_turn_input("Привет", JOB), "metric_declined": True}
     await graph.ainvoke(payload, run_config("t"), durability="sync")
     assert "metric skip reason=declined" in _lines(caplog)

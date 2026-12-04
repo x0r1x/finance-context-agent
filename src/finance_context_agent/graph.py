@@ -55,6 +55,9 @@ from finance_context_agent.routing import (
     KIND_INSTRUCTIONS,
     METRIC_KINDS,
     METRIC_NAMED_INSTRUCTIONS,
+    MORE_INSTRUCTIONS,
+    MORE_NONE,
+    MORE_NONE_TEXT,
     PATH_LABELS,
     PICK_NEW,
     PICK_NONE,
@@ -63,19 +66,26 @@ from finance_context_agent.routing import (
     ROW_PLACE_ASK,
     ROW_VERIFY_ASK,
     ROW_VERIFY_DECLINE,
+    STOP_CEILING,
+    STOP_CLM_FAILED,
+    STOP_NONE_LEFT,
+    STOP_UNSURE,
     THEN_CRITERIA,
     THEN_INSTRUCTIONS,
     WHY_DIRECTION_ASK,
     WHY_DIRECTION_CRITERIA,
     WHY_DIRECTION_INSTRUCTIONS,
+    MetricRest,
     RouteChoice,
     bounded_label,
     build_route,
+    legacy_metric2,
     metric_named_criteria,
     metric_named_in,
     metric_or_row_ask,
     metric_or_row_labels,
     metric_or_row_text,
+    metric_then,
     path_menu_ask,
     path_menu_text,
     pick_words_criteria,
@@ -87,6 +97,7 @@ from finance_context_agent.routing import (
     row_verify_ask,
     row_verify_text,
     second_part,
+    verbatim_metrics,
     why_direction_ask,
     why_direction_state,
     why_direction_text,
@@ -330,7 +341,7 @@ def build_graph(
         chosen: bool = False,
         mode: str = "",
         then: str = "",
-        metric2: str = "",
+        rest: MetricRest | None = None,
         preset: str = "",
         prior: str = "",
         miss: list[str] | None = None,
@@ -344,8 +355,8 @@ def build_graph(
         в ход строки.
         ``mode``: режим хода (``why`` или ``compare``), известный до уточнения показателя: он
         идёт в меню и в значения. Правила по словам режима не знают (``""``).
-        ``then`` и ``metric2``: вторая часть вопроса, которую этот ход не ответит сам
-        (``_unanswered_then``), и второй показатель: их несёт пауза, а применяет ``_after_first``.
+        ``then`` и ``rest``: вторая часть вопроса, которую этот ход не ответит сам
+        (``_unanswered_then``), и остальные показатели: их несёт пауза, применяет ``_after_first``.
         ``preset``: показатель назван заранее (человек выбрал «показатель» в меню «показатель или
         строка», где его взял роутер, а ``route_question`` уже проверил название): CLM его не
         выбирает; нет в каталоге — выбор CLM.
@@ -355,6 +366,7 @@ def build_graph(
         ``miss``: сюда кладётся причина, по которой вернулось ``None`` (``_NOT_DONE``).
         """
         then = second_part(then)
+        rest = rest or MetricRest()
 
         def unmet(reason: str) -> dict[str, Any] | None:
             # Человек выбрал «показатель» сам: ответ строкой без сказанной причины недопустим.
@@ -409,7 +421,7 @@ def build_graph(
                 mode=mode,
                 then=then,
                 metric=metric,
-                second_metric=metric2,
+                rest=rest,
                 definition_of=_known_definition(definitions),
                 question=question,
                 job_id=job_id,
@@ -527,7 +539,7 @@ def build_graph(
                 book_name=book_name,
                 mode=mode,
                 then=then,
-                metric2=metric2,
+                rest=rest,
             )
             if force:
                 logger.info(
@@ -560,8 +572,12 @@ def build_graph(
         after_decision: bool = False,
         why: bool = False,
         compare: bool = False,
+        prefetched: dict[str, Any] | None = None,
     ) -> PathResult:
         """Значения метрики или вопрос пользователю, если сервису не хватает понятия.
+
+        ``prefetched``: анализ этой метрики из общего вызова ``ratios`` по списку
+        (``_rest_analyses``); без него метрика считается своим вызовом.
 
         ``defer``: любой исход, кроме посчитанных значений, помечается ``deferred_kind``.
         Его покажет ``model_node``, если ход строки строку не найдёт.
@@ -606,11 +622,15 @@ def build_graph(
             return payload
 
         try:
-            analysis = await fas.ratios(
-                owner,
-                job_id,
-                [metric],
-                key=_action_key(config, messages, f"ratios:{metric}", job_id=job_id),
+            analysis = (
+                prefetched
+                if prefetched is not None
+                else await fas.ratios(
+                    owner,
+                    job_id,
+                    [metric],
+                    key=_action_key(config, messages, f"ratios:{metric}", job_id=job_id),
+                )
             )
         except FasPending as exc:
             if after_decision:
@@ -1542,7 +1562,7 @@ def build_graph(
             row=row_label,
         )
         # Вторая часть вопроса, которую ход «почему» не отвечает, называется и после меню.
-        _why, _compare, left, _metric2 = _resumed(ask)
+        _why, _compare, left, _rest = _resumed(ask)
         payload = _then_note(payload, messages, left, "why_influence")
         return {
             "ask": {},
@@ -1571,7 +1591,7 @@ def build_graph(
         Возвращает их имена (для gaps отказа); новый вопрос после меню их только логирует.
         """
         _lost_second_part(ask, reason)
-        why, compare, left, _metric2 = _resumed(ask)
+        why, compare, left, _rest = _resumed(ask)
         lost = list(dict.fromkeys(part for part in (_mode_name(why, compare), left) if part))
         if lost:
             logger.warning(
@@ -1673,7 +1693,7 @@ def build_graph(
         picked.pop("row_not_found", None)
         row_label = str(picked.pop("row_label", "") or "")
         # Режим «почему» или «сравни», с которым вопрос встал на паузу, ход строки не выполнил.
-        why, compare, left, _metric2 = _resumed(ask)
+        why, compare, left, _rest = _resumed(ask)
         mode = _mode_name(why, compare)
         if mode or left:
             picked = _unmet_answer(picked, messages, [(mode, "no_payload", left)])
@@ -1747,7 +1767,7 @@ def build_graph(
                     "question": question,
                     # Что роутер понял до меню: «и ICR» не теряется вместе с паузой.
                     "then": str(ask.get("then") or ""),
-                    "metric2": str(ask.get("metric2") or ""),
+                    **_rest_of(ask).to_ask(),
                     # Меню «показатель или строка»: что выбрал человек, явными полями.
                     "metric": str(chosen.get("option", {}).get("metric") or ""),
                     "row": str(chosen.get("option", {}).get("row") or ""),
@@ -1797,7 +1817,7 @@ def build_graph(
             question = str(state.get("question") or "")
             job_id = str(state.get("job_id") or "")
             book_name = str(state.get("book_name") or "")
-            why, compare, left, metric2 = _resumed(ask)
+            why, compare, left, rest = _resumed(ask)
             payload = await _metric_reply(
                 state,
                 messages,
@@ -1818,8 +1838,8 @@ def build_graph(
                 mode=_mode_name(why, compare),
                 then=left,
                 metric=metric,
-                second_metric=metric2,
-                definition_of=lambda metric_id: _card_definition(owner, metric_id),
+                rest=rest,
+                definition_of=_catalog_definitions(owner),
                 question=question,
                 job_id=job_id,
                 book_name=book_name,
@@ -1872,20 +1892,21 @@ def build_graph(
             ``reason`` — почему закрыта, он идёт в лог. Тексты и gaps самого закрытия не меняются:
             к ним только дописывается часть про ``then``.
             """
-            then, second_metric = _second_part(ask)
-            if then:
-                logger.warning(
-                    "router then unanswered reason=%s then=%s metric2=%s",
-                    reason,
-                    then,
-                    second_metric or "-",
-                )
-                if then == "metric" and second_metric:
-                    note = f"Про {second_metric} спросите отдельно."
-                else:
+            then, rest = _unanswered_part(ask, reason)
+            if then or rest.unshown:
+                if then == "metric" and rest.more:
+                    note = f"Про {', '.join(rest.more)} спросите отдельно."
+                elif then:
                     note = "Вторую часть вопроса спросите отдельно."
-                reply_text = f"{reply_text}\n\n{note}"
-                gaps = [*(gaps or []), f"then_unanswered:{then}"]
+                else:
+                    note = ""
+                if rest.unshown:
+                    names = ", ".join(rest.unshown)
+                    note = f"{note} Показатели {names} не показаны: спросите про них отдельно."
+                    gaps = [*(gaps or []), f"metrics_not_shown:{names}"]
+                reply_text = f"{reply_text}\n\n{note.strip()}"
+                if then:
+                    gaps = [*(gaps or []), f"then_unanswered:{then}"]
             return {
                 **done,
                 **_spoken(
@@ -2036,7 +2057,7 @@ def build_graph(
                 outcome.code,
             )
         definition = await _card_definition(owner, metric)
-        why, compare, left, metric2 = _resumed(ask)
+        why, compare, left, rest = _resumed(ask)
         try:
             payload = await _metric_reply(
                 state,
@@ -2088,8 +2109,8 @@ def build_graph(
             mode=_mode_name(why, compare),
             then=left,
             metric=metric,
-            second_metric=metric2,
-            definition_of=lambda metric_id: _card_definition(owner, metric_id),
+            rest=rest,
+            definition_of=_catalog_definitions(owner),
             question=str(state.get("question") or ""),
             job_id=job_id,
             book_name=book_name,
@@ -2125,40 +2146,67 @@ def build_graph(
         entry = _prior_turn(path, payload, job_id=job_id, question=question)
         return {"prior_turns": _next_priors(state_priors, entry, settings.prior_turns)}
 
+    def _unanswered_part(ask: dict[str, Any], reason: str) -> tuple[str, MetricRest]:
+        """Вторая часть и список показателей закрытой паузы: ``(then, rest)``, одна строка лога.
+
+        Единственное место, где закрытие паузы без ответа по показателю вычисляет вторую часть и
+        пишет WARNING ``router then unanswered``; ответ дописывает ``closed`` (там, где ответ
+        строит этот же ход).
+        """
+        then, rest = _second_part(ask)
+        then = metric_then(then, rest)
+        if then or rest.unshown:
+            logger.warning(
+                "router then unanswered reason=%s then=%s metrics=%s%s",
+                reason,
+                then or "-",
+                ",".join(rest.more) or "-",
+                f" unshown={','.join(rest.unshown)}" if rest.unshown else "",
+            )
+        return then, rest
+
     def _lost_second_part(ask: dict[str, Any], reason: str) -> None:
         """Пауза закрыта, и ход идёт дальше новым вопросом: вторая часть остаётся только в логе.
 
         Назвать её в ответе умеет механизм фазы 6, здесь ход строки или цикл модели.
         """
-        then, second_metric = _second_part(ask)
-        if then:
-            logger.warning(
-                "router then unanswered reason=%s then=%s metric2=%s",
-                reason,
-                then,
-                second_metric or "-",
-            )
+        _unanswered_part(ask, reason)
 
-    def _resumed(ask: dict[str, Any]) -> tuple[bool, bool, str, str]:
-        """Из паузы: ``(why, compare, неотвеченная вторая часть, второй показатель)``.
+    def _resumed(ask: dict[str, Any]) -> tuple[bool, bool, str, MetricRest]:
+        """Из паузы: ``(why, compare, неотвеченная вторая часть, остальные показатели)``.
 
-        Единственное место чтения: роутер выключен после паузы — вторая часть и второй
-        показатель не действуют (``_second_part``), режим хода остаётся.
+        Единственное место чтения: роутер выключен после паузы — вторая часть и показатели
+        не действуют (``_second_part``), режим хода остаётся.
         """
         why, compare, left = _ask_mode(ask)
-        then, metric2 = _second_part(ask)
+        if legacy_metric2(ask):
+            logger.info("ask legacy metric2 read as metrics count=1")
+        then, rest = _second_part(ask)
         if second_part(str(ask.get("then") or "")) and not then:
             left = ""
-        return why, compare, left, metric2
+        return why, compare, left, rest
 
-    def _second_part(ask: dict[str, Any]) -> tuple[str, str]:
-        """``then`` и ``metric2`` из паузы; пауза старого формата — без них."""
+    def _rest_of(ask: dict[str, Any]) -> MetricRest:
+        """Показатели вопроса из паузы; пауза старого формата (``metric2``) — один элемент.
+
+        Строку лога про старый формат пишет тот, кто начинает ход по паузе (``_resumed``), один
+        раз: этот разбор зовут несколько раз за ход.
+        """
+        return MetricRest.from_ask(ask)
+
+    def _second_part(ask: dict[str, Any]) -> tuple[str, MetricRest]:
+        """``then`` и список показателей из паузы; пауза без них — пустое."""
         then = second_part(str(ask.get("then") or ""))
-        if then and not settings.router_enabled:
-            # Роутер выключен после паузы: «и ещё» — его понимание вопроса, оно не действует.
-            logger.info("router then dropped reason=router_off then=%s", then)
-            return "", ""
-        return then, str(ask.get("metric2") or "")
+        rest = _rest_of(ask)
+        if (then or rest) and not settings.router_enabled:
+            # Роутер выключен после паузы: «и ещё» — его понимание вопроса, оно не действует. Но
+            # названные в вопросе показатели не пропадают молча: ответ называет их и ставит gap.
+            logger.info("router then dropped reason=router_off then=%s", then or "-")
+            hidden = [*rest.more, *rest.unshown]
+            if hidden:
+                logger.warning("router metrics unshown reason=router_off count=%d", len(hidden))
+            return "", MetricRest(unshown=hidden, stop=rest.stop)
+        return then, rest
 
     async def _summary_turn(
         state: dict[str, Any],
@@ -3588,6 +3636,7 @@ def build_graph(
             prior,
             named_floor=settings.metric_named_floor,
             ask_floor=settings.metric_ask_floor,
+            metrics_limit=metrics_limit(settings, len(criteria)),
         )
         return route, prior
 
@@ -3665,7 +3714,7 @@ def build_graph(
             )
             return None, catalog
         ask = metric_or_row_ask(
-            criteria, metric, labels, cap=margins.menu_cap, then=then, metric2=route.metric2
+            criteria, metric, labels, cap=margins.menu_cap, then=then, rest=route.rest
         )
         if ask.get("more"):
             logger.warning(
@@ -3725,14 +3774,14 @@ def build_graph(
 
         logger.info(
             "router choice kind=%s kind_top=%.2f kind_second=%.2f then=%s "
-            "metric=%s metric_top=%.2f metric2=%s kind_act=%s",
+            "metric=%s metric_top=%.2f more=%s kind_act=%s",
             route.kind,
             route.kind_top,
             route.kind_second,
             route.then,
             route.metric or "-",
             route.metric_top,
-            route.metric2 or "-",
+            ",".join(route.rest.more) or "-",
             route.kind_decision.get("act"),
         )
         act = route.kind_decision.get("act")
@@ -3792,7 +3841,7 @@ def build_graph(
                 catalog=None,
                 chosen=False,
                 then=route.then,
-                metric2=route.metric2,
+                rest=route.rest,
                 answered=answered,
                 rules_gap=rules_gap,
                 prior=prior,
@@ -3810,7 +3859,7 @@ def build_graph(
             ask = path_menu_ask(
                 keys,
                 then=route.then if route.then in _ASK_THENS else "",
-                metric2=route.metric2,
+                rest=route.rest,
             )
             logger.info("router ask options=%d", len(keys))
             return carried(
@@ -3869,16 +3918,25 @@ def build_graph(
         logger.info("router path=metric reason=no_metrics")
         return None
 
-    def _known_definition(definitions: dict[str, str]) -> Callable[[str], Awaitable[str]]:
-        async def definition_of(metric_id: str) -> str:
-            return definitions.get(metric_id, "")
+    def _known_definition(
+        definitions: dict[str, str],
+    ) -> Callable[[list[str]], Awaitable[tuple[dict[str, str], bool]]]:
+        """Определения, уже известные ходу (``route.definitions``): без запроса, сбоя не бывает."""
 
-        return definition_of
+        async def definitions_of(metric_ids: list[str]) -> tuple[dict[str, str], bool]:
+            return {key: definitions.get(key, "") for key in metric_ids}, False
+
+        return definitions_of
 
     async def _card_definition(owner: str, metric_id: str) -> str:
         """Определение метрики из карточки; не дошла — пустое (подпись метрики без неё)."""
         try:
-            return str((await fas.metric(owner, metric_id)).get("definition") or "")
+            card = await fas.metric(owner, metric_id)
+            if not isinstance(card, dict):
+                # Сервис ответил не объектом: не падаем, подпись остаётся без определения.
+                logger.warning("metric card skipped metric=%s reason=bad_body", metric_id)
+                return ""
+            return str(card.get("definition") or "")
         except FasError as exc:
             logger.warning(
                 "metric card skipped metric=%s status=%s code=%s",
@@ -3888,6 +3946,142 @@ def build_graph(
             )
             return ""
 
+    def _catalog_definitions(
+        owner: str,
+    ) -> Callable[[list[str]], Awaitable[tuple[dict[str, str], bool]]]:
+        """Определения остальных показателей из каталога сервиса анализа: ``(определения, сбой)``.
+
+        Один запрос каталога на весь список (он кэшируется на процесс), а не по карточке на
+        показатель: «n показателей × срок каталога» бюджет хода (``Settings.metric_list_worst``)
+        не считает. Каталог не дошёл — одна строка WARNING на ход и пустые определения (подпись
+        без определения), вызывающий называет причину в ответе один раз. Показателя нет в
+        каталоге — WARNING на него и пустое определение.
+        """
+
+        async def definitions_of(metric_ids: list[str]) -> tuple[dict[str, str], bool]:
+            try:
+                catalog = await fas.metric_catalog(owner)
+            except FasError as exc:
+                logger.warning(
+                    "metric definitions unavailable metrics=%d status=%s code=%s",
+                    len(metric_ids),
+                    exc.status,
+                    exc.code or "-",
+                )
+                return {key: "" for key in metric_ids}, True
+            found: dict[str, str] = {}
+            for key in metric_ids:
+                if key not in catalog:
+                    logger.warning(
+                        "metric definition missing metric=%s reason=not_in_catalog", key
+                    )
+                found[key] = catalog.get(key, "")
+            return found, False
+
+        return definitions_of
+
+    async def _rest_analyses(
+        todo: list[str],
+        *,
+        job_id: str,
+        owner: str,
+        config: RunnableConfig,
+        messages: list[dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        """Один ``ratios`` на все остальные показатели: ``показатель → его анализ``.
+
+        Ответ сервиса по списку несёт строки с ``metric``, а ``needs_input`` — без привязки к
+        показателю (``{kind, reason, subject}``: ``finance-analysis-service``
+        ``domain/resolved_plan.py:151``, ``application/analyses.py:1542`` склеивает их в один
+        список). Поэтому показатель с посчитанными значениями берёт свои строки из общего ответа,
+        а показатель без значений при непустом ``needs_input`` считается своим вызовом (вопрос
+        сервиса надо привязать к нему). Сбой общего вызова и тело не по контракту — тоже каждый
+        сам (``{}``), причина в WARNING; пустой ``ratios`` на список — тоже сбой (считаем по
+        одному). Предупреждения с ``params.metric`` идут своему показателю, без него — первому,
+        кто берёт общий ответ. Показатель без значений при ``needs_input`` в ответ не попадает
+        (``views``) и считается сам.
+        """
+        if len(todo) < 2:
+            return {}
+        try:
+            analysis = await fas.ratios(
+                owner,
+                job_id,
+                list(todo),
+                key=_action_key(config, messages, "ratios:" + ",".join(todo), job_id=job_id),
+            )
+        except FasError as exc:
+            logger.warning(
+                "router then_metric batch failed metrics=%d status=%s code=%s fallback=single",
+                len(todo),
+                exc.status,
+                exc.code or "-",
+            )
+            return {}
+        data = analysis.get("result_data")
+        items = data.get("ratios") if isinstance(data, dict) else None
+        if isinstance(items, list) and not items:
+            # Пустой результат на список из нескольких показателей — не «ничего не посчитано», а
+            # повод пересчитать по одному: так же ведёт себя сервис, когда не смог собрать список.
+            logger.warning(
+                "router then_metric batch empty metrics=%d fallback=single", len(todo)
+            )
+            return {}
+        valid = isinstance(items, list) and all(
+            isinstance(item, dict) and item.get("metric") in todo and item.get("period_id")
+            for item in items
+        )
+        if not valid or not isinstance(data, dict):
+            logger.warning(
+                "router then_metric batch bad_body metrics=%d fallback=single", len(todo)
+            )
+            return {}
+        needs = analysis.get("needs_input")
+        raw_warnings = analysis.get("warnings")
+        sharing: list[str] = []
+        for key in todo:
+            rows = [item for item in items if item.get("metric") == key]
+            if needs and not any(
+                row.get("status") == "computed" and _has_value(row) for row in rows
+            ):
+                logger.info("router then_metric batch single metric=%s reason=needs_input", key)
+                continue
+            sharing.append(key)
+        # Предупреждения без показателя (книга целиком) идут первому из тех, кто берёт общий
+        # ответ: один раз; своему показателю — предупреждения с его ``params.metric``.
+        bare: list[Any] = []
+        by_metric: dict[str, list[Any]] = {key: [] for key in sharing}
+        if isinstance(raw_warnings, list):
+            for item in raw_warnings:
+                owner_metric = (
+                    item["params"].get("metric")
+                    if isinstance(item, dict) and isinstance(item.get("params"), dict)
+                    else None
+                )
+                if owner_metric in by_metric:
+                    by_metric[owner_metric].append(item)
+                elif not owner_metric:
+                    bare.append(item)
+        views: dict[str, dict[str, Any]] = {}
+        for position, key in enumerate(sharing):
+            if isinstance(raw_warnings, list):
+                own: Any = by_metric[key] + (bare if position == 0 else [])
+            else:
+                own = raw_warnings if position == 0 else None
+            views[key] = {
+                **analysis,
+                "result_data": {**data, "ratios": [i for i in items if i.get("metric") == key]},
+                "needs_input": [],
+                "warnings": own,
+            }
+        logger.info(
+            "router then_metric batch metrics=%d shared=%d single=%d",
+            len(todo),
+            len(views),
+            len(todo) - len(views),
+        )
+        return views
+
     async def _after_first(
         first: dict[str, Any],
         state: dict[str, Any],
@@ -3896,8 +4090,8 @@ def build_graph(
         mode: str,
         then: str,
         metric: str,
-        second_metric: str,
-        definition_of: Callable[[str], Awaitable[str]],
+        rest: MetricRest,
+        definition_of: Callable[[list[str]], Awaitable[tuple[dict[str, str], bool]]],
         question: str,
         job_id: str,
         book_name: str,
@@ -3905,77 +4099,125 @@ def build_graph(
         config: RunnableConfig,
         lost_note: str = _SECOND_UNCLEAR,
     ) -> dict[str, Any]:
-        """Что роутер понял в вопросе сверх первого показателя: режим хода и вторая часть.
+        """Что роутер понял в вопросе сверх первого показателя: режим хода и остальные показатели.
 
         Единственное место для прямого пути и для продолжения любой паузы пути «показатель»
         (меню пути, меню показателя, вопрос сервиса анализа): режим ``mode`` (``why`` /
-        ``compare``), ``then`` и ``metric2`` живут в паузе (``_ask_with_mode``).
+        ``compare``), ``then`` и ``rest`` живут в паузе (``_ask_with_mode``).
         ``first`` — ответ по первому показателю ``metric``: посчитанный или новая пауза; новая
-        пауза получает эти поля дальше, и вторая часть применяется после неё этой же функцией.
-        ``then`` — вторая часть, которую режим не ответит (``_unanswered_then``); без режима
-        это ``metric``: второй показатель ``second_metric`` считается после первого.
+        пауза получает эти поля дальше, и остальное применяется после неё этой же функцией.
+        ``then`` — вторая часть, которую режим не ответит (``_unanswered_then``). Без режима
+        показатели ``rest.more`` считаются по одному после первого, сколько бы их ни было:
+        значения, пауза (вопрос сервиса анализа) или названная причина с gap — молча ни один не
+        теряется. С режимом они не считаются, ответ называет их (``_metrics_note``).
         """
-        then = second_part(then)
+        rest = rest.without(metric)
+        then = metric_then(then, rest)
         if first.get("ask"):
-            # Первый показатель ещё спрашивает человека: режим и вторая часть ждут в паузе.
-            if mode or then:
-                first["ask"] = _ask_with_mode(first["ask"], mode, then, second_metric)
+            # Первый показатель ещё спрашивает человека: режим и остальное ждут в паузе.
+            if mode or then or rest:
+                first["ask"] = _ask_with_mode(first["ask"], mode, then, rest)
             return first
-        if mode or then != "metric":
+        if mode or (then != "metric" and not rest.more):
             # Разложение или разница уже в ответе (или причина, почему их нет, в логе
             # ``why skipped`` / ``compare skipped``). Вторую часть ход не отвечает: говорим.
-            return _then_note(first, messages, then, f"{mode}_first" if mode else "unknown_mode")
-        if not second_metric or second_metric == metric:
-            reason = "same_metric" if second_metric else "second_not_taken"
-            logger.warning("router then_metric skipped reason=%s", reason)
-            return _first_with_note(first, messages, lost_note, "metric2_unclear")
-        # Второй показатель считается поверх накопленного первым: шаги, доказательства, расчёты.
-        carried = {
-            **state,
-            "steps": first["steps"],
-            "evidence": first["evidence"],
-            "calculations": first.get("calculations") or list(state.get("calculations") or []),
-            "warnings": first.get("warnings") or [],
-            "assumptions": first.get("assumptions") or [],
-        }
-        try:
-            second = await _metric_reply(
-                carried,
+            hidden = [*rest.more, *rest.unshown] if mode else rest.unshown
+            if hidden:
+                logger.warning(
+                    "router metrics not_shown reason=%s count=%d", mode or "unshown", len(hidden)
+                )
+            noted = _then_note(
+                first,
                 messages,
-                question=question,
-                job_id=job_id,
-                book_name=book_name,
-                owner=owner,
-                metric=second_metric,
-                definition=await definition_of(second_metric),
-                config=config,
+                "" if hidden and then == "metric" else then,
+                f"{mode}_first" if mode else "unknown_mode",
             )
-        except FasError as exc:
-            # Первый ответ уже посчитан: сбой второго его не отменяет.
+            return _metrics_note(noted, messages, hidden, rest.stop, shown_note=bool(mode))
+        # Остальные показатели считаются поверх накопленного: шаги, доказательства, расчёты.
+        todo = [key for key in dict.fromkeys(rest.more) if key != metric]
+        if len(todo) != len(rest.more):
+            logger.info("router metrics skipped reason=same_metric metric=%s", metric)
+        if not todo:
             logger.warning(
-                "router then_metric failed status=%s code=%s", exc.status, exc.code or "-"
+                "router then_metric skipped reason=%s",
+                "second_not_taken" if not rest.more else "same_metric",
             )
-            return _first_with_note(
-                first,
-                messages,
-                f"Посчитать {second_metric} не удалось: сервис анализа ответил ошибкой.",
-                f"metric2_failed:{second_metric}",
+            noted = (
+                _first_with_note(first, messages, lost_note, "metrics_unclear")
+                if then == "metric"
+                else first
             )
-        if second.get("ask"):
-            logger.warning("router then_metric second_asks metric2=%s", second_metric)
-            subject = str(second["ask"].get("subject") or "")
-            return _first_with_note(
-                first,
-                messages,
-                f"Для {second_metric} сервис анализа спрашивает, какая строка соответствует "
-                f"понятию «{subject}»: спросите про {second_metric} отдельно.",
-                f"metric2_needs_input:{second_metric}",
-            )
-        second["assumptions"] = _union(
-            second.get("assumptions"), [_assumption("metric_chosen", "metric", second_metric)]
+            return _metrics_note(noted, messages, rest.unshown, rest.stop)
+        current = first
+        taken = 1
+        views = await _rest_analyses(
+            todo, job_id=job_id, owner=owner, config=config, messages=messages
         )
-        logger.info("router then_metric merged metrics=2")
-        return _merge_metric_replies(first, second, messages)
+        # Определения берём один раз до цикла: сбой запоминаем на ход, а не ждём срок на каждый.
+        definitions, definitions_failed = await definition_of(todo)
+        for key in todo:
+            carried = {
+                **state,
+                "steps": current["steps"],
+                "evidence": current["evidence"],
+                "calculations": current.get("calculations")
+                or list(state.get("calculations") or []),
+                "warnings": current.get("warnings") or [],
+                "assumptions": current.get("assumptions") or [],
+            }
+            try:
+                reply = await _metric_reply(
+                    carried,
+                    messages,
+                    question=question,
+                    job_id=job_id,
+                    book_name=book_name,
+                    owner=owner,
+                    metric=key,
+                    definition=definitions.get(key, ""),
+                    config=config,
+                    prefetched=views.get(key),
+                )
+            except FasError as exc:
+                # Накопленное уже посчитано: сбой одного показателя его не отменяет.
+                logger.warning(
+                    "router then_metric failed metric=%s status=%s code=%s",
+                    key,
+                    exc.status,
+                    exc.code or "-",
+                )
+                current = _first_with_note(
+                    current,
+                    messages,
+                    f"Посчитать {key} не удалось: сервис анализа ответил ошибкой.",
+                    f"metric_failed:{key}",
+                )
+                continue
+            if reply.get("ask"):
+                logger.warning("router then_metric asks metric=%s", key)
+                subject = str(reply["ask"].get("subject") or "")
+                current = _first_with_note(
+                    current,
+                    messages,
+                    f"Для {key} сервис анализа спрашивает, какая строка соответствует "
+                    f"понятию «{subject}»: спросите про {key} отдельно.",
+                    f"metric_needs_input:{key}",
+                )
+                continue
+            reply["assumptions"] = _union(
+                reply.get("assumptions"), [_assumption("metric_chosen", "metric", key)]
+            )
+            current = _merge_metric_replies(current, reply, messages)
+            taken += 1
+        logger.info("router then_metric merged metrics=%d asked=%d", taken, len(todo) + 1)
+        if definitions_failed:
+            current = _first_with_note(
+                current,
+                messages,
+                "Определения показателей не загрузились: подписи в ответе без них.",
+                "metric_definitions_unavailable",
+            )
+        return _metrics_note(current, messages, rest.unshown, rest.stop)
 
     async def _metric_path(
         route: RouteChoice,
@@ -4034,7 +4276,7 @@ def build_graph(
                 book_name=book_name,
                 mode=mode,
                 then=left,
-                metric2=route.metric2,
+                rest=route.rest,
             )
         metric = str(decision.get("key") or "")
         if decision.get("act") == "miss" and decision.get("reason") == "not_named":
@@ -4070,7 +4312,7 @@ def build_graph(
             mode=mode,
             then=left,
             metric=metric,
-            second_metric=route.metric2,
+            rest=route.rest,
             lost_note=_ONE_UNCLEAR if route.metric_promoted else _SECOND_UNCLEAR,
             definition_of=_known_definition(route.definitions),
             question=question,
@@ -4096,7 +4338,7 @@ def build_graph(
         catalog: list[dict[str, Any]] | None,
         chosen: bool = False,
         then: str = "",
-        metric2: str = "",
+        rest: MetricRest | None = None,
         answered: list[str] | None = None,
         rules_gap: list[Unmet] | None = None,
         prior: str = "",
@@ -4110,7 +4352,7 @@ def build_graph(
         человек в меню пути, ``False`` — код (единственный вариант меню, решение роутера).
         Это явный признак, а не вывод из ``route``: от него зависит, ответит ли путь
         «показатель» отказом без числа или уйдёт в ход строки.
-        ``then`` и ``metric2`` — что роутер понял до меню (только для пути «показатель»): их
+        ``then`` и ``rest`` — что роутер понял до меню (только для пути «показатель»): их
         принесла пауза меню видов в ``state.route``, когда путь выбрал человек (``route`` пуст).
         ``answered``: сюда кладётся, чем ответил ход: ключ пути или ``llm`` / ``rules`` — запасной
         путь (``books`` и ``other`` отвечают циклом модели, это их собственный путь).
@@ -4127,6 +4369,9 @@ def build_graph(
 
         # Вторая часть вопроса по роутеру: если путь выбрал человек, её принесла пауза меню видов.
         router_then = route.then if route is not None else then
+        # Показатели вопроса после первого: у роутера в ``route``, у выбора человека — в паузе.
+        rest = route.rest if route is not None else (rest or MetricRest())
+        router_then = metric_then(router_then, rest)
 
         async def by_metric(mode: str, miss: list[str]) -> PathResult | None:
             """Показатель для хода ``why`` / ``compare``: путь роутера или выбор человека."""
@@ -4177,7 +4422,7 @@ def build_graph(
                     chosen=chosen,
                     mode=metric_mode,
                     then=_unanswered_then(metric_mode, router_then),
-                    metric2=metric2,
+                    rest=rest,
                     preset=metric,
                     prior=prior,
                     miss=miss,
@@ -4201,10 +4446,13 @@ def build_graph(
             logger.warning("router path=metric fallback=row")
             if rules_gap is not None and router_then in ("why", "compare", "metric"):
                 # Вторая часть вопроса (или режим) после показателя без ответа: ход строки её не
-                # выполняет, ответ скажет об этом. «Ещё один показатель» — запись без режима.
+                # выполняет, ответ скажет об этом. «Ещё один показатель» — запись без режима;
+                # показатели списка при режиме — третьим полем записи.
                 reason = miss[-1] if miss else "no_payload"
                 rules_gap.append(
-                    (router_then, reason, "") if router_then != "metric" else ("", reason, "metric")
+                    (router_then, reason, "metric" if rest.more else "")
+                    if router_then != "metric"
+                    else ("", reason, "metric")
                 )
             lost = second_part(then) or (second_part(route.then) if route is not None else "")
             if lost:
@@ -4436,7 +4684,9 @@ def build_graph(
             if forced_kind:
                 # Человек выбрал путь в меню: тема и роутер этим ходом уже пройдены.
                 use_rules = False
-                unmet = _path_unmet(forced_kind, str(forced.get("then") or ""))
+                unmet = _path_unmet(
+                    forced_kind, metric_then(str(forced.get("then") or ""), _rest_of(forced))
+                )
                 if unmet:
                     # Путь без показателя не выполнит режим и вторую часть: ответ это скажет.
                     rules_gap.append(unmet)
@@ -4456,7 +4706,7 @@ def build_graph(
                     chosen=True,
                     rules_gap=rules_gap,
                     then=str(forced.get("then") or ""),
-                    metric2=str(forced.get("metric2") or ""),
+                    rest=_rest_of(forced),
                     metric=str(forced.get("metric") or ""),
                     row=str(forced.get("row") or ""),
                     answered=answered,
@@ -4965,7 +5215,6 @@ _KIND_CRITERIA = {
     "other": "строка, лист, книга или другое",
 }
 _METRIC_INSTRUCTIONS = "Какой показатель?"
-_METRIC2_INSTRUCTIONS = "Какой второй показатель?"
 _NAME_IT = "Не удалось выбрать показатель — назовите его по имени."
 _NOT_NAMED = "Не понял, про какой показатель вопрос: назовите его."
 # Показателя нет: причина → (текст, gap). Тексты и gap-имена — в одном месте (docs §6).
@@ -5011,6 +5260,7 @@ async def _choose_with_metrics(
     criteria: dict[str, str],
     names: dict[str, str],
     subject: str = "metric",
+    always: dict[str, str] | None = None,
 ) -> dict[str, Choice]:
     """Ответы CLM на ``fixed`` и по одному вопросу на каждое имя из ``names`` (имя → инструкция).
 
@@ -5018,15 +5268,18 @@ async def _choose_with_metrics(
     он размазывает вероятность между похожими метриками. Метрик больше MAX_OPTIONS — выбор
     в два запроса: первый — ``fixed`` и по вопросу на часть списка (``metric_1``…), второй —
     по одному вопросу на имя среди лидеров его частей. Метрик нет: только ``fixed``.
+    ``always``: один вариант сверх метрик («больше нет», цикл ``find_more_metrics``): он входит
+    в каждую часть и во второй запрос, иначе «нет» не сравнится с метриками чужих частей.
     """
     if not criteria:
         return await ranker.choose_many(question, fixed)
+    extra = always or {}
     ids = list(criteria)
-    if len(ids) <= MAX_OPTIONS:
+    if len(ids) + len(extra) <= MAX_OPTIONS:
         logger.info("%s parts count=1 %ss=%d", subject, subject, len(ids))
         return await ranker.choose_many(
             question,
-            {**fixed, **{name: (text, criteria) for name, text in names.items()}},
+            {**fixed, **{name: (text, {**extra, **criteria}) for name, text in names.items()}},
         )
     parts = [ids[i : i + _METRIC_PART_SIZE] for i in range(0, len(ids), _METRIC_PART_SIZE)]
     logger.info("%s parts count=%d %ss=%d", subject, len(parts), subject, len(ids))
@@ -5035,7 +5288,7 @@ async def _choose_with_metrics(
         {
             **fixed,
             **{
-                f"{name}_{number}": (text, {key: criteria[key] for key in part})
+                f"{name}_{number}": (text, {**extra, **{key: criteria[key] for key in part}})
                 for name, text in names.items()
                 for number, part in enumerate(parts, start=1)
             },
@@ -5047,7 +5300,8 @@ async def _choose_with_metrics(
         for number in range(1, len(parts) + 1):
             probabilities = first[f"{name}_{number}"].probabilities
             winners.append(max(probabilities, key=lambda key: probabilities[key]))
-        second_questions[name] = (text, {key: criteria[key] for key in winners})
+        pool = {**extra, **criteria}
+        second_questions[name] = (text, {key: pool[key] for key in winners})
     second = await ranker.choose_many(question, second_questions)
     return {**{name: first[name] for name in fixed}, **second}
 
@@ -5325,9 +5579,10 @@ async def judge_named(
     ``check_metrics_named`` (выбор роутера) и ``_metric_turn`` (выбор CLM после меню пути и без
     роутера). Исходы: ``name`` (имя целым словом, CLM не зовётся), ``clm`` (``p(yes)`` не ниже
     ``named_floor``), ``menu`` (от ``ask_floor`` до него; сбой CLM — тоже ``menu``), ``dropped``
-    (ниже). Слот ``metric2`` меню не получает: при сомнении и при сбое он ``dropped``.
+    (ниже). Слоты кроме ``metric`` меню не получают: при сомнении они ``dropped``, а при сбое
+    проверки — ``unverified`` (проверить нечем: показатель не берётся, но и не теряется молча).
     Все имена без целого слова уходят одним запросом ``choose_many`` (вопросы ``named`` и
-    ``named2``). Каждый исход — строка лога без текста вопроса; сбой — WARNING.
+    ``named_<слот>``). Каждый исход — строка лога без текста вопроса; сбой — WARNING.
     """
     outcomes: dict[str, str] = {}
     unnamed: dict[str, str] = {}
@@ -5346,19 +5601,19 @@ async def judge_named(
         answers = await ranker.choose_many(
             router_state(question, {}, prior),
             {
-                _NAMED_ASKS[slot]: (
+                _named_ask(slot): (
                     METRIC_NAMED_INSTRUCTIONS,
                     metric_named_criteria(criteria, definitions, metric),
                 )
                 for slot, metric in unnamed.items()
             },
         )
-        if any(_NAMED_ASKS[slot] not in answers for slot in unnamed):
+        if any(_named_ask(slot) not in answers for slot in unnamed):
             # Клиент CLM не ответил на заданный вопрос: это сбой CLM, а не «нет».
             reason = "answer_missing"
             raise ModelError("answer to the named question is missing")
         probabilities = {
-            slot: answers[_NAMED_ASKS[slot]].probabilities.get("yes", 0.0) for slot in unnamed
+            slot: answers[_named_ask(slot)].probabilities.get("yes", 0.0) for slot in unnamed
         }
     except ModelError as exc:
         cause = exc.__cause__ or exc
@@ -5369,7 +5624,9 @@ async def judge_named(
         p_yes = probabilities.get(slot, 0.0)
         where = f"slot={slot} metric={metric} p={p_yes:.2f}"
         if failed:
-            outcome = "menu" if slot == "metric" else "dropped"
+            # Проверить нельзя: первый показатель идёт в меню, остальные не берутся и не
+            # отбрасываются молча — вызывающий назовёт их в ответе (``unverified``).
+            outcome = "menu" if slot == "metric" else "unverified"
             logger.warning(
                 "metric named outcome=%s %s reason=%s error=%s", outcome, where, reason, failed
             )
@@ -5397,6 +5654,89 @@ def metric_menu_keys(taken: str, runner_up: str, named: str = "") -> list[str]:
     return [taken, runner_up] if runner_up and runner_up != taken else [taken]
 
 
+def metrics_limit(settings: Settings, catalog: int) -> Callable[[int], int]:
+    """Потолок показателей в вопросе по бюджету хода: функция от числа найденных кодом.
+
+    Шаг цикла — один запрос CLM или два: два, если каталог с вариантом «больше нет» не влезает в
+    один вопрос (``_choose_with_metrics``). Показатели, названные в вопросе дословно, шагов CLM
+    не стоят, поэтому потолок зависит от их числа (``Settings.metric_list_limit``). Одно место
+    для агента и для оценки роутера; числа в настройках нет.
+    """
+    steps = 1 if catalog + 1 <= MAX_OPTIONS else 2
+    return lambda free: settings.metric_list_limit(steps, free)
+
+
+async def find_more_metrics(
+    ranker: Any,
+    question: str,
+    prior: str,
+    criteria: dict[str, str],
+    found: list[str],
+    margins: Margins,
+    limit: int,
+) -> tuple[list[str], str]:
+    """Цикл «какой ещё показатель спрошен, кроме уже найденных»: ``(новые показатели, причина)``.
+
+    ``found`` — найденные кодом (названные в вопросе дословно, ``verbatim_metrics``) и первый
+    показатель: цикл ищет только остальные, названные по смыслу.
+
+    Каждый шаг — вопрос CLM с вариантами «остальные показатели каталога» и «больше нет»
+    (``MORE_NONE``): список растёт, пока ответ не «больше нет» (``STOP_NONE_LEFT``). Число
+    шагов не больше ``limit`` — потолок из бюджета хода (``Settings.metric_list_limit``): упёрлись
+    в него — ``STOP_CEILING``; сбой CLM на шаге — ``STOP_CLM_FAILED``, найденное остаётся.
+    Неуверенный ответ (меню или нет лидера: ни «больше нет», ни показатель с запасом) — не
+    «больше нет», а отдельная причина ``STOP_UNSURE``: найденные остаются, ответ говорит, что
+    полноту списка проверить не удалось (WARNING). Названность найденных проверяет вызывающий
+    (``judge_named``), здесь её нет. Каждый шаг — строка лога без текста вопроса.
+    """
+    more: list[str] = []
+    for step in range(1, limit + 1):
+        left = {key: text for key, text in criteria.items() if key not in found and key not in more}
+        if not left:
+            logger.info("router metrics step=%d stop reason=catalog_exhausted", step)
+            return more, STOP_NONE_LEFT
+        try:
+            answers = await _choose_with_metrics(
+                ranker,
+                router_state(question, criteria, prior, [*found, *more]),
+                {},
+                left,
+                {"more": MORE_INSTRUCTIONS},
+                subject="more",
+                always={MORE_NONE: MORE_NONE_TEXT},
+            )
+        except TooManyOptionsError:
+            # Ошибка агента, а не сбой CLM: вопрос не уместился в протокол.
+            logger.error("router metrics step=%d failed reason=too_many_options", step)
+            return more, STOP_CLM_FAILED
+        except ModelError as exc:
+            logger.warning(
+                "router metrics step=%d failed error=%s:%s",
+                step,
+                type(exc).__name__,
+                str(exc)[:120],
+            )
+            return more, STOP_CLM_FAILED
+        decision = decide_margin(
+            answers["more"].probabilities, {*left, MORE_NONE}, menu_open=False, margins=margins
+        )
+        act = decision.get("act")
+        key = str(decision.get("key") or "") if act == "take" else ""
+        if key in left:
+            logger.info("router metrics step=%d taken metric=%s act=%s", step, key, act)
+            more.append(key)
+            continue
+        if key == MORE_NONE:
+            logger.info("router metrics step=%d stop reason=none_left", step)
+            return more, STOP_NONE_LEFT
+        # Неуверенный ответ (меню или нет лидера): это не «больше нет». Показатели, взятые до
+        # него, остаются, а ответ говорит, что полноту списка проверить не удалось.
+        logger.warning("router metrics step=%d stop reason=unsure_%s", step, act)
+        return more, STOP_UNSURE
+    logger.warning("router metrics stop reason=ceiling limit=%d found=%d", limit, len(more))
+    return more, STOP_CEILING
+
+
 async def check_metrics_named(
     ranker: Any,
     question: str,
@@ -5405,25 +5745,36 @@ async def check_metrics_named(
     route: RouteChoice,
     named_floor: float,
     ask_floor: float,
+    *,
+    margins: Margins,
+    limit: Callable[[int], int],
 ) -> RouteChoice:
-    """Показатель роутера берётся, только если он назван в вопросе или в прошлом ходе.
+    """Показатели вопроса: первый и остальные, каждый — только названный и ни один не теряется.
+
+    Сначала код собирает все показатели, названные в вопросе дословно (``verbatim_metrics``), в
+    порядке появления: дословно названный не теряется, как бы ни ответила CLM. Цикл
+    ``find_more_metrics`` ищет только остальные, названные по смыслу. ``limit(free)`` — потолок
+    показателей по числу найденных кодом (``metrics_limit``): шаги CLM считаются только те,
+    что реально нужны.
+
+    Одно правило: всё, что вошло в «спрошенное» (показатель роутера, названные дословно,
+    найденные циклом), становится первым показателем, элементом ``rest.more``, элементом
+    ``rest.unshown`` (названо в ответе, WARNING) или отброшено проверкой «назван ли» (строка
+    лога). Тихих выходов нет.
 
     Роутер берёт показатель и там, где его не называли (19 из 80 вопросов базового прогона 6в:
-    «почему выручка упала» → DSCR). Проверяются ``metric`` (решение ``take``) и ``metric2``
-    (только при ``then=metric``: иначе он не часть вопроса, ``second_metric``). Правило
-    ``judge_named``; здесь — что делать с исходом.
+    «почему выручка упала» → DSCR). Правило названности — ``judge_named``; здесь — что делать с
+    исходом. Первый показатель — по порядку вопроса, если роутерный назван дословно; роутерный
+    без имени проверяет ``judge_named``: ``dropped`` — первым становится следующий названный
+    (``RouteChoice.metric_promoted``), ``menu`` (и сбой CLM) — меню с названным в начале, и
+    названные остаются в списке (выбранный человеком уходит из него при продолжении).
+    Роутер показателя не взял — первым становится первый названный дословно или найденный
+    циклом.
 
-    Виды: ``metric`` / ``why`` / ``compare`` взяты роутером — проверяются оба показателя.
-    Меню пути с такими видами (или единственный такой вариант) уносит в паузу ``metric2``:
-    проверяется только он. Остальным путям показатели роутера не нужны.
-
-    ``metric`` не назван (``dropped``): ``act: miss``, ``reason: not_named``, ``metric2`` пуст;
-    ``menu`` (и сбой CLM): ``act: menu`` с ``metric_menu_keys``. Если ``metric2`` назван (по
-    имени или подтверждён CLM), а ``metric`` нет: при ``dropped`` ``metric2`` становится
-    ``metric``, а потеря первого говорит об этом (``RouteChoice.metric_promoted``; INFO
-    ``metric named promoted=metric2``), при ``menu`` он первый пункт меню.
-    ``metric2`` без имени при сомнении или сбое отбрасывается: вторая часть теряется, как при
-    ``second_not_taken``.
+    Виды: ``metric`` / ``why`` / ``compare`` взяты роутером — проверяются все показатели.
+    Меню пути с такими видами (или единственный такой вариант) уносит в паузу все названные:
+    первый после меню выбирает CLM (место первого в потолке занято). Остальным путям
+    показатели роутера не нужны.
     """
     decision = route.metric_decision
     kind = route.kind_decision
@@ -5431,52 +5782,141 @@ async def check_metrics_named(
     if kind.get("act") == "take" and kind.get("key") in METRIC_KINDS:
         taken_path = True
     elif kind.get("act") == "menu" and any(key in METRIC_KINDS for key in keys):
-        # Выбор пути за человеком; показатель роутера в паузу не идёт, а ``metric2`` идёт.
+        # Выбор пути за человеком; показатели роутера в паузу идут общим списком.
         taken_path = False
     else:
         logger.info("metric named skipped reason=kind_not_metric")
         return route
-    # Слот → показатель, который роутер взял.
-    asked: dict[str, str] = {}
-    if taken_path and decision.get("act") == "take" and decision.get("key") in route.definitions:
-        asked["metric"] = str(decision["key"])
-    if route.then == "metric" and route.metric2 and route.metric2 != asked.get("metric"):
-        asked["metric2"] = route.metric2
-    if not asked:
+    if not route.definitions:
         logger.info("metric named skipped reason=no_metric_taken")
         return route
+    router_first = ""
+    if decision.get("act") == "take" and decision.get("key") in route.definitions:
+        router_first = str(decision["key"])
+    named_in_question = verbatim_metrics(criteria, question)
+    promotable = (
+        taken_path and decision.get("act") != "menu" and decision.get("reason") != "not_named"
+    )
+    updated = route
+    first = ""
+    if taken_path and router_first in named_in_question and router_first:
+        # Роутерный показатель назван дословно: первым идёт самый ранний в вопросе (порядок ответа
+        # — порядок вопроса), роутерный остаётся среди названных.
+        first = named_in_question[0]
+        if first != router_first:
+            logger.info(
+                "metric named first=question_order metric=%s router=%s", first, router_first
+            )
+            updated = replace(route, metric_decision={"act": "take", "key": first}, metric=first)
+    elif taken_path and router_first:
+        first = router_first
+    elif promotable and named_in_question:
+        # Роутер показателя не взял, а в вопросе он назван дословно: его берёт код.
+        first = named_in_question[0]
+        logger.info("metric named promoted=verbatim metric=%s", first)
+        updated = replace(route, metric_decision={"act": "take", "key": first}, metric=first)
+    # Меню видов: показатель роутера не первый (первого выбирает человек), а один из спрошенных.
+    router_extra = [router_first] if router_first and not taken_path else []
+    coded = [
+        key
+        for key in dict.fromkeys([*router_extra, *named_in_question])
+        if key != first
+    ]
+    # Первый показатель (взятый, из меню человека, найденный позже) занимает место в потолке и
+    # шагов цикла не стоит.
+    first_exists = bool(first) or decision.get("act") == "menu" or not taken_path
+    free = len(coded) + (1 if first_exists else 0)
+    ceiling = limit(free)
+    # Шагов цикла ровно столько, сколько заложено в бюджет: по одному на каждый ещё нужный
+    # показатель и один на «больше нет»; нет шагов — упёрлись в потолок, не спрашивая CLM.
+    steps = ceiling - free + 1
+    if coded or first:
+        logger.info("router metrics verbatim count=%d", len(named_in_question))
+    if steps > 0:
+        extra, stop = await find_more_metrics(
+            ranker, question, prior, criteria, [*([first] if first else []), *coded], margins, steps
+        )
+    else:
+        logger.warning("router metrics stop reason=ceiling limit=%d found=%d", ceiling, free)
+        extra, stop = [], STOP_CEILING
+    found = [*coded, *extra]
+    # Слот → показатель. ``metric`` — первый (ему возможно меню); остальные слоты — ``more_N``.
+    asked: dict[str, str] = {}
+    if first and taken_path:
+        asked["metric"] = first
+    for number, key in enumerate(found, start=1):
+        asked[f"more_{number}"] = key
+    stop_mark = "" if stop == STOP_NONE_LEFT else stop
+    if not asked:
+        logger.info("metric named skipped reason=no_metric_taken")
+        return replace(route, rest=MetricRest(stop=stop_mark))
     outcomes = await judge_named(
         ranker, question, prior, criteria, route.definitions, asked, named_floor, ask_floor
     )
-    metric2 = route.metric2
-    if "metric2" in outcomes and outcomes["metric2"] == "dropped":
-        metric2 = ""
-    if not taken_path:
-        return replace(route, metric2=metric2)
-    first = outcomes.get("metric")
-    if first in ("name", "clm", None):
-        return replace(route, metric2=metric2)
-    # Второй показатель, названный (по имени или подтверждённый CLM), заменяет не названный первый.
-    by_name = metric2 if outcomes.get("metric2") in ("name", "clm") else ""
-    taken = asked["metric"]
-    if first == "dropped":
-        if by_name:
-            logger.info("metric named promoted=metric2 metric=%s", by_name)
-            return replace(
-                route,
-                metric_decision={"act": "take", "key": by_name},
-                metric2="",
-                metric=by_name,
-                metric_promoted=True,
+    named: list[str] = []
+    unverified: list[str] = []
+    for number, key in enumerate(found, start=1):
+        verdict = outcomes.get(f"more_{number}")
+        if verdict in ("name", "clm"):
+            named.append(key)
+        elif verdict == "unverified":
+            # Проверка «назван ли» не состоялась: показатель не берём, но называем в ответе.
+            logger.warning(
+                "router metrics unverified metric=%s reason=name_check_failed", key
             )
-        return replace(
-            route, metric_decision={"act": "miss", "reason": "not_named"}, metric2=""
+            unverified.append(key)
+    shown_first = bool(first) and taken_path
+    if shown_first:
+        verdict = outcomes["metric"]
+        if verdict == "dropped":
+            shown_first = False
+            if named:
+                promoted, named = named[0], named[1:]
+                logger.info("metric named promoted=more metric=%s", promoted)
+                updated = replace(
+                    route,
+                    metric_decision={"act": "take", "key": promoted},
+                    metric=promoted,
+                    metric_promoted=True,
+                )
+                shown_first = True
+            else:
+                updated = replace(route, metric_decision={"act": "miss", "reason": "not_named"})
+        elif verdict == "menu":
+            by_name = named[0] if named else ""
+            menu = metric_menu_keys(first, route.metric_runner_up, by_name)
+            # Названный в вопросе стоит в меню первым, но и в списке остаётся: если человек выберет
+            # другой пункт, названный считается следом (выбранный уходит из списка при продолжении).
+            updated = replace(route, metric_decision={"act": "menu", "keys": menu})
+    elif promotable and not first and named:
+        # Роутер показателя не взял, а цикл нашёл названный по смыслу: первым берём его.
+        promoted, named = named[0], named[1:]
+        logger.info("metric named promoted=more metric=%s", promoted)
+        updated = replace(
+            route, metric_decision={"act": "take", "key": promoted}, metric=promoted
         )
-    menu = metric_menu_keys(taken, route.metric_runner_up, by_name)
-    if by_name:
-        # Назван один показатель — он в меню первый, а второй части больше нет.
-        metric2 = ""
-    return replace(route, metric_decision={"act": "menu", "keys": menu}, metric2=metric2)
+        shown_first = True
+    if not taken_path and len(named) < 2:
+        # Меню видов: единственный названный показатель — это и есть первый, его выберет человек
+        # в меню (подпись строки «DSCR covenant minimum» не даёт второго показателя «и DSCR»).
+        named = []
+    # Место первого показателя (взятого, из меню, найденного или за человеком) занято в потолке.
+    holds_first = (
+        shown_first or updated.metric_decision.get("act") == "menu" or not taken_path
+    )
+    capacity = max(ceiling - (1 if holds_first else 0), 0)
+    more, over = named[:capacity], named[capacity:]
+    for key in over:
+        logger.warning("router metrics unshown metric=%s reason=ceiling", key)
+    unshown = [*over, *unverified]
+    rest = MetricRest(more=more, unshown=unshown, stop=stop_mark)
+    logger.info(
+        "router metrics count=%d stopped=%s unshown=%d",
+        len(more) + (1 if shown_first else 0),
+        stop,
+        len(unshown),
+    )
+    return replace(updated, rest=rest)
 
 
 async def route_question(
@@ -5490,15 +5930,18 @@ async def route_question(
     *,
     named_floor: float,
     ask_floor: float,
+    metrics_limit: Callable[[int], int],
 ) -> RouteChoice:
-    """Один запрос CLM: ``kind``, ``then`` и, если есть ``criteria``, показатели.
+    """Один запрос CLM: ``kind``, ``then`` и, если есть ``criteria``, первый показатель.
 
     Вызывается из графа и из скрипта оценки роутера: оценка идёт по тому же коду, что и агент.
     ``metrics_skipped`` — почему показателей нет (``RouteChoice.metrics_skipped``).
     ``prior`` — текст прошлого хода от ``prior_follows`` (пусто — прошлого нет). Состояние для
     CLM: список показателей (если он есть), прошлый ход и вопрос (``router_state``).
     Показатель, которого в вопросе нет, не берётся (``check_metrics_named``, пороги ``named_floor``
-    и ``ask_floor``): одно место и для агента, и для оценки роутера.
+    и ``ask_floor``): одно место и для агента, и для оценки роутера. Остальные показатели вопроса
+    находит цикл «какой ещё» (``find_more_metrics``), ``metrics_limit`` — потолок показателей в
+    вопросе (``Settings.metric_list_limit``).
     """
     answers = await _choose_with_metrics(
         ranker,
@@ -5508,16 +5951,27 @@ async def route_question(
             "then": (THEN_INSTRUCTIONS, THEN_CRITERIA),
         },
         criteria,
-        {"metric": _METRIC_INSTRUCTIONS, "metric2": _METRIC2_INSTRUCTIONS},
+        {"metric": _METRIC_INSTRUCTIONS},
     )
     route = build_route(answers, definitions, margins, metrics_skipped)
     return await check_metrics_named(
-        ranker, question, prior, criteria, route, named_floor, ask_floor
+        ranker,
+        question,
+        prior,
+        criteria,
+        route,
+        named_floor,
+        ask_floor,
+        margins=margins,
+        limit=metrics_limit,
     )
 
 
-# Имена вопросов «назван ли показатель» в запросе CLM: слот показателя → имя вопроса.
-_NAMED_ASKS = {"metric": "named", "metric2": "named2"}
+def _named_ask(slot: str) -> str:
+    """Имя вопроса «назван ли показатель» в запросе CLM по слоту: ``metric`` → ``named``."""
+    return "named" if slot == "metric" else f"named_{slot}"
+
+
 # Предел длины X-User-Id у сервиса анализа.
 _ACTOR_LIMIT = 128
 # Статусы, которыми сервис доказанно отказал до записи: только они закрывают паузу.
@@ -5658,13 +6112,13 @@ def _metric_menu_payload(
     book_name: str,
     mode: str = "",
     then: str = "",
-    metric2: str = "",
+    rest: MetricRest | None = None,
 ) -> dict[str, Any]:
     """Ход встаёт на вопрос «какой показатель»: меню из ``menu`` или подтверждение одного.
 
     ``mode``: режим хода (``why`` или ``compare``), который доживёт до ответа человека.
-    ``then`` и ``metric2``: вторая часть вопроса, которую ход не ответит (см.
-    ``_unanswered_then``), и второй показатель; они живут в ``ask`` до ответа человека.
+    ``then`` и ``rest``: вторая часть вопроса, которую ход не ответит (см. ``_unanswered_then``),
+    и остальные показатели; они живут в ``ask`` до ответа человека.
     """
     ask = {
         # Один вариант: вопрос-подтверждение, а не меню из одного пункта.
@@ -5679,7 +6133,7 @@ def _metric_menu_payload(
     return _ask_payload(
         state,
         messages,
-        _ask_with_mode(ask, mode, then, metric2),
+        _ask_with_mode(ask, mode, then, rest),
         _metric_ask_text(ask),
         job_id=job_id,
         book_name=book_name,
@@ -5714,33 +6168,42 @@ def _unanswered_then(mode: str, then: str) -> str:
 
 
 def _ask_with_mode(
-    ask: dict[str, Any], mode: str, then: str = "", metric2: str = ""
+    ask: dict[str, Any], mode: str, then: str = "", rest: MetricRest | None = None
 ) -> dict[str, Any]:
-    """Пауза несёт режим хода, вторую часть вопроса и второй показатель.
+    """Пауза несёт режим хода, вторую часть вопроса и остальные показатели (``rest``).
 
     После ответа человека их читает ``_ask_mode``. Единственное место, где они пишутся в ``ask``.
-    Без режима живёт только ``then=metric`` с ``metric2``: второй показатель считается после
-    первого. Иная вторая часть без режима в паузе жить не может.
+    Без режима живёт только ``then=metric`` со списком: показатели считаются после первого.
+    Иная вторая часть без режима в паузе жить не может. Список в паузе с режимом ``why`` /
+    ``compare`` доживает тоже: ответ после паузы назовёт его, но не посчитает.
     """
-    then = second_part(then)
+    rest = rest or MetricRest()
+    # В паузу пишется то, что сказал роутер (``then``), а не «метрика из-за списка»: человек в
+    # меню может выбрать показатель из списка, тогда в списке ничего не остаётся (``_after_first``).
+    effective = metric_then(then, rest)
     carried = {**ask, "mode": mode} if mode else dict(ask)
-    if not then:
+    if not effective:
+        if rest:
+            # Показателей к счёту нет, но причина (потолок, сбой CLM) должна дожить до ответа.
+            carried.update(rest.to_ask())
         return carried
     if mode:
-        logger.info("router then skipped then=%s reason=paused", then)
-        carried["then"] = then
+        logger.info("router then skipped then=%s reason=paused", effective)
+        if second_part(then):
+            carried["then"] = then
+        carried.update(rest.to_ask())
         return carried
-    if then != "metric":
+    if effective != "metric":
         # Пауза без режима вторую часть не несёт: продолжение её не скажет.
-        logger.warning("router then lost then=%s reason=pause_without_mode", then)
+        logger.warning("router then lost then=%s reason=pause_without_mode", effective)
         return carried
-    carried["then"] = then
-    if metric2:
-        carried["metric2"] = metric2
+    if second_part(then):
+        carried["then"] = then
+    carried.update(rest.to_ask())
     logger.info(
-        "router then carried_in_pause then=%s metric2=%s kind=%s",
-        then,
-        metric2 or "-",
+        "router then carried_in_pause then=%s metrics=%s kind=%s",
+        effective,
+        ",".join(rest.more) or "-",
         carried.get("kind"),
     )
     return carried
@@ -5906,8 +6369,8 @@ def _path_unmet(path: str, then: str) -> Unmet | None:
 
     Путь ``metric`` / ``why`` / ``compare`` вторую часть выполняет (``_metric_turn``). Остальные
     (``row``, ``overview``, ``books``, ``other``) нет: «почему» и «сравни» становятся режимом
-    невыполненного, «и ещё один показатель» (``then=metric``) — второй частью. ``metric2`` без
-    ``then=metric`` второй частью не считается (``routing.second_metric``). Нечего терять —
+    невыполненного, «и ещё один показатель» (``then=metric``, в том числе по списку показателей:
+    ``routing.metric_then``) — второй частью. Нечего терять —
     ``None``. Одно место для обычного меню пути и меню «показатель или строка».
     """
     if path in METRIC_KINDS:
@@ -6085,6 +6548,58 @@ def _first_with_note(
     noted["messages"] = [*messages, {"role": "assistant", "content": text}]
     noted["gaps"] = [*list(first.get("gaps") or []), gap]
     return noted
+
+
+_METRICS_STOP_NOTES = {
+    STOP_CEILING: (
+        "Показатели в одном вопросе считаю не больше определённого числа за ход: "
+        "если спросили ещё, спросите про них отдельно.",
+        "metrics_ceiling",
+    ),
+    STOP_CLM_FAILED: (
+        "Не удалось проверить, нет ли в вопросе ещё показателей: "
+        "если они были, спросите про них отдельно.",
+        "metrics_clm_failed",
+    ),
+    STOP_UNSURE: (
+        "Не уверен, нет ли в вопросе ещё показателей: если они были, спросите про них отдельно.",
+        "metrics_unsure",
+    ),
+}
+
+
+def _metrics_note(
+    payload: dict[str, Any],
+    messages: list[dict[str, Any]],
+    hidden: list[str],
+    stop: str,
+    *,
+    shown_note: bool = False,
+) -> dict[str, Any]:
+    """Показатели вопроса, которых в ответе нет: имена, причина и gap (одно место).
+
+    ``hidden`` — названные в вопросе показатели, которые не посчитаны (сверх потолка или в ответе
+    режима «почему» / «сравнить»). ``stop`` — почему цикл «какой ещё» встал не от «больше нет»:
+    потолок шагов или сбой CLM. Нечего сказать — ответ как был. На паузе (``ask``) строка не
+    пишется: список ждёт в ней. ``shown_note``: ``hidden`` — не посчитанные в режиме, а не
+    сверх потолка.
+    """
+    if payload.get("ask"):
+        return payload
+    out = payload
+    if hidden:
+        names = ", ".join(hidden)
+        text = (
+            f"Показатели {names} в этом ответе не посчитаны: спросите про них отдельно."
+            if shown_note
+            else f"Показатели {names} не показаны: спросите про них отдельно."
+        )
+        out = _first_with_note(out, messages, text, f"metrics_not_shown:{names}")
+    if stop in _METRICS_STOP_NOTES:
+        text, gap = _METRICS_STOP_NOTES[stop]
+        logger.warning("router metrics note reason=%s", stop)
+        out = _first_with_note(out, messages, text, gap)
+    return out
 
 
 def _merge_metric_replies(
