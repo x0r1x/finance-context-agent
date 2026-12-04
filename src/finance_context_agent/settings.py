@@ -40,6 +40,7 @@ _BLANK_FLOATS = (
     "ranker_pick_gap",
     "ranker_menu_floor",
     "row_verify_floor",
+    "row_verify_sure",
     "follow_floor",
     "why_direction_floor",
     "pick_words_floor",
@@ -176,6 +177,12 @@ class Settings(BaseSettings):
     # «есть ли такая строка» не ниже этого числа. Замер на настроечной части: у всех 23 верных
     # выборов p(yes) не ниже 0,257, у 3 из 6 отсутствующих строк ниже 0,25 (docs/roadmap.md).
     row_verify_floor: float = Field(default=0.25, ge=0, le=1)
+    # Верхняя граница проверки строки по смыслу: от этого числа «да» — ответ без переспроса, между
+    # ``row_verify_floor`` и этим числом человека спрашивают («Вы про «X»?»), ниже нижней — «строки
+    # нет». Замер — .tmp/eval-out/rowsel-ctx-verify-tune3.jsonl (tune3, 30 вопросов без совпадения
+    # по словам): при 0,6 ответом идут 5 верных из 16 и 0 неверных из 14, при 0,5 проходит один
+    # неверный.
+    row_verify_sure: float = Field(default=0.6, ge=0, le=1)
     # Прошлый ход (фаза 6б, шаги 3–4): идёт в текст роутера и поиска строки, если вероятность
     # ответа «да» на вопрос «продолжает ли вопрос прошлый» не ниже этого числа. Замер на tune3
     # (76 вопросов, d1-3B): при 0,2 верный вид 51, неверно принятых 11 (docs/roadmap.md).
@@ -270,6 +277,11 @@ class Settings(BaseSettings):
             raise ValueError(
                 "ranker_menu_floor must not exceed ranker_pick_floor: "
                 f"{self.ranker_menu_floor} > {self.ranker_pick_floor}"
+            )
+        if self.row_verify_floor > self.row_verify_sure:
+            raise ValueError(
+                "row_verify_floor must not exceed row_verify_sure: "
+                f"{self.row_verify_floor} > {self.row_verify_sure}"
             )
         # В вопросе «ответ на меню словами» к строкам меню добавляются показатель («показатель или
         # строка»), «0» и «новый вопрос»: три варианта сверх ``ranker_menu_cap``.

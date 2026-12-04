@@ -57,6 +57,9 @@ from finance_context_agent.routing import (
     PICK_NONE,
     PICK_WORDS_INSTRUCTIONS,
     ROUTE_PICK,
+    ROW_PLACE_ASK,
+    ROW_VERIFY_ASK,
+    ROW_VERIFY_DECLINE,
     THEN_CRITERIA,
     THEN_INSTRUCTIONS,
     WHY_DIRECTION_ASK,
@@ -74,6 +77,10 @@ from finance_context_agent.routing import (
     pick_words_state,
     prior_texts,
     router_state,
+    row_place_ask,
+    row_place_text,
+    row_verify_ask,
+    row_verify_text,
     second_part,
     why_direction_ask,
     why_direction_state,
@@ -159,6 +166,10 @@ class AgentState(TypedDict, total=False):
     # в конце): {"job_id", "question", "kind", "metric", "row"}. Живёт дольше хода:
     # ``new_turn_input`` его не сбрасывает. Ход без пути роутера пишет [].
     prior_turns: list[dict[str, str]]
+    # Текст прошлого хода, который прошёл «продолжает ли» в этом ходе (``prior_follows``). Нужен,
+    # чтобы ход после меню (пути, показателя, «показатель или строка») шёл с тем же прошлым ходом,
+    # что и без меню. Живёт один ход: ``new_turn_input`` его сбрасывает, ``ask_user`` переносит.
+    turn_prior: str
 
 
 def build_graph(
@@ -1460,6 +1471,7 @@ def build_graph(
             direction,
             chosen.get("via", "-"),
         )
+        _resume_prior(state, WHY_DIRECTION_ASK, used=False)
         messages.append({"role": "user", "content": text})
         job_id = str(state.get("job_id") or "")
         book_name = str(state.get("book_name") or "")
@@ -1500,6 +1512,139 @@ def build_graph(
             # Ход без строки (меню «почему» без пути строки) в прошлые ходы не пишется.
             "prior_turns": _next_priors(state.get("prior_turns"), entry, settings.prior_turns),
         }
+
+    def _resume_prior(state: dict[str, Any], kind: str, *, used: bool = True) -> str:
+        """Прошлый ход, который прошёл «продолжает ли» до меню; ход после меню берёт его же.
+
+        Решение о прошлом ходе принято один раз, до паузы (``_router_turn``); повторно CLM не
+        спрашиваем, а то, что человек выбрал в меню, прошлым ходом не заменяет. ``used=False``:
+        ход после этого меню прошлый ход не читает (показатель, направление «почему»): лог
+        говорит ``unused``, а не ``kept``.
+        """
+        prior = str(state.get("turn_prior") or "")
+        status = ("kept" if prior else "none") if used else "unused"
+        logger.info("menu resume prior=%s kind=%s", status, kind)
+        return prior
+
+    def _row_verify_lost(ask: dict[str, Any], reason: str) -> list[str]:
+        """Меню закрыто без строки: режим и вторая часть вопроса не выполнены, это в логе.
+
+        Возвращает их имена (для gaps отказа); новый вопрос после меню их только логирует.
+        """
+        _lost_second_part(ask, reason)
+        why, compare, left, _metric2 = _resumed(ask)
+        lost = list(dict.fromkeys(part for part in (_mode_name(why, compare), left) if part))
+        if lost:
+            logger.warning(
+                "row verify second part lost reason=%s parts=%s", reason, ",".join(lost)
+            )
+        return lost
+
+    async def _row_verify_reply(
+        state: dict[str, Any],
+        ask: dict[str, Any],
+        text: str,
+        messages: list[dict[str, Any]],
+        owner: str,
+    ) -> dict[str, Any]:
+        """Ответ на меню строки: «Вы про строку X?» (``row_verify``) или место (``row_place``).
+
+        Да или выбранное место — строка читается с исходным вопросом и прошлым ходом, нет
+        (только у ``row_verify``) — закрыто. Не ответ на меню (новый вопрос, номер вне меню)
+        закрывает паузу, текст идёт новым вопросом.
+        """
+        kind = str(ask.get("kind") or ROW_VERIFY_ASK)
+        chosen = await _pick_reply(text, ask, state)
+        if chosen is None:
+            logger.info("ask closed reason=not_a_choice kind=%s", kind)
+            _row_verify_lost(ask, "not_a_choice")
+            return {
+                **new_turn_input(text),
+                "messages": messages,
+                "ask": {},
+                "user_question": "",
+                "asked_questions": [],
+            }
+        job_id = str(state.get("job_id") or "")
+        book_name = str(state.get("book_name") or "")
+        via = chosen.get("via", "-")
+        if chosen["kind"] != "set" or chosen["option"].get("kind") == ROW_VERIFY_DECLINE:
+            logger.info("ask closed reason=declined kind=%s via=%s", kind, via)
+            lost = _row_verify_lost(ask, "declined")
+            return {
+                "ask": {},
+                "user_question": "",
+                "asked_questions": [],
+                **_spoken(
+                    messages,
+                    _ROW_DECLINED,
+                    steps=list(state.get("steps") or []),
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=list(state.get("evidence") or []),
+                    gaps=[
+                        f"declined:{kind}",
+                        *[f"then_unanswered:{part}" for part in lost],
+                    ],
+                ),
+                "prior_turns": [],
+            }
+        label = str(chosen["option"].get("row") or "")
+        logger.info(
+            "ask answered kind=%s choice=%s via=%s",
+            kind,
+            "place" if kind == ROW_PLACE_ASK else "yes",
+            via,
+        )
+        # Подпись берётся из каталога; пропала из книги — поиск по словам с тем же прошлым ходом.
+        prior = _resume_prior(state, kind)
+        option = chosen["option"]
+        place = (
+            {"sheet": str(option.get("sheet") or ""), "section": str(option.get("section") or "")}
+            if kind == ROW_PLACE_ASK
+            else None
+        )
+        messages.append({"role": "user", "content": text})
+        question = str(state.get("question") or "")
+        picked = await _row_turn(
+            state,
+            messages,
+            question=question,
+            job_id=job_id,
+            book_name=book_name,
+            owner=owner,
+            routed=True,
+            row_label=label,
+            row_outcome="ask",
+            row_place=place,
+            prior=prior,
+        )
+        if picked is None:
+            # Защитная ветка: ``_row_turn`` без книги; пауза без книги не возникает.
+            logger.warning("row verify resume failed reason=no_row")
+            picked = _spoken(
+                messages,
+                _UNCLEAR,
+                steps=list(state.get("steps") or []),
+                job_id=job_id,
+                book_name=book_name,
+                evidence=list(state.get("evidence") or []),
+                gaps=["row_not_found"],
+            )
+        picked.pop("row_not_found", None)
+        row_label = str(picked.pop("row_label", "") or "")
+        # Режим «почему» или «сравни», с которым вопрос встал на паузу, ход строки не выполнил.
+        why, compare, left, _metric2 = _resumed(ask)
+        mode = _mode_name(why, compare)
+        if mode or left:
+            picked = _unmet_answer(picked, messages, [(mode, "no_payload", left)])
+        # ``gaps`` пустые: пауза выбора места держала ``row_places``, ответ их не наследует.
+        done: dict[str, Any] = {"ask": {}, "user_question": "", "gaps": [], **picked}
+        if picked.get("ask"):
+            return done
+        entry = _prior_turn("row", picked, job_id=job_id, question=question, row=row_label)
+        done["prior_turns"] = _next_priors(state.get("prior_turns"), entry, settings.prior_turns)
+        return done
 
     async def ask_user(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
         # interrupt() первой строкой: LangGraph повторяет узел с начала при продолжении.
@@ -1550,8 +1695,10 @@ def build_graph(
             logger.info("ask answered kind=%s choice=%s", ROUTE_PICK, path)
             question = str(state.get("question") or "")
             # Исходный вопрос идёт выбранным путём; меню и номер в историю модели не попадают.
+            # Прошлый ход (решение «продолжает ли» до меню) идёт с ним: ход после меню не беднее.
             return {
                 **new_turn_input(question),
+                "turn_prior": _resume_prior(state, ROUTE_PICK),
                 "messages": list(state.get("messages") or []),
                 "ask": {},
                 "user_question": "",
@@ -1570,10 +1717,16 @@ def build_graph(
         if ask.get("kind") == WHY_DIRECTION_ASK:
             # Направление «почему» про строку не зависит от сервиса анализа: разбор идёт и без него.
             return await _why_direction_reply(state, ask, text, messages)
+        if ask.get("kind") in (ROW_VERIFY_ASK, ROW_PLACE_ASK):
+            # «Вы про строку X?» и выбор места не зависят от сервиса анализа и флага роутера.
+            return await _row_verify_reply(state, ask, text, messages, owner)
         picked = await _pick_reply(text, ask, state) if fas is not None else None
         ask_kind = str(ask.get("kind") or "-")
         if picked is not None:
             logger.info("ask answered kind=%s choice=%s", ask_kind, picked["kind"])
+            if not (picked["kind"] == "absent" and ask.get("kind") in _METRIC_ASKS):
+                # Ответ по показателю или вопрос сервиса: прошлый ход этим ходам не нужен.
+                _resume_prior(state, ask_kind, used=False)
         if picked is not None and ask.get("kind") in _METRIC_ASKS:
             if picked["kind"] == "absent":
                 logger.info(
@@ -1591,6 +1744,7 @@ def build_graph(
                 # их не выполнил.
                 return {
                     **new_turn_input(str(state.get("question") or "")),
+                    "turn_prior": _resume_prior(state, ask_kind),
                     "messages": messages,
                     "ask": {},
                     "user_question": "",
@@ -2384,7 +2538,12 @@ def build_graph(
         routed: bool = False,
         prior: str = "",
         row_label: str = "",
+        row_outcome: str = "menu",
+        row_place: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
+        # row_outcome: откуда подпись в ``row_label`` (``ask`` — «Вы про строку X?», ``menu`` —
+        # другое меню); он идёт в лог меню мест. row_place: место, которое человек выбрал в меню
+        # мест (``sheet``, ``section``): из строк подписи берутся только строки этого места.
         # routed: путь «строка» выбрал роутер, правила по словам его не отменяют.
         # prior: текст прошлого хода, который продолжает вопрос (только для поиска по смыслу).
         # row_label: подпись строки, которую человек выбрал в меню «показатель или строка»:
@@ -2451,6 +2610,24 @@ def build_graph(
             catalog = _plain_rows(loaded)
         if row_label:
             chosen_rows = rows_labeled(catalog, row_label)
+            if row_place is not None:
+                chosen_rows = [
+                    row
+                    for row in chosen_rows
+                    if _row_place_key(row, row_label) == (row_place["sheet"], row_place["section"])
+                ]
+            elif len(_row_places(chosen_rows)) > 1:
+                # Подпись подтверждена, но лежит в нескольких местах: место человек не выбирал.
+                return _places_ask(
+                    chosen_rows,
+                    row_outcome,
+                    state,
+                    messages,
+                    steps=steps,
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=evidence,
+                )
             if chosen_rows:
                 logger.info("row chosen from menu count=%d", len(chosen_rows))
                 return await _read_matched(
@@ -2491,10 +2668,38 @@ def build_graph(
         if not matched and catalog:
             meaning = await _row_by_meaning(question, catalog, prior)
             if meaning is not None:
-                by_meaning, nearest = meaning
-                if by_meaning:
+                outcome, by_meaning, nearest = meaning
+                if outcome == "sure" and len(_row_places(by_meaning)) > 1:
+                    # Одна подпись в нескольких местах: смысл не выбирает между ними, и читать
+                    # все ячейки под видом одной строки нельзя — спрашиваем место. В зоне
+                    # сомнения сначала «Вы про строку X?», места выясняются после «да».
+                    return _places_ask(
+                        by_meaning,
+                        outcome,
+                        state,
+                        messages,
+                        steps=steps,
+                        job_id=job_id,
+                        book_name=book_name,
+                        evidence=evidence,
+                    )
+                if outcome == "sure":
                     matched = by_meaning
                     found_via = "meaning"
+                elif outcome == "ask":
+                    ask = row_verify_ask(nearest)
+                    asked = _ask_payload(
+                        state,
+                        messages,
+                        ask,
+                        row_verify_text(ask),
+                        job_id=job_id,
+                        book_name=book_name,
+                    )
+                    # Строки пока нет, как у «не поняли»: уверенный показатель (меню метрик)
+                    # правил по словам перед ней не уступает.
+                    asked["row_not_found"] = True
+                    return asked
                 else:
                     absent = _spoken(
                         messages,
@@ -2564,6 +2769,40 @@ def build_graph(
             catalog=catalog,
             state=state,
         )
+
+    def _places_ask(
+        rows: list[dict[str, Any]],
+        outcome: str,
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        steps: list[dict[str, Any]],
+        job_id: str,
+        book_name: str,
+        evidence: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Подпись в нескольких местах: меню мест (``row_place``) вместо ответа.
+
+        Одно правило для всех входов (уверенный выбор по смыслу, «да» в ``row_verify``, строка из
+        меню «показатель или строка»): место выбирает человек, ячейки пока не читаются. Пауза
+        держит gap ``row_places``, ответ после неё его не наследует.
+        """
+        label = str(rows[0].get("label") or "").strip()
+        places = sorted(
+            {_row_place_key(row, label) for row in rows},
+        )
+        logger.info("row meaning ambiguous places=%d outcome=%s", len(places), outcome)
+        ask = row_place_ask(label, places, cap=margins.menu_cap)
+        payload = _ask_payload(
+            {**state, "steps": steps, "evidence": evidence},
+            messages,
+            ask,
+            row_place_text(ask),
+            job_id=job_id,
+            book_name=book_name,
+        )
+        payload["gaps"] = ["row_places"]
+        return payload
 
     async def _read_matched(
         matched: list[dict[str, Any]],
@@ -2681,13 +2920,17 @@ def build_graph(
 
     async def _row_by_meaning(
         question: str, catalog: list[dict[str, Any]], prior: str = ""
-    ) -> tuple[list[dict[str, Any]], str] | None:
+    ) -> tuple[str, list[dict[str, Any]], str] | None:
         """Строка по смыслу: выбор CLM среди подписей каталога и проверка выбора.
 
         ``prior``: текст прошлого хода, который продолжает вопрос; CLM видит его и в выборе,
         и в проверке («А специальная?» после «базовая ставка»). Пусто — состояние это вопрос.
 
-        ``(строки, подпись)``: строки найдены; ``([], ближайшая подпись)``: строки нет.
+        ``(исход, строки, подпись)``. Исход решает ``p(yes)`` проверки по двум порогам (одно
+        правило для любого выбора по смыслу): не ниже ``row_verify_sure`` — ``sure`` (строка
+        читается как ответ), от ``row_verify_floor`` до него — ``ask`` (человека спрашивают,
+        цитировать строку нельзя), ниже ``row_verify_floor`` — ``absent`` (строки нет; подпись —
+        ближайшая). Строки — все строки каталога с выбранной подписью.
         ``None``: выбрать нечем (нет CLM, нет подписей, слишком много, сбой CLM) — причина
         в логе, дальше идёт прежний путь перевода.
         """
@@ -2737,15 +2980,14 @@ def build_graph(
             return None
         # Клиент присылает вероятность выбранного варианта; нет «да» — значит, CLM выбрала «нет».
         p_yes = verdict["verify"].probabilities.get("yes", 0.0)
-        floor = settings.row_verify_floor
-        taken = p_yes >= floor
-        logger.info(
-            "row meaning verify p_yes=%.3f floor=%.2f outcome=%s",
-            p_yes,
-            floor,
-            "taken" if taken else "absent",
-        )
-        return (by_label[leader], leader) if taken else ([], leader)
+        if p_yes >= settings.row_verify_sure:
+            outcome = "sure"
+        elif p_yes >= settings.row_verify_floor:
+            outcome = "ask"
+        else:
+            outcome = "absent"
+        logger.info("row verify outcome=%s p=%.2f", outcome, p_yes)
+        return outcome, by_label[leader], leader
 
     async def _phrase_choices(
         text: str, catalog: list[dict[str, Any]]
@@ -3191,9 +3433,12 @@ def build_graph(
             book_name=book_name,
             catalog=catalog,
             owner=owner,
+            # Не пусто только после меню, которое роутер спросил (отказ от показателя «0»).
+            prior=str(state.get("turn_prior") or ""),
         )
         if picked is not None:
             not_found = bool(picked.pop("row_not_found", False))
+            unconfirmed = _unconfirmed_label(picked)
             if not_found and deferred_error is not None:
                 raise deferred_error
             if deferred is not None and not not_found:
@@ -3207,6 +3452,8 @@ def build_graph(
                     logger.info("metric ask options=%d reason=row_not_found", shown)
                 else:
                     logger.info("metric reply shown reason=row_not_found")
+                if unconfirmed:
+                    deferred = _row_menu_dropped(deferred, deferred_kind, unconfirmed, messages)
                 return deferred
             return picked
         if deferred_error is not None:
@@ -3218,6 +3465,30 @@ def build_graph(
         if deferred is not None:
             logger.info("metric ask dropped reason=row_none")
         return None
+
+    def _unconfirmed_label(picked: dict[str, Any]) -> str:
+        """Подпись из меню «Вы про строку X?», если ход строки ответил им; иначе пусто."""
+        ask = picked.get("ask")
+        if not isinstance(ask, dict) or ask.get("kind") != ROW_VERIFY_ASK:
+            return ""
+        return str(ask["options"][0].get("row") or "")
+
+    def _row_menu_dropped(
+        deferred: dict[str, Any], kind: str, label: str, messages: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Меню строки вытеснено ответом по показателю: человеку об этом сказано, не молча."""
+        logger.info("row verify dropped reason=metric_deferred")
+        if kind == "menu":
+            note = f"Строку «{label}» дословно не нашёл."
+            return {**deferred, "user_question": f"{note}\n\n{deferred['user_question']}"}
+        metric = _first_metric(deferred.get("steps")) or "по вопросу"
+        note = f"Строку «{label}» дословно не нашёл — показал показатель {metric}."
+        text = f"{deferred['draft']}\n\n{note}"
+        return {
+            **deferred,
+            "draft": text,
+            "messages": [*messages, {"role": "assistant", "content": text}],
+        }
 
     def _router_on(state: dict[str, Any]) -> bool:
         """Роутер включён и может работать в этом ходе; иначе причина в логе."""
@@ -3398,6 +3669,13 @@ def build_graph(
                 "router failed error=%s:%s fallback=rules", type(exc).__name__, str(exc)[:120]
             )
             return _RULES
+
+        def carried(result: Any) -> Any:
+            """Пауза хода несёт решение «продолжает ли» до ответа человека (``turn_prior``)."""
+            if prior and isinstance(result, dict) and result.get("ask"):
+                return {**result, "turn_prior": prior}
+            return result
+
         logger.info(
             "router choice kind=%s kind_top=%.2f kind_second=%.2f then=%s "
             "metric=%s metric_top=%.2f metric2=%s kind_act=%s",
@@ -3424,8 +3702,8 @@ def build_graph(
                     book_name=book_name,
                 )
                 if asked is not None:
-                    return asked
-            return await _follow(
+                    return carried(asked)
+            followed_path = await _follow(
                 str(route.kind_decision["key"]),
                 route,
                 state,
@@ -3442,6 +3720,7 @@ def build_graph(
                 answered=answered,
                 prior=prior,
             )
+            return carried(followed_path)
         keys = [key for key in route.kind_decision.get("keys") or [] if key in PATH_LABELS]
         if act == "menu" and len(keys) == 1:
             # Выбирать нечего: идём единственным путём. Меню показателя спросим, как у выбора
@@ -3479,7 +3758,7 @@ def build_graph(
                 logger.info(
                     "assumption dropped kind=path_single_option path=%s used=%s", keys[0], used
                 )
-            return followed
+            return carried(followed)
         if act == "menu" and keys:
             ask = path_menu_ask(
                 keys,
@@ -3487,8 +3766,10 @@ def build_graph(
                 metric2=route.metric2,
             )
             logger.info("router ask options=%d", len(keys))
-            return _ask_payload(
-                state, messages, ask, path_menu_text(ask), job_id=job_id, book_name=book_name
+            return carried(
+                _ask_payload(
+                    state, messages, ask, path_menu_text(ask), job_id=job_id, book_name=book_name
+                )
             )
         reason = "empty_menu" if act == "menu" else "no_kind"
         logger.warning("router fallback reason=%s fallback=rules", reason)
@@ -4123,6 +4404,7 @@ def build_graph(
                     metric=str(forced.get("metric") or ""),
                     row=str(forced.get("row") or ""),
                     answered=answered,
+                    prior=str(state.get("turn_prior") or ""),
                 )
                 if routed is _RULES:
                     # Сравнение не вышло: правила по словам.
@@ -4723,9 +5005,9 @@ def _row_options(
     """Варианты для CLM и строки каталога: ``(подпись → текст, подпись → строки)``.
 
     Одна подпись — один вариант, его строки — все строки каталога с этой подписью. Только
-    строки со значениями и подписи, где есть хотя бы две буквы.
+    строки со значениями и подписи, где есть хотя бы две буквы. Место в тексте варианта — по
+    всем строкам подписи (листы и разделы по алфавиту): порядок каталога текст не меняет.
     """
-    options: dict[str, str] = {}
     by_label: dict[str, list[dict[str, Any]]] = {}
     for row in catalog:
         if not isinstance(row, dict) or not _influence_fact(row):
@@ -4734,23 +5016,51 @@ def _row_options(
         if sum(char.isalpha() for char in label) < 2:
             continue
         by_label.setdefault(label, []).append(row)
-        if label in options:
-            continue
-        place = []
-        sheet = str(row.get("sheet") or "").strip()
-        if sheet:
-            place.append(f"лист {sheet}")
-        folded = _folded(label)
-        raw_path = row.get("label_path")
-        path = [
-            str(item).strip()
-            for item in (raw_path if isinstance(raw_path, list) else [])
-            if str(item).strip() and _folded(str(item)) != folded
-        ]
-        if path:
-            place.append(f"раздел {' / '.join(path)}")
-        options[label] = f"{label} ({'; '.join(place)})" if place else label
+    options: dict[str, str] = {}
+    for label, rows in by_label.items():
+        # Место — пара «лист, раздел»: два списка по отдельности склеили бы чужие пары.
+        pairs = sorted(
+            {
+                (str(row.get("sheet") or "").strip(), " / ".join(_row_path(row, label)))
+                for row in rows
+            }
+            - {("", "")}
+        )
+        places = []
+        for sheet, path in pairs:
+            parts = ([f"лист {sheet}"] if sheet else []) + ([f"раздел {path}"] if path else [])
+            places.append("; ".join(parts))
+        options[label] = f"{label} ({' | '.join(places)})" if places else label
     return options, by_label
+
+
+def _row_path(row: dict[str, Any], label: str) -> list[str]:
+    """Путь строки без неё самой: разделы, в которых она лежит."""
+    raw_path = row.get("label_path")
+    folded = _folded(label)
+    return [
+        str(item).strip()
+        for item in (raw_path if isinstance(raw_path, list) else [])
+        if str(item).strip() and _folded(str(item)) != folded
+    ]
+
+
+def _row_place_key(row: dict[str, Any], label: str) -> tuple[str, str]:
+    """Место строки: ``(лист, раздел)``; раздел — путь без самой подписи."""
+    return (str(row.get("sheet") or "").strip(), " / ".join(_row_path(row, label)))
+
+
+def _row_places(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """По одной строке на каждое место (лист и раздел) среди строк одной подписи."""
+    seen: set[tuple[str, tuple[str, ...]]] = set()
+    found: list[dict[str, Any]] = []
+    for row in rows:
+        label = str(row.get("label") or "").strip()
+        place = (str(row.get("sheet") or "").strip(), tuple(_row_path(row, label)))
+        if place not in seen:
+            seen.add(place)
+            found.append(row)
+    return found
 
 
 async def _choose_metric(
@@ -5065,11 +5375,11 @@ def _option_line(option: dict[str, Any]) -> str:
 
 
 _METRIC_ASKS = ("metric_pick", "metric_confirm")
-# Меню, ответ на которое можно сказать словами (``pick_by_words``): путь, показатель и направление
-# «почему» про строку. Не в
+# Меню, ответ на которое можно сказать словами (``pick_by_words``): путь, показатель, направление
+# «почему» про строку, «Вы про строку X?» и выбор места подписи. Не в
 # списке: ``metric_confirm`` (один вариант, «нет» значит своё) и ``concept_pick`` (ответ словами
 # пишет решение в сервис анализа по угадке модели: нужно подтверждение, это будущая задача).
-_WORDS_ASKS = (ROUTE_PICK, "metric_pick", WHY_DIRECTION_ASK)
+_WORDS_ASKS = (ROUTE_PICK, "metric_pick", WHY_DIRECTION_ASK, ROW_VERIFY_ASK, ROW_PLACE_ASK)
 _YES_WORDS = frozenset({"да", "yes"})
 _NO_WORDS = frozenset({"нет", "no"})
 
@@ -5589,7 +5899,8 @@ def _parse_pick(text: str, ask: dict[str, Any]) -> dict[str, Any] | None:
     folded = _fold(text).rstrip(".!")
     if not folded or not options:
         return None
-    if ask.get("kind") == "metric_confirm":
+    if ask.get("kind") in ("metric_confirm", ROW_VERIFY_ASK):
+        # Да/нет разбирает код: у ``row_verify`` «да» — пункт 1, «нет» — отказ (пункт 2).
         if folded in _YES_WORDS:
             return {"kind": "set", "option": options[0]}
         if folded in _NO_WORDS:
@@ -5852,6 +6163,7 @@ _WHY_NO_FINDINGS = "Замечаний сервиса анализа по стр
 _WHY_NO_BINDING = "Сопоставить замечания сервиса со строками входа нельзя: у входов нет привязки."
 _WHY_STALE = "Сервис анализа не подтвердил, что замечания относятся к текущему состоянию книги."
 _WHY_THEN_LATER = "Вторую часть вопроса спросите отдельно."
+_ROW_DECLINED = "Понял. Назовите строку книги своими словами."
 _MENU_DECLINED = (
     "Понял: ни один вариант не подходит. "
     "Задайте вопрос иначе — например, назовите строку книги или показатель."

@@ -99,6 +99,84 @@ def why_direction_text(ask: dict[str, Any]) -> str:
     )
 
 
+# Строка по смыслу в зоне сомнения (фаза 6б, ревью #34): CLM выбрала строку, но проверка «да» не
+# уверена. Человека спрашивают «Вы про «X»?», а не цитируют строку как ответ
+# (docs/architecture.md §8, «Строка по смыслу»).
+ROW_VERIFY_ASK = "row_verify"
+ROW_VERIFY_DECLINE = "decline"
+
+
+# Подпись строки лежит в нескольких местах (лист, раздел): человек выбирает место (ревью #34).
+ROW_PLACE_ASK = "row_place"
+
+
+def row_place_ask(
+    label: str, places: list[tuple[str, str]], *, cap: int
+) -> dict[str, Any]:
+    """Меню мест подписи: пункт — пара «лист, раздел»; ``places`` уже по алфавиту.
+
+    Без «0»: место называют из списка, а «ничего из этого» — новый вопрос. Больше ``cap`` мест —
+    лишние считаются в ``more``, текст меню просит назвать лист точнее.
+    """
+    options: list[dict[str, Any]] = []
+    for number, (sheet, section) in enumerate(places[:cap], start=1):
+        parts = ([f"лист {sheet}"] if sheet else []) + ([f"раздел {section}"] if section else [])
+        options.append(
+            {
+                "n": number,
+                "kind": "place",
+                "row": label,
+                "sheet": sheet,
+                "section": section,
+                "label": ", ".join(parts) or "без листа",
+            }
+        )
+    ask: dict[str, Any] = {
+        "kind": ROW_PLACE_ASK,
+        "source": "clm",
+        "options": options,
+        "allow_none": False,
+    }
+    if len(places) > cap:
+        ask["more"] = len(places) - cap
+    return ask
+
+
+def row_place_text(ask: dict[str, Any]) -> str:
+    label = str(ask["options"][0].get("row") or "")
+    lines = "\n".join(f"{item['n']}. {item['label']}" for item in ask["options"])
+    text = f"Подпись «{label}» есть в нескольких местах книги. Какое нужно?\n\n{lines}"
+    more = int(ask.get("more") or 0)
+    if more:
+        text += f"\nИ ещё {more} мест: назовите лист точнее."
+    return text + "\n\nНапишите номер или название места."
+
+
+def row_verify_ask(label: str) -> dict[str, Any]:
+    """Меню «Вы про строку X?»: 1 — да (``row`` — подпись строки), 2 — нет, человек назовёт сам.
+
+    Без «0»: «нет» уже есть пунктом 2, слова «нет» и «да» разбирает код (``_parse_pick``).
+    """
+    return {
+        "kind": ROW_VERIFY_ASK,
+        "source": "clm",
+        "options": [
+            {"n": 1, "kind": "row", "row": label, "label": f"да, показать строку «{label}»"},
+            {"n": 2, "kind": ROW_VERIFY_DECLINE, "label": "нет, назову сам"},
+        ],
+        "allow_none": False,
+    }
+
+
+def row_verify_text(ask: dict[str, Any]) -> str:
+    label = str(ask["options"][0].get("row") or "")
+    lines = "\n".join(f"{item['n']} — {item['label']}" for item in ask["options"])
+    return (
+        f"Не нашёл строку дословно. Вы про «{label}»?\n\n{lines}\n\n"
+        "Напишите номер или «да» / «нет»."
+    )
+
+
 # Прошлый ход (фаза 6б, шаги 3–4; docs/architecture.md §8, «Прошлый ход и список показателей»).
 # Тексты выбраны замером на настроечной части tune3: менять — только с новым прогоном.
 FOLLOW_INSTRUCTIONS = "Продолжает ли вопрос прошлый?"

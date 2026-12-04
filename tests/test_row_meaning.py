@@ -88,7 +88,7 @@ async def test_a_paraphrase_finds_the_row_by_meaning(caplog: pytest.LogCaptureFi
     lines = _infos(caplog)
     assert "row meaning candidates=4 parts=1" in lines
     assert any(line.startswith("row meaning pick p=0.900 gap=") for line in lines)
-    assert "row meaning verify p_yes=0.900 floor=0.25 outcome=taken" in lines
+    assert "row verify outcome=sure p=0.90" in lines
     assert "row matched count=1 via=meaning" in lines
 
 
@@ -104,22 +104,32 @@ async def test_a_word_form_of_a_long_label_is_found_by_meaning() -> None:
 async def test_units_in_words_find_the_label_with_an_abbreviation() -> None:
     parser = _hotel()
     parser.context = _context("pay", "Payment term, дн", "45")
-    ranker = _ranker("Payment term, дн", 0.7)
+    ranker = _ranker("Payment term, дн", 0.85)
     snap = await _turn(_graph(parser, ScriptedModel(), ranker), "срок оплаты в днях")
     assert "45" in snap.values["draft"]
 
 
-async def test_the_floor_itself_takes_the_row(caplog: pytest.LogCaptureFixture) -> None:
+async def test_the_floor_itself_asks_and_the_sure_floor_answers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Нижний порог — уже не ответ, а вопрос человеку (docs/architecture.md §8, «Строка по смыслу»).
     ranker = _ranker("Occupancy rate", 0.25)
     snap = await _turn(_graph(_hotel(), ScriptedModel(), ranker), "загрузка отеля")
+    assert snap.next == ("ask_user",)
     assert "row_absent" not in _gaps(snap)
-    assert "row meaning verify p_yes=0.250 floor=0.25 outcome=taken" in _infos(caplog)
+    assert "row verify outcome=ask p=0.25" in _infos(caplog)
+    ranker = _ranker("Occupancy rate", 0.8)
+    snap = await _turn(_graph(_hotel(), ScriptedModel(), ranker), "загрузка отеля", thread="t2")
+    assert "71" in snap.values["draft"]
+    assert "row verify outcome=sure p=0.80" in _infos(caplog)
 
 
 async def test_every_row_with_the_chosen_label_is_found(caplog: pytest.LogCaptureFixture) -> None:
     parser = _hotel()
+    # Тот же лист и раздел: строки неразличимы по месту, читаются обе. Другой лист или раздел —
+    # уточнение (tests/test_review34.py).
     twin = _fact("occ2", "Occupancy rate")
-    twin["sheet"] = "Annex"
+    twin["label_path"] = list(parser.rows["job-1"][0]["label_path"])
     parser.rows["job-1"].append(twin)
     ranker = _ranker("Occupancy rate", 0.9)
     await _turn(_graph(parser, ScriptedModel(), ranker), "какая загрузка номерного фонда")
@@ -174,7 +184,7 @@ async def test_an_absent_row_is_said_so_and_names_the_nearest(
     assert _gaps(snap) == ["row_absent"]
     assert snap.values["satisfactory"] is False
     assert snap.values["citations"] == []
-    assert "row meaning verify p_yes=0.050 floor=0.25 outcome=absent" in _infos(caplog)
+    assert "row verify outcome=absent p=0.05" in _infos(caplog)
 
 
 async def test_an_absent_row_does_not_ask_the_translator() -> None:
@@ -194,7 +204,7 @@ async def test_a_no_without_a_yes_probability_is_an_absent_row(
     ranker.push_answers({"verify": ("no", {"no": 0.9})})
     snap = await _turn(_graph(_hotel(), ScriptedModel(), ranker), "чистая прибыль на акцию")
     assert _gaps(snap) == ["row_absent"]
-    assert "row meaning verify p_yes=0.000 floor=0.25 outcome=absent" in _infos(caplog)
+    assert "row verify outcome=absent p=0.00" in _infos(caplog)
 
 
 async def test_the_row_the_clm_chose_is_the_leader_on_a_tie() -> None:
@@ -347,7 +357,7 @@ async def test_the_floor_setting_decides_the_outcome(caplog: pytest.LogCaptureFi
     )
     snap = await _turn(graph, "загрузка отеля")
     assert _gaps(snap) == ["row_absent"]
-    assert "row meaning verify p_yes=0.300 floor=0.50 outcome=absent" in _infos(caplog)
+    assert "row verify outcome=absent p=0.30" in _infos(caplog)
 
 
 # --- потребители явного признака ``row_not_found`` -----------------------------------------------
