@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,7 +28,10 @@ THEN_INSTRUCTIONS = "Есть ли в вопросе вторая просьба
 THEN_CRITERIA = {
     "none": "в вопросе одна просьба, второй части нет",
     "metric": "вторая часть просит ещё один показатель",
-    "why": "вторая часть спрашивает, почему значение такое",
+    "why": (
+        "вторая часть спрашивает, почему значение такое, из чего оно складывается "
+        "или от чего зависит"
+    ),
     "compare": "вторая часть просит сравнить с другим периодом или значением",
 }
 # Подписи путей в меню, когда CLM не уверен (ответ человека разбирает код).
@@ -60,6 +64,13 @@ KIND_WORDS = {
     "books": "список книг",
     "other": "не о книге",
 }
+# Ответ на меню словами («строку», «первое»): CLM выбирает пункт меню (docs/architecture.md §8,
+# «Ответ на меню словами»). Ключи пунктов — их номера; «0» и «new» добавляются к ним.
+PICK_WORDS_INSTRUCTIONS = "Какой пункт меню выбрал человек своим ответом?"
+PICK_NONE = "0"
+PICK_NONE_TEXT = "ничего из этого: ни один пункт меню не подходит"
+PICK_NEW = "new"
+PICK_NEW_TEXT = "это не ответ на меню, а новый вопрос"
 # Длина названия показателя в списке для роутера.
 _METRIC_LIST_WIDTH = 80
 
@@ -210,9 +221,146 @@ def path_menu_ask(keys: list[str], *, then: str = "", metric2: str = "") -> dict
     return ask
 
 
-def path_menu_text(ask: dict[str, Any]) -> str:
+def _menu_text(head: str, ask: dict[str, Any]) -> str:
     lines = "\n".join(f"{item['n']}. {item['label']}" for item in ask["options"])
-    return (
-        f"Не уверен, о чём вопрос. Выберите:\n\n{lines}\n\n"
-        "0 — ничего из этого. Напишите номер или название."
-    )
+    return f"{head} Выберите:\n\n{lines}\n\n0 — ничего из этого. Напишите номер или название."
+
+
+def path_menu_text(ask: dict[str, Any]) -> str:
+    return _menu_text("Не уверен, о чём вопрос.", ask)
+
+
+def bounded_label(haystack: str, needle: str) -> bool:
+    """``needle`` входит в ``haystack`` целым словом: до и после нет буквы или цифры.
+
+    Единственное место правила «имя — слово, а не кусок слова»: «EV» не в «Revenue», «DSCR» есть
+    в «DSCR-P50», «DSCR_min» и «(DSCR)». Обе строки приводит к одному регистру вызывающий.
+    """
+    if not needle:
+        return False
+    start = 0
+    while True:
+        found = haystack.find(needle, start)
+        if found < 0:
+            return False
+        end = found + len(needle)
+        before = found == 0 or not haystack[found - 1].isalnum()
+        after = end == len(haystack) or not haystack[end].isalnum()
+        if before and after:
+            return True
+        start = found + 1
+
+
+def _words(text: str) -> str:
+    """Регистр и пробелы приведены к одному виду; ``_`` — граница слов, как пробел."""
+    return " ".join(text.replace("_", " ").casefold().split())
+
+
+def metric_names(criteria: dict[str, str], metric: str, known: Iterable[str] = ()) -> list[str]:
+    """Имена показателя для поиска в подписях строк: полное и первая часть до ``_``.
+
+    У ``DSCR_MIN`` это ``DSCR_MIN`` и ``DSCR``: книга подписывает строку «DSCR», а не «DSCR_MIN».
+    Первая часть берётся, только если она сама показатель каталога (``known``): у ``NET_DEBT``
+    «NET» показателем не является, и подпись «Net income» не его строка.
+    """
+    name = metric_name(criteria, metric)
+    first = name.split("_", 1)[0]
+    parts = [name]
+    if first != name and _words(first) in {_words(key) for key in known}:
+        parts.append(first)
+    return list(dict.fromkeys(_words(part) for part in parts if part))
+
+
+def metric_or_row_labels(
+    criteria: dict[str, str],
+    metric: str,
+    rows: list[dict[str, Any]],
+    known: Iterable[str] = (),
+) -> tuple[list[str], str]:
+    """Подписи названных в вопросе строк с именем показателя (меню «показатель или строка»).
+
+    ``rows`` — строки, которые вопрос назвал дословно (``select.labels_named``). Имя входит в
+    подпись целым словом (``bounded_label``) без учёта регистра. Подпись одна на все строки с
+    ней; лишние не режутся: это делает ``metric_or_row_ask`` и говорит об этом в меню.
+    ``(подписи, причина)``: подписей нет — причина ``no_named_row`` (вопрос не назвал ни одной
+    строки) или ``name_not_in_label`` (назвал, но имени показателя в подписях нет).
+    """
+    if not rows:
+        return [], "no_named_row"
+    names = metric_names(criteria, metric, known)
+    labels: list[str] = []
+    for row in rows:
+        label = str(row.get("label") or "").strip()
+        if label and label not in labels and any(bounded_label(_words(label), n) for n in names):
+            labels.append(label)
+    if not labels:
+        return [], "name_not_in_label"
+    return labels, ""
+
+
+def metric_or_row_ask(
+    criteria: dict[str, str],
+    metric: str,
+    labels: list[str],
+    *,
+    cap: int,
+    then: str = "",
+    metric2: str = "",
+) -> dict[str, Any]:
+    """Меню пути ``route_pick`` из показателя и названных строк (``metric_or_row_labels``).
+
+    Показатель идёт полем ``metric``, строка — полем ``row`` (её подпись): ``ask_user`` кладёт их в
+    ``state["route"]``, и выбранный путь не ищет их заново по тексту вопроса. Строк в меню не
+    больше ``cap``; остальные считаются в ``more``, и текст меню говорит о них.
+    """
+    options: list[dict[str, Any]] = [
+        {
+            "n": 1,
+            "kind": "metric",
+            "metric": metric,
+            "label": f"посчитать показатель {metric_name(criteria, metric)} (сервис анализа)",
+        }
+    ]
+    options += [
+        {"n": number, "kind": "row", "row": label, "label": f"показать строку «{label}» из книги"}
+        for number, label in enumerate(labels[:cap], start=2)
+    ]
+    ask: dict[str, Any] = {
+        "kind": ROUTE_PICK,
+        "source": "clm",
+        "options": options,
+        "allow_none": True,
+    }
+    if len(labels) > cap:
+        ask["more"] = len(labels) - cap
+    if then and then != "none":
+        ask["then"] = then
+    if metric2:
+        ask["metric2"] = metric2
+    return ask
+
+
+def metric_or_row_text(ask: dict[str, Any]) -> str:
+    text = _menu_text("Вопрос можно понять по-разному.", ask)
+    more = int(ask.get("more") or 0)
+    if more:
+        text += f"\nИ ещё {more} строк с этим именем: назовите строку точнее."
+    return text
+
+
+def pick_words_state(menu_text: str, reply: str) -> str:
+    """Состояние для CLM: текст меню, которое увидел человек, и его ответ."""
+    return f"Меню агента:\n{menu_text}\n\nОтвет человека: {reply}"
+
+
+def pick_words_criteria(ask: dict[str, Any]) -> dict[str, str]:
+    """Варианты для CLM: подписи пунктов (ключ — номер), «0» если он есть в меню, «новый вопрос»."""
+    criteria = {
+        str(item["n"]): str(item.get("label") or item["n"])
+        for item in ask.get("options") or []
+        if isinstance(item, dict) and item.get("n") is not None
+    }
+    if ask.get("allow_none"):
+        criteria[PICK_NONE] = PICK_NONE_TEXT
+    criteria[PICK_NEW] = PICK_NEW_TEXT
+    return criteria

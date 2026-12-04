@@ -450,6 +450,8 @@ def test_the_follow_request_is_counted_in_the_worst_case_of_a_turn() -> None:
         + books * (settings.parser_timeout_sec + settings.ranker_timeout_sec)
         + settings.fas_wait_sec
         + settings.ranker_timeout_sec
+        + settings.ranker_timeout_sec  # разбор ответа на меню словами (``pick_by_words``)
+        + settings.parser_timeout_sec  # страница каталога строк для меню «показатель или строка»
     )
     assert settings.compare_books_worst(books) == expected
 

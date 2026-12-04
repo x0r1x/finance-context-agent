@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, TypedDict
 
+import httpx
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
@@ -52,13 +53,22 @@ from finance_context_agent.routing import (
     KIND_CRITERIA,
     KIND_INSTRUCTIONS,
     PATH_LABELS,
+    PICK_NEW,
+    PICK_NONE,
+    PICK_WORDS_INSTRUCTIONS,
     ROUTE_PICK,
     THEN_CRITERIA,
     THEN_INSTRUCTIONS,
     RouteChoice,
+    bounded_label,
     build_route,
+    metric_or_row_ask,
+    metric_or_row_labels,
+    metric_or_row_text,
     path_menu_ask,
     path_menu_text,
+    pick_words_criteria,
+    pick_words_state,
     prior_texts,
     router_state,
     second_part,
@@ -74,6 +84,7 @@ from finance_context_agent.select import (
     is_summary,
     labels_named,
     markdown_table,
+    rows_labeled,
     summary_text,
     without_file_names,
     xlsx_names,
@@ -298,6 +309,7 @@ def build_graph(
         mode: str = "",
         then: str = "",
         metric2: str = "",
+        preset: str = "",
         miss: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """Метрика из сервиса анализа: метрику выбирает CLM, значения строит код.
@@ -311,6 +323,8 @@ def build_graph(
         идёт в меню и в значения. Правила по словам режима не знают (``""``).
         ``then`` и ``metric2``: вторая часть вопроса, которую этот ход не ответит сам
         (``_unanswered_then``), и второй показатель: их несёт пауза, а применяет ``_after_first``.
+        ``preset``: показатель назван заранее (человек выбрал «показатель» в меню «показатель или
+        строка», где его взял роутер): CLM его не выбирает; нет в каталоге — выбор CLM.
         ``miss``: сюда кладётся причина, по которой вернулось ``None`` (``_NOT_DONE``).
         """
         then = second_part(then)
@@ -339,6 +353,44 @@ def build_graph(
                 miss=miss,
             )
 
+        async def answer(metric: str, definitions: dict[str, str]) -> dict[str, Any] | None:
+            """Значения показателя ``metric``: общий конец выбора CLM и заранее названного."""
+            reply = await _metric_reply(
+                state,
+                messages,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                owner=owner,
+                metric=metric,
+                definition=definitions[metric],
+                config=config,
+                defer=not force,
+                why=mode == "why",
+                compare=mode == "compare",
+            )
+            # Показатель выбрала модель или роутер, а не человек: это допущение агента.
+            reply["assumptions"] = _union(
+                reply.get("assumptions"), [_assumption("metric_chosen", "metric", metric)]
+            )
+            if not force:
+                return reply
+            return await _after_first(
+                reply,
+                state,
+                messages,
+                mode=mode,
+                then=then,
+                metric=metric,
+                second_metric=metric2,
+                definition_of=_known_definition(definitions),
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                owner=owner,
+                config=config,
+            )
+
         skip = (
             "no_fas"
             if fas is None
@@ -365,6 +417,12 @@ def build_graph(
         if not criteria:
             logger.warning("metric skip reason=empty_catalog")
             return unmet("empty_catalog")
+        if preset and preset in definitions:
+            # Человек выбрал «показатель» в меню «показатель или строка»: тот, что взял роутер.
+            logger.info("metric preset metric=%s", preset)
+            return await answer(preset, definitions)
+        if preset:
+            logger.warning("metric preset unknown metric=%s fallback=clm", preset)
         try:
             kind, choice = await _choose_metric(ranker, question, criteria)
         except TooManyOptionsError:
@@ -429,41 +487,7 @@ def build_graph(
         if decision.get("act") != "take" or not metric:
             logger.info("metric not_chosen reason=no_leader")
             return unmet("no_leader")
-        reply = await _metric_reply(
-            state,
-            messages,
-            question=question,
-            job_id=job_id,
-            book_name=book_name,
-            owner=owner,
-            metric=metric,
-            definition=definitions[metric],
-            config=config,
-            defer=not force,
-            why=mode == "why",
-            compare=mode == "compare",
-        )
-        # Показатель выбрала модель, а не человек: это допущение агента.
-        reply["assumptions"] = _union(
-            reply.get("assumptions"), [_assumption("metric_chosen", "metric", metric)]
-        )
-        if not force:
-            return reply
-        return await _after_first(
-            reply,
-            state,
-            messages,
-            mode=mode,
-            then=then,
-            metric=metric,
-            second_metric=metric2,
-            definition_of=_known_definition(definitions),
-            question=question,
-            job_id=job_id,
-            book_name=book_name,
-            owner=owner,
-            config=config,
-        )
+        return await answer(metric, definitions)
 
     async def _metric_reply(
         state: dict[str, Any],
@@ -1375,6 +1399,33 @@ def build_graph(
         )
         return None
 
+    async def _pick_reply(
+        text: str, ask: dict[str, Any], state: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Ответ человека на меню: номер и подпись (код), иначе слова (CLM, ``pick_by_words``).
+
+        Слова разбирает CLM только в меню пути и в меню показателей (``_WORDS_ASKS``). Не
+        разбирает: номер, которого нет в меню (это не слова, вопрос новый), подтверждение
+        показателя ``metric_confirm`` и вопрос о строке ``concept_pick``: его решение уходит в
+        сервис анализа, и угадка модели туда попасть не должна. Для них — INFO с причиной.
+        """
+        picked = _parse_pick(text, ask)
+        if picked is not None:
+            return picked
+        folded = _fold(text).rstrip(".!")
+        if not folded or folded.isdigit():
+            return None
+        if ask.get("kind") not in _WORDS_ASKS:
+            logger.info("pick by_words skipped words_not_for=%s", ask.get("kind") or "-")
+            return None
+        return await pick_by_words(
+            ranker,
+            str(state.get("user_question") or ""),
+            text,
+            ask,
+            settings.pick_words_floor,
+        )
+
     async def ask_user(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
         # interrupt() первой строкой: LangGraph повторяет узел с начала при продолжении.
         reply = interrupt(state.get("user_question") or "")
@@ -1387,7 +1438,7 @@ def build_graph(
         ]
         if ask.get("kind") == ROUTE_PICK:
             # Меню пути не зависит от сервиса анализа: разбор ответа идёт и без него.
-            chosen = _parse_pick(text, ask)
+            chosen = await _pick_reply(text, ask, state)
             if chosen is None:
                 logger.info("ask closed reason=not_a_choice kind=%s", ROUTE_PICK)
                 _lost_second_part(ask, "not_a_choice")
@@ -1414,9 +1465,14 @@ def build_graph(
                     # Что роутер понял до меню: «и ICR» не теряется вместе с паузой.
                     "then": str(ask.get("then") or ""),
                     "metric2": str(ask.get("metric2") or ""),
+                    # Меню «показатель или строка»: что выбрал человек, явными полями.
+                    # «0» (ничего из этого) — не выбор пути: ответ скажет «не выбрали показатель».
+                    "declined": chosen["kind"] == "absent",
+                    "metric": str(chosen.get("option", {}).get("metric") or ""),
+                    "row": str(chosen.get("option", {}).get("row") or ""),
                 },
             }
-        picked = _parse_pick(text, ask) if fas is not None else None
+        picked = await _pick_reply(text, ask, state) if fas is not None else None
         ask_kind = str(ask.get("kind") or "-")
         if picked is not None:
             logger.info("ask answered kind=%s choice=%s", ask_kind, picked["kind"])
@@ -2231,9 +2287,12 @@ def build_graph(
         catalog: list[dict[str, Any]] | None = None,
         routed: bool = False,
         prior: str = "",
+        row_label: str = "",
     ) -> dict[str, Any] | None:
         # routed: путь «строка» выбрал роутер, правила по словам его не отменяют.
         # prior: текст прошлого хода, который продолжает вопрос (только для поиска по смыслу).
+        # row_label: подпись строки, которую человек выбрал в меню «показатель или строка»:
+        # строка берётся из каталога по ней, а не ищется по словам вопроса.
         if not routed:
             # Три проверки как раньше; в лог идёт та, что сработала первой.
             skipped = (
@@ -2294,6 +2353,22 @@ def build_graph(
                     gaps=gaps,
                 )
             catalog = _plain_rows(loaded)
+        if row_label:
+            chosen_rows = rows_labeled(catalog, row_label)
+            if chosen_rows:
+                logger.info("row chosen from menu count=%d", len(chosen_rows))
+                return await _read_matched(
+                    chosen_rows,
+                    messages,
+                    question=question,
+                    steps=steps,
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=evidence,
+                    found_via="menu",
+                )
+            # Строка из меню пропала из книги (книгу пересобрали): ищем по словам, как без меню.
+            logger.warning("row chosen from menu missing fallback=search")
         asked = dual_clarification(question, catalog) if catalog else ""
         if asked:
             logger.info("row ask reason=dual stage=question")
@@ -2379,6 +2454,29 @@ def build_graph(
         if not matched:
             logger.info("row skip reason=empty_catalog")
             return None
+        return await _read_matched(
+            matched,
+            messages,
+            question=question,
+            steps=steps,
+            job_id=job_id,
+            book_name=book_name,
+            evidence=evidence,
+            found_via=found_via,
+        )
+
+    async def _read_matched(
+        matched: list[dict[str, Any]],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        steps: list[dict[str, Any]],
+        job_id: str,
+        book_name: str,
+        evidence: list[dict[str, Any]],
+        found_via: str,
+    ) -> dict[str, Any]:
+        """Читает найденные строки: общий конец поиска по словам и выбора из меню."""
         logger.info("row matched count=%d via=%s", len(matched), found_via)
         aspect = await _aspect(question)
         read = await _read_row(
@@ -2877,6 +2975,94 @@ def build_graph(
         )
         return route, prior
 
+    async def _metric_or_row(
+        route: RouteChoice,
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        kind: str,
+        question: str,
+        job_id: str,
+        book_name: str,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None]:
+        """Меню «показатель или строка?» (docs/architecture.md §8): ``(пауза или None, каталог)``.
+
+        Роутер уверенно взял вид ``kind`` (``metric``, ``why`` или ``compare``: все три идут в один
+        путь показателя) и показатель, а слова вопроса дословно называют строку книги, в подписи
+        которой есть имя показателя целым словом: считать показатель или показать строку, решает
+        человек. Строки ищет ``labels_named`` с ролями по словам (``explicit_roles``), как путь
+        строки, но без вопросов CLM: меню не должно стоить лишних запросов. Каталог строк
+        возвращается, чтобы ход строки не читал его второй раз. Не вышло — ``(None, каталог или
+        None)`` и обычный путь показателя; причина в логе, со счётчиками каталога и названных строк.
+        Для ``why`` и ``compare`` вторая часть меню — сам вид (``then``): выбор показателя идёт в
+        режим, выбор строки его не выполнит (``_path_gap``). Лишняя вторая часть сверх вида меню не
+        несёт: тогда обычный путь, который её отвечает.
+        """
+        metric = str(route.metric_decision.get("key") or "")
+        if route.metric_decision.get("act") != "take":
+            logger.info("router metric_or_row skipped reason=metric_not_taken catalog=0 named=0")
+            return None, None
+        if metric not in route.definitions:
+            # Решение «взять» названо ключом, которого нет в каталоге этого хода: это сбой роутера.
+            logger.warning(
+                "router metric_or_row skipped reason=metric_not_in_definitions catalog=0 named=0"
+            )
+            return None, None
+        mode = kind if kind in ("why", "compare") else ""
+        then = mode or (route.then if route.then in _ASK_THENS else "")
+        if mode and route.then not in ("", "none", mode):
+            logger.info(
+                "router metric_or_row skipped reason=second_part_not_carried "
+                "kind=%s then=%s catalog=0 named=0",
+                kind,
+                route.then,
+            )
+            return None, None
+        try:
+            catalog = _plain_rows(await parser.list_rows(job_id))
+        except ParserError as exc:
+            # Показатель идёт как раньше: каталог строк ему не нужен.
+            logger.warning(
+                "router metric_or_row skipped reason=rows_unavailable status=%s code=%s "
+                "catalog=0 named=0",
+                exc.status,
+                exc.code,
+            )
+            return None, None
+        except (httpx.HTTPError, ValueError) as exc:
+            # ``ParserClient._get`` не оборачивает таймаут, обрыв и битый JSON в ``ParserError``.
+            logger.warning(
+                "router metric_or_row skipped reason=rows_unavailable error=%s catalog=0 named=0",
+                type(exc).__name__,
+            )
+            return None, None
+        roles = explicit_roles(question, catalog) if catalog else {}
+        named = labels_named(question, catalog, roles) if catalog else []
+        criteria = {metric: _named_definition(metric, route.definitions[metric])}
+        labels, reason = metric_or_row_labels(criteria, metric, named, route.definitions)
+        if not labels:
+            logger.info(
+                "router metric_or_row skipped reason=%s catalog=%d named=%d",
+                reason,
+                len(catalog),
+                len(named),
+            )
+            return None, catalog
+        ask = metric_or_row_ask(
+            criteria, metric, labels, cap=margins.menu_cap, then=then, metric2=route.metric2
+        )
+        if ask.get("more"):
+            logger.warning(
+                "router metric_or_row truncated total=%d cap=%d", len(labels), margins.menu_cap
+            )
+        logger.info(
+            "router metric_or_row menu metric=%s rows=%d", metric, len(ask["options"]) - 1
+        )
+        payload = _ask_payload(
+            state, messages, ask, metric_or_row_text(ask), job_id=job_id, book_name=book_name
+        )
+        return payload, catalog
+
     async def _router_turn(
         state: dict[str, Any],
         messages: list[dict[str, Any]],
@@ -2928,6 +3114,19 @@ def build_graph(
         )
         act = route.kind_decision.get("act")
         if act == "take":
+            catalog = None
+            if route.kind_decision.get("key") in ("metric", "why", "compare"):
+                asked, catalog = await _metric_or_row(
+                    route,
+                    state,
+                    messages,
+                    kind=str(route.kind_decision["key"]),
+                    question=question,
+                    job_id=job_id,
+                    book_name=book_name,
+                )
+                if asked is not None:
+                    return asked
             return await _follow(
                 str(route.kind_decision["key"]),
                 route,
@@ -2940,7 +3139,7 @@ def build_graph(
                 prior_answer=prior_answer,
                 owner=owner,
                 config=config,
-                catalog=None,
+                catalog=catalog,
                 rules_gap=rules_gap,
                 answered=answered,
                 prior=prior,
@@ -3268,6 +3467,8 @@ def build_graph(
         answered: list[str] | None = None,
         rules_gap: list[Unmet] | None = None,
         prior: str = "",
+        metric: str = "",
+        row: str = "",
     ) -> Any:
         """Идёт по выбранному пути: ответ хода, ``None`` (цикл модели) или ``_RULES`` (правила).
 
@@ -3283,6 +3484,8 @@ def build_graph(
         ``rules_gap``: сюда кладётся запись ``(режим, причина, вторая часть)``, когда «почему»
         ушло в ход строки или сравнение в правила: их ответ режим не выполнил, и он это скажет.
         ``prior``: текст прошлого хода, который продолжает вопрос; его видит поиск строки по смыслу.
+        ``metric`` и ``row``: выбор человека в меню «показатель или строка» (``state.route``):
+        показатель, который взял роутер, и подпись строки. Пусто — выбор по тексту вопроса.
         """
 
         def used(name: str) -> None:
@@ -3341,6 +3544,7 @@ def build_graph(
                     mode=metric_mode,
                     then=_unanswered_then(metric_mode, router_then),
                     metric2=metric2,
+                    preset=metric,
                     miss=miss,
                 )
             else:
@@ -3490,6 +3694,7 @@ def build_graph(
             owner=owner,
             routed=True,
             prior=prior,
+            row_label=row,
         )
         if picked is None:
             logger.warning("router path=row via=llm reason=no_row")
@@ -3591,6 +3796,15 @@ def build_graph(
             if forced_kind:
                 # Человек выбрал путь в меню: тема и роутер этим ходом уже пройдены.
                 use_rules = False
+                unmet = _path_unmet(
+                    forced_kind,
+                    str(forced.get("then") or ""),
+                    str(forced.get("metric2") or ""),
+                    declined=forced.get("declined") is True,
+                )
+                if unmet:
+                    # Путь без показателя не выполнит режим и вторую часть: ответ это скажет.
+                    rules_gap.append(unmet)
                 routed = await _follow(
                     forced_kind,
                     None,
@@ -3608,6 +3822,8 @@ def build_graph(
                     rules_gap=rules_gap,
                     then=str(forced.get("then") or ""),
                     metric2=str(forced.get("metric2") or ""),
+                    metric=str(forced.get("metric") or ""),
+                    row=str(forced.get("row") or ""),
                     answered=answered,
                 )
                 if routed is _RULES:
@@ -4333,6 +4549,57 @@ async def prior_follows(
     return prior_texts(priors, criteria, with_kind=False), "prior"
 
 
+async def pick_by_words(
+    ranker: Any, menu_text: str, reply: str, ask: dict[str, Any], floor: float
+) -> dict[str, Any] | None:
+    """Ответ на меню словами: CLM выбирает пункт; ``set`` или ``None`` (новый вопрос).
+
+    Зовётся, когда номер и точная подпись не подошли (``_parse_pick``): «строку», «первое».
+    Один запрос CLM с вариантами — подписи пунктов, «0» (если он в меню) и «это новый вопрос».
+    Пункт принимается при вероятности не ниже ``floor``. «0» словами не принимается никогда:
+    замер на d1-3B (84 ответа) — 15 из 16 неверных выборов это «0», в который CLM сваливает
+    новые вопросы и неоднозначные ответы. «0» остаётся вариантом, чтобы она не навязывала им
+    другой пункт; «0» цифрой и словами кода (``_NO_ROW_WORDS``) разбирает ``_parse_pick``.
+    Всё остальное (``new_question``, ``below_floor``, сбой CLM) — новый вопрос, как раньше.
+    Каждый исход — строка лога с видом меню и выбранным ключом, без текста ответа; сбой — WARNING.
+    """
+    kind = str(ask.get("kind") or "-")
+    if ranker is None:
+        logger.warning("pick by_words outcome=failed p=0.00 kind=%s key=- reason=no_ranker", kind)
+        return None
+    criteria = pick_words_criteria(ask)
+    try:
+        answers = await ranker.choose_many(
+            pick_words_state(menu_text, reply),
+            {"words": (PICK_WORDS_INSTRUCTIONS, criteria)},
+        )
+    except ModelError as exc:
+        logger.warning(
+            "pick by_words outcome=failed p=0.00 kind=%s key=- error=%s",
+            kind,
+            type(exc.__cause__ or exc).__name__,
+        )
+        return None
+    choice = answers["words"]
+    p_choice = choice.probabilities.get(choice.key, 0.0)
+    where = f"p={p_choice:.2f} kind={kind} key={choice.key}"
+    if choice.key == PICK_NEW:
+        logger.info("pick by_words outcome=new_question %s", where)
+        return None
+    if choice.key == PICK_NONE:
+        logger.info("pick by_words outcome=zero_not_taken %s", where)
+        return None
+    if p_choice < floor:
+        logger.info("pick by_words outcome=below_floor %s floor=%.2f", where, floor)
+        return None
+    for option in ask.get("options") or []:
+        if isinstance(option, dict) and str(option.get("n")) == choice.key:
+            logger.info("pick by_words outcome=chosen %s", where)
+            return {"kind": "set", "option": option}
+    logger.warning("pick by_words outcome=failed %s reason=unknown_key", where)
+    return None
+
+
 async def route_question(
     ranker: Any,
     question: str,
@@ -4459,6 +4726,10 @@ def _option_line(option: dict[str, Any]) -> str:
 
 
 _METRIC_ASKS = ("metric_pick", "metric_confirm")
+# Меню, ответ на которое можно сказать словами (``pick_by_words``): путь и показатель. Не в
+# списке: ``metric_confirm`` (один вариант, «нет» значит своё) и ``concept_pick`` (ответ словами
+# пишет решение в сервис анализа по угадке модели: нужно подтверждение, это будущая задача).
+_WORDS_ASKS = (ROUTE_PICK, "metric_pick")
 _YES_WORDS = frozenset({"да", "yes"})
 _NO_WORDS = frozenset({"нет", "no"})
 
@@ -4703,6 +4974,7 @@ _NOT_DONE_REASONS = {
     "unavailable": "сервис анализа недоступен.",
     "clm_failed": "не удалось выбрать показатель.",
     "declined": "вы не выбрали показатель.",
+    "path_chosen": "вы выбрали путь без показателя.",
     "fas_error": "сервис анализа ответил ошибкой.",
     "no_book": "книга не открыта.",
 }
@@ -4735,6 +5007,24 @@ def _not_done_text(mode: str, reason: str) -> str:
         logger.warning("router unanswered reason unknown mode=%s reason=%s", mode, reason)
         reason = "no_payload"
     return table[reason]
+
+
+def _path_unmet(path: str, then: str, metric2: str, *, declined: bool = False) -> Unmet | None:
+    """Что роутер понял до меню, а выбранный человеком путь без показателя не выполнит.
+
+    Путь ``metric`` / ``why`` / ``compare`` вторую часть выполняет (``_metric_turn``). Остальные
+    (``row``, ``overview``, ``books``, ``other``) нет: «почему» и «сравни» становятся режимом
+    невыполненного, «и ещё один показатель» — второй частью. Нечего терять — ``None``. Одно место
+    для обычного меню пути и меню «показатель или строка». ``declined``: человек ответил «0»
+    (ничего из этого), причина ``declined``, а не ``path_chosen``.
+    """
+    if path in ("metric", "why", "compare"):
+        return None
+    mode = then if then in ("why", "compare") else ""
+    second = "metric" if then == "metric" or metric2 else ""
+    if not mode and not second:
+        return None
+    return (mode, "declined" if declined else "path_chosen", second)
 
 
 def _unmet_answer(
@@ -6185,22 +6475,6 @@ def _plain_rows(loaded: Any) -> list[dict[str, Any]]:
     return [row for row in loaded if isinstance(row, dict)]
 
 
-def _bounded_label(haystack: str, needle: str) -> bool:
-    if not needle:
-        return False
-    start = 0
-    while True:
-        found = haystack.find(needle, start)
-        if found < 0:
-            return False
-        end = found + len(needle)
-        before = found == 0 or not haystack[found - 1].isalnum()
-        after = end == len(haystack) or not haystack[end].isalnum()
-        if before and after:
-            return True
-        start = found + 1
-
-
 _LABEL_PARENS = re.compile(r"\([^()]*\)")
 _VALUE_DISPOSITION = frozenset({"mapped", "abstained"})
 _HEADER_CHILD_CAP = 8
@@ -6220,12 +6494,12 @@ def _core_label(label: str) -> str:
 
 
 def _covered(question: str, short: str, longer: list[str]) -> bool:
-    if not any(len(other) > len(short) and _bounded_label(other, short) for other in longer):
+    if not any(len(other) > len(short) and bounded_label(other, short) for other in longer):
         return False
     reduced = question
     for other in sorted(longer, key=len, reverse=True):
         reduced = reduced.replace(other, " ")
-    return not _bounded_label(_folded(reduced), short)
+    return not bounded_label(_folded(reduced), short)
 
 
 def _influence_row_key(question: str, catalog: list[dict[str, Any]]) -> str | None:
@@ -6270,7 +6544,7 @@ def _fact_rows_named(question: str, catalog: list[dict[str, Any]]) -> list[dict[
             continue
         key = str(row.get("row_key") or "")
         label = _folded(str(row.get("label") or ""))
-        if not key or key in seen or not label or not _bounded_label(folded, label):
+        if not key or key in seen or not label or not bounded_label(folded, label):
             continue
         seen.add(key)
         hits.append(row)
@@ -6286,7 +6560,7 @@ def _header_rows_named(question: str, catalog: list[dict[str, Any]]) -> list[dic
             continue
         key = str(row.get("row_key") or "")
         core = _core_label(str(row.get("label") or ""))
-        if not key or key in seen or len(core) < 3 or not _bounded_label(folded, core):
+        if not key or key in seen or len(core) < 3 or not bounded_label(folded, core):
             continue
         seen.add(key)
         hits.append(row)

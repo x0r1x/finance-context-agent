@@ -120,6 +120,13 @@ def test_a_row_question_with_its_expected_row_and_prior_turn_loads(tmp_path: Pat
     assert mixed["group"] == "metric_vs_row"
 
 
+@pytest.mark.parametrize("group", ["unrelated_prior", "row_near_miss"])
+def test_the_groups_of_the_trap_set_load(tmp_path: Path, group: str) -> None:
+    # Набор-ловушка tune4: его группы не должны быть «неизвестным значением» набора.
+    records = router_eval.load_questions(_write(tmp_path, _row(id="a", kind="row", group=group)))
+    assert records[0]["group"] == group
+
+
 def test_absent_must_be_true_or_false(tmp_path: Path) -> None:
     path = _write(tmp_path, _row(id="a", absent="yes"))
     with pytest.raises(router_eval.EvalInputError, match="line 1: absent must be true or false"):
@@ -305,6 +312,99 @@ def test_a_paraphrase_of_an_unknown_id_is_an_input_error_with_the_line(tmp_path:
     path = _write(tmp_path, _row(id="a"), _row(id="b", paraphrase_of="nowhere"))
     with pytest.raises(router_eval.EvalInputError, match="line 2"):
         router_eval.load_questions(path)
+
+
+# --- Равнозначные маршруты: why / compare и metric + then (tests/test_why_metric.py,
+# tests/test_compare_periods.py доказывают, что ответ у них один) ---------------------------------
+
+
+@pytest.mark.parametrize("mode", ["why", "compare"])
+def test_a_metric_with_then_and_the_mode_kind_are_the_same_route_both_ways(mode: str) -> None:
+    records = [
+        _record("r1", "metric", then=mode, metric="dscr"),
+        _record("r2", mode, metric="dscr"),
+    ]
+    routes = {
+        "r1": _route(mode, metric="dscr"),
+        "r2": _route("metric", metric="dscr", then=mode),
+    }
+    total = router_eval.score(records, routes)["total"]
+    # Вид и ``then`` верны в обе стороны: «показатель + then=режим» и вид-режим — один маршрут.
+    assert (total["kind_ok"], total["wrong"], total["then_ok"]) == (2, 0, 2)
+
+
+@pytest.mark.parametrize("mode", ["why", "compare"])
+def test_the_mode_in_then_next_to_the_mode_kind_counts_as_none(mode: str) -> None:
+    records = [_record("r1", mode, metric="dscr"), _record("r2", mode, metric="dscr", then=mode)]
+    routes = {
+        "r1": _route(mode, metric="dscr", then=mode),
+        "r2": _route(mode, metric="dscr"),
+    }
+    assert router_eval.score(records, routes)["total"]["then_ok"] == 2
+
+
+def test_the_mode_kind_for_a_metric_with_then_needs_no_other_second_part() -> None:
+    # Ждали «показатель + then=why», получили why: then верен, если остатка нет или он тот же.
+    records = [_record("r1", "metric", then="why", metric="dscr")]
+    for then, ok in (("none", 1), ("why", 1), ("compare", 0), ("metric", 0)):
+        routes = {"r1": _route("why", metric="dscr", then=then)}
+        total = router_eval.score(records, routes)["total"]
+        assert total["kind_ok"] == 1, then
+        assert total["then_ok"] == ok, then
+
+
+def test_the_expected_mode_kind_matches_the_metric_with_the_same_then() -> None:
+    # Ждали why (then=none), получили metric + then=why того же показателя: then верен.
+    for then in ("none", "why"):
+        records = [_record("r1", "why", metric="dscr", then=then)]
+        routes = {"r1": _route("metric", metric="dscr", then="why")}
+        assert router_eval.score(records, routes)["total"]["then_ok"] == 1, then
+
+
+def test_the_expected_mode_kind_with_another_second_part_is_not_then_ok() -> None:
+    # Ждали why с остатком compare; metric + then=why остаток теряет.
+    records = [_record("r1", "why", metric="dscr", then="compare")]
+    routes = {"r1": _route("metric", metric="dscr", then="why")}
+    total = router_eval.score(records, routes)["total"]
+    assert (total["kind_ok"], total["then_ok"]) == (1, 0)
+
+
+def test_the_equivalence_needs_the_same_metric() -> None:
+    # Ловушка: «почему» про другой показатель — это другой ответ, а не тот же маршрут.
+    records = [_record("r1", "metric", then="why", metric="dscr")]
+    routes = {"r1": _route("why", metric="icr")}
+    total = router_eval.score(records, routes)["total"]
+    assert (total["kind_ok"], total["wrong"], total["then_ok"]) == (0, 1, 0)
+
+
+def test_the_equivalence_needs_a_taken_metric() -> None:
+    # Ловушка: «почему» без показателя идёт ходом зависимостей, это не путь показателя.
+    records = [_record("r1", "metric", then="why", metric="dscr")]
+    routes = {"r1": _route("why", metric="dscr", metric_act="menu")}
+    total = router_eval.score(records, routes)["total"]
+    assert (total["kind_ok"], total["wrong"]) == (0, 1)
+    records = [_record("r2", "why")]
+    routes = {"r2": _route("metric", metric="dscr", then="why")}
+    total = router_eval.score(records, routes)["total"]
+    assert (total["kind_ok"], total["wrong"]) == (0, 1)
+
+
+def test_the_other_mode_in_then_is_not_hidden() -> None:
+    # Ловушка: why с then=compare — вторая просьба осталась, она не сводится к none.
+    records = [_record("r1", "why", metric="dscr")]
+    routes = {"r1": _route("why", metric="dscr", then="compare")}
+    assert router_eval.score(records, routes)["total"]["then_ok"] == 0
+    # И не равнозначно compare: режимы не смешиваются.
+    records = [_record("r2", "metric", then="compare", metric="dscr")]
+    routes = {"r2": _route("why", metric="dscr")}
+    total = router_eval.score(records, routes)["total"]
+    assert (total["kind_ok"], total["wrong"]) == (0, 1)
+
+
+def test_other_then_values_are_still_compared_as_they_are() -> None:
+    records = [_record("r1", "metric", metric="dscr", then="metric", metric2="icr")]
+    routes = {"r1": _route("metric", metric="dscr", then="why")}
+    assert router_eval.score(records, routes)["total"]["then_ok"] == 0
 
 
 def test_the_second_metric_is_scored_for_then_metric() -> None:

@@ -41,6 +41,7 @@ _BLANK_FLOATS = (
     "ranker_menu_floor",
     "row_verify_floor",
     "follow_floor",
+    "pick_words_floor",
     "intake_wait_sec",
     "intake_poll_sec",
 )
@@ -177,6 +178,11 @@ class Settings(BaseSettings):
     # ответа «да» на вопрос «продолжает ли вопрос прошлый» не ниже этого числа. Замер на tune3
     # (76 вопросов, d1-3B): при 0,2 верный вид 51, неверно принятых 11 (docs/roadmap.md).
     follow_floor: float = Field(default=0.2, ge=0, le=1)
+    # Ответ на меню словами («строку», «первое»): CLM выбирает пункт меню, пункт принимается, если
+    # его вероятность не ниже этого числа. Не замерено. 0,5: выбранный пункт весит больше всех
+    # остальных вместе (в том числе «это новый вопрос»), поэтому двусмысленное «показатель» при
+    # двух показателях в меню не станет выбором. Неверный выбор хуже лишнего переспроса.
+    pick_words_floor: float = Field(default=0.5, ge=0, le=1)
     # Сколько последних ходов книги помнит роутер (``AgentState.prior_turns``). 1 замерено на
     # настроечной части, больше 1 не замерено. 0: прошлый ход не используется вовсе.
     prior_turns: int = Field(default=1, ge=0)
@@ -220,14 +226,18 @@ class Settings(BaseSettings):
         книг парсера один раз (PARSER_TIMEOUT_SEC), на каждую другую книгу поиск «в сборке»
         (PARSER_TIMEOUT_SEC) и выбор CLM (RANKER_TIMEOUT_SEC), карточка метрики один раз
         (``FasClient._call`` ждёт до FAS_WAIT_SEC), вопрос «продолжает ли вопрос прошлый» перед
-        роутером один раз (RANKER_TIMEOUT_SEC).
+        роутером один раз (RANKER_TIMEOUT_SEC), разбор ответа на меню словами один раз
+        (RANKER_TIMEOUT_SEC: ход после паузы начинается с него, а дальше идёт как обычный),
+        одна страница каталога строк для меню «показатель или строка» (PARSER_TIMEOUT_SEC; книга
+        больше 1000 строк — ещё страницы, они не учтены).
         """
         return (
             (books + 1) * self.fas_wait_sec
             + self.parser_timeout_sec
             + books * (self.parser_timeout_sec + self.ranker_timeout_sec)
             + self.fas_wait_sec
-            + self.ranker_timeout_sec
+            + 2 * self.ranker_timeout_sec
+            + self.parser_timeout_sec
         )
 
     def compare_books_limit(self) -> int:
@@ -251,10 +261,13 @@ class Settings(BaseSettings):
                 "ranker_menu_floor must not exceed ranker_pick_floor: "
                 f"{self.ranker_menu_floor} > {self.ranker_pick_floor}"
             )
-        if self.ranker_menu_cap > MAX_OPTIONS:
+        # В вопросе «ответ на меню словами» к строкам меню добавляются показатель («показатель или
+        # строка»), «0» и «новый вопрос»: три варианта сверх ``ranker_menu_cap``.
+        limit = MAX_OPTIONS - 3
+        if self.ranker_menu_cap > limit:
             raise ValueError(
-                f"ranker_menu_cap must not exceed {MAX_OPTIONS} (the CLM protocol limit): "
-                f"{self.ranker_menu_cap}"
+                f"ranker_menu_cap must not exceed {limit} (the CLM protocol limit {MAX_OPTIONS} "
+                f"minus 3 extra options of the menu-by-words question): {self.ranker_menu_cap}"
             )
         return self
 

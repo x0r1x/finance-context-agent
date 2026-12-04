@@ -181,23 +181,25 @@ def test_the_default_compare_limit_fits_the_lock_and_eight_books_are_cut(
     _clear(monkeypatch)
     # Худший случай: (n + 1) * FAS_WAIT_SEC + список джоб (PARSER_TIMEOUT_SEC) один раз
     # + n * (поиск «в сборке» PARSER_TIMEOUT_SEC + выбор CLM RANKER_TIMEOUT_SEC)
-    # + карточка метрики FAS_WAIT_SEC + вопрос «продолжает ли» RANKER_TIMEOUT_SEC.
-    # Дефолты, n=4: 300 + 15 + 4 * 75 + 60 + 60 = 735 < 900.
+    # + карточка метрики FAS_WAIT_SEC + вопрос «продолжает ли» RANKER_TIMEOUT_SEC
+    # + разбор ответа на меню словами RANKER_TIMEOUT_SEC
+    # + страница каталога строк для меню «показатель или строка» PARSER_TIMEOUT_SEC.
+    # Дефолты, n=4: 300 + 15 + 4 * 75 + 60 + 120 + 15 = 810 < 900.
     assert Settings(_env_file=None).compare_books_limit() == 4
-    # n=5: 360 + 15 + 5 * 75 + 60 + 60 = 870; n=6: 420 + 15 + 450 + 60 + 60 = 1005 >= 900.
-    # Действует 5.
+    # n=5: 360 + 15 + 5 * 75 + 60 + 120 + 15 = 945 >= 900. Действует 4.
     monkeypatch.setenv("COMPARE_BOOKS_MAX", "8")
-    assert Settings(_env_file=None).compare_books_limit() == 5
+    assert Settings(_env_file=None).compare_books_limit() == 4
 
 
 def test_a_slow_ranker_cuts_the_compare_limit_to_one(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear(monkeypatch)
-    monkeypatch.setenv("RANKER_TIMEOUT_SEC", "300")
-    # n=1: 2 * 60 + 15 + (15 + 300) + 60 + 300 = 810 < 900; n=2: 180 + 15 + 630 + 60 + 300 = 1185.
+    monkeypatch.setenv("RANKER_TIMEOUT_SEC", "200")
+    # n=1: 2 * 60 + 15 + (15 + 200) + 60 + 2 * 200 + 15 = 825 < 900;
+    # n=2: 180 + 15 + 430 + 60 + 400 + 15 = 1100.
     settings = Settings(_env_file=None)
     assert settings.compare_books_max == 4
     assert settings.compare_books_limit() == 1
-    assert settings.compare_books_worst(1) == 810
+    assert settings.compare_books_worst(1) == 825
 
 
 def test_the_compare_limit_can_drop_to_zero(monkeypatch: pytest.MonkeyPatch) -> None:

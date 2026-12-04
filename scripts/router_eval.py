@@ -90,6 +90,9 @@ GROUPS = (
     "row_meaning",
     "row_absent",
     "metric_vs_row",
+    # Набор-ловушка tune4: посторонний прошлый ход и строка, почти названная в вопросе.
+    "unrelated_prior",
+    "row_near_miss",
 )
 _TEXT_FIELDS = ("id", "part", "question", "book", "kind", "then", "metric", "metric2")
 _TEXT_FIELDS += ("paraphrase_of", "period", "prior", "group")
@@ -278,6 +281,44 @@ def _metric_taken(route: RouteChoice, expected: str) -> bool:
     )
 
 
+# Режимы, в которых путь вида ``kind`` и путь «показатель + then» — один и тот же код.
+EQUIVALENT_MODES = ("why", "compare")
+
+
+def _taken_metric(route: RouteChoice) -> str:
+    """Показатель, который роутер уверенно взял (``take``); иначе пусто."""
+    if route.metric_decision.get("act") != "take":
+        return ""
+    return str(route.metric_decision.get("key") or "")
+
+
+def equivalent_route(record: dict[str, Any], route: RouteChoice, taken: str) -> bool:
+    """Верен ли ``taken`` (принятый ``kind``), хотя не равен ожидаемому: маршруты равнозначны.
+
+    ``kind=why`` с показателем X и ``kind=metric, then=why`` с X идут в один
+    ``_metric_path(..., why=True)`` и дают один ответ; так же ``compare``. Это доказывают тесты
+    графа (``test_the_why_kind_and_the_metric_with_then_why_answer_the_same``,
+    ``test_the_compare_kind_and_the_metric_with_then_compare_answer_the_same``), поэтому оценка не
+    наказывает роутер за выбор любого из двух. Меню «показатель или строка» агент строит для
+    обоих маршрутов одинаково (``test_the_kind_and_the_metric_with_then_give_one_menu``).
+    Условия: показатель X назван в ожидании, роутер принял тот же X (``take``), а режим один и
+    тот же. ``why`` без показателя идёт ходом зависимостей, это другой маршрут. ``then`` здесь
+    не сверяется: его считает ``_count`` отдельно (остаток после режима).
+    """
+    expected = str(record["kind"])
+    metric = str(record["metric"])
+    if not taken or taken == expected or not metric or _taken_metric(route) != metric:
+        return False
+    if expected == "metric":
+        return taken in EQUIVALENT_MODES and record["then"] == taken
+    return expected in EQUIVALENT_MODES and taken == "metric" and route.then == expected
+
+
+def effective_then(kind: str, then: str) -> str:
+    """``then`` для столбца оценки: режим, равный самому ``kind``, второй просьбы не добавляет."""
+    return "none" if kind in EQUIVALENT_MODES and then == kind else then
+
+
 def _count(records: list[dict[str, Any]], views: dict[str, _View]) -> dict[str, int]:
     """Счётчики. Доли качества — только по ``routed``; ошибки и сбои считаются отдельно."""
     row = dict.fromkeys(
@@ -316,8 +357,9 @@ def _count(records: list[dict[str, Any]], views: dict[str, _View]) -> dict[str, 
         row["routed"] += 1
         row["menu"] += view.outcome == "menu"
         row["miss"] += view.outcome == "miss"
-        row["kind_ok"] += bool(view.taken) and view.taken == record["kind"]
-        row["wrong"] += bool(view.taken) and view.taken != record["kind"]
+        same = equivalent_route(record, route, view.taken)
+        row["kind_ok"] += bool(view.taken) and (view.taken == record["kind"] or same)
+        row["wrong"] += bool(view.taken) and view.taken != record["kind"] and not same
         if record["clarify"]:
             row["clarify_true"] += 1
             row["menu_right"] += view.outcome == "menu"
@@ -331,7 +373,19 @@ def _count(records: list[dict[str, Any]], views: dict[str, _View]) -> dict[str, 
             # build_route кладёт metric2 только при act=take: непустое значение — явное принятие.
             row["metric2_n"] += 1
             row["metric2_ok"] += route.metric2 == record["metric2"]
-        row["then_ok"] += route.then == record["then"]
+        if same and record["kind"] == "metric":
+            # Ждали «показатель + then», получили вид-режим (``why``): режим уже в самом виде, а
+            # остаток ``then`` (``compare``, ``metric``) он не выполнит. ``route.then`` здесь —
+            # решение по порогу (``build_route``): ``none`` или принятое значение.
+            row["then_ok"] += route.then in ("none", record["then"])
+        elif same:
+            # Ждали вид-режим, получили «показатель + then=режим» (``equivalent_route`` уже проверил
+            # решение ``route.then``): верно, если у ожидаемого нет остатка сверх режима.
+            row["then_ok"] += effective_then(record["kind"], record["then"]) == "none"
+        else:
+            row["then_ok"] += effective_then(view.taken, route.then) == effective_then(
+                record["kind"], record["then"]
+            )
     return row
 
 

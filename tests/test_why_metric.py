@@ -1184,3 +1184,26 @@ async def test_the_path_menu_why_with_an_unsure_metric_keeps_the_mode(
         snap = await _reply(graph, "1")
     assert DECOMPOSED in snap.values["draft"]
     assert "ask resumed mode=why then=-" in _infos(caplog)
+
+
+# --- Равнозначные маршруты (фаза 6б, шаг 6) --------------------------------------------------
+
+
+@pytest.mark.parametrize("question", [NAMED, UNNAMED])
+async def test_the_why_kind_and_the_metric_with_then_why_answer_the_same(question: str) -> None:
+    """``kind=why`` с показателем и ``kind=metric, then=why`` идут в один ``_metric_path``.
+
+    На этом держится оценка роутера: ``scripts/router_eval.py`` засчитывает оба маршрута как верные
+    друг за друга (``equivalent_route``).
+    """
+    by_kind = FakeRanker().push("books", BOOKS).push_route("why", metric=METRIC)
+    by_then = FakeRanker().push("books", BOOKS).push_route("metric", metric=METRIC, then="why")
+    first = await _ask(_fas(), question, by_kind)
+    second = await _ask(_fas(), question, by_then)
+    assert first.values["draft"] == second.values["draft"]
+    assert first.values["steps"] == second.values["steps"]
+    assert first.values["gaps"] == second.values["gaps"]
+    assert first.values["assumptions"] == second.values["assumptions"]
+    assert first.values["satisfactory"] is second.values["satisfactory"] is True
+    # Это именно разложение «почему», а не просто таблица значений.
+    assert f"| Период | {METRIC} | Чистый долг | EBITDA |" in first.values["draft"]

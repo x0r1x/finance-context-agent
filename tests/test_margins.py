@@ -104,7 +104,10 @@ def test_a_menu_floor_above_the_pick_floor_is_a_config_error(
 def test_the_menu_cap_is_bounded_by_the_protocol_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear(monkeypatch)
     assert MAX_OPTIONS == 26
-    assert Settings(_env_file=None, ranker_menu_cap=MAX_OPTIONS).ranker_menu_cap == 26
+    # В вопросе CLM «показатель или строка» кроме строк меню ещё показатель, «0» и «новый вопрос».
+    assert Settings(_env_file=None, ranker_menu_cap=MAX_OPTIONS - 3).ranker_menu_cap == 23
+    with pytest.raises(ValidationError, match="ranker_menu_cap must not exceed 23"):
+        Settings(_env_file=None, ranker_menu_cap=MAX_OPTIONS - 2)
     with pytest.raises(ValidationError):
         Settings(_env_file=None, ranker_menu_cap=MAX_OPTIONS + 1)
     with pytest.raises(ValidationError):

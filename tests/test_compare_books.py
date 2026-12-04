@@ -280,7 +280,7 @@ async def test_the_effective_limit_follows_the_timeouts() -> None:
     snap = await _ask(
         fas,
         "Сравни DSCR с old.xlsx alt.xlsx new.xlsx",
-        settings=Settings(_env_file=None, router_enabled=True, ranker_timeout_sec=300),
+        settings=Settings(_env_file=None, router_enabled=True, ranker_timeout_sec=200),
     )
     assert "Сравниваю не больше 1 книг с открытой: назовите не больше 1." in snap.values["draft"]
     assert [call["job_id"] for call in fas.ratio_calls] == [A]

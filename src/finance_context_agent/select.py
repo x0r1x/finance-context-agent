@@ -133,6 +133,23 @@ def labels_named(
     return _unique(rows, picked)
 
 
+def rows_labeled(rows: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:
+    """Живые строки с этой подписью: выбор человека в меню «показатель или строка».
+
+    Те же строки, что ``labels_named`` берёт по названию подписи (``_label_hits``): не скрытые и
+    со значениями. Подпись приходит из меню явным полем, поэтому поиск по словам не нужен.
+    """
+    wanted = label.strip()
+    return [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and row.get("hidden") is not True
+        and _value_row(row)
+        and str(row.get("label") or "").strip() == wanted
+    ]
+
+
 def _foreign_headers(
     options: dict[str, set[str]],
     places: list[tuple[str, int]],

@@ -354,8 +354,9 @@ def _spread(leader: str, keys: list[str], top: float) -> dict[str, float]:
 
 
 def _is_row_meaning(questions: dict[str, tuple[str, dict[str, str]]]) -> bool:
+    # ``words`` — ответ на меню словами (``pick_by_words``): тот же порядок, что у строки по смыслу.
     return bool(questions) and all(
-        name == "row" or name == "verify" or name.startswith("row_") for name in questions
+        name in ("row", "verify", "words") or name.startswith("row_") for name in questions
     )
 
 
