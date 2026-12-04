@@ -98,39 +98,6 @@ def _gaps(snap) -> list[str]:
 # --- аспект пуст, значения прочитаны ------------------------------------------------------------
 
 
-async def test_a_typed_scalar_without_inputs_shows_the_value(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    parser = FakeParser()
-    parser.rows["job-1"] = [_fact("nra", "Net rentable area", has_formula=False)]
-    parser.context = _context("nra", "Net rentable area", "42000")
-    snap = await _ask(parser, "входы Net rentable area", "inputs")
-    text = snap.values["draft"]
-    assert text.startswith(NO_FORMULA)
-    assert "42 000" in text
-    assert "Net rentable area" in text
-    assert "не нашёл" not in text
-    assert _gaps(snap) == ["aspect_empty:inputs"]
-    assert "row read aspect_empty aspect=inputs shown=values rows=1 reason=no_formula" in _infos(
-        caplog
-    )
-    assert "42" not in "".join(_infos(caplog)).replace("job-1", "")
-
-
-async def test_a_stored_value_without_inputs_is_not_thrown_away() -> None:
-    # Живой случай: значение прочитано из хранилища (kept=1), входов у введённого числа нет.
-    parser = FakeParser()
-    parser.rows["job-1"] = [_fact("tax", "Tax rate assumption", has_formula=False)]
-    item = observation("tax", "", "0.21", "D4", label="Tax rate assumption")
-    item["formula"] = dict(_NO_FORMULA)
-    parser.observations[("job-1", "tax")] = [item]
-    snap = await _ask(parser, "входы Tax rate assumption", "inputs")
-    text = snap.values["draft"]
-    assert text.startswith(NO_FORMULA)
-    assert "0.21" in text
-    assert _gaps(snap) == ["aspect_empty:inputs"]
-
-
 async def test_a_series_without_a_formula_shows_the_values() -> None:
     parser = FakeParser()
     parser.rows["job-1"] = [_fact("rev", "Revenue base", ["forecast"], has_formula=False)]
@@ -160,12 +127,11 @@ async def test_one_formula_in_every_period_has_no_adjustments() -> None:
 # --- причина пустоты определяется по данным, а не по аспекту -----------------------------------
 
 NO_FORMULA = "У строки нет формулы — это введённое значение."
-NO_REFS = "Формула строки не ссылается на другие ячейки — входов нет."
 SINGLE = "Корректировок в строке нет: формула одна во всех периодах."
 UNKNOWN = "Показать спрошенное по данным книги не получилось — вот значения строки."
 
 
-@pytest.mark.parametrize("aspect", ["formula", "inputs", "adjustments"])
+@pytest.mark.parametrize("aspect", ["formula", "adjustments"])
 async def test_no_formula_gets_its_text_for_every_aspect(aspect: str) -> None:
     parser = FakeParser()
     parser.rows["job-1"] = [_fact("lot", "Parking lots count", ["forecast"], has_formula=False)]
@@ -178,23 +144,6 @@ async def test_no_formula_gets_its_text_for_every_aspect(aspect: str) -> None:
     assert text.startswith(NO_FORMULA)
     assert "| 310 |" in text
     assert _gaps(snap) == [f"aspect_empty:{aspect}"]
-
-
-async def test_a_formula_without_references_says_there_are_no_inputs() -> None:
-    parser = FakeParser()
-    parser.rows["job-1"] = [_fact("fee", "Annual fee", ["forecast"], has_formula=True)]
-    parser.axes = _PERIODS
-    items = _series("fee", "Annual fee", "=1200*12", ("14400", "14400"))
-    for item in items:
-        # Ссылок первого шага нет: остался только дальний (depth=2) след.
-        item["formula"]["precedents"] = [{"cell": "Z9", "depth": 2}]
-    parser.observations[("job-1", "fee")] = items
-    snap = await _ask(parser, "входы Annual fee", "inputs")
-    text = snap.values["draft"]
-    assert text.startswith(NO_REFS)
-    assert "введённое значение" not in text
-    assert "| 14400 |" in text
-    assert _gaps(snap) == ["aspect_empty:inputs"]
 
 
 async def test_adjustments_of_rows_without_a_formula_are_an_empty_aspect() -> None:
@@ -340,7 +289,7 @@ async def _turn_metric(graph):
 
 @pytest.mark.parametrize(
     ("aspect", "reason"),
-    [("inputs", "unknown"), ("adjustments", "unknown"), ("formula", "unknown")],
+    [("adjustments", "unknown"), ("formula", "unknown")],
 )
 def test_a_present_formula_names_only_what_fits_the_asked_aspect(aspect: str, reason: str) -> None:
     # Формула у строки есть (по признаку каталога): про корректировки говорим только на вопрос
@@ -380,25 +329,6 @@ async def test_a_typed_number_inside_a_formula_series_stays_an_adjustment() -> N
     assert "У строки нет" not in text
     assert SINGLE not in text
     assert _gaps(snap) == []
-
-
-async def test_different_causes_on_two_rows_are_not_given_to_one_of_them() -> None:
-    parser = FakeParser()
-    parser.rows["job-1"] = [
-        _fact("fa", "Lease fee", ["forecast"], has_formula=True),
-        _fact("fb", "Lease cap", ["forecast"], has_formula=False),
-    ]
-    parser.axes = _PERIODS
-    items = _series("fa", "Lease fee", "=1200*12", ("1", "2"))
-    for item in items:
-        item["formula"]["precedents"] = [{"cell": "Z9", "depth": 2}]
-    parser.observations[("job-1", "fa")] = items
-    parser.observations[("job-1", "fb")] = _series("fb", "Lease cap", "", ("3", "4"))
-    snap = await _ask(parser, "входы Lease fee и Lease cap", "inputs")
-    text = snap.values["draft"]
-    assert text.startswith(UNKNOWN)
-    assert "| 3 |" in text
-    assert _gaps(snap) == ["aspect_empty:inputs"]
 
 
 async def test_adjustments_empty_for_two_rows_for_different_reasons_is_unknown() -> None:
@@ -488,19 +418,7 @@ def test_observations_without_a_formula_against_a_catalog_formula_are_unknown() 
     from finance_context_agent.graph import _empty_reason
 
     rows = [{"row_key": "Calc|3|Calc!r3", "has_formula": True}]
-    assert _empty_reason("inputs", [_obs("")], rows) == "unknown"
-
-
-@pytest.mark.parametrize(
-    ("formula", "reason"),
-    [("=1200*12", "no_refs"), ("=A1+B1", "unknown"), ("=Rate*Base", "unknown")],
-)
-def test_no_inputs_is_claimed_only_for_a_plain_number_formula(formula: str, reason: str) -> None:
-    # Список входов пуст, но в тексте формулы есть ссылки или имена — значит, разбор неполон.
-    from finance_context_agent.graph import _empty_reason
-
-    rows = [{"row_key": "Calc|3|Calc!r3"}]
-    assert _empty_reason("inputs", [_obs(formula)], rows) == reason
+    assert _empty_reason("formula", [_obs("")], rows) == "unknown"
 
 
 def test_an_unknown_reason_does_not_say_the_asked_part_is_absent() -> None:

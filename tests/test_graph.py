@@ -1817,26 +1817,6 @@ async def test_a_formula_question_does_not_print_the_series() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_inputs_question_lists_labels_without_values() -> None:
-    ranker = _ranker(
-        ("structure", {"structure": 0.90, "values": 0.05, "reading": 0.02}),
-        ("inputs", {"inputs": 0.90, "formula": 0.05, "adjustments": 0.02}),
-    )
-    snap = await _turn(
-        _graph(_investment_parser(), ScriptedModel(), ranker),
-        "Какие атрибуты участвуют в расчете Total Investment?",
-        thread="inputs",
-    )
-    draft = snap.values["draft"]
-    assert "Revenue" in draft
-    assert "CAPEX" in draft
-    assert "F12" in draft
-    assert "F13" in draft
-    assert "-82610" not in draft
-    assert "15" not in draft
-
-
-@pytest.mark.asyncio
 async def test_adjustments_are_the_broken_periods_only() -> None:
     ranker = _ranker(
         ("structure", {"structure": 0.90, "values": 0.05, "reading": 0.02}),

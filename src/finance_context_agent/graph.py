@@ -1478,7 +1478,18 @@ def build_graph(
                 origin=str(ask.get("origin") or ""),
                 catalog=catalog,
                 direction=direction,
+                mark_row=bool(ask.get("row_path")),
             )
+        # Признак ``row_label`` (его ставит ``_influence_turn``) пишется в прошлые ходы так же,
+        # как у пути строки без меню (``model_node``): одна запись, ``_prior_turn``.
+        row_label = str(payload.pop("row_label", "") or "")
+        entry = _prior_turn(
+            "row",
+            payload,
+            job_id=job_id,
+            question=str(state.get("question") or ""),
+            row=row_label,
+        )
         # Вторая часть вопроса, которую ход «почему» не отвечает, называется и после меню.
         _why, _compare, left, _metric2 = _resumed(ask)
         payload = _then_note(payload, messages, left, "why_influence")
@@ -1486,8 +1497,8 @@ def build_graph(
             "ask": {},
             "user_question": "",
             **payload,
-            # Ход без показателя и строки в прошлые ходы не пишется (как путь «почему» без меню).
-            "prior_turns": _next_priors(state.get("prior_turns"), {}, settings.prior_turns),
+            # Ход без строки (меню «почему» без пути строки) в прошлые ходы не пишется.
+            "prior_turns": _next_priors(state.get("prior_turns"), entry, settings.prior_turns),
         }
 
     async def ask_user(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
@@ -2185,8 +2196,6 @@ def build_graph(
                 empty_rows.append(row)
         if aspect == "formula":
             text = _formula_table(raw)
-        elif aspect == "inputs":
-            text = _inputs_table(raw)
         elif aspect == "adjustments":
             text = _adjustments_table(raw)
         else:
@@ -2453,6 +2462,8 @@ def build_graph(
                     book_name=book_name,
                     evidence=evidence,
                     found_via="menu",
+                    catalog=catalog,
+                    state=state,
                 )
             # Строка из меню пропала из книги (книгу пересобрали): ищем по словам, как без меню.
             logger.warning("row chosen from menu missing fallback=search")
@@ -2550,6 +2561,8 @@ def build_graph(
             book_name=book_name,
             evidence=evidence,
             found_via=found_via,
+            catalog=catalog,
+            state=state,
         )
 
     async def _read_matched(
@@ -2562,10 +2575,25 @@ def build_graph(
         book_name: str,
         evidence: list[dict[str, Any]],
         found_via: str,
+        catalog: list[dict[str, Any]],
+        state: dict[str, Any],
     ) -> dict[str, Any]:
         """Читает найденные строки: общий конец поиска по словам и выбора из меню."""
         logger.info("row matched count=%d via=%s", len(matched), found_via)
         aspect = await _aspect(question)
+        logger.info("row aspect chosen=%s", aspect)
+        if aspect in _TRACE_ASPECTS:
+            return await _dependents_of_matched(
+                state,
+                matched,
+                messages,
+                question=question,
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+                catalog=catalog,
+            )
         read = await _read_row(
             matched,
             messages,
@@ -2581,6 +2609,75 @@ def build_graph(
         if "row_empty" not in (read.get("gaps") or []):
             read["row_label"] = str(matched[0].get("label") or "").strip()
         return read
+
+    async def _dependents_of_matched(
+        state: dict[str, Any],
+        matched: list[dict[str, Any]],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        steps: list[dict[str, Any]],
+        job_id: str,
+        book_name: str,
+        evidence: list[dict[str, Any]],
+        catalog: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Аспект ``dependents``: подсказка CLM, а не решение; направление решает ход «почему».
+
+        Замер d1: аспект брал «из чего считается» (3 из 24) и обычные вопросы о значении (4 из 36),
+        поэтому в трассу он не идёт сам. Строка одна — ``_direction_turn`` (тот же вопрос
+        ``why_direction``, тот же порог и меню, что у «почему»). Строк несколько — уточнение
+        (``_influence_clarification``), первая попавшаяся не берётся. Заголовков в ``matched``
+        нет: ``labels_named`` и ``_named_section_children`` отдают только строки со значениями.
+        """
+        facts: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in matched:
+            key = str(row.get("row_key") or "")
+            if key and key not in seen and _influence_fact(row):
+                seen.add(key)
+                facts.append(row)
+        if len(facts) == 1:
+            answer, direction = await _direction_turn(
+                {**state, "steps": steps, "evidence": evidence},
+                messages,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                origin=str(facts[0]["row_key"]),
+                catalog=catalog,
+                mark_row=True,
+            )
+            logger.info(
+                "row aspect handoff=trace direction=%s matched=%d facts=%d",
+                direction or "menu",
+                len(matched),
+                len(facts),
+            )
+            return answer
+        if len(facts) > 1:
+            logger.info("row aspect handoff=clarification rows=%d", len(facts))
+            return _spoken(
+                messages,
+                _influence_clarification(facts, [], catalog),
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+                gaps=[],
+            )
+        # Найденные строки не годятся для обхода: ответа о строке нет.
+        # Защитная ветка: каталог и выбор строки разошлись (оба берут строки со значениями).
+        logger.warning("row aspect handoff=none reason=no_fact_row matched=%d", len(matched))
+        return _spoken(
+            messages,
+            "Среди найденных строк нет строки со значениями: обход зависимостей не запускается.",
+            steps=steps,
+            job_id=job_id,
+            book_name=book_name,
+            evidence=evidence,
+            gaps=["row_empty"],
+        )
 
     async def _row_by_meaning(
         question: str, catalog: list[dict[str, Any]], prior: str = ""
@@ -2700,7 +2797,8 @@ def build_graph(
             {
                 "values": "Лицевые значения строки по её периодам.",
                 "structure": (
-                    "Как строка устроена: формула, входы или место, где формула обрывается."
+                    "Как строка устроена: формула, входы, место, где формула обрывается, "
+                    "или куда строка идёт дальше."
                 ),
                 "reading": "Письменное заключение по названным строкам.",
             },
@@ -2717,10 +2815,13 @@ def build_graph(
                     "Периоды, где формулы нет, она другая, чем у остального ряда, "
                     "или внутри неё записано число."
                 ),
+                "dependents": (
+                    "Какие другие строки берут значение этой строки дальше (куда она идёт)."
+                ),
             },
             "fine",
         )
-        if fine in {"formula", "inputs", "adjustments"}:
+        if fine in {"formula", "inputs", "adjustments", "dependents"}:
             return fine
         return "values"
 
@@ -2772,8 +2873,13 @@ def build_graph(
         origin: str,
         catalog: list[dict[str, Any]],
         direction: str,
+        mark_row: bool = False,
     ) -> dict[str, Any]:
-        """Ход по трассе: ``precedents`` — входы строки, ``dependents`` — строки, что её читают."""
+        """Ход по трассе: ``precedents`` — входы строки, ``dependents`` — строки, что её читают.
+
+        ``mark_row``: путь строки просит явный признак ``row_label`` для прошлого хода; он есть
+        только у обхода, дошедшего до списка строк (не у сбоя, пустой или нечитаемой трассы).
+        """
         del question
         depth = settings.dependent_depth
         steps = list(state.get("steps") or [])
@@ -2890,11 +2996,16 @@ def build_graph(
             direction=direction,
             origin_label=_catalog_label(catalog, origin) or origin,
         )
-        return finish(
+        answer = finish(
             text,
             gaps,
             step=_influence_step(depth, stopped, origin, walked["rows"], labels, direction),
         )
+        # Прочитана хотя бы одна строка обхода: в ответе есть её таблица. Упавшее и пустое чтение
+        # строку не запоминает.
+        if mark_row and blocks:
+            answer["row_label"] = _catalog_label(catalog, origin) or origin
+        return answer
 
     async def _influence_catalog(
         state: dict[str, Any],
@@ -2933,6 +3044,54 @@ def build_graph(
         )
         return direction
 
+    async def _direction_turn(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+        origin: str,
+        catalog: list[dict[str, Any]],
+        then: str = "",
+        mark_row: bool = False,
+    ) -> tuple[dict[str, Any], str]:
+        """Строка найдена: направление (``_trace_direction``), затем ход по трассе или меню.
+
+        Общее место для «почему про строку» и для аспекта ``dependents`` пути строки.
+        Возвращает ответ и направление (``precedents`` / ``dependents``; пусто — это меню).
+        """
+        label = _catalog_label(catalog, origin) or origin
+        direction = await _trace_direction(question, label)
+        if not direction:
+            ask = _ask_with_mode(why_direction_ask(origin, label), "why", then)
+            if mark_row:
+                # Меню пришло из пути строки: после ответа строка идёт в прошлые ходы.
+                ask["row_path"] = True
+            return (
+                _ask_payload(
+                    state,
+                    messages,
+                    ask,
+                    why_direction_text(ask),
+                    job_id=job_id,
+                    book_name=book_name,
+                ),
+                "",
+            )
+        answer = await _influence_turn(
+            state,
+            messages,
+            question=question,
+            job_id=job_id,
+            book_name=book_name,
+            origin=origin,
+            catalog=catalog,
+            direction=direction,
+            mark_row=mark_row,
+        )
+        return answer, direction
+
     async def _influence_path(
         state: dict[str, Any],
         messages: list[dict[str, Any]],
@@ -2954,34 +3113,17 @@ def build_graph(
             return failed, None
         origin, clarification = _influence_choice(question, catalog)
         if origin:
-            label = _catalog_label(catalog, origin) or origin
-            direction = await _trace_direction(question, label)
-            if not direction:
-                ask = _ask_with_mode(why_direction_ask(origin, label), "why", then)
-                return (
-                    _ask_payload(
-                        state,
-                        messages,
-                        ask,
-                        why_direction_text(ask),
-                        job_id=job_id,
-                        book_name=book_name,
-                    ),
-                    catalog,
-                )
-            return (
-                await _influence_turn(
-                    state,
-                    messages,
-                    question=question,
-                    job_id=job_id,
-                    book_name=book_name,
-                    origin=origin,
-                    catalog=catalog,
-                    direction=direction,
-                ),
-                catalog,
+            answer, _direction = await _direction_turn(
+                state,
+                messages,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                origin=origin,
+                catalog=catalog,
+                then=then,
             )
+            return answer, catalog
         if clarification:
             return (
                 _spoken(
@@ -4349,20 +4491,18 @@ _ROW_ABSENT_REPLY = (
 # Таблица корректировок: период с введённым числом среди периодов с формулой.
 _NUMBER_INSTEAD = "число вместо формулы"
 # Аспекты структуры строки: у каждого своя таблица, и она может оказаться пустой.
-_ASPECT_ASKED = ("formula", "inputs", "adjustments")
+# Аспекты про связи строки: «входы» и «зависимые» CLM путает (живой стенд d1), поэтому оба
+# идут в один ход направления (``_direction_turn``), а не в таблицу формулы.
+_TRACE_ASPECTS = frozenset({"inputs", "dependents"})
+_ASPECT_ASKED = ("formula", "adjustments")
 # Строка перед таблицей значений, когда таблица аспекта пуста: причина → текст.
 # Причину решают данные строк (``_empty_reason``), а не спрошенный аспект.
 _ASPECT_EMPTY = {
     "no_formula": "У строки нет формулы — это введённое значение.",
-    "no_refs": "Формула строки не ссылается на другие ячейки — входов нет.",
     "single_formula": "Корректировок в строке нет: формула одна во всех периодах.",
     # Ни наблюдений, ни признака каталога: про формулу ничего не известно, не утверждаем.
     "unknown": "Показать спрошенное по данным книги не получилось — вот значения строки.",
 }
-
-
-# Формула из одних чисел и операторов (``=1200*12``): ссылок на ячейки и имён в ней нет.
-_PLAIN_FORMULA = re.compile(r"^=[\d\s.,+\-*/()%^]+$")
 
 
 def _empty_reason(
@@ -4405,12 +4545,6 @@ def _row_empty_reason(
     if not has_formula:
         # Прочитана часть интервала: в непрочитанных периодах формула может быть.
         return "unknown" if partial else "no_formula"
-    if aspect == "inputs":
-        # Входов нет, только если формула — из одних чисел; ссылки или имена в тексте при
-        # пустом списке входов значат неполный разбор, а не их отсутствие.
-        texts = [formula_of(item) for item in own if formula_of(item)]
-        plain = bool(texts) and all(_PLAIN_FORMULA.match(text) for text in texts)
-        return "no_refs" if plain else "unknown"
     if aspect == "adjustments":
         compared = [
             item for item in own if not _observation_blank(item) and formula_of(item)
@@ -6385,42 +6519,6 @@ def _formula_table(observations: list[dict[str, Any]]) -> str:
     return markdown_table(records, order=order) or "не нашёл"
 
 
-def _inputs_table(observations: list[dict[str, Any]]) -> str:
-    records: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str, str, str]] = set()
-    for item in observations:
-        for precedent in _directs(item):
-            label = str(precedent.get("label") or "").strip()
-            cell = str(precedent.get("cell") or "").strip()
-            if not label and not cell:
-                continue
-            key = (
-                _place(item, "sheet"),
-                _place(item, "section"),
-                _place(item, "label"),
-                label,
-                cell,
-            )
-            if key in seen:
-                continue
-            seen.add(key)
-            records.append(
-                {
-                    "sheet": key[0],
-                    "section": key[1],
-                    "label": key[2],
-                    "input": label,
-                    "cell": cell,
-                }
-            )
-    if not records:
-        return "не нашёл"
-    return (
-        markdown_table(records, order=["sheet", "section", "label", "input", "cell"])
-        or "не нашёл"
-    )
-
-
 def _adjustments_table(observations: list[dict[str, Any]]) -> str:
     grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for item in observations:
@@ -6847,7 +6945,10 @@ def _influence_clarification(
     if facts:
         parts.extend(_fact_line(row) for row in facts)
     if len(facts) >= 2 and not headers:
-        parts.append("Назовите лист или раздел.")
+        # Одна подпись у разных строк различается листом или разделом; разные подписи (строки
+        # названного раздела) — самой строкой.
+        same = len({_folded(str(row.get("label") or "")) for row in facts}) == 1
+        parts.append("Назовите лист или раздел." if same else "Назовите строку из перечисленных.")
     several = len(headers) > 1
     parts.extend(_header_block(row, headers, catalog, several=several) for row in headers)
     return "\n".join(parts)
