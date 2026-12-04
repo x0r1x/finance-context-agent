@@ -584,9 +584,11 @@ async def test_a_year_in_a_book_name_is_not_a_period_of_the_comparison(name: str
 @pytest.mark.parametrize("name", ["plan-2026.xlsx", "Q1-2026.xlsx"])
 async def test_a_year_in_a_book_name_is_not_a_period_of_the_metric(name: str) -> None:
     ranker = FakeRanker().push("books", BOOKS).push_route("metric", metric=METRIC)
-    snap = await _ask(_fas(), f"Покажи DSCR из {name}", ranker=ranker)
+    snap = await _ask(_fas(), f"Покажи DSCR из {name}", ranker=ranker, jobs={**NAMES, B: name})
     text = snap.values["draft"]
-    assert "| 2026 | 1.80 |" in text and "| 2027 | 2.25 |" in text
+    # Год в имени книги не период: отфильтрованной по 2026 таблицы нет, и книга названа целиком.
+    assert "period_absent:2026" not in snap.values["gaps"]
+    assert f"Книги {name} нет среди ваших" not in text
 
 
 async def test_the_period_is_named_in_the_question_not_in_the_book_name() -> None:
@@ -672,3 +674,9 @@ async def test_a_failed_choice_among_several_books_is_logged(
         snap = await _ask(_fas(), ASK, ranker=ranker, jobs=_several())
     assert "Назовите одну." in snap.values["draft"]
     assert "pick filename failed reason=ModelError" in _warnings(caplog)
+
+
+async def test_a_book_named_without_xlsx_is_the_other_side_of_the_comparison() -> None:
+    snap = await _ask(_fas(), "Сравни DSCR с Solar", jobs={**NAMES, B: "Solar Plan.xlsx"})
+    others = _step(snap)["others"]
+    assert len(others) == 1 and others[0]["pairs"] == 2

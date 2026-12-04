@@ -177,9 +177,8 @@ async def test_a_named_row_without_the_metric_name_is_not_asked(
     graph = _graph(ranker, fas=fas, parser=_book(("rev", "Revenue 2028", "9")))
     snap = await _ask(graph, "Покажи Revenue 2028")
     assert snap.values["ask"] == {}
-    assert "router metric_or_row skipped reason=name_not_in_label catalog=1 named=1" in _lines(
-        caplog
-    )
+    # Названа и строка, и показатель: обе части отвечает смешанный путь, меню не нужно (шаг 6).
+    assert "router metric_or_row skipped reason=mixed catalog=1 named=1" in _lines(caplog)
 
 
 async def test_an_unsure_router_keeps_the_ordinary_path_menu(

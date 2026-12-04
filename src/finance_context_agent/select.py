@@ -37,6 +37,15 @@ def is_summary(question: str) -> bool:
     return any(word in folded for word in _SUMMARY_WORDS)
 
 
+def book_key(name: str) -> str:
+    """Имя книги для сравнения: регистр и пробелы одинаковы, ``_`` — граница слов, как пробел.
+
+    Единственная нормализация имени: ею приводят обе стороны сравнения (имя из вопроса и имя из
+    списка книг).
+    """
+    return " ".join(name.replace("_", " ").casefold().split())
+
+
 def xlsx_names(question: str) -> list[str]:
     """Все имена файлов Excel в вопросе: порядок как в тексте, без повторов (без учёта регистра)."""
     names: dict[str, str] = {}

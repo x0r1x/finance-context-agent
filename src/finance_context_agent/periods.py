@@ -5,14 +5,69 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from finance_context_agent.select import without_file_names
+from finance_context_agent.select import _EXCEL_NAME, without_file_names
 
 _FIRST_OPERATION = ("первый операцион", "first operational")
 _PHASE_YEAR_ONLY = ("phase year 1", "год 1")
 _REPAYMENT_START = ("начала погашен", "начало погашен", "repayment start")
 _REPAYMENT = ("repayment", "погашен")
-_CALENDAR_YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
 _OPERATION_PHASES = {"operation", "operations", "operating"}
+YEAR = r"(?:19|20)\d{2}"
+_CALENDAR_YEAR = re.compile(rf"(?<!\d){YEAR}(?!\d)")
+# Год или квартал/месяц, написанные целым токеном; «2016Q3» не год 2016.
+PERIOD_TOKEN = re.compile(rf"(?<![\w.]){YEAR}(?:-?[qQ][1-4]|-\d{{2}})?(?![\w])")
+YEAR_RANGE = re.compile(rf"(?<![\w.])({YEAR})\s*[-–—]\s*({YEAR})(?![\w])")
+YEAR_RANGE_WORDS = re.compile(rf"(?<!\w)с\s+({YEAR})\s+по\s+({YEAR})(?!\w)", re.IGNORECASE)
+RANGE_YEARS_CAP = 50
+
+
+def _blanked(text: str, start: int, end: int) -> str:
+    return text[:start] + " " * (end - start) + text[end:]
+
+
+def period_spans(folded: str) -> list[tuple[str, int, int]]:
+    """Годы, кварталы и диапазоны лет в тексте: ``(текст, начало, конец)`` в порядке текста.
+
+    ``folded`` — вопрос, приведённый вызывающим к одному регистру; имена файлов Excel в нём
+    не периоды (год в имени книги). Диапазон — одно значение, год внутри него отдельным не
+    считается. Те же регулярные выражения, что у периодов метрики (``graph._periods_in_question``).
+    """
+    text = folded
+    for match in _EXCEL_NAME.finditer(folded):
+        text = _blanked(text, match.start(), match.end())
+    found: list[tuple[str, int, int]] = []
+    for pattern in (YEAR_RANGE, YEAR_RANGE_WORDS):
+        for match in pattern.finditer(text):
+            found.append((match.group(0), match.start(), match.end()))
+            text = _blanked(text, match.start(), match.end())
+    for match in PERIOD_TOKEN.finditer(text):
+        found.append((match.group(0), match.start(), match.end()))
+    return sorted(found, key=lambda item: item[1])
+
+
+def _strip_periods(text: str) -> str:
+    for pattern in (YEAR_RANGE, YEAR_RANGE_WORDS, PERIOD_TOKEN):
+        text = pattern.sub(" ", text)
+    return text
+
+
+def question_with_periods(question: str, values: list[str]) -> str:
+    """Вопрос, в котором периоды заменены на ``values``: период одной части вопроса.
+
+    Все периоды вопроса (годы, кварталы, диапазоны) убираются, остаются слова; значения части
+    дописываются в конец («… за 2026, 2030»). Разбор периодов дальше идёт тем же кодом, что у
+    обычного вопроса.
+    """
+    # Имена файлов Excel («Plan 2026.xlsx») не трогаем: год в них не период.
+    pieces: list[str] = []
+    cursor = 0
+    for match in _EXCEL_NAME.finditer(question):
+        pieces.append(_strip_periods(question[cursor : match.start()]))
+        pieces.append(match.group(0))
+        cursor = match.end()
+    pieces.append(_strip_periods(question[cursor:]))
+    text = " ".join(" ".join(pieces).split())
+    return f"{text} за {', '.join(values)}" if values else text
 
 
 def periods_named_in_question(question: str, axes: list[dict[str, Any]]) -> list[dict[str, str]]:

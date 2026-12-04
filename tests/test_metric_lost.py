@@ -146,11 +146,11 @@ async def test_the_loop_metric_becomes_the_first_when_the_router_took_none(
 def test_a_long_catalog_costs_two_router_requests_in_the_ceiling() -> None:
     settings = Settings(_env_file=None)
     # Каталог из 36: роутер и шаг цикла — по два запроса CLM; шесть названных не влезают в 900 с.
-    assert settings.metric_list_worst(6, 2, 6) == 930
+    assert settings.metric_list_worst(6, 2, 6) == 945
     assert settings.metric_list_limit(2, 6) == 5
     assert metrics_limit(settings, 36)(6) == 5
-    # Один запрос: старое число сохраняется.
-    assert settings.metric_list_worst(4, 1, 4) == 690
+    # Один запрос: прежнее число плюс чтение списка книг (15 с).
+    assert settings.metric_list_worst(4, 1, 4) == 705
 
 
 async def test_six_metrics_named_by_id_in_a_long_catalog_show_five_and_name_the_sixth() -> None:

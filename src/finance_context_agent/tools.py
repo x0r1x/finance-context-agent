@@ -13,6 +13,7 @@ from finance_context_agent.catalog import compact_row
 from finance_context_agent.citations import direct_precedents
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.periods import periods_from_question, resolve_periods
+from finance_context_agent.select import book_key
 from finance_context_agent.settings import Settings
 from finance_context_agent.text_numbers import display_cached, fold_decimal
 
@@ -241,16 +242,19 @@ async def find_own_book(
     filename: str,
     *,
     ready: list[dict[str, Any]] | None = None,
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Свои книги по имени файла без побочных эффектов: реестр и парсер только читаются.
 
     ``hits``: готовые книги владельца с таким именем. ``building``: готовых нет, но есть
     своя книга с этим именем в работе. Одно правило поиска для ``open_book`` и сравнения книг.
     ``ready``: уже прочитанный ``own_ready_books``; без него список читается здесь.
+    ``strict``: имя названо в вопросе (книга части): совпадение по ``book_name_matches``, а не
+    подстрока.
     """
     jobs = ready if ready is not None else await own_ready_books(parser, registry, owner)
-    hits = _match_jobs(filename, jobs)
-    building = not hits and await _building_match(parser, registry, owner, filename)
+    hits = _match_jobs(filename, jobs, strict=strict)
+    building = not hits and await _building_match(parser, registry, owner, filename, strict=strict)
     return {"hits": hits, "building": building}
 
 
@@ -286,7 +290,9 @@ async def _open(parser: Any, registry: Any, owner: str, filename: str) -> dict[s
     }
 
 
-async def _building_match(parser: Any, registry: Any, owner: str, filename: str) -> bool:
+async def _building_match(
+    parser: Any, registry: Any, owner: str, filename: str, *, strict: bool = False
+) -> bool:
     """Есть ли среди джоб владельца в работе (queued, running) одна с таким именем."""
     own = set(await registry.jobs(owner))
     building = [
@@ -296,7 +302,7 @@ async def _building_match(parser: Any, registry: Any, owner: str, filename: str)
         and str(job.get("job_id")) in own
         and job.get("status") in _BUILDING
     ]
-    found = _match_jobs(filename, building)
+    found = _match_jobs(filename, building, strict=strict)
     logger.info(
         "book building match owner=%s found=%s count=%d",
         owner,
@@ -306,7 +312,22 @@ async def _building_match(parser: Any, registry: Any, owner: str, filename: str)
     return bool(found)
 
 
-def _match_jobs(filename: str, jobs: list[dict[str, Any]]) -> list[dict[str, str]]:
+def book_name_matches(value: str, name: str) -> bool:
+    """Значение из вопроса называет книгу: полное имя, имя без ``.xlsx`` или начало имени по словам.
+
+    Подстрока в середине имени не называет («Plan.xlsx» — не «Solar Plan.xlsx»). Одно правило для
+    открытой книги и книг частей вопроса.
+    """
+    value, name = book_key(value), book_key(name)
+    if not value or not name:
+        return False
+    stem = name.removesuffix(".xlsx")
+    return value in (name, stem) or (not value.endswith(".xlsx") and stem.startswith(value + " "))
+
+
+def _match_jobs(
+    filename: str, jobs: list[dict[str, Any]], *, strict: bool = False
+) -> list[dict[str, str]]:
     needle = filename.strip().casefold()
     hits: list[dict[str, str]] = []
     for job in jobs:
@@ -316,7 +337,10 @@ def _match_jobs(filename: str, jobs: list[dict[str, Any]]) -> list[dict[str, str
         folded = name.casefold()
         if not needle or not folded:
             continue
-        if needle == folded or needle in folded or folded in needle:
+        if strict:
+            if book_name_matches(filename, name):
+                hits.append({"job_id": str(job.get("job_id") or ""), "source_filename": name})
+        elif needle == folded or needle in folded or folded in needle:
             hits.append({"job_id": str(job.get("job_id") or ""), "source_filename": name})
     return hits
 

@@ -1216,3 +1216,27 @@ async def test_the_why_kind_and_the_metric_with_then_why_answer_the_same(questio
     assert first.values["satisfactory"] is second.values["satisfactory"] is True
     # Это именно разложение «почему», а не просто таблица значений.
     assert f"| Период | {METRIC} | Чистый долг | EBITDA |" in first.values["draft"]
+
+
+async def test_a_why_question_about_another_book_is_answered_from_the_open_one() -> None:
+    parser = FakeParser()
+    parser.rows[JOB] = [catalog_row("traffic", "Traffic Evolution")]
+    for job, name in ((JOB, "Base.xlsx"), ("job-2", "Solar Plan.xlsx")):
+        parser.jobs.append({"job_id": job, "source_filename": name, "status": "succeeded"})
+    graph = build_graph(
+        parser,
+        ScriptedModel(),
+        InMemorySaver(),
+        Settings(_env_file=None, router_enabled=True),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB, "job-2"]}),
+        ranker=_why_ranker(),
+        fas=_fas(),
+    )
+    turn = new_turn_input(f"Почему упал {METRIC} по книге Solar Plan.xlsx в 2027?", JOB)
+    turn["book_name"] = "Base.xlsx"
+    await graph.ainvoke(turn, run_config("t"), durability="sync")
+    snap = await graph.aget_state(run_config("t"))
+    text = snap.values["draft"]
+    assert "Разбор «почему» делаю по открытой книге «Base.xlsx»" in text
+    assert "part_book_unsupported_mode:solar plan.xlsx" in snap.values["gaps"]
+    assert f"| Период | {METRIC} | Чистый долг | EBITDA |" in text

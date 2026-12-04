@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -276,7 +277,44 @@ class Settings(BaseSettings):
             limit = books
         return limit
 
-    def metric_list_worst(self, metrics: int, steps: int = 1, free: int = 1) -> float:
+    def rows_worst(self, rows: int) -> float:
+        """Добавка к худшему случаю хода за ``rows`` строк рядом с показателями, секунды.
+
+        Строки названы в том же вопросе (фаза 6в, шаг 6) и читаются после показателей. Слагаемые:
+        каталог строк читается ещё раз для части-строки (PARSER_TIMEOUT_SEC; первая страница
+        каталога для меню «показатель или строка» уже в основе); на каждую строку: выбор аспекта
+        (RANKER_TIMEOUT_SEC), проверка «не название ли это показателя» (RANKER_TIMEOUT_SEC) и
+        три обращения к парсеру (оси периодов, ячейки, контекст книги для одиночных значений:
+        PARSER_TIMEOUT_SEC).
+        """
+        if rows <= 0:
+            return 0.0
+        return self.parser_timeout_sec + rows * (
+            2 * self.ranker_timeout_sec + 3 * self.parser_timeout_sec
+        )
+
+    def books_worst(self, books: int) -> float:
+        """Добавка к худшему случаю хода за ``books`` других книг в частях вопроса, секунды.
+
+        Части читаются из названных книг (фаза 6в, шаг 6, слот «книга»). Слагаемые: список готовых
+        книг парсера читает основа (``metric_list_worst``); на каждую книгу поиск «в сборке»
+        (PARSER_TIMEOUT_SEC), выбор CLM среди нескольких совпадений (RANKER_TIMEOUT_SEC), один
+        ``ratios`` на все её показатели (FAS_WAIT_SEC: сбой не повторяется по одному) и каталог
+        строк, если среди частей этой книги есть строка (PARSER_TIMEOUT_SEC). Чтение самих строк
+        другой книги считает ``rows_worst``.
+        """
+        if books <= 0:
+            return 0.0
+        return books * (
+            self.parser_timeout_sec
+            + self.ranker_timeout_sec
+            + self.fas_wait_sec
+            + self.parser_timeout_sec
+        )
+
+    def metric_list_worst(
+        self, metrics: int, steps: int = 1, free: int = 1, rows: int = 0, books: int = 0
+    ) -> float:
         """Худший случай хода с ``metrics`` показателями в вопросе, секунды.
 
         Основа — ход с одним показателем (``compare_books_worst(0)``: его ``ratios``, прошлый ход,
@@ -293,19 +331,51 @@ class Settings(BaseSettings):
         """
         loops = max(metrics - free + 1, 0)
         calls = metrics if metrics > 1 else 0
+        # Список готовых книг (PARSER_TIMEOUT_SEC) читается один раз: признак книги в вопросе
+        # (``parts.has_book_sign``) срабатывает почти на любое «с / в / по + слово».
         return (
             self.compare_books_worst(0)
+            + self.parser_timeout_sec
             + calls * self.fas_wait_sec
             + (loops * steps + steps) * self.ranker_timeout_sec
+            + self.rows_worst(rows)
+            + self.books_worst(books)
         )
 
-    def metric_list_limit(self, steps: int = 1, free: int = 1) -> int:
+    def metric_list_limit(
+        self, steps: int = 1, free: int = 1, rows: int = 0, books: int = 0
+    ) -> int:
         """Потолок показателей в одном вопросе: наибольшее n, при котором худший случай короче
-        блокировки чата (минимум 1: первый показатель считается всегда). Числа в настройках нет."""
-        limit = 1
-        while self.metric_list_worst(limit + 1, steps, free) < self.lock_ttl_sec:
-            limit += 1
-        return limit
+        блокировки чата (минимум 1: первый показатель считается всегда). Числа в настройках нет.
+        ``rows`` — строки того же вопроса, ``books`` — другие книги частей: их время уже занято
+        (``rows_worst``, ``books_worst``)."""
+        return self._largest_under_lock(
+            1, lambda n: self.metric_list_worst(n, steps, free, rows, books)
+        )
+
+    def _largest_under_lock(self, start: int, worst: Callable[[int], float]) -> int:
+        """Наибольшее n от ``start``, при котором ``worst(n)`` короче блокировки чата.
+
+        Одно место для потолков показателей, книг и строк: начало считается всегда."""
+        count = start
+        while worst(count + 1) < self.lock_ttl_sec:
+            count += 1
+        return count
+
+    def part_books_limit(self, steps: int = 1) -> int:
+        """Потолок других книг в частях вопроса: наибольшее число, при котором ход с одним
+        показателем короче блокировки чата. Строки потом получают потолок поверх занятого книгами
+        времени (``metric_rows_limit(steps, 1, books)``). 0 — книгам места нет: книга сверх
+        потолка не открывается, часть называется в ответе с gap ``part_book_ceiling``."""
+        return self._largest_under_lock(0, lambda n: self.metric_list_worst(1, steps, 1, 0, n))
+
+    def metric_rows_limit(self, steps: int = 1, free: int = 1, books: int = 0) -> int:
+        """Потолок строк рядом с показателем: наибольшее число строк, при котором ход с одним
+        показателем (минимум, который считается всегда) короче блокировки чата. 0 — строкам
+        места нет: их вопрос называет, но не показывает."""
+        return self._largest_under_lock(
+            0, lambda n: self.metric_list_worst(1, steps, free, n, books)
+        )
 
     @model_validator(mode="after")
     def check_ranker_margins(self) -> Settings:
