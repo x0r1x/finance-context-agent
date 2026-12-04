@@ -340,11 +340,11 @@ async def _take_files(
                     "intake create_job refused name=%r status=%s code=%s",
                     item.filename,
                     exc.status,
-                    exc.code,
+                    exc.code or "-",
                 )
                 if exc.status >= 500:
                     raise
-                problem = f"Парсер не принял файл {item.filename}: {exc.code}."
+                problem = f"Парсер не принял файл {item.filename}: {exc.code or exc.status}."
         if not job:
             problems.append(problem)
             gaps.append(INTAKE_REFUSED)

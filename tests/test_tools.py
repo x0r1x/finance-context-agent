@@ -1,5 +1,8 @@
+import logging
+
 import pytest
 
+from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.settings import Settings
 from finance_context_agent.tools import run_tool
@@ -541,3 +544,25 @@ async def test_open_book_prefers_the_ready_book_over_a_building_one_of_the_same_
     registry = MemoryBookRegistry({OWNER: ["d1", "d2"]})
     found = await _open_named(parser, registry, "same.xlsx")
     assert found["job_id"] == "d2"
+
+
+@pytest.mark.asyncio
+async def test_a_parser_failure_with_an_empty_code_is_an_error_outcome(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 503 {"error": ""}: признак сбоя — статус, а не непустой код.
+    parser = FakeParser()
+    parser.error = ParserError(503, "")
+    with caplog.at_level(logging.WARNING):
+        outcome = await run_tool(
+            "book_brief",
+            {},
+            parser=parser,
+            registry=MemoryBookRegistry(),
+            owner=OWNER,
+            job_id="job-1",
+            evidence=[],
+            settings=Settings(),
+        )
+    assert outcome["result"] == {"error": "", "status": 503}
+    assert "status=503 code=-" in caplog.text

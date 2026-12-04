@@ -788,6 +788,31 @@ def _brief_parser() -> FakeParser:
 
 
 @pytest.mark.asyncio
+async def test_a_brief_read_failure_with_an_empty_code_is_not_a_success(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Парсер ответил 503 {"error": ""}: пустой код при статусе 503 всё равно сбой чтения.
+    parser = _brief_parser()
+    parser.error = ParserError(503, "")
+    with caplog.at_level(logging.WARNING):
+        snap = await _turn(_graph(parser, ScriptedModel()), "Сделай саммари")
+    assert snap.values["satisfactory"] is False
+    assert snap.values["gaps"] == ["brief_failed"]
+    assert snap.values["draft"] == "Не удалось прочитать сводку книги."
+    assert "status=503 code=-" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_brief_read_failure_with_a_code_keeps_its_reason() -> None:
+    parser = _brief_parser()
+    parser.error = ParserError(500, "upstream")
+    snap = await _turn(_graph(parser, ScriptedModel()), "Сделай саммари")
+    assert snap.values["satisfactory"] is False
+    assert snap.values["gaps"] == ["upstream"]
+    assert snap.values["draft"] == "Не удалось прочитать сводку книги."
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("spoken", ["book_brief{}", "book_brief()", "book_brief { }"])
 async def test_a_bare_book_brief_is_executed(spoken: str) -> None:
     model = ScriptedModel().push_text(spoken).push_text("Долг начинается с 2.")

@@ -273,7 +273,10 @@ def build_graph(
             catalog = await fas.metric_catalog(owner)
         except FasError as exc:
             # Сервис анализа не должен ломать ответы по строкам книги.
-            logger.warning("metric catalog unavailable status=%s code=%s", exc.status, exc.code)
+            logger.warning(
+                "metric catalog unavailable status=%s code=%s",
+                exc.status, exc.code or "-",
+            )
             return None
         for metric_id in metric_ids:
             definition = catalog.get(metric_id, "")
@@ -417,7 +420,7 @@ def build_graph(
         except FasPending as exc:
             if after_decision:
                 raise
-            logger.warning("metric ratios pending code=%s", exc.code)
+            logger.warning("metric ratios pending code=%s", exc.code or "-")
             pending_text, pending_labels = _say(
                 "Сервис анализа ещё загружает книгу, посчитать {metric} пока нельзя. "
                 "Спросите о нём позже.",
@@ -429,7 +432,7 @@ def build_graph(
             )
         except FasError as exc:
             if exc.status == 409 and exc.code == "unsupported_builder_shape":
-                logger.warning("metric ratios shape_rejected code=%s", exc.code)
+                logger.warning("metric ratios shape_rejected code=%s", exc.code or "-")
                 if after_decision:
                     raise _NotRecomputed(
                         "Метрики для этой книги недоступны: сервис анализа не принял её форму.",
@@ -446,9 +449,12 @@ def build_graph(
                 )
             if defer:
                 # Сбой сервиса анализа не ломает ответ по строке: исключение ждёт хода строки.
-                logger.warning("metric ratios unavailable status=%s code=%s", exc.status, exc.code)
+                logger.warning(
+                    "metric ratios unavailable status=%s code=%s",
+                    exc.status, exc.code or "-",
+                )
                 return deferrable("unavailable", spoken("", deferred_error=exc))
-            logger.warning("metric ratios failed status=%s code=%s", exc.status, exc.code)
+            logger.warning("metric ratios failed status=%s code=%s", exc.status, exc.code or "-")
             raise
         rows, broken = _metric_rows(analysis, metric)
         if broken:
@@ -613,7 +619,10 @@ def build_graph(
         try:
             questions = await fas.questions(owner, job_id)
         except FasError as exc:
-            logger.warning("fas questions unavailable status=%s code=%s", exc.status, exc.code)
+            logger.warning(
+                "fas questions unavailable status=%s code=%s",
+                exc.status, exc.code or "-",
+            )
             return None
         for item in questions:
             question_id = str(item.get("question_id") or "")
@@ -679,7 +688,7 @@ def build_graph(
                     "metric card skipped metric=%s status=%s code=%s",
                     metric,
                     exc.status,
-                    exc.code,
+                    exc.code or "-",
                 )
                 definition = ""
             messages.append({"role": "user", "content": text})
@@ -807,7 +816,7 @@ def build_graph(
                     job_id,
                     question_id,
                     exc.status,
-                    exc.code,
+                    exc.code or "-",
                 )
                 return kept_open(
                     f"Не удалось записать выбор ({exc.code}). Ответьте ещё раз.",
@@ -829,7 +838,7 @@ def build_graph(
                     "fas decision rejected by contract job_id=%s question_id=%s code=%s",
                     job_id,
                     question_id,
-                    outcome.code,
+                    outcome.code or "-",
                 )
             if outcome.code == "supersede_required":
                 return kept_open(
@@ -873,7 +882,10 @@ def build_graph(
             definition = str((await fas.metric(owner, metric)).get("definition") or "")
         except FasError as exc:
             logger.warning(
-                "metric card skipped metric=%s status=%s code=%s", metric, exc.status, exc.code
+                "metric card skipped metric=%s status=%s code=%s",
+                metric,
+                exc.status,
+                exc.code or "-",
             )
             definition = ""
         try:
@@ -894,7 +906,7 @@ def build_graph(
                 "fas recompute failed after decision job_id=%s metric=%s code=%s",
                 job_id,
                 metric,
-                exc.code,
+                exc.code or "-",
             )
             return closed(f"Выбор записан. {exc.text}", gaps=exc.gaps, labels=exc.labels)
         except FasError as exc:
@@ -903,7 +915,7 @@ def build_graph(
                 "fas recompute failed after decision job_id=%s metric=%s code=%s",
                 job_id,
                 metric,
-                exc.code,
+                exc.code or "-",
             )
             text, labels = _say(
                 "Выбор записан. Пересчитать {metric} не удалось — спросите о ней ещё раз.",
@@ -968,9 +980,21 @@ def build_graph(
         )
         steps.append({"kind": "tool", "name": "book_brief"})
         brief = brief_outcome.get("result") if isinstance(brief_outcome.get("result"), dict) else {}
-        if brief.get("error"):
+        # Сбой — наличие ключа error, а не непустой код: парсер бывает отвечает 503 {"error": ""}.
+        if "error" in brief:
             code = str(brief.get("error") or "")
-            text = "Книга ещё собирается." if code == "report_not_ready" else "Книга не найдена."
+            if code == "report_not_ready":
+                text = "Книга ещё собирается."
+            elif code == "not_found":
+                text = "Книга не найдена."
+            else:
+                text = "Не удалось прочитать сводку книги."
+            logger.warning(
+                "book brief failed job_id=%s status=%s code=%s",
+                job_id,
+                brief.get("status", "-"),
+                code or "-",
+            )
             # Любой сбой чтения сводки — не ответ на вопрос: причина названа всегда.
             gaps = [code or "brief_failed"]
             return _spoken(
@@ -1498,7 +1522,7 @@ def build_graph(
                 origin,
                 depth,
                 exc.status,
-                exc.code,
+                exc.code or "-",
             )
             return finish("Не удалось прочитать граф зависимостей.", ["trace:error"])
         walked = walk_dependents(document, origin=origin, depth=depth)
@@ -3002,7 +3026,7 @@ def _catalog_failure(exc: ParserError) -> tuple[str, list[str]]:
         return "Книга ещё собирается.", [code]
     if code == "not_found":
         return "Книга не найдена.", [code]
-    logger.warning("catalog read failed status=%s code=%s", exc.status, exc.code)
+    logger.warning("catalog read failed status=%s code=%s", exc.status, exc.code or "-")
     return "Не удалось прочитать каталог книги.", ["catalog:error"]
 
 
