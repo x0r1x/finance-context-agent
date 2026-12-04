@@ -38,6 +38,7 @@ _BLANK_FLOATS = (
     "ranker_pick_floor",
     "ranker_pick_gap",
     "ranker_menu_floor",
+    "row_verify_floor",
     "intake_wait_sec",
     "intake_poll_sec",
 )
@@ -166,6 +167,10 @@ class Settings(BaseSettings):
     ranker_menu_floor: float = Field(default=0.25, ge=0, le=1)
     # Верхний предел — MAX_OPTIONS (клиент CLM), он проверяется в ``check_ranker_margins``.
     ranker_menu_cap: int = Field(default=8, ge=1)
+    # Строка по смыслу (фаза 6б): строку, выбранную CLM, принимаем, если ответ «да» на вопрос
+    # «есть ли такая строка» не ниже этого числа. Замер на настроечной части: у всех 23 верных
+    # выборов p(yes) не ниже 0,257, у 3 из 6 отсутствующих строк ниже 0,25 (docs/roadmap.md).
+    row_verify_floor: float = Field(default=0.25, ge=0, le=1)
     # Сколько замечаний сервиса анализа показано в ответе «почему»; остальные считаются.
     why_findings_shown: int = Field(default=5, ge=1)
     # Путь вопроса выбирает CLM (docs/architecture.md §8). Выключен: работают правила по словам.

@@ -11,6 +11,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from finance_context_agent.clients.fas import FasClient, FasError
+from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.ranker import Choice
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
@@ -1174,6 +1175,8 @@ class _RulesRanker(FakeRanker):
         return Choice("books", dict(BOOKS))
 
     async def choose_many(self, state, questions):
+        if "row" in questions:
+            raise ModelError("row meaning not scripted")
         shown = {name: dict(item[1]) for name, item in questions.items()}
         self.calls.append({"state": state, "questions": shown})
         return {

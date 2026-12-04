@@ -353,6 +353,17 @@ def _spread(leader: str, keys: list[str], top: float) -> dict[str, float]:
     return {key: (top if key == leader else rest) for key in keys}
 
 
+def _is_row_meaning(questions: dict[str, tuple[str, dict[str, str]]]) -> bool:
+    return bool(questions) and all(
+        name == "row" or name == "verify" or name.startswith("row_") for name in questions
+    )
+
+
+def _scripted_for_rows(queue: list[Any], questions: dict[str, Any]) -> bool:
+    head = queue[0] if queue else None
+    return isinstance(head, dict) and set(questions) <= set(head)
+
+
 class FakeRanker:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
@@ -446,6 +457,11 @@ class FakeRanker:
             if len(criteria) > MAX_OPTIONS:
                 # Как настоящий клиент: больше вариантов в вопросе протокол не принимает.
                 raise TooManyOptionsError("too_many_options")
+        if _is_row_meaning(questions) and not _scripted_for_rows(self._queue, questions):
+            # Строка по смыслу (фаза 6б): ответ на неё тест задаёт явно (``push_answers``).
+            # Не задал — CLM «недоступна», и ход идёт прежним путём перевода. Очередь не тронута:
+            # в ней ответы на другие вопросы хода; в ``calls`` такой запрос не попадает.
+            raise ModelError("row meaning not scripted")
         self.calls.append(
             {
                 "state": state,

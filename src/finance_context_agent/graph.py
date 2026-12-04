@@ -2265,6 +2265,26 @@ def build_graph(
             found_via = "section"
         translated = ""
         if not matched and catalog:
+            meaning = await _row_by_meaning(question, catalog)
+            if meaning is not None:
+                by_meaning, nearest = meaning
+                if by_meaning:
+                    matched = by_meaning
+                    found_via = "meaning"
+                else:
+                    absent = _spoken(
+                        messages,
+                        _ROW_ABSENT_REPLY.format(label=nearest),
+                        steps=steps,
+                        job_id=job_id,
+                        book_name=book_name,
+                        evidence=evidence,
+                        gaps=["row_absent"],
+                    )
+                    # Тот же явный признак, что у «не понял»: по нему решается меню метрик.
+                    absent["row_not_found"] = True
+                    return absent
+        if not matched and catalog:
             translated = await _translate(question)
             if translated:
                 asked = dual_clarification(translated, catalog)
@@ -2320,6 +2340,70 @@ def build_graph(
             evidence=evidence,
             aspect=aspect,
         )
+
+    async def _row_by_meaning(
+        question: str, catalog: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], str] | None:
+        """Строка по смыслу: выбор CLM среди подписей каталога и проверка выбора.
+
+        ``(строки, подпись)``: строки найдены; ``([], ближайшая подпись)``: строки нет.
+        ``None``: выбрать нечем (нет CLM, нет подписей, слишком много, сбой CLM) — причина
+        в логе, дальше идёт прежний путь перевода.
+        """
+        if ranker is None:
+            return None
+        options, by_label = _row_options(catalog)
+        if not options:
+            logger.info("row meaning skipped reason=no_candidates")
+            return None
+        parts = _row_parts(len(options))
+        if parts > MAX_OPTIONS:
+            logger.warning(
+                "row meaning skipped reason=too_many_options count=%d", len(options)
+            )
+            return None
+        logger.info("row meaning candidates=%d parts=%d", len(options), parts)
+        stage = "pick"
+        try:
+            answers = await _choose_with_metrics(
+                ranker, question, {}, options, {"row": _ROW_INSTRUCTIONS}, subject="row"
+            )
+            # Лидер — выбор CLM; клиент гарантирует его ключ среди вариантов и в вероятностях.
+            pick = answers["row"]
+            leader = pick.key
+            top = pick.probabilities[leader]
+            runner_up = max(
+                (p for label, p in pick.probabilities.items() if label != leader), default=0.0
+            )
+            logger.info("row meaning pick p=%.3f gap=%.3f", top, top - runner_up)
+            stage = "verify"
+            verdict = await ranker.choose_many(
+                question,
+                {
+                    "verify": (
+                        _ROW_VERIFY_INSTRUCTIONS,
+                        {"yes": _ROW_YES.format(label=leader), "no": _ROW_NO},
+                    )
+                },
+            )
+        except ModelError as exc:
+            logger.warning(
+                "row meaning failed stage=%s error=%s fallback=translate",
+                stage,
+                type(exc.__cause__ or exc).__name__,
+            )
+            return None
+        # Клиент присылает вероятность выбранного варианта; нет «да» — значит, CLM выбрала «нет».
+        p_yes = verdict["verify"].probabilities.get("yes", 0.0)
+        floor = settings.row_verify_floor
+        taken = p_yes >= floor
+        logger.info(
+            "row meaning verify p_yes=%.3f floor=%.2f outcome=%s",
+            p_yes,
+            floor,
+            "taken" if taken else "absent",
+        )
+        return (by_label[leader], leader) if taken else ([], leader)
 
     async def _phrase_choices(
         text: str, catalog: list[dict[str, Any]]
@@ -3769,6 +3853,15 @@ _TRANSLATE = (
 _UNCLEAR = (
     "Не понял, какую строку, лист или заголовок вы имеете в виду. Напишите ещё раз."
 )
+# Строка по смыслу (фаза 6б): вопросы CLM и ответ «строки нет» (docs/architecture.md §8).
+_ROW_INSTRUCTIONS = "Какая строка книги отвечает на вопрос?"
+_ROW_VERIFY_INSTRUCTIONS = "Есть ли в книге строка, о которой вопрос?"
+_ROW_YES = "Ответ — строка «{label}»."
+_ROW_NO = "Такой строки в книге нет."
+_ROW_ABSENT_REPLY = (
+    "Среди строк со значениями такой строки в книге нет. Ближайшая по смыслу — «{label}»: "
+    "спросите о ней, если это она."
+)
 
 
 # Таблица корректировок: период с введённым числом среди периодов с формулой.
@@ -3959,6 +4052,7 @@ async def _choose_with_metrics(
     fixed: dict[str, tuple[str, dict[str, str]]],
     criteria: dict[str, str],
     names: dict[str, str],
+    subject: str = "metric",
 ) -> dict[str, Choice]:
     """Ответы CLM на ``fixed`` и по одному вопросу на каждое имя из ``names`` (имя → инструкция).
 
@@ -3971,13 +4065,13 @@ async def _choose_with_metrics(
         return await ranker.choose_many(question, fixed)
     ids = list(criteria)
     if len(ids) <= MAX_OPTIONS:
-        logger.info("metric parts count=1 metrics=%d", len(ids))
+        logger.info("%s parts count=1 %ss=%d", subject, subject, len(ids))
         return await ranker.choose_many(
             question,
             {**fixed, **{name: (text, criteria) for name, text in names.items()}},
         )
     parts = [ids[i : i + _METRIC_PART_SIZE] for i in range(0, len(ids), _METRIC_PART_SIZE)]
-    logger.info("metric parts count=%d metrics=%d", len(parts), len(ids))
+    logger.info("%s parts count=%d %ss=%d", subject, len(parts), subject, len(ids))
     first = await ranker.choose_many(
         question,
         {
@@ -3998,6 +4092,49 @@ async def _choose_with_metrics(
         second_questions[name] = (text, {key: criteria[key] for key in winners})
     second = await ranker.choose_many(question, second_questions)
     return {**{name: first[name] for name in fixed}, **second}
+
+
+def _row_parts(options: int) -> int:
+    """Сколько частей даст выбор среди ``options`` вариантов (как в ``_choose_with_metrics``)."""
+    if options <= MAX_OPTIONS:
+        return 1
+    return -(-options // _METRIC_PART_SIZE)
+
+
+def _row_options(
+    catalog: list[dict[str, Any]],
+) -> tuple[dict[str, str], dict[str, list[dict[str, Any]]]]:
+    """Варианты для CLM и строки каталога: ``(подпись → текст, подпись → строки)``.
+
+    Одна подпись — один вариант, его строки — все строки каталога с этой подписью. Только
+    строки со значениями и подписи, где есть хотя бы две буквы.
+    """
+    options: dict[str, str] = {}
+    by_label: dict[str, list[dict[str, Any]]] = {}
+    for row in catalog:
+        if not isinstance(row, dict) or not _influence_fact(row):
+            continue
+        label = str(row.get("label") or "").strip()
+        if sum(char.isalpha() for char in label) < 2:
+            continue
+        by_label.setdefault(label, []).append(row)
+        if label in options:
+            continue
+        place = []
+        sheet = str(row.get("sheet") or "").strip()
+        if sheet:
+            place.append(f"лист {sheet}")
+        folded = _folded(label)
+        raw_path = row.get("label_path")
+        path = [
+            str(item).strip()
+            for item in (raw_path if isinstance(raw_path, list) else [])
+            if str(item).strip() and _folded(str(item)) != folded
+        ]
+        if path:
+            place.append(f"раздел {' / '.join(path)}")
+        options[label] = f"{label} ({'; '.join(place)})" if place else label
+    return options, by_label
 
 
 async def _choose_metric(
