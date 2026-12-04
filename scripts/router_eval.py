@@ -635,6 +635,8 @@ async def run_routes(
     margins: Margins,
     extra: list[dict[str, Any]] | None = None,
     follow_floor: float | None = None,
+    named_floor: float | None = None,
+    ask_floor: float | None = None,
 ) -> Run:
     """Роутер по каждому вопросу из ``records`` и ``extra`` (исходные для устойчивости).
 
@@ -647,6 +649,11 @@ async def run_routes(
     everything = [*records, *(extra or [])]
     if follow_floor is None:
         follow_floor = field_default("follow_floor")
+    # Пороги проверки «показатель назван в вопросе»: оценка мерит то же, что агент.
+    if named_floor is None:
+        named_floor = field_default("metric_named_floor")
+    if ask_floor is None:
+        ask_floor = field_default("metric_ask_floor")
     criteria: dict[str, str] = {}
     definitions: dict[str, str] = {}
     state = ""
@@ -689,6 +696,8 @@ async def run_routes(
                 definitions if with_metrics else {},
                 margins,
                 prior=prior,
+                named_floor=named_floor,
+                ask_floor=ask_floor,
             )
             answers[record["id"]] = Answer(route, ROUTED, found, follow)
         except ModelError as exc:
@@ -772,6 +781,8 @@ async def evaluate(
             margins=margins,
             extra=extra,
             follow_floor=settings.follow_floor,
+            named_floor=settings.metric_named_floor,
+            ask_floor=settings.metric_ask_floor,
         )
     finally:
         await ranker.aclose()
@@ -834,6 +845,11 @@ def main(argv: list[str] | None = None) -> int:
         margins.menu_cap,
     )
     logger.info("router_eval follow_floor=%g", settings.follow_floor)
+    logger.info(
+        "router_eval metric_named_floor=%g metric_ask_floor=%g",
+        settings.metric_named_floor,
+        settings.metric_ask_floor,
+    )
     if args.part == "control":
         print(_CONTROL_WARNING, file=sys.stderr)
     extra = extra_originals(records, chosen)

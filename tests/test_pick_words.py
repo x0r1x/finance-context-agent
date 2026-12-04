@@ -113,6 +113,7 @@ async def test_an_unsure_zero_by_words_is_a_new_question(caplog: pytest.LogCaptu
     await _ask(graph, ASK_ROW)
     _says(ranker, "0", 0.885, "1", "2", "new")
     ranker.push("books", BOOKS).push_route("metric", metric="icr")
+    ranker.push_answers({"named": ("yes", {"yes": 0.7, "no": 0.3})})
     snap = await _reply(graph, "показатель")
     assert snap.values["question"] == "показатель"
     assert ZERO_TEXT not in snap.values["draft"]
@@ -344,6 +345,7 @@ def test_the_words_question_is_counted_in_the_worst_case_of_a_turn() -> None:
         + (settings.parser_timeout_sec + settings.ranker_timeout_sec)
         + settings.fas_wait_sec
         + settings.ranker_timeout_sec
+        + settings.ranker_timeout_sec  # «назван ли показатель» после роутера
     )
     # Разбор ответа словами (CLM) и страница каталога строк для меню «показатель или строка».
     extra = settings.ranker_timeout_sec + settings.parser_timeout_sec

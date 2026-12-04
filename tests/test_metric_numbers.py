@@ -12,6 +12,9 @@ from finance_context_agent.turn import new_turn_input
 from tests import test_metric_turn as metric
 from tests.fakes import FakeFas, FakeRanker, ScriptedModel
 
+# Ответ CLM «показатель назван»: вопрос не называет его дословно (docs §8).
+NAMED_YES = {"named": ("yes", {"yes": 0.9, "no": 0.1})}
+
 DEFINITION = "Покрытие долга за 12 месяцев: CFADS к платежам, по дням/365, как в IAS 7"
 REFUSAL = "Подтверждённого числа в срезе нет."
 
@@ -397,7 +400,9 @@ async def test_a_bad_body_gives_way_to_a_row_that_exists(caplog: pytest.LogCaptu
     fas = _fas(_body(result_data=["x"]))
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await metric._turn(
-            metric._graph(fas, metric._ranker(), ScriptedModel(), metric._row_book()),
+            metric._graph(
+                fas, metric._ranker().push_answers(NAMED_YES), ScriptedModel(), metric._row_book()
+            ),
             "Какой EBITDA?",
         )
     assert "10" in snap.values["draft"]

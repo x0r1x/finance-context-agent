@@ -805,6 +805,7 @@ async def test_a_path_chosen_from_the_menu_does_not_outlive_a_failed_turn() -> N
     fas.metrics = _fas().metrics
     ranker = _ranker("metric", kind_probabilities=_UNSURE)
     ranker.push_metric("dscr", {"dscr": 0.90, "icr": 0.05})
+    ranker.push_answers({"named": ("yes", {"yes": 0.9, "no": 0.1})})
     model = ScriptedModel().push_text("Здравствуйте.")
     graph = _graph(ranker, model=model, fas=fas, parser=_traffic_parser())
     await _ask(graph, "Покажи Traffic Evolution")

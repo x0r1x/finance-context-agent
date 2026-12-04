@@ -678,7 +678,12 @@ async def test_a_why_kind_falls_back_to_dependents_when_ratios_fail(
         raise FasError(503, "dependency_unavailable", unavailable=True)
 
     fas.ratios = broken  # type: ignore[method-assign]
-    ranker = FakeRanker().push("books", BOOKS).push_route("why", metric=METRIC)
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("why", metric=METRIC)
+        .push_answers({"named": ("yes", {"yes": 0.9, "no": 0.1})})
+    )
     model = ScriptedModel().push_text("перевод")
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(fas, "Почему всё так?", ranker, model)

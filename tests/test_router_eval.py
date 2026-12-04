@@ -29,6 +29,12 @@ _SPEC.loader.exec_module(router_eval)
 
 SAMPLE = ROOT / "tests" / "fixtures" / "router_eval_sample.jsonl"
 _MARGINS = Margins.from_settings(Settings(_env_file=None))
+# Ответ CLM «показатель назван» для вопросов, которые его не называют дословно.
+_YES = {"named": ("yes", {"yes": 0.9, "no": 0.1})}
+_FLOORS = {
+    "named_floor": Settings(_env_file=None).metric_named_floor,
+    "ask_floor": Settings(_env_file=None).metric_ask_floor,
+}
 
 
 def _write(tmp_path: Path, *rows: dict[str, Any]) -> Path:
@@ -450,7 +456,9 @@ async def test_route_question_matches_the_route_of_the_graph(
     assert len(logged) == 1
     criteria, definitions = await load_metrics(_fas(), "eval") or ({}, {})
     ranker = FakeRanker().push_route("metric", then="metric", metric="dscr", metric2="icr")
-    route = await route_question(ranker, "Вопрос про DSCR и ICR", criteria, definitions, _MARGINS)
+    route = await route_question(
+        ranker, "Вопрос про DSCR и ICR", criteria, definitions, _MARGINS, **_FLOORS
+    )
     assert logged[0] == (
         f"router choice kind={route.kind} kind_top={route.kind_top:.2f} "
         f"kind_second={route.kind_second:.2f} then={route.then} metric={route.metric or '-'} "
@@ -464,7 +472,7 @@ async def test_route_question_matches_the_route_of_the_graph(
 
 async def test_route_question_without_metrics_asks_only_kind_and_then() -> None:
     ranker = FakeRanker().push_route("books")
-    route = await route_question(ranker, "Какие книги?", {}, {}, _MARGINS)
+    route = await route_question(ranker, "Какие книги?", {}, {}, _MARGINS, **_FLOORS)
     assert route.kind == "books" and route.metric == "" and route.metric2 == ""
     assert set(ranker.calls[0]["questions"]) == {"kind", "then"}
 
@@ -534,8 +542,11 @@ async def test_an_unmeetable_metric_expectation_is_not_a_router_miss(
         FakeRanker()
         .push_route("metric")
         .push_route("metric", metric="dscr")
+        .push_answers(_YES)
         .push_route("metric", metric="icr")
+        .push_answers(_YES)
         .push_route("metric", then="metric", metric="dscr", metric2="icr")
+        .push_answers({**_YES, "named2": _YES["named"]})
     )
     with caplog.at_level(logging.INFO, logger="router_eval"):
         run = await router_eval.run_routes(

@@ -8,6 +8,7 @@ import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, TypedDict
 
@@ -52,6 +53,8 @@ from finance_context_agent.routing import (
     FOLLOW_INSTRUCTIONS,
     KIND_CRITERIA,
     KIND_INSTRUCTIONS,
+    METRIC_KINDS,
+    METRIC_NAMED_INSTRUCTIONS,
     PATH_LABELS,
     PICK_NEW,
     PICK_NONE,
@@ -68,6 +71,8 @@ from finance_context_agent.routing import (
     RouteChoice,
     bounded_label,
     build_route,
+    metric_named_criteria,
+    metric_named_in,
     metric_or_row_ask,
     metric_or_row_labels,
     metric_or_row_text,
@@ -327,6 +332,7 @@ def build_graph(
         then: str = "",
         metric2: str = "",
         preset: str = "",
+        prior: str = "",
         miss: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """Метрика из сервиса анализа: метрику выбирает CLM, значения строит код.
@@ -341,7 +347,11 @@ def build_graph(
         ``then`` и ``metric2``: вторая часть вопроса, которую этот ход не ответит сам
         (``_unanswered_then``), и второй показатель: их несёт пауза, а применяет ``_after_first``.
         ``preset``: показатель назван заранее (человек выбрал «показатель» в меню «показатель или
-        строка», где его взял роутер): CLM его не выбирает; нет в каталоге — выбор CLM.
+        строка», где его взял роутер, а ``route_question`` уже проверил название): CLM его не
+        выбирает; нет в каталоге — выбор CLM.
+        ``prior``: текст прошлого хода (для проверки, что показатель назван, ``judge_named``).
+        Показатель, выбранный CLM здесь, проверяется так же, как выбор роутера: человек выбрал
+        путь, а не показатель. Без проверки остаются только ответы человека на меню показателя.
         ``miss``: сюда кладётся причина, по которой вернулось ``None`` (``_NOT_DONE``).
         """
         then = second_part(then)
@@ -474,6 +484,35 @@ def build_graph(
             logger.info("metric not_chosen reason=kind_not_metric")
             _miss(miss, "no_leader")
             return None
+        if decision.get("act") == "take" and str(decision.get("key") or "") in definitions:
+            taken = str(decision["key"])
+            verdict = (
+                await judge_named(
+                    ranker,
+                    question,
+                    prior,
+                    criteria,
+                    definitions,
+                    {"metric": taken},
+                    settings.metric_named_floor,
+                    settings.metric_ask_floor,
+                )
+            )["metric"]
+            if verdict == "dropped":
+                logger.info("metric not_chosen reason=not_named")
+                return unmet("not_named")
+            if verdict == "menu":
+                runner_up = next(
+                    (
+                        key
+                        for key, _p in sorted(
+                            choice.probabilities.items(), key=lambda item: -item[1]
+                        )
+                        if key != taken and key in definitions
+                    ),
+                    "",
+                )
+                decision = {"act": "menu", "keys": metric_menu_keys(taken, runner_up)}
         if decision.get("act") == "menu":
             menu = [key for key in decision.get("keys") or [] if key in definitions]
             if not menu:
@@ -3540,7 +3579,15 @@ def build_graph(
                 ranker, question, priors[-settings.prior_turns :], criteria, settings.follow_floor
             )
         route = await route_question(
-            ranker, question, criteria, definitions, margins, skipped, prior
+            ranker,
+            question,
+            criteria,
+            definitions,
+            margins,
+            skipped,
+            prior,
+            named_floor=settings.metric_named_floor,
+            ask_floor=settings.metric_ask_floor,
         )
         return route, prior
 
@@ -3691,7 +3738,7 @@ def build_graph(
         act = route.kind_decision.get("act")
         if act == "take":
             catalog = None
-            if route.kind_decision.get("key") in ("metric", "why", "compare"):
+            if route.kind_decision.get("key") in METRIC_KINDS:
                 asked, catalog = await _metric_or_row(
                     route,
                     state,
@@ -3856,6 +3903,7 @@ def build_graph(
         book_name: str,
         owner: str,
         config: RunnableConfig,
+        lost_note: str = _SECOND_UNCLEAR,
     ) -> dict[str, Any]:
         """Что роутер понял в вопросе сверх первого показателя: режим хода и вторая часть.
 
@@ -3880,7 +3928,7 @@ def build_graph(
         if not second_metric or second_metric == metric:
             reason = "same_metric" if second_metric else "second_not_taken"
             logger.warning("router then_metric skipped reason=%s", reason)
-            return _first_with_note(first, messages, _SECOND_UNCLEAR, "metric2_unclear")
+            return _first_with_note(first, messages, lost_note, "metric2_unclear")
         # Второй показатель считается поверх накопленного первым: шаги, доказательства, расчёты.
         carried = {
             **state,
@@ -3989,6 +4037,11 @@ def build_graph(
                 metric2=route.metric2,
             )
         metric = str(decision.get("key") or "")
+        if decision.get("act") == "miss" and decision.get("reason") == "not_named":
+            # Роутер взял показатель, которого в вопросе нет (``check_metrics_named``).
+            logger.info("router path=metric reason=not_named")
+            _miss(miss, "not_named")
+            return None
         if decision.get("act") != "take" or metric not in route.definitions:
             logger.info("router path=metric reason=no_leader")
             _miss(miss, "no_leader")
@@ -4018,6 +4071,7 @@ def build_graph(
             then=left,
             metric=metric,
             second_metric=route.metric2,
+            lost_note=_ONE_UNCLEAR if route.metric_promoted else _SECOND_UNCLEAR,
             definition_of=_known_definition(route.definitions),
             question=question,
             job_id=job_id,
@@ -4088,6 +4142,7 @@ def build_graph(
                     force=True,
                     mode=mode,
                     then=_unanswered_then(mode, then),
+                    prior=prior,
                     miss=miss,
                 )
             return await _metric_path(
@@ -4124,6 +4179,7 @@ def build_graph(
                     then=_unanswered_then(metric_mode, router_then),
                     metric2=metric2,
                     preset=metric,
+                    prior=prior,
                     miss=miss,
                 )
             else:
@@ -4911,6 +4967,7 @@ _KIND_CRITERIA = {
 _METRIC_INSTRUCTIONS = "Какой показатель?"
 _METRIC2_INSTRUCTIONS = "Какой второй показатель?"
 _NAME_IT = "Не удалось выбрать показатель — назовите его по имени."
+_NOT_NAMED = "Не понял, про какой показатель вопрос: назовите его."
 # Показателя нет: причина → (текст, gap). Тексты и gap-имена — в одном месте (docs §6).
 _METRIC_UNMET = {
     "catalog_unavailable": (
@@ -4933,9 +4990,12 @@ _METRIC_UNMET = {
     "clm_failed": (_NAME_IT, "metric_unchosen:clm_failed"),
     "too_many_options": (_NAME_IT, "metric_unchosen:too_many_options"),
     "no_leader": (_NAME_IT, "metric_unchosen:no_leader"),
+    "not_named": (_NOT_NAMED, "metric_unchosen:not_named"),
     "empty_menu": (_NAME_IT, "metric_unchosen:empty_menu"),
 }
 _SECOND_UNCLEAR = "Второй показатель определить не удалось: назовите его по имени."
+# Первый показатель не назван, второй стал первым: не определён один из двух, а не «второй».
+_ONE_UNCLEAR = "Один из показателей определить не удалось: назовите его по имени."
 # Исходы ``_metric_reply``, после которых разложения «почему» нет: причина в логе.
 _WHY_SKIPPED = {"gap": "not_computed", "concept_ask": "ask", "foreign_ask": "ask"}
 # Ответ роутера «идти правилами по словам»: сбой CLM, нет лидера и нет меню.
@@ -5122,8 +5182,8 @@ async def prior_follows(
 
     Текст идёт без вида ответа (``prior_texts(..., with_kind=False)``): CLM копирует вид в выбор
     пути. Вопросу «продолжает ли» вид нужен: так посторонние прошлые ходы реже проходят порог.
-    ``p(yes)`` — вероятность выбранного варианта: клиент CLM присылает её только для него, нет
-    ``yes`` — значит CLM выбрала «нет», ``p(yes) = 0``. Сбой CLM — WARNING, ход идёт без прошлого.
+    ``p(yes)`` — вероятность варианта ``yes`` из ответа CLM (живая CLM присылает обе: ``yes`` и
+    ``no``); нет ``yes`` в ответе — ``p(yes) = 0``. Сбой CLM — WARNING, ход идёт без прошлого.
     Вызывается из графа и из скрипта оценки роутера.
     """
     try:
@@ -5157,7 +5217,7 @@ async def why_direction(
     Направление: ``precedents`` (из чего считается строка) или ``dependents`` (на что она влияет);
     пустое, если выбрать нельзя. Исход: ``chosen`` (вероятность выбранного варианта не ниже
     ``floor``), ``menu`` (ниже порога: человеку меню из двух пунктов), ``failed`` (нет CLM, сбой,
-    неизвестный ключ: тоже меню). Вероятность приходит только для выбранного варианта клиента CLM.
+    неизвестный ключ: тоже меню). Берётся вероятность выбранного варианта.
     Каждый исход — строка лога без текста вопроса и подписи строки; сбой — WARNING.
     """
     if ranker is None:
@@ -5249,6 +5309,176 @@ async def pick_by_words(
     return None
 
 
+async def judge_named(
+    ranker: Any,
+    question: str,
+    prior: str,
+    criteria: dict[str, str],
+    definitions: dict[str, str],
+    asked: dict[str, str],
+    named_floor: float,
+    ask_floor: float,
+) -> dict[str, str]:
+    """Названы ли показатели ``asked`` (слот → id) в вопросе или прошлом ходе: слот → исход.
+
+    Единственное место правила «показатель берётся, только если назван» (docs §8): его зовут
+    ``check_metrics_named`` (выбор роутера) и ``_metric_turn`` (выбор CLM после меню пути и без
+    роутера). Исходы: ``name`` (имя целым словом, CLM не зовётся), ``clm`` (``p(yes)`` не ниже
+    ``named_floor``), ``menu`` (от ``ask_floor`` до него; сбой CLM — тоже ``menu``), ``dropped``
+    (ниже). Слот ``metric2`` меню не получает: при сомнении и при сбое он ``dropped``.
+    Все имена без целого слова уходят одним запросом ``choose_many`` (вопросы ``named`` и
+    ``named2``). Каждый исход — строка лога без текста вопроса; сбой — WARNING.
+    """
+    outcomes: dict[str, str] = {}
+    unnamed: dict[str, str] = {}
+    for slot, metric in asked.items():
+        if metric_named_in(criteria, metric, definitions, question, prior):
+            logger.info("metric named via=name slot=%s metric=%s", slot, metric)
+            outcomes[slot] = "name"
+        else:
+            unnamed[slot] = metric
+    if not unnamed:
+        return outcomes
+    probabilities: dict[str, float] = {}
+    failed = ""
+    reason = ""
+    try:
+        answers = await ranker.choose_many(
+            router_state(question, {}, prior),
+            {
+                _NAMED_ASKS[slot]: (
+                    METRIC_NAMED_INSTRUCTIONS,
+                    metric_named_criteria(criteria, definitions, metric),
+                )
+                for slot, metric in unnamed.items()
+            },
+        )
+        if any(_NAMED_ASKS[slot] not in answers for slot in unnamed):
+            # Клиент CLM не ответил на заданный вопрос: это сбой CLM, а не «нет».
+            reason = "answer_missing"
+            raise ModelError("answer to the named question is missing")
+        probabilities = {
+            slot: answers[_NAMED_ASKS[slot]].probabilities.get("yes", 0.0) for slot in unnamed
+        }
+    except ModelError as exc:
+        cause = exc.__cause__ or exc
+        failed = f"{type(cause).__name__}:{str(exc)[:120]}"
+        # Причина — ярлык: ответ без вопроса, таймаут или другая ошибка запроса.
+        reason = reason or ("timeout" if isinstance(cause, httpx.TimeoutException) else "error")
+    for slot, metric in unnamed.items():
+        p_yes = probabilities.get(slot, 0.0)
+        where = f"slot={slot} metric={metric} p={p_yes:.2f}"
+        if failed:
+            outcome = "menu" if slot == "metric" else "dropped"
+            logger.warning(
+                "metric named outcome=%s %s reason=%s error=%s", outcome, where, reason, failed
+            )
+        elif p_yes >= named_floor:
+            logger.info("metric named via=clm %s", where)
+            outcome = "clm"
+        elif slot == "metric" and p_yes >= ask_floor:
+            logger.info("metric named outcome=menu %s", where)
+            outcome = "menu"
+        else:
+            logger.info("metric named outcome=dropped %s", where)
+            outcome = "dropped"
+        outcomes[slot] = outcome
+    return outcomes
+
+
+def metric_menu_keys(taken: str, runner_up: str, named: str = "") -> list[str]:
+    """Меню показателя, когда взятый не назван: показатель из вопроса (если есть) первым.
+
+    ``named`` — другой показатель, названный в вопросе по имени: он первый, взятый вторым.
+    Иначе — взятый и второй по вероятности (``runner_up``, может быть пустым).
+    """
+    if named and named != taken:
+        return [named, taken]
+    return [taken, runner_up] if runner_up and runner_up != taken else [taken]
+
+
+async def check_metrics_named(
+    ranker: Any,
+    question: str,
+    prior: str,
+    criteria: dict[str, str],
+    route: RouteChoice,
+    named_floor: float,
+    ask_floor: float,
+) -> RouteChoice:
+    """Показатель роутера берётся, только если он назван в вопросе или в прошлом ходе.
+
+    Роутер берёт показатель и там, где его не называли (19 из 80 вопросов базового прогона 6в:
+    «почему выручка упала» → DSCR). Проверяются ``metric`` (решение ``take``) и ``metric2``
+    (только при ``then=metric``: иначе он не часть вопроса, ``second_metric``). Правило
+    ``judge_named``; здесь — что делать с исходом.
+
+    Виды: ``metric`` / ``why`` / ``compare`` взяты роутером — проверяются оба показателя.
+    Меню пути с такими видами (или единственный такой вариант) уносит в паузу ``metric2``:
+    проверяется только он. Остальным путям показатели роутера не нужны.
+
+    ``metric`` не назван (``dropped``): ``act: miss``, ``reason: not_named``, ``metric2`` пуст;
+    ``menu`` (и сбой CLM): ``act: menu`` с ``metric_menu_keys``. Если ``metric2`` назван (по
+    имени или подтверждён CLM), а ``metric`` нет: при ``dropped`` ``metric2`` становится
+    ``metric``, а потеря первого говорит об этом (``RouteChoice.metric_promoted``; INFO
+    ``metric named promoted=metric2``), при ``menu`` он первый пункт меню.
+    ``metric2`` без имени при сомнении или сбое отбрасывается: вторая часть теряется, как при
+    ``second_not_taken``.
+    """
+    decision = route.metric_decision
+    kind = route.kind_decision
+    keys = [key for key in kind.get("keys") or [] if key in PATH_LABELS]
+    if kind.get("act") == "take" and kind.get("key") in METRIC_KINDS:
+        taken_path = True
+    elif kind.get("act") == "menu" and any(key in METRIC_KINDS for key in keys):
+        # Выбор пути за человеком; показатель роутера в паузу не идёт, а ``metric2`` идёт.
+        taken_path = False
+    else:
+        logger.info("metric named skipped reason=kind_not_metric")
+        return route
+    # Слот → показатель, который роутер взял.
+    asked: dict[str, str] = {}
+    if taken_path and decision.get("act") == "take" and decision.get("key") in route.definitions:
+        asked["metric"] = str(decision["key"])
+    if route.then == "metric" and route.metric2 and route.metric2 != asked.get("metric"):
+        asked["metric2"] = route.metric2
+    if not asked:
+        logger.info("metric named skipped reason=no_metric_taken")
+        return route
+    outcomes = await judge_named(
+        ranker, question, prior, criteria, route.definitions, asked, named_floor, ask_floor
+    )
+    metric2 = route.metric2
+    if "metric2" in outcomes and outcomes["metric2"] == "dropped":
+        metric2 = ""
+    if not taken_path:
+        return replace(route, metric2=metric2)
+    first = outcomes.get("metric")
+    if first in ("name", "clm", None):
+        return replace(route, metric2=metric2)
+    # Второй показатель, названный (по имени или подтверждённый CLM), заменяет не названный первый.
+    by_name = metric2 if outcomes.get("metric2") in ("name", "clm") else ""
+    taken = asked["metric"]
+    if first == "dropped":
+        if by_name:
+            logger.info("metric named promoted=metric2 metric=%s", by_name)
+            return replace(
+                route,
+                metric_decision={"act": "take", "key": by_name},
+                metric2="",
+                metric=by_name,
+                metric_promoted=True,
+            )
+        return replace(
+            route, metric_decision={"act": "miss", "reason": "not_named"}, metric2=""
+        )
+    menu = metric_menu_keys(taken, route.metric_runner_up, by_name)
+    if by_name:
+        # Назван один показатель — он в меню первый, а второй части больше нет.
+        metric2 = ""
+    return replace(route, metric_decision={"act": "menu", "keys": menu}, metric2=metric2)
+
+
 async def route_question(
     ranker: Any,
     question: str,
@@ -5257,6 +5487,9 @@ async def route_question(
     margins: Margins,
     metrics_skipped: str = "",
     prior: str = "",
+    *,
+    named_floor: float,
+    ask_floor: float,
 ) -> RouteChoice:
     """Один запрос CLM: ``kind``, ``then`` и, если есть ``criteria``, показатели.
 
@@ -5264,6 +5497,8 @@ async def route_question(
     ``metrics_skipped`` — почему показателей нет (``RouteChoice.metrics_skipped``).
     ``prior`` — текст прошлого хода от ``prior_follows`` (пусто — прошлого нет). Состояние для
     CLM: список показателей (если он есть), прошлый ход и вопрос (``router_state``).
+    Показатель, которого в вопросе нет, не берётся (``check_metrics_named``, пороги ``named_floor``
+    и ``ask_floor``): одно место и для агента, и для оценки роутера.
     """
     answers = await _choose_with_metrics(
         ranker,
@@ -5275,9 +5510,14 @@ async def route_question(
         criteria,
         {"metric": _METRIC_INSTRUCTIONS, "metric2": _METRIC2_INSTRUCTIONS},
     )
-    return build_route(answers, definitions, margins, metrics_skipped)
+    route = build_route(answers, definitions, margins, metrics_skipped)
+    return await check_metrics_named(
+        ranker, question, prior, criteria, route, named_floor, ask_floor
+    )
 
 
+# Имена вопросов «назван ли показатель» в запросе CLM: слот показателя → имя вопроса.
+_NAMED_ASKS = {"metric": "named", "metric2": "named2"}
 # Предел длины X-User-Id у сервиса анализа.
 _ACTOR_LIMIT = 128
 # Статусы, которыми сервис доказанно отказал до записи: только они закрывают паузу.
@@ -5617,6 +5857,7 @@ _NOT_DONE_HEAD = {"compare": "Сравнение не сделал", "why": "П�
 _NAME_METRIC = {"compare": "назовите показатель и два периода.", "why": "назовите показатель."}
 # Причины, по которым путь показателя не дал ответа (их кладут ``_metric_path`` и ``_metric_turn``):
 #   no_leader — показатель не определён (нет лидера, пустое меню, вопрос не про показатель);
+#   not_named — CLM взяла показатель, которого в вопросе нет (``judge_named``);
 #   unavailable — каталог или сервис анализа недоступен (нет клиента, пустой каталог);
 #   clm_failed — выбор показателя не удался (сбой CLM, вопрос не уместился в протокол);
 # плюс declined (человек ответил «0»), fas_error, no_book, no_payload (причина не названа).
@@ -5624,6 +5865,7 @@ _NOT_DONE_REASONS = {
     "unavailable": "сервис анализа недоступен.",
     "clm_failed": "не удалось выбрать показатель.",
     "declined": "вы не выбрали показатель.",
+    "not_named": "показатель в вопросе не назван, назовите его.",
     "path_chosen": "вы выбрали путь без показателя.",
     "fas_error": "сервис анализа ответил ошибкой.",
     "no_book": "книга не открыта.",
@@ -5668,7 +5910,7 @@ def _path_unmet(path: str, then: str) -> Unmet | None:
     ``then=metric`` второй частью не считается (``routing.second_metric``). Нечего терять —
     ``None``. Одно место для обычного меню пути и меню «показатель или строка».
     """
-    if path in ("metric", "why", "compare"):
+    if path in METRIC_KINDS:
         return None
     mode = then if then in ("why", "compare") else ""
     second = "metric" if then == "metric" else ""

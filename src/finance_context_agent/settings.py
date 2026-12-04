@@ -43,6 +43,8 @@ _BLANK_FLOATS = (
     "row_verify_sure",
     "follow_floor",
     "why_direction_floor",
+    "metric_named_floor",
+    "metric_ask_floor",
     "pick_words_floor",
     "pick_zero_floor",
     "intake_wait_sec",
@@ -191,6 +193,13 @@ class Settings(BaseSettings):
     # принимается, если вероятность выбранного CLM варианта не ниже этого числа, иначе человеку
     # показывается меню из двух пунктов. Начальное значение, замер — .tmp/whydir.
     why_direction_floor: float = Field(default=0.8, ge=0, le=1)
+    # Показатель, который взял роутер, принимается, только если он назван в вопросе (фаза 6в):
+    # имя целым словом, иначе вопрос CLM «назван ли показатель». ``p(yes)`` не ниже
+    # ``metric_named_floor``: назван. От ``metric_ask_floor`` до него: человеку меню показателя.
+    # Ниже: не назван, показатель отброшен. Замер на d1 (tune3, tune4, tune6v) — .tmp/grounding,
+    # docs/architecture.md §8.
+    metric_named_floor: float = Field(default=0.6, ge=0, le=1)
+    metric_ask_floor: float = Field(default=0.3, ge=0, le=1)
     # Ответ на меню словами («строку», «первое»): CLM выбирает пункт меню, пункт принимается, если
     # его вероятность не ниже этого числа. Не замерено. 0,5: выбранный пункт весит больше всех
     # остальных вместе (в том числе «это новый вопрос»), поэтому двусмысленное «показатель» при
@@ -253,7 +262,7 @@ class Settings(BaseSettings):
             + self.parser_timeout_sec
             + books * (self.parser_timeout_sec + self.ranker_timeout_sec)
             + self.fas_wait_sec
-            + 2 * self.ranker_timeout_sec
+            + 3 * self.ranker_timeout_sec
             + self.parser_timeout_sec
         )
 

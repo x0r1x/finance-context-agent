@@ -374,6 +374,7 @@ async def test_the_fallback_after_a_failed_analysis_asks_for_the_direction_too(
         FakeRanker()
         .push("books", BOOKS)
         .push_route("why", metric="dscr")
+        .push_answers({"named": ("yes", {"yes": 0.9, "no": 0.1})})
         .push_answers(_direction("precedents", 0.9))
     )
     parser = _parser()

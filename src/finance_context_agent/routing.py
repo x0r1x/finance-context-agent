@@ -45,6 +45,8 @@ PATH_LABELS = {
     "other": "разговор или другое",
 }
 ROUTE_PICK = "route_pick"
+# Пути, которые идут в путь показателя (``_metric_path``): показатель роутера нужен только им.
+METRIC_KINDS = ("metric", "why", "compare")
 
 # Вопрос «почему» про строку (фаза 6б): направление трассы графа решает CLM, не слова. Ход «из чего
 # считается строка» (``precedents``) и ход «на что она влияет» (``dependents``) — разные ответы.
@@ -184,6 +186,13 @@ FOLLOW_CRITERIA = {
     "yes": "Да: вопрос продолжает прошлый, без прошлого вопроса непонятно, о чём он.",
     "no": "Нет: вопрос понятен сам по себе, он о другом.",
 }
+# Показатель назван в вопросе (фаза 6в; docs/architecture.md §8, «Показатель только названный»):
+# роутер берёт показатель и без имени в вопросе, поэтому названность проверяется отдельно. Имя целым
+# словом решает код (``metric_named_in``), иначе один вопрос CLM на показатель. Тексты и пороги
+# ``metric_named_floor`` / ``metric_ask_floor`` выбраны замером — .tmp/grounding; менять — только с
+# новым прогоном.
+METRIC_NAMED_INSTRUCTIONS = "Назван ли в вопросе этот показатель — по имени, сокращению или смыслу?"
+METRIC_NAMED_NO = "Нет: этот показатель в вопросе не назван и по смыслу не спрошен."
 # Вид прошлого хода словами: только для вопроса «продолжает ли». В текст роутера вид не идёт:
 # CLM копирует его в выбор пути («ответ был о показателе» → снова показатель).
 KIND_WORDS = {
@@ -268,6 +277,11 @@ class RouteChoice:
     definitions: dict[str, str] = field(default_factory=dict)
     # Почему вопросов про показатели нет: no_fas / no_book / catalog_unavailable / empty_catalog.
     metrics_skipped: str = ""
+    # Второй по вероятности показатель каталога после ``metric``: пара для меню, если ``metric``
+    # не назван в вопросе (``metric_named``). Пусто: второго нет.
+    metric_runner_up: str = ""
+    # ``metric`` не назван, его место занял ``metric2``: потеря первого говорит об этом.
+    metric_promoted: bool = False
 
 
 def _top_two(choice: Choice) -> tuple[float, float]:
@@ -294,12 +308,17 @@ def build_route(
     metric_decision: dict[str, Any] = {"act": "miss"}
     metric_key = ""
     metric_top = 0.0
+    runner_up = ""
     if metric_answer is not None:
         metric_decision = decide_margin(
             metric_answer.probabilities, set(definitions), menu_open=False, margins=margins
         )
         metric_key = metric_answer.key
         metric_top = _top_two(metric_answer)[0]
+        ranked = sorted(metric_answer.probabilities.items(), key=lambda item: -item[1])
+        runner_up = next(
+            (key for key, _p in ranked if key != metric_key and key in definitions), ""
+        )
     metric2 = ""
     second_answer = answers.get("metric2")
     if second_answer is not None:
@@ -322,6 +341,7 @@ def build_route(
         metric2=metric2,
         definitions=definitions,
         metrics_skipped=metrics_skipped,
+        metric_runner_up=runner_up,
     )
 
 
@@ -409,6 +429,29 @@ def metric_names(criteria: dict[str, str], metric: str, known: Iterable[str] = (
     if first != name and _words(first) in {_words(key) for key in known}:
         parts.append(first)
     return list(dict.fromkeys(_words(part) for part in parts if part))
+
+
+def metric_named_in(
+    criteria: dict[str, str], metric: str, known: Iterable[str], *texts: str
+) -> bool:
+    """Имя показателя (``metric_names``) входит целым словом в один из ``texts``.
+
+    ``texts`` — вопрос и прошлый ход («а за прошлый год?» после «DSCR за 2028» называет DSCR
+    через прошлый ход). Каталог сервиса анализа других названий не даёт: только id и определение.
+    """
+    haystack = _words(" ".join(texts))
+    return any(bounded_label(haystack, name) for name in metric_names(criteria, metric, known))
+
+
+def metric_named_criteria(
+    criteria: dict[str, str], definitions: dict[str, str], metric: str
+) -> dict[str, str]:
+    """Варианты вопроса «назван ли показатель»: имя и первое предложение определения."""
+    first = definitions.get(metric, "").split(".", 1)[0].strip()
+    return {
+        "yes": f"Да: человек спрашивает про показатель {metric_name(criteria, metric)} ({first}).",
+        "no": METRIC_NAMED_NO,
+    }
 
 
 def metric_or_row_labels(

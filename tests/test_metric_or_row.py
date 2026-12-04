@@ -173,7 +173,10 @@ async def test_a_named_row_without_the_metric_name_is_not_asked(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     fas = _fas().add_metric("gross_margin", "Валовая маржа")
-    ranker = _router(metric="gross_margin")
+    # Показатель «назван по смыслу» (CLM): дальше его отсекает только подпись строки.
+    ranker = _router(metric="gross_margin").push_answers(
+        {"named": ("yes", {"yes": 0.7, "no": 0.3})}
+    )
     graph = _graph(ranker, fas=fas, parser=_book(("rev", "Revenue 2028", "9")))
     snap = await _ask(graph, "Покажи Revenue 2028")
     assert snap.values["ask"] == {}
@@ -525,6 +528,7 @@ async def test_a_metric_that_left_the_catalog_during_the_pause_is_chosen_again(
     await _ask(graph, ASK_ROW)
     del fas.metrics["dscr"]
     ranker.push_metric("icr", {"icr": 0.90})
+    ranker.push_answers({"named": ("yes", {"yes": 0.9, "no": 0.1})})
     snap = await _reply(graph, "1")
     assert snap.values["steps"][0]["metric"] == "icr"
     assert "metric preset unknown metric=dscr fallback=clm" in [
