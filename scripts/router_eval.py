@@ -67,9 +67,9 @@ except ValidationError as _exc:
 from finance_context_agent.clients.fas import FasClient
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.ranker import Margins, RankerClient
-from finance_context_agent.graph import load_metrics, route_question
+from finance_context_agent.graph import load_metrics, prior_follows, route_question
 from finance_context_agent.routing import KIND_CRITERIA, THEN_CRITERIA, RouteChoice
-from finance_context_agent.settings import Settings
+from finance_context_agent.settings import Settings, field_default
 
 logger = logging.getLogger("router_eval")
 
@@ -205,6 +205,8 @@ class Answer:
     route: RouteChoice | None
     status: str = ROUTED
     unscored: dict[str, str] = field(default_factory=dict)
+    # Исход вопроса «продолжает ли»: prior / alone / failed; пусто — прошлого хода у вопроса нет.
+    follow: str = ""
 
 
 @dataclass
@@ -429,6 +431,8 @@ def answers_by_id(
         route = answer.route
         if answer.status != ROUTED or route is None:
             saved[record["id"]] = {"status": answer.status, "unscored": dict(answer.unscored)}
+            if answer.follow:
+                saved[record["id"]]["follow"] = answer.follow
             continue
         saved[record["id"]] = {
             "status": answer.status,
@@ -444,6 +448,8 @@ def answers_by_id(
             "metric_top": route.metric_top,
             "metric2": route.metric2,
         }
+        if answer.follow:
+            saved[record["id"]]["follow"] = answer.follow
     return saved
 
 
@@ -535,6 +541,13 @@ def format_report(
             f"ВНИМАНИЕ: Разница точности kind {robust['gap_points']} пунктов, "
             f"больше {ROBUST_GAP_POINTS}."
         )
+    if answers is not None:
+        counts = Counter(found.get("follow") for found in answers.values() if found.get("follow"))
+        if counts:
+            lines.append(
+                f"продолжает ли: prior {counts['prior']}, alone {counts['alone']}, "
+                f"failed {counts['failed']}."
+            )
     if answers is not None and records is not None:
         lines += [
             "",
@@ -567,13 +580,19 @@ async def run_routes(
     user: str,
     margins: Margins,
     extra: list[dict[str, Any]] | None = None,
+    follow_floor: float | None = None,
 ) -> Run:
     """Роутер по каждому вопросу из ``records`` и ``extra`` (исходные для устойчивости).
+
+    Вопрос с прошлым ходом (``prior``, ``prior_kind``, ``prior_metric``, ``prior_row``) идёт как у
+    агента: сначала «продолжает ли» (``prior_follows``, порог ``follow_floor``), потом роутер.
 
     Исход вопроса — ``routed`` / ``clm_error`` / ``crash``; прогон идёт дальше при любом.
     Неисполнимые ожидания метрик (``Answer.unscored``) считаются только по ``records``.
     """
     everything = [*records, *(extra or [])]
+    if follow_floor is None:
+        follow_floor = field_default("follow_floor")
     criteria: dict[str, str] = {}
     definitions: dict[str, str] = {}
     state = ""
@@ -590,15 +609,34 @@ async def run_routes(
         # Как у агента: без книги вопросов про метрики нет.
         with_metrics = bool(record["book"])
         found = unscored.get(record["id"], {})
+        follow = ""
         try:
+            shown = criteria if with_metrics else {}
+            prior = ""
+            if record.get("prior"):
+                prior, follow = await prior_follows(
+                    ranker,
+                    record["question"],
+                    [
+                        {
+                            "question": record["prior"],
+                            "kind": record.get("prior_kind", ""),
+                            "metric": record.get("prior_metric", ""),
+                            "row": record.get("prior_row", ""),
+                        }
+                    ],
+                    shown,
+                    follow_floor,
+                )
             route = await route_question(
                 ranker,
                 record["question"],
-                criteria if with_metrics else {},
+                shown,
                 definitions if with_metrics else {},
                 margins,
+                prior=prior,
             )
-            answers[record["id"]] = Answer(route, ROUTED, found)
+            answers[record["id"]] = Answer(route, ROUTED, found, follow)
         except ModelError as exc:
             # Текст ошибки может нести тело ответа CLM, но не вопрос.
             logger.warning(
@@ -607,10 +645,10 @@ async def run_routes(
                 type(exc).__name__,
                 str(exc)[:120],
             )
-            answers[record["id"]] = Answer(None, CLM_ERROR, found)
+            answers[record["id"]] = Answer(None, CLM_ERROR, found, follow)
         except Exception as exc:  # noqa: BLE001 - один вопрос не должен ронять весь прогон
             logger.warning("router_eval crashed id=%s error=%s", record["id"], type(exc).__name__)
-            answers[record["id"]] = Answer(None, CRASH, found)
+            answers[record["id"]] = Answer(None, CRASH, found, follow)
     failed = state if state in _METRICS_FAILED else ""
     return Run(answers, failed)
 
@@ -679,6 +717,7 @@ async def evaluate(
             user=os.environ.get("EVAL_USER_ID") or "router-eval",
             margins=margins,
             extra=extra,
+            follow_floor=settings.follow_floor,
         )
     finally:
         await ranker.aclose()
@@ -695,6 +734,7 @@ def write_json(
     metrics_failed: str = "",
     *,
     margins: Margins,
+    follow_floor: float | None = None,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -703,6 +743,7 @@ def write_json(
         "part": part,
         # Пороги, на которых считали: по файлу видно, с чем сравнивать следующий прогон.
         "margins": asdict(margins),
+        "follow_floor": follow_floor,
         "metrics_failed": metrics_failed,
         "score": result,
         "answers": answers,
@@ -738,6 +779,7 @@ def main(argv: list[str] | None = None) -> int:
         margins.menu_floor,
         margins.menu_cap,
     )
+    logger.info("router_eval follow_floor=%g", settings.follow_floor)
     if args.part == "control":
         print(_CONTROL_WARNING, file=sys.stderr)
     extra = extra_originals(records, chosen)
@@ -758,6 +800,7 @@ def main(argv: list[str] | None = None) -> int:
             answers_by_id(extra, run.answers),
             run.metrics_failed,
             margins=margins,
+            follow_floor=settings.follow_floor,
         )
         print(str(path), file=sys.stderr)
     except OSError as exc:
@@ -768,12 +811,14 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _exit_code(run: Run, records: list[dict[str, Any]], saved: bool) -> int:
-    """3 — сбой или не записан JSON; 1 — ошибки CLM, неоценённые метрики, метрики не загружены."""
+    """3 — сбой или не записан JSON; 1 — ошибки CLM (в том числе «продолжает ли»), неоценённые
+    метрики, метрики не загружены."""
     statuses = [run.answers[item["id"]].status for item in records if item["id"] in run.answers]
     if CRASH in statuses or not saved:
         return 3
     unscored = any(found.unscored for found in run.answers.values())
-    if CLM_ERROR in statuses or unscored or run.metrics_failed:
+    follow_failed = any(found.follow == "failed" for found in run.answers.values())
+    if CLM_ERROR in statuses or unscored or run.metrics_failed or follow_failed:
         return 1
     return 0
 

@@ -88,6 +88,9 @@ class PathResult(TypedDict, total=False):
     deferred_error: Any
     # Ответ ``_open_named`` (книга не открыта).
     reply: str
+    # Подпись первой найденной строки: явный признак пути строки для прошлого хода. Его забирает
+    # ``model_node``, в состояние он не попадает.
+    row_label: str
 
 
 def tool_step(name: str, **extra: Any) -> PathStep:

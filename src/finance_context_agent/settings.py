@@ -27,6 +27,7 @@ _BLANK_INTS = (
     "compare_books_max",
     "ranker_menu_cap",
     "why_findings_shown",
+    "prior_turns",
 )
 _BLANK_FLOATS = (
     "parser_timeout_sec",
@@ -39,6 +40,7 @@ _BLANK_FLOATS = (
     "ranker_pick_gap",
     "ranker_menu_floor",
     "row_verify_floor",
+    "follow_floor",
     "intake_wait_sec",
     "intake_poll_sec",
 )
@@ -171,6 +173,13 @@ class Settings(BaseSettings):
     # «есть ли такая строка» не ниже этого числа. Замер на настроечной части: у всех 23 верных
     # выборов p(yes) не ниже 0,257, у 3 из 6 отсутствующих строк ниже 0,25 (docs/roadmap.md).
     row_verify_floor: float = Field(default=0.25, ge=0, le=1)
+    # Прошлый ход (фаза 6б, шаги 3–4): идёт в текст роутера и поиска строки, если вероятность
+    # ответа «да» на вопрос «продолжает ли вопрос прошлый» не ниже этого числа. Замер на tune3
+    # (76 вопросов, d1-3B): при 0,2 верный вид 51, неверно принятых 11 (docs/roadmap.md).
+    follow_floor: float = Field(default=0.2, ge=0, le=1)
+    # Сколько последних ходов книги помнит роутер (``AgentState.prior_turns``). 1 замерено на
+    # настроечной части, больше 1 не замерено. 0: прошлый ход не используется вовсе.
+    prior_turns: int = Field(default=1, ge=0)
     # Сколько замечаний сервиса анализа показано в ответе «почему»; остальные считаются.
     why_findings_shown: int = Field(default=5, ge=1)
     # Путь вопроса выбирает CLM (docs/architecture.md §8). Выключен: работают правила по словам.
@@ -210,13 +219,15 @@ class Settings(BaseSettings):
         Слагаемые: ``ratios`` по открытой и каждой другой книге (FAS_WAIT_SEC), список готовых
         книг парсера один раз (PARSER_TIMEOUT_SEC), на каждую другую книгу поиск «в сборке»
         (PARSER_TIMEOUT_SEC) и выбор CLM (RANKER_TIMEOUT_SEC), карточка метрики один раз
-        (``FasClient._call`` ждёт до FAS_WAIT_SEC).
+        (``FasClient._call`` ждёт до FAS_WAIT_SEC), вопрос «продолжает ли вопрос прошлый» перед
+        роутером один раз (RANKER_TIMEOUT_SEC).
         """
         return (
             (books + 1) * self.fas_wait_sec
             + self.parser_timeout_sec
             + books * (self.parser_timeout_sec + self.ranker_timeout_sec)
             + self.fas_wait_sec
+            + self.ranker_timeout_sec
         )
 
     def compare_books_limit(self) -> int:

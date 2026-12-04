@@ -103,7 +103,7 @@ def test_the_compare_limit_is_announced_and_a_cut_is_a_warning(
         ("INFO", "compare books limit=4"),
         (
             "WARNING",
-            "compare books limit reduced configured=4 effective=2 worst=1635 lock_ttl=900",
+            "compare books limit reduced configured=4 effective=1 worst=1935 lock_ttl=900",
         ),
     ]
 

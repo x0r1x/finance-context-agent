@@ -42,6 +42,73 @@ PATH_LABELS = {
 }
 ROUTE_PICK = "route_pick"
 
+# Прошлый ход (фаза 6б, шаги 3–4; docs/architecture.md §8, «Прошлый ход и список показателей»).
+# Тексты выбраны замером на настроечной части tune3: менять — только с новым прогоном.
+FOLLOW_INSTRUCTIONS = "Продолжает ли вопрос прошлый?"
+FOLLOW_CRITERIA = {
+    "yes": "Да: вопрос продолжает прошлый, без прошлого вопроса непонятно, о чём он.",
+    "no": "Нет: вопрос понятен сам по себе, он о другом.",
+}
+# Вид прошлого хода словами: только для вопроса «продолжает ли». В текст роутера вид не идёт:
+# CLM копирует его в выбор пути («ответ был о показателе» → снова показатель).
+KIND_WORDS = {
+    "metric": "о показателе",
+    "why": "почему такое значение",
+    "compare": "сравнение",
+    "row": "о строке книги",
+    "overview": "обзор книги",
+    "books": "список книг",
+    "other": "не о книге",
+}
+# Длина названия показателя в списке для роутера.
+_METRIC_LIST_WIDTH = 80
+
+
+def metric_name(criteria: dict[str, str], metric: str) -> str:
+    """Имя показателя: часть текста варианта каталога до ``:``; нет в каталоге — сам id."""
+    return criteria.get(metric, metric).split(":", 1)[0].strip()
+
+
+def prior_text(prior: dict[str, str], criteria: dict[str, str], *, with_kind: bool) -> str:
+    """Текст прошлого хода для CLM; ``with_kind`` — с видом ответа (вопрос «продолжает ли»)."""
+    about = KIND_WORDS.get(prior.get("kind") or "", "") if with_kind else ""
+    detail = []
+    if about:
+        detail.append(f"ответ был {about}")
+    if prior.get("metric"):
+        detail.append(f"показатель {metric_name(criteria, prior['metric'])}")
+    if prior.get("row"):
+        detail.append(f"строка «{prior['row']}»")
+    text = f"Прошлый вопрос: «{prior.get('question', '')}»."
+    if detail:
+        text += (" Прошлый ответ: " if about else " Речь шла о: ") + ", ".join(detail) + "."
+    return text
+
+
+def prior_texts(
+    priors: list[dict[str, str]], criteria: dict[str, str], *, with_kind: bool
+) -> str:
+    """Текст прошлых ходов: по строке на ход, от старого к новому."""
+    return "\n".join(prior_text(prior, criteria, with_kind=with_kind) for prior in priors)
+
+
+def router_state(question: str, criteria: dict[str, str], prior: str = "") -> str:
+    """Текст состояния для CLM: список показателей, прошлый ход (без вида) и вопрос.
+
+    Ни списка, ни прошлого хода нет — состояние равно вопросу.
+    """
+    lines = []
+    if criteria:
+        names = "; ".join(
+            text.split(". ")[0][:_METRIC_LIST_WIDTH] for text in criteria.values()
+        )
+        lines.append(f"Показатели, которые считает сервис анализа: {names}.")
+    if prior:
+        lines.append(prior)
+    if not lines:
+        return question
+    return "\n".join([*lines, f"Вопрос: {question}"])
+
 
 @dataclass
 class RouteChoice:

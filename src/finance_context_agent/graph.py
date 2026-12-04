@@ -47,6 +47,8 @@ from finance_context_agent.prompts import (
     tool_reminder,
 )
 from finance_context_agent.routing import (
+    FOLLOW_CRITERIA,
+    FOLLOW_INSTRUCTIONS,
     KIND_CRITERIA,
     KIND_INSTRUCTIONS,
     PATH_LABELS,
@@ -57,6 +59,8 @@ from finance_context_agent.routing import (
     build_route,
     path_menu_ask,
     path_menu_text,
+    prior_texts,
+    router_state,
     second_part,
 )
 from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
@@ -134,6 +138,10 @@ class AgentState(TypedDict, total=False):
     metric_declined: bool
     # Путь, выбранный человеком в меню роутера: {"kind": ..., "question": ...}. Живёт один ход.
     route: dict[str, Any]
+    # Последние ходы этой книги, которыми ответил путь роутера (не больше ``PRIOR_TURNS``, новый
+    # в конце): {"job_id", "question", "kind", "metric", "row"}. Живёт дольше хода:
+    # ``new_turn_input`` его не сбрасывает. Ход без пути роутера пишет [].
+    prior_turns: list[dict[str, str]]
 
 
 def build_graph(
@@ -1471,7 +1479,19 @@ def build_graph(
                 owner=owner,
                 config=config,
             )
-            return {"ask": {}, "user_question": "", **payload}
+            return {
+                "ask": {},
+                "user_question": "",
+                **payload,
+                **_after_pause_prior(
+                    payload,
+                    why,
+                    compare,
+                    job_id=job_id,
+                    question=question,
+                    state_priors=state.get("prior_turns"),
+                ),
+            }
         if picked is None:
             # Не ответ на вопрос: пауза закрыта, текст идёт обычным новым вопросом.
             closed_reason = "no_fas" if fas is None else "not_a_choice"
@@ -1530,6 +1550,8 @@ def build_graph(
                     evidence=list(state.get("evidence") or []),
                     gaps=gaps,
                 ),
+                # Пауза закрыта без ответа по показателю: ход путём роутера не ответил.
+                "prior_turns": [],
             }
 
         def kept_open(reason: str, status: str, code: str | None) -> dict[str, Any]:
@@ -1727,7 +1749,34 @@ def build_graph(
             owner=owner,
             config=config,
         )
-        return {**done, **payload}
+        return {
+            **done,
+            **payload,
+            **_after_pause_prior(
+                payload,
+                why,
+                compare,
+                job_id=job_id,
+                question=str(state.get("question") or ""),
+                state_priors=state.get("prior_turns"),
+            ),
+        }
+
+    def _after_pause_prior(
+        payload: dict[str, Any],
+        why: bool,
+        compare: bool,
+        *,
+        job_id: str,
+        question: str,
+        state_priors: Any,
+    ) -> dict[str, Any]:
+        """Прошлые ходы после ответа на паузу показателя; новая пауза хода не кончает."""
+        if payload.get("ask"):
+            return {}
+        path = _mode_name(why, compare) or "metric"
+        entry = _prior_turn(path, payload, job_id=job_id, question=question)
+        return {"prior_turns": _next_priors(state_priors, entry, settings.prior_turns)}
 
     def _lost_second_part(ask: dict[str, Any], reason: str) -> None:
         """Пауза закрыта, и ход идёт дальше новым вопросом: вторая часть остаётся только в логе.
@@ -2181,8 +2230,10 @@ def build_graph(
         owner: str,
         catalog: list[dict[str, Any]] | None = None,
         routed: bool = False,
+        prior: str = "",
     ) -> dict[str, Any] | None:
         # routed: путь «строка» выбрал роутер, правила по словам его не отменяют.
+        # prior: текст прошлого хода, который продолжает вопрос (только для поиска по смыслу).
         if not routed:
             # Три проверки как раньше; в лог идёт та, что сработала первой.
             skipped = (
@@ -2265,7 +2316,7 @@ def build_graph(
             found_via = "section"
         translated = ""
         if not matched and catalog:
-            meaning = await _row_by_meaning(question, catalog)
+            meaning = await _row_by_meaning(question, catalog, prior)
             if meaning is not None:
                 by_meaning, nearest = meaning
                 if by_meaning:
@@ -2330,7 +2381,7 @@ def build_graph(
             return None
         logger.info("row matched count=%d via=%s", len(matched), found_via)
         aspect = await _aspect(question)
-        return await _read_row(
+        read = await _read_row(
             matched,
             messages,
             question=question,
@@ -2340,11 +2391,19 @@ def build_graph(
             evidence=evidence,
             aspect=aspect,
         )
+        # Явный признак для прошлого хода (``model_node`` его забирает): подпись первой строки.
+        # Только для прочитанной строки: «не нашёл» (row_empty) для прошлого хода не строка.
+        if "row_empty" not in (read.get("gaps") or []):
+            read["row_label"] = str(matched[0].get("label") or "").strip()
+        return read
 
     async def _row_by_meaning(
-        question: str, catalog: list[dict[str, Any]]
+        question: str, catalog: list[dict[str, Any]], prior: str = ""
     ) -> tuple[list[dict[str, Any]], str] | None:
         """Строка по смыслу: выбор CLM среди подписей каталога и проверка выбора.
+
+        ``prior``: текст прошлого хода, который продолжает вопрос; CLM видит его и в выборе,
+        и в проверке («А специальная?» после «базовая ставка»). Пусто — состояние это вопрос.
 
         ``(строки, подпись)``: строки найдены; ``([], ближайшая подпись)``: строки нет.
         ``None``: выбрать нечем (нет CLM, нет подписей, слишком много, сбой CLM) — причина
@@ -2364,9 +2423,10 @@ def build_graph(
             return None
         logger.info("row meaning candidates=%d parts=%d", len(options), parts)
         stage = "pick"
+        state = router_state(question, {}, prior)
         try:
             answers = await _choose_with_metrics(
-                ranker, question, {}, options, {"row": _ROW_INSTRUCTIONS}, subject="row"
+                ranker, state, {}, options, {"row": _ROW_INSTRUCTIONS}, subject="row"
             )
             # Лидер — выбор CLM; клиент гарантирует его ключ среди вариантов и в вероятностях.
             pick = answers["row"]
@@ -2378,7 +2438,7 @@ def build_graph(
             logger.info("row meaning pick p=%.3f gap=%.3f", top, top - runner_up)
             stage = "verify"
             verdict = await ranker.choose_many(
-                question,
+                state,
                 {
                     "verify": (
                         _ROW_VERIFY_INSTRUCTIONS,
@@ -2776,8 +2836,14 @@ def build_graph(
             return False
         return True
 
-    async def _route(question: str, *, job_id: str, owner: str) -> RouteChoice:
-        """Один запрос CLM: ``kind``, ``then`` и, если есть сервис анализа и книга, показатели."""
+    async def _route(
+        question: str, *, job_id: str, owner: str, prior_turns: Any = None
+    ) -> tuple[RouteChoice, str]:
+        """Запросы CLM: «продолжает ли» (если есть прошлый ход этой книги), затем роутер.
+
+        ``(выбор роутера, текст прошлого хода)``: текст пуст, если прошлого хода нет, он другой
+        книги или вопрос его не продолжает. Тот же текст нужен поиску строки по смыслу.
+        """
         criteria: dict[str, str] = {}
         definitions: dict[str, str] = {}
         skipped = "no_fas" if fas is None else "" if job_id else "no_book"
@@ -2791,9 +2857,25 @@ def build_graph(
                     skipped = "empty_catalog"
         if skipped:
             logger.info("router metrics skipped reason=%s", skipped)
-        return await route_question(
-            ranker, question, criteria, definitions, margins, skipped
+        prior = ""
+        priors = _valid_priors(prior_turns)
+        if not settings.prior_turns:
+            logger.info("router prior skipped reason=disabled")
+        elif not priors:
+            logger.info("router prior skipped reason=none")
+        elif not job_id:
+            logger.info("router prior skipped reason=no_book")
+        elif any(p["job_id"] != job_id for p in priors):
+            # Прошлые ходы другой книги: как будто их нет.
+            logger.info("router prior skipped reason=other_book")
+        else:
+            prior, _outcome = await prior_follows(
+                ranker, question, priors[-settings.prior_turns :], criteria, settings.follow_floor
+            )
+        route = await route_question(
+            ranker, question, criteria, definitions, margins, skipped, prior
         )
+        return route, prior
 
     async def _router_turn(
         state: dict[str, Any],
@@ -2808,15 +2890,20 @@ def build_graph(
         config: RunnableConfig,
         assumed: list[dict[str, Any]],
         rules_gap: list[Unmet],
+        answered: list[str],
     ) -> Any:
         """Путь по ответу CLM: ответ хода, ``None`` (цикл модели) или ``_RULES`` (правила).
 
-        ``assumed``: допущения пути. Путь может кончиться и без ответа (цикл модели, правила),
+        ``answered``: сюда кладётся, чем ответил ход (``_follow``): по нему ``model_node`` пишет
+        прошлый ход. ``assumed``: допущения пути. Путь может кончиться и без ответа (цикл модели,
+        правила),
         поэтому допущение кладётся сюда, а ``model_node`` дописывает его в итоговое состояние.
         ``rules_gap``: режим, который путь не выполнил (см. ``_follow``).
         """
         try:
-            route = await _route(question, job_id=job_id, owner=owner)
+            route, prior = await _route(
+                question, job_id=job_id, owner=owner, prior_turns=state.get("prior_turns")
+            )
         except TooManyOptionsError:
             # Ошибка агента, а не сбой CLM: запрос не уместился в протокол.
             logger.error("router failed reason=too_many_options fallback=rules")
@@ -2855,6 +2942,8 @@ def build_graph(
                 config=config,
                 catalog=None,
                 rules_gap=rules_gap,
+                answered=answered,
+                prior=prior,
             )
         keys = [key for key in route.kind_decision.get("keys") or [] if key in PATH_LABELS]
         if act == "menu" and len(keys) == 1:
@@ -2865,7 +2954,6 @@ def build_graph(
                 keys[0],
                 route.kind_top,
             )
-            answered: list[str] = []
             followed = await _follow(
                 keys[0],
                 None,
@@ -2884,6 +2972,7 @@ def build_graph(
                 metric2=route.metric2,
                 answered=answered,
                 rules_gap=rules_gap,
+                prior=prior,
             )
             # «Пошёл единственным путём» верно, только если ответил именно он, а не запасной.
             used = answered[-1] if answered else "-"
@@ -3178,6 +3267,7 @@ def build_graph(
         metric2: str = "",
         answered: list[str] | None = None,
         rules_gap: list[Unmet] | None = None,
+        prior: str = "",
     ) -> Any:
         """Идёт по выбранному пути: ответ хода, ``None`` (цикл модели) или ``_RULES`` (правила).
 
@@ -3192,6 +3282,7 @@ def build_graph(
         путь (``books`` и ``other`` отвечают циклом модели, это их собственный путь).
         ``rules_gap``: сюда кладётся запись ``(режим, причина, вторая часть)``, когда «почему»
         ушло в ход строки или сравнение в правила: их ответ режим не выполнил, и он это скажет.
+        ``prior``: текст прошлого хода, который продолжает вопрос; его видит поиск строки по смыслу.
         """
 
         def used(name: str) -> None:
@@ -3398,6 +3489,7 @@ def build_graph(
             catalog=catalog,
             owner=owner,
             routed=True,
+            prior=prior,
         )
         if picked is None:
             logger.warning("router path=row via=llm reason=no_row")
@@ -3430,7 +3522,22 @@ def build_graph(
     async def model_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
         assumed: list[dict[str, Any]] = []
         llm_gap: list[Unmet] = []
-        payload = await _model_step(state, config, assumed, llm_gap)
+        answered: list[str] = []
+        payload = await _model_step(state, config, assumed, llm_gap, answered)
+        row_label = str(payload.pop("row_label", "") or "")
+        if not state.get("turn_messages") and not state.get("nudged") and not payload.get("ask"):
+            # Первый вызов хода закончил выбор пути (или не выбрал его): пауза хода не кончает,
+            # её ответ запишет ``ask_user``. Ход без пути роутера очищает список.
+            entry = _prior_turn(
+                answered[-1] if answered else "",
+                payload,
+                job_id=str(payload.get("job_id") or state.get("job_id") or ""),
+                question=str(state.get("question") or ""),
+                row=row_label,
+            )
+            payload["prior_turns"] = _next_priors(
+                state.get("prior_turns"), entry, settings.prior_turns
+            )
         if llm_gap:
             payload = _unmet_for_llm(payload, state, llm_gap[-1])
         if assumed:
@@ -3448,6 +3555,7 @@ def build_graph(
         config: RunnableConfig,
         assumed: list[dict[str, Any]],
         llm_gap: list[Unmet],
+        answered: list[str],
     ) -> dict[str, Any]:
         owner = _owner(config)
         messages = list(state.get("messages") or [])
@@ -3500,6 +3608,7 @@ def build_graph(
                     rules_gap=rules_gap,
                     then=str(forced.get("then") or ""),
                     metric2=str(forced.get("metric2") or ""),
+                    answered=answered,
                 )
                 if routed is _RULES:
                     # Сравнение не вышло: правила по словам.
@@ -3541,6 +3650,7 @@ def build_graph(
                         config=config,
                         assumed=assumed,
                         rules_gap=rules_gap,
+                        answered=answered,
                     )
                     if routed is _RULES:
                         done, catalog = await _rules_prelude(
@@ -4181,6 +4291,48 @@ async def load_metrics(
     return criteria, definitions
 
 
+async def prior_follows(
+    ranker: Any,
+    question: str,
+    priors: list[dict[str, str]],
+    criteria: dict[str, str],
+    floor: float,
+) -> tuple[str, str]:
+    """Вопрос CLM «продолжает ли вопрос прошлый»: ``(текст прошлых ходов для роутера, исход)``.
+
+    Исход: ``prior`` (текст есть), ``alone`` (``p(yes)`` ниже порога), ``failed`` (сбой CLM).
+
+    ``priors`` — от старого хода к новому, по строке на ход (``prior_texts``).
+
+    Текст идёт без вида ответа (``prior_texts(..., with_kind=False)``): CLM копирует вид в выбор
+    пути. Вопросу «продолжает ли» вид нужен: так посторонние прошлые ходы реже проходят порог.
+    ``p(yes)`` — вероятность выбранного варианта: клиент CLM присылает её только для него, нет
+    ``yes`` — значит CLM выбрала «нет», ``p(yes) = 0``. Сбой CLM — WARNING, ход идёт без прошлого.
+    Вызывается из графа и из скрипта оценки роутера.
+    """
+    try:
+        answers = await ranker.choose_many(
+            f"{prior_texts(priors, criteria, with_kind=True)}\nВопрос: {question}",
+            {"follow": (FOLLOW_INSTRUCTIONS, FOLLOW_CRITERIA)},
+        )
+    except ModelError as exc:
+        logger.warning(
+            "router follow failed error=%s fallback=alone", type(exc.__cause__ or exc).__name__
+        )
+        return "", "failed"
+    p_yes = answers["follow"].probabilities.get("yes", 0.0)
+    taken = p_yes >= floor
+    logger.info(
+        "router follow p_yes=%.3f floor=%.2f outcome=%s",
+        p_yes,
+        floor,
+        "prior" if taken else "alone",
+    )
+    if not taken:
+        return "", "alone"
+    return prior_texts(priors, criteria, with_kind=False), "prior"
+
+
 async def route_question(
     ranker: Any,
     question: str,
@@ -4188,15 +4340,18 @@ async def route_question(
     definitions: dict[str, str],
     margins: Margins,
     metrics_skipped: str = "",
+    prior: str = "",
 ) -> RouteChoice:
     """Один запрос CLM: ``kind``, ``then`` и, если есть ``criteria``, показатели.
 
     Вызывается из графа и из скрипта оценки роутера: оценка идёт по тому же коду, что и агент.
     ``metrics_skipped`` — почему показателей нет (``RouteChoice.metrics_skipped``).
+    ``prior`` — текст прошлого хода от ``prior_follows`` (пусто — прошлого нет). Состояние для
+    CLM: список показателей (если он есть), прошлый ход и вопрос (``router_state``).
     """
     answers = await _choose_with_metrics(
         ranker,
-        question,
+        router_state(question, criteria, prior),
         {
             "kind": (KIND_INSTRUCTIONS, KIND_CRITERIA),
             "then": (THEN_INSTRUCTIONS, THEN_CRITERIA),
@@ -4449,6 +4604,85 @@ def _ask_mode(ask: dict[str, Any]) -> tuple[bool, bool, str]:
     left = _unanswered_then(mode, then)
     logger.info("ask resumed mode=%s then=%s", mode or "value", left or "-")
     return mode == "why", mode == "compare", left
+
+
+def _first_metric(steps: Any) -> str:
+    """Показатель первого шага метрики в ответе («первый, если их два»); нет шага — пусто."""
+    for step in steps if isinstance(steps, list) else []:
+        if isinstance(step, dict) and step.get("kind") == "metric" and step.get("metric"):
+            return str(step["metric"])
+    return ""
+
+
+_PRIOR_FIELDS = ("job_id", "question", "kind", "metric", "row")
+
+
+def _valid_priors(raw: Any, *, warn: bool = True) -> list[dict[str, str]]:
+    """Записи ``prior_turns``, годные к чтению: словарь, где все пять полей — строки.
+
+    Негодные (чекпоинт старой версии, порча) отбрасываются; ``warn`` — WARNING с их числом.
+    """
+    items = raw if isinstance(raw, list) else []
+    good = [
+        item
+        for item in items
+        if isinstance(item, dict) and all(isinstance(item.get(f), str) for f in _PRIOR_FIELDS)
+    ]
+    dropped = len(items) - len(good) + (0 if isinstance(raw, list) or not raw else 1)
+    if dropped and warn:
+        logger.warning("router prior skipped reason=malformed count=%d", dropped)
+    return good
+
+
+def _next_priors(
+    current: Any, entry: dict[str, str], limit: int
+) -> list[dict[str, str]]:
+    """Список прошлых ходов после хода: ``entry`` в конец, не больше ``limit``, только его книга.
+
+    Пустая запись (ответ без показателя и строки) и ``limit`` 0 очищают список; записи другой
+    книги тоже отбрасываются. Каждый исход — строка лога.
+    """
+    if limit <= 0:
+        logger.info("router prior cleared reason=limit0")
+        return []
+    if not entry:
+        logger.info("router prior cleared reason=no_answer")
+        return []
+    known = _valid_priors(current, warn=False)
+    same = [p for p in known if p["job_id"] == entry["job_id"]]
+    if len(same) != len(known):
+        logger.info("router prior cleared reason=other_book")
+    kept = [*same, entry][-limit:]
+    logger.info(
+        "router prior saved kind=%s metric=%s row=%s count=%d",
+        entry["kind"],
+        entry["metric"] or "-",
+        "set" if entry["row"] else "empty",
+        len(kept),
+    )
+    return kept
+
+
+def _prior_turn(
+    path: str, payload: dict[str, Any], *, job_id: str, question: str, row: str = ""
+) -> dict[str, str]:
+    """Запись ``AgentState.prior_turns`` по тому, чем ход на деле ответил.
+
+    Запись есть, только если ответ дал показатель (первый шаг метрики) или строку (явное поле
+    ``row_label`` пути строки). Иначе — пустой словарь: путь мог быть выбран CLM, а ответить
+    цикл модели, правила или отказ («строки нет», уточнение). ``path`` — ключ пути из ``_follow``
+    (или режим ``why`` / ``compare`` после паузы).
+    """
+    metric = _first_metric(payload.get("steps"))
+    if path in ("", "llm", "rules") or not job_id or not (metric or row):
+        return {}
+    return {
+        "job_id": job_id,
+        "question": question,
+        "kind": path,
+        "metric": metric,
+        "row": row,
+    }
 
 
 def _mode_name(why: bool, compare: bool) -> str:

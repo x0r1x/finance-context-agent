@@ -628,3 +628,83 @@ def test_the_json_names_status_and_reason_per_id() -> None:
     assert saved["status"] == "routed" and saved["unscored"] == {"metric": "no_book"}
     crashed = router_eval.answers_by_id(records, {"r1": router_eval.Answer(None, "crash")})
     assert crashed["r1"] == {"status": "crash", "unscored": {}}
+
+
+async def test_a_question_with_a_prior_turn_asks_the_follow_question_before_the_router() -> None:
+    ranker = FakeRanker().push_answers({"follow": ("yes", {"yes": 0.6, "no": 0.4})})
+    ranker.push_route("metric", metric="icr", metric_probabilities={"icr": 0.9})
+    fas = _fas()
+    records = [
+        _record(
+            "r1",
+            "metric",
+            question="А ICR?",
+            prior="Какой DSCR?",
+            prior_kind="metric",
+            prior_metric="dscr",
+            prior_row="",
+        )
+    ]
+    run = await router_eval.run_routes(
+        records, ranker=ranker, fas=fas, user="u", margins=_MARGINS, follow_floor=0.2
+    )
+    assert run.answers["r1"].route.metric == "icr"
+    follow, route = ranker.calls
+    # Вопросу «продолжает ли» прошлый ход идёт с видом ответа, роутеру — без него: код агента.
+    assert follow["state"] == (
+        "Прошлый вопрос: «Какой DSCR?». Прошлый ответ: ответ был о показателе, показатель DSCR."
+        "\nВопрос: А ICR?"
+    )
+    assert set(follow["questions"]) == {"follow"}
+    assert route["state"].endswith(
+        "\nПрошлый вопрос: «Какой DSCR?». Речь шла о: показатель DSCR.\nВопрос: А ICR?"
+    )
+    assert route["state"].startswith("Показатели, которые считает сервис анализа: ")
+
+
+async def test_a_question_below_the_follow_floor_goes_to_the_router_alone() -> None:
+    ranker = FakeRanker().push_answers({"follow": ("no", {"no": 0.9})}).push_route("other")
+    records = [_record("r1", "other", question="Привет", book="", prior="Какой DSCR?")]
+    await router_eval.run_routes(
+        records, ranker=ranker, fas=None, user="u", margins=_MARGINS, follow_floor=0.2
+    )
+    assert [call["state"] for call in ranker.calls][1] == "Привет"
+
+
+async def test_a_question_without_a_prior_turn_has_no_follow_request() -> None:
+    ranker = FakeRanker().push_route("other")
+    records = [_record("r1", "other", question="Привет", book="")]
+    await router_eval.run_routes(
+        records, ranker=ranker, fas=None, user="u", margins=_MARGINS, follow_floor=0.2
+    )
+    assert len(ranker.calls) == 1
+
+
+def test_the_result_file_names_the_follow_floor(tmp_path: Path) -> None:
+    path = router_eval.write_json(tmp_path, "tune", {}, {}, margins=_MARGINS, follow_floor=0.3)
+    assert json.loads(path.read_text(encoding="utf-8"))["follow_floor"] == 0.3
+
+
+async def test_the_follow_outcome_is_saved_counted_and_a_failure_is_an_exit_code() -> None:
+    records = [
+        _record("p", "other", book="", prior="Q"),
+        _record("a", "other", book="", prior="Q"),
+        _record("f", "other", book="", prior="Q"),
+        _record("n", "other", book=""),
+    ]
+    ranker = FakeRanker()
+    ranker.push_answers({"follow": ("yes", {"yes": 0.6, "no": 0.4})}).push_route("other")
+    ranker.push_answers({"follow": ("no", {"no": 0.9})}).push_route("other")
+    ranker.fail().push_route("other")
+    ranker.push_route("other")
+    run = await router_eval.run_routes(
+        records, ranker=ranker, fas=None, user="u", margins=_MARGINS, follow_floor=0.2
+    )
+    assert [run.answers[r["id"]].follow for r in records] == ["prior", "alone", "failed", ""]
+    saved = router_eval.answers_by_id(records, run.answers)
+    assert saved["p"]["follow"] == "prior" and "follow" not in saved["n"]
+    report = router_eval.format_report(
+        router_eval.score(records, run.answers), "tune", saved, records
+    )
+    assert "продолжает ли: prior 1, alone 1, failed 1" in report
+    assert router_eval._exit_code(run, records, True) == 1
