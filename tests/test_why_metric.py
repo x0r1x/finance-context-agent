@@ -254,21 +254,34 @@ async def test_the_variant_of_the_row_goes_to_the_trace() -> None:
     assert fas.trace_calls[0]["variant"] == "ratio_of_sums"
 
 
-async def test_rows_of_another_variant_are_dropped_with_a_line(
+async def test_rows_of_another_period_variant_are_dropped_with_a_line(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    rows = [
-        _ratio("2027", variant="mean_of_ratios"),
-        _ratio("2027", variant="ratio_of_sums"),
-    ]
+    rows = [_ratio("2026", variant="mean_of_ratios"), _ratio("2027", variant="ratio_of_sums")]
     fas = _fas(analysis=_analysis(rows))
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
-        snap = await _ask(fas, NAMED)
+        snap = await _ask(fas, f"Какой {METRIC} в 2026 и 2027 и почему такой?")
     assert "Разложение — для варианта mean_of_ratios; для остальных строк его нет." in (
         snap.values["draft"]
     )
     assert fas.trace_calls[0]["variant"] == "mean_of_ratios"
     assert "why rows dropped variant=mean_of_ratios dropped=1" in _warnings(caplog)
+
+
+@pytest.mark.parametrize("order", [("alpha", "beta"), ("beta", "alpha")])
+async def test_two_variants_of_one_period_are_not_decomposed(
+    order: tuple[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    rows = [_ratio("2027", variant=name) for name in order]
+    fas = _fas(analysis=_analysis(rows))
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, NAMED)
+    assert "Вариантов несколько (" in snap.values["draft"]
+    assert "разложение не строил" in snap.values["draft"]
+    assert fas.trace_calls == []
+    assert "why_variant_ambiguous" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert "why variant ambiguous variants=2" in caplog.text
 
 
 async def test_an_incomplete_step_is_named_and_is_a_gap(

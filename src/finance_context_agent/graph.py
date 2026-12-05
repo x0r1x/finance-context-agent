@@ -785,6 +785,7 @@ def build_graph(
             calculations = [*calculations, *section["calculations"]]
             why_gaps = section["gaps"]
             warns = _union(warns, section["warnings"])
+            table_labels = [*table_labels, *section.get("labels", [])]
         steps.append(metric_step(metric, [str(row.get("period_id") or "") for row in shown]))
         evidence = [*evidence, *cited]
         logger.info("metric reply values metric=%s periods=%d", metric, len(shown))
@@ -1193,6 +1194,23 @@ def build_graph(
         о причинах не делает: показывает входы и то, что о строках входа сказал сервис.
         Возвращает ``text`` (дописывается к значениям), ``cited``, ``calculations``, ``gaps``.
         """
+        many = _why_many_variants(shown)
+        if many:
+            # Какой вариант разбирать, решил бы порядок строк: не раскладываем, спрашиваем.
+            logger.info("why variant ambiguous variants=%d", len(many))
+            text, labels = _say(
+                "Вариантов несколько ({variants}) — разложение не строил: "
+                "уточните, какой вариант разобрать.",
+                variants=", ".join(many),
+            )
+            return {
+                "text": f"\n\n{text}",
+                "cited": [],
+                "calculations": [_literals_calculation(many)],
+                "gaps": ["why_variant_ambiguous"],
+                "warnings": [],
+                "labels": labels,
+            }
         variant = _why_variant(shown)
         rows, dropped = _why_rows(shown, variant)
         if dropped:
@@ -5296,6 +5314,18 @@ def _citation_state(item: dict[str, Any], row: dict[str, Any]) -> str:
     if cell_axis and row_axis and cell_axis != row_axis:
         return "other_axis"
     return "ok" if cell_period in _row_window(row) else "foreign"
+
+
+def _why_many_variants(shown: list[dict[str, Any]]) -> list[str]:
+    """Варианты, если хоть за один период показано больше одного варианта; иначе пусто."""
+    by_period: dict[str, dict[str, None]] = {}
+    for row in shown:
+        by_period.setdefault(str(row.get("period_id") or ""), {})[
+            str(row.get("variant") or _COMPARE_NO_VARIANT)
+        ] = None
+    if all(len(found) <= 1 for found in by_period.values()):
+        return []
+    return list(dict.fromkeys(name for found in by_period.values() for name in found))
 
 
 def _why_variant(shown: list[dict[str, Any]]) -> str | None:
