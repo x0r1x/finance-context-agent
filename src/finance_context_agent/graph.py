@@ -7,7 +7,9 @@ import heapq
 import json
 import logging
 import re
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import replace
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, TypedDict
@@ -18,6 +20,15 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from redis.exceptions import RedisError
 
+from finance_context_agent.aggregates import SOURCE_BOOK
+from finance_context_agent.anchors import (
+    Anchor,
+    AnchorChoice,
+    axis_keys,
+    choose_anchor,
+    month_named,
+    strip_month_phrase,
+)
 from finance_context_agent.calculate import calculate
 from finance_context_agent.citations import direct_precedents, ground_reply, wants_influence
 from finance_context_agent.clients.fas import FINDINGS_PAGE_SIZE, FasError, FasPending
@@ -35,8 +46,10 @@ from finance_context_agent.parts import (
     BOOK_PROBLEMS,
     SHARED_KEY,
     SLOT_BOOK_SOFT,
+    ConditionResult,
     PartBook,
     ask_note,
+    ask_slot_values,
     bind_parts,
     book_problem_base,
     book_problem_note,
@@ -53,7 +66,10 @@ from finance_context_agent.parts import (
     other_books,
     part_question,
     part_subjects,
+    phrase_count,
     read_carried,
+    record_condition,
+    reference_periods,
     rows_left_note,
     rows_naming_metric,
     rows_not_shown,
@@ -72,16 +88,21 @@ from finance_context_agent.path_result import (
     numbers_mode,
     tool_step,
 )
+from finance_context_agent.period_ask import (
+    AskPlan,
+    answer_ask,
+    axes_failure,
+    book_threshold_reply,
+    period_scope,
+    plan_ask,
+)
 from finance_context_agent.periods import (
     PERIOD_TOKEN,
-    RANGE_YEARS_CAP,
     YEAR,
-    YEAR_RANGE,
-    YEAR_RANGE_WORDS,
     calendar_years_in_question,
     periods_named_in_question,
-    question_with_periods,
     resolve_periods,
+    year_ranges,
 )
 from finance_context_agent.prompts import (
     dialogue_state,
@@ -125,6 +146,7 @@ from finance_context_agent.routing import (
     build_route,
     label_spans,
     legacy_metric2,
+    metric_name,
     metric_named_criteria,
     metric_named_in,
     metric_or_row_ask,
@@ -162,13 +184,14 @@ from finance_context_agent.select import (
     is_summary,
     labels_named,
     markdown_table,
+    rows_for_phrase,
     rows_labeled,
     summary_text,
     without_file_names,
     xlsx_names,
 )
 from finance_context_agent.settings import Settings
-from finance_context_agent.text_numbers import NUMBER, fold_decimal
+from finance_context_agent.text_numbers import NUMBER, fold_decimal, scale_display
 from finance_context_agent.tools import (
     _periods,
     _scalar_figures,
@@ -249,6 +272,14 @@ def build_graph(
 ) -> Any:
     settings = settings or Settings()
     margins = Margins.from_settings(settings)
+    # Выбор CLM опорной точки по (фраза, точки книги): общая фраза частей — один запрос.
+    anchor_cache: OrderedDict[tuple[str, str, tuple[str, ...]], AnchorChoice] = OrderedDict()
+
+    async def _anchor_chooser(phrase: str, anchors: list[Anchor]) -> AnchorChoice:
+        """Выбор CLM опорной точки периода словами; одно место, его берут оба пути."""
+        return await choose_anchor(
+            ranker, phrase, anchors, margins, anchor_cache, settings.ranker_model
+        )
 
     def _owner(config: RunnableConfig) -> str:
         """Владелец книг из config; без него (тесты, прямой вызов графа) — local:local."""
@@ -351,6 +382,7 @@ def build_graph(
         brief_values: list[str] | None = None,
         evidence: list[dict[str, Any]] | None = None,
         gaps: list[str] | None = None,
+        calculations: list[dict[str, Any]] | None = None,
     ) -> PathResult:
         payload: PathResult = {
             "messages": [*messages, {"role": "assistant", "content": text}],
@@ -368,6 +400,8 @@ def build_graph(
         }
         if gaps:
             payload["gaps"] = gaps
+        if calculations:
+            payload["calculations"] = list(calculations)
         return payload
 
     async def _load_metrics(owner: str) -> tuple[dict[str, str], dict[str, str]] | None:
@@ -812,7 +846,52 @@ def build_graph(
                     "assumptions": list(assumed),
                 },
             )
-        targets = _periods_in_question(question, rows)
+        # Агрегат и условие не для режимов «почему» и «сравни»: там ряд читают иначе.
+        question, ref_reply, ref_gaps = reference_periods(question, messages, metric)
+        if ref_reply:
+            steps.append(metric_step(metric, []))
+            if after_decision:
+                raise _NotRecomputed(ref_reply, ref_gaps, "period_reference", warns)
+            return deferrable(
+                "period_reference",
+                spoken(
+                    ref_reply,
+                    gaps=ref_gaps,
+                    calculations=[literals_calculation([ref_reply])],
+                ),
+            )
+        subjects = [metric, definition]
+        plan = plan_ask(question, subjects) if not (why or compare) else plan_ask("")
+        plan = await _with_book_threshold(plan, job_id)
+        scope = await period_scope(
+            question,
+            parser=parser,
+            job_id=job_id,
+            chooser=_anchor_chooser,
+            period_ids=[str(row.get("period_id") or "") for row in rows],
+            aggregates=bool(plan.aggregates),
+            labels=subjects,
+            axes_reader=_book_axes,
+        )
+        for reply, reply_gaps in ((scope.reply, scope.gaps), (plan.reply, plan.gaps)):
+            if reply:
+                steps.append(metric_step(metric, []))
+                if after_decision:
+                    raise _NotRecomputed(reply, reply_gaps, "period_ask", warns)
+                return deferrable("period_ask", spoken(reply, gaps=reply_gaps))
+        # Месяц с годом («в октябре 2027») — один период, а не «весь 2027» плюс месяц.
+        targets = _periods_in_question(
+            strip_month_phrase(question) if scope.keys and month_named(question) else question,
+            rows,
+        )
+        if scope.keys:
+            named = {label for label, _ids in targets}
+            ids_in_rows = {str(row.get("period_id")) for row in rows}
+            targets += [
+                (key, [key] if key in ids_in_rows else [])
+                for key in scope.keys
+                if key not in named
+            ]
         shown = computed
         absent: list[tuple[str, str]] = []
         if targets:
@@ -850,6 +929,27 @@ def build_graph(
         if absent:
             text += "\n\n" + " ".join(f"За {label} не рассчитан{why}." for label, why in absent)
             calculations.append(literals_calculation(label for label, _why in absent))
+        ask_gaps: list[str] = list(scope.gaps)
+        if scope.note:
+            text += "\n\n" + scope.note
+            calculations.append(literals_calculation([scope.note]))
+        if plan.aggregates or (
+            plan.condition is not None
+            and (plan.condition.threshold or plan.limits is not None)
+        ):
+            series, reasons = _ask_series(rows, shown, targets, unconfirmed, metric)
+            outcome = answer_ask(plan, metric, series, _rounded_value, reasons)
+            if plan.condition is not None and outcome.checked:
+                record_condition(
+                    messages, ConditionResult(metric, tuple(outcome.hits), outcome.checked)
+                )
+            text += "\n\n" + outcome.text
+            calculations = [
+                *calculations,
+                *outcome.calculations,
+                literals_calculation(outcome.literals),
+            ]
+            ask_gaps = outcome.gaps
         why_gaps: list[str] = []
         if compare:
             # Имя открытой книги среди названных — не «другая» книга.
@@ -913,10 +1013,10 @@ def build_graph(
             "calculations": [*list(state.get("calculations") or []), *calculations],
             "appendix": f"{metric} — {definition}" if definition.strip() else "",
         }
-        gaps = [*unconfirmed, *absent_gaps, *why_gaps]
+        gaps = [*unconfirmed, *absent_gaps, *ask_gaps, *why_gaps]
         if gaps:
             extra["gaps"] = gaps
-        if not targets and len(shown) > 1:
+        if not targets and len(shown) > 1 and not (plan.aggregates or plan.condition):
             # Период не назван: из нескольких показали все (при одном выбора не было).
             period_all = _assumption("period_all", "metric", metric, periods=len(shown))
             assumed = union(assumed, [period_all])
@@ -2583,8 +2683,7 @@ def build_graph(
             )
 
     async def _asks_period(question: str, job_id: str) -> bool:
-        catalog, _etag = await parser.get_axes(job_id)
-        axes = [axis for axis in (catalog.get("axes") or []) if isinstance(axis, dict)]
+        axes = await _book_axes(job_id)
         named = periods_named_in_question(question, axes)
         return bool(named or calendar_years_in_question(question))
 
@@ -2630,18 +2729,65 @@ def build_graph(
         evidence: list[dict[str, Any]],
         aspect: str,
     ) -> PathResult:
-        asks_period = await _asks_period(question, job_id)
+        question, ref_reply, ref_gaps = reference_periods(
+            question, messages, ", ".join(str(row.get("label") or "") for row in rows[:2])
+        )
+        if ref_reply:
+            return _spoken(
+                messages,
+                ref_reply,
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+                gaps=ref_gaps,
+                calculations=[literals_calculation([ref_reply])],
+            )
+        subjects = [str(row.get("label") or "") for row in rows]
+        plan = plan_ask(question, subjects)
+        plan = await _with_book_threshold(plan, job_id)
+        scope = await period_scope(
+            question,
+            parser=parser,
+            job_id=job_id,
+            chooser=_anchor_chooser,
+            axis_ids=[str(a) for row in rows for a in (row.get("axis_ids") or [])],
+            aggregates=bool(plan.aggregates),
+            labels=subjects,
+            axes_reader=_book_axes,
+        )
+        for reply, reply_gaps in ((scope.reply, scope.gaps), (plan.reply, plan.gaps)):
+            if reply:
+                logger.info("row read asked reason=%s", reply_gaps[0] if reply_gaps else "-")
+                return _spoken(
+                    messages,
+                    reply,
+                    steps=steps,
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=evidence,
+                    gaps=reply_gaps,
+                )
+        asks_period = await _asks_period(question, job_id) or bool(scope.keys)
+        series_by_row: dict[str, list[tuple[str, str | None]]] = {}
         raw: list[dict[str, Any]] = []
         kept: list[dict[str, Any]] = []
         partial = False
         empty_rows: list[dict[str, Any]] = []
+        # Строки, которых нет в расчёте агрегата и условия, и строки с периодами не на своей оси:
+        # ответ называет их, а не показывает остальное молча.
+        dropped: list[str] = []
+        period_miss: list[str] = []
+        unit_by_row: dict[str, str] = {}
         for row in rows:
             row_key = str(row.get("row_key") or "")
+            row_label = str(row.get("label") or row_key or "-")
             if not row_key:
                 logger.info("row read skip reason=no_row_key")
+                dropped.append(row_label)
                 continue
             if _own_axis(row):
-                keys, missed = await _period_keys(question, [row], job_id)
+                keys, missed = await _period_keys(question, [row], job_id, scope.keys)
                 if missed or not keys:
                     logger.info(
                         "row read period_miss keys=%d missed=%s",
@@ -2649,12 +2795,15 @@ def build_graph(
                         "yes" if missed else "no",
                     )
                     empty_rows.append(row)
+                    dropped.append(row_label)
+                    period_miss.append(row_label)
                     continue
                 items, cut = await _axis_periods(job_id, row_key, keys)
                 partial = partial or cut
             else:
                 if asks_period:
                     logger.info("row read skip reason=asks_period_no_axis")
+                    dropped.append(row_label)
                     continue
                 items, cut = await _stored_periods(job_id, row_key)
                 partial = partial or cut
@@ -2662,6 +2811,11 @@ def build_graph(
             stamped = [_stamp(item, row) for item in items]
             raw.extend(stamped)
             kept_items = [item for item in stamped if not _observation_blank(item)]
+            if plan.aggregates or plan.condition is not None:
+                series_by_row[str(row.get("label") or row_key)] = _row_series(
+                    stamped, keys if _own_axis(row) else []
+                )
+                unit_by_row[str(row.get("label") or row_key)] = _series_unit(stamped)
             logger.info(
                 "row read items=%d kept=%d cut=%s",
                 len(stamped),
@@ -2692,6 +2846,21 @@ def build_graph(
                         len(empty_rows),
                         aspect,
                     )
+                lost = ", ".join(period_miss)
+                if lost:
+                    # Названный период не лежит на оси строки: ответ называет строку, а не
+                    # молчит «не нашёл» (``row_empty`` остаётся: значений нет).
+                    logger.warning("row read period_miss rows=%d shown=none", len(period_miss))
+                    return _spoken(
+                        messages,
+                        f"не нашёл: названные периоды не найдены на оси строки {lost}.",
+                        steps=steps,
+                        job_id=job_id,
+                        book_name=book_name,
+                        evidence=evidence,
+                        gaps=["row_empty", f"row_period_miss:{lost}"],
+                        calculations=[literals_calculation(period_miss)],
+                    )
                 return _spoken(
                     messages,
                     "не нашёл",
@@ -2706,7 +2875,40 @@ def build_graph(
                 shown = f"{shown}\n\n{scalar}" if shown else scalar
             if partial:
                 shown = f"{shown}\n\nПоказана только часть интервала."
-            gaps: list[str] = []
+            ask_calcs: list[dict[str, Any]] = []
+            ask_gaps: list[str] = []
+            for label, series in series_by_row.items():
+                outcome = answer_ask(
+                    plan, label, series, _rounded_value, _row_reasons(series),
+                    unit_by_row.get(label, ""),
+                )
+                if plan.condition is not None and outcome.checked:
+                    record_condition(
+                        messages, ConditionResult(label, tuple(outcome.hits), outcome.checked)
+                    )
+                if outcome.text:
+                    shown = f"{shown}\n\n{outcome.text}"
+                    ask_calcs += [*outcome.calculations, literals_calculation(outcome.literals)]
+                    ask_gaps += outcome.gaps
+            gaps: list[str] = [*scope.gaps, *ask_gaps]
+            if scope.note:
+                shown = f"{shown}\n\n{scope.note}"
+                ask_calcs.append(literals_calculation([scope.note]))
+            if period_miss:
+                named = ", ".join(period_miss)
+                shown = (
+                    f"{shown}\n\nНазванные периоды не найдены на оси строк: {named}."
+                    " Для них значения не показаны."
+                )
+                ask_calcs.append(literals_calculation(period_miss))
+                gaps.append(f"row_period_miss:{named}")
+                logger.warning("row read period_miss rows=%d", len(period_miss))
+            if (plan.aggregates or plan.condition is not None) and dropped:
+                named = ", ".join(dropped)
+                shown = f"{shown}\n\nБез ряда для расчёта (агрегат и условие их не учли): {named}."
+                ask_calcs.append(literals_calculation(dropped))
+                gaps.append(f"aggregate_rows_missing:{named}")
+                logger.warning("row read aggregate rows_dropped count=%d", len(dropped))
             if aspect in _ASPECT_ASKED:
                 reason = _empty_reason(aspect, raw, rows, partial)
                 logger.info(
@@ -2726,7 +2928,17 @@ def build_graph(
                 evidence=[*evidence, *kept],
                 brief_values=scalar_values,
                 gaps=gaps,
+                calculations=ask_calcs,
             )
+        asked_gaps: list[str] = []
+        if plan.aggregates or plan.condition is not None:
+            # Таблица формулы или корректировок — не ряд значений: агрегат по ней не считается.
+            text += (
+                f"\n\nАгрегат и условие не посчитаны: вопрос о {_ASPECT_NAMES[aspect]}, "
+                "а они считаются по значениям."
+            )
+            asked_gaps.append(f"aggregate_not_for_aspect:{aspect}")
+            logger.warning("row read aggregate skipped aspect=%s", aspect)
         return _spoken(
             messages,
             text,
@@ -2734,6 +2946,7 @@ def build_graph(
             job_id=job_id,
             book_name=book_name,
             evidence=[*evidence, *raw],
+            gaps=asked_gaps,
         )
 
     async def _scalar_lines(
@@ -2803,16 +3016,119 @@ def build_graph(
             return "", values
         return _values_table(records), values
 
-    async def _period_keys(
-        question: str, rows: list[dict[str, Any]], job_id: str
-    ) -> tuple[list[str], bool]:
+    async def _book_axes(job_id: str) -> list[dict[str, Any]]:
+        """Оси книги: один запрос парсеру на книгу за узел хода (``_AXES_MEMO``), а не на строку."""
+        memo = _AXES_MEMO.get()
+        if memo is None:
+            memo = {}
+            _AXES_MEMO.set(memo)
+        if job_id in memo:
+            logger.info("axes memo hit job_id=%s", job_id)
+            return memo[job_id]
         catalog, _etag = await parser.get_axes(job_id)
-        axes = [axis for axis in (catalog.get("axes") or []) if isinstance(axis, dict)]
+        memo[job_id] = [axis for axis in (catalog.get("axes") or []) if isinstance(axis, dict)]
+        return memo[job_id]
+
+    async def _book_threshold(
+        phrase: str, job_id: str
+    ) -> tuple[str, Any, str, str]:
+        """Порог из книги по описанию: ``(исход, значение, подпись строки, подробность)``.
+
+        Исход: ``scalar`` (число), ``series`` (порог на каждый период оси строки), ``none`` (строки
+        с такой подписью нет), ``many`` (подходит несколько), ``empty`` (строка есть, значения
+        нет), ``unreadable`` (парсер не ответил). Строку ищет ``select.rows_for_phrase`` (подпись
+        целиком, в любых падежах), значения читают те же ``_axis_periods`` и контекст книги, что у
+        пути строки. Каждый исход — строка лога без текста вопроса.
+        """
+        try:
+            catalog = _plain_rows(await parser.list_rows(job_id))
+            found = rows_for_phrase(phrase, catalog)
+            keys = {str(row.get("row_key") or "") for row in found}
+            if not found:
+                logger.info("condition threshold book none")
+                return "none", None, "", ""
+            if len(keys) > 1:
+                labels = sorted({str(row.get("label") or "") for row in found})
+                logger.info("condition threshold book many rows=%d", len(keys))
+                return "many", None, "", ", ".join(labels[:3])
+            row = found[0]
+            label = str(row.get("label") or "")
+            row_key = str(row.get("row_key") or "")
+            if _own_axis(row):
+                axes = await _book_axes(job_id)
+                period_keys = axis_keys(axes, [str(a) for a in row.get("axis_ids") or []])
+                items, _cut = await _axis_periods(job_id, row_key, period_keys)
+                limits = {
+                    period: value
+                    for period, value in _row_series(items, period_keys)
+                    if value is not None
+                }
+                if not limits:
+                    logger.info("condition threshold book empty kind=series")
+                    return "empty", None, label, "в её периодах значений нет"
+                logger.info("condition threshold book series periods=%d", len(limits))
+                return "series", limits, label, ""
+            document = await parser.get_context(job_id)
+            numbers: list[str] = []
+            for block in document.get("blocks") or []:
+                for item in (block.get("rows") or []) if isinstance(block, dict) else []:
+                    if isinstance(item, dict) and str(item.get("row_key") or "") == row_key:
+                        numbers = [
+                            folded
+                            for cell in item.get("cells") or []
+                            if isinstance(cell, dict) and cell.get("role") == "value"
+                            for folded in [fold_decimal(cell.get("cached_value"))]
+                            if folded is not None
+                        ]
+            distinct = list(dict.fromkeys(numbers))
+            if len(distinct) == 1:
+                logger.info("condition threshold book scalar")
+                return "scalar", distinct[0], label, ""
+            reason = "значения нет" if not distinct else "в строке несколько разных значений"
+            logger.info("condition threshold book empty kind=scalar values=%d", len(distinct))
+            return "empty", None, label, reason
+        except (ParserError, httpx.HTTPError, ValueError) as exc:
+            reason, why = axes_failure(exc)
+            logger.warning(
+                "condition threshold book failed reason=%s error=%s", reason, type(exc).__name__
+            )
+            return "unreadable", None, "", why
+
+    async def _with_book_threshold(plan: AskPlan, job_id: str) -> AskPlan:
+        """Порог условия, названный описанием, заменяется значением строки книги."""
+        if not plan.book_phrase or plan.condition is None:
+            return plan
+        status, payload, label, detail = await _book_threshold(plan.book_phrase, job_id)
+        if status == "scalar":
+            cond = replace(plan.condition, threshold=payload, source=SOURCE_BOOK)
+            return replace(plan, condition=cond, limit_label=label)
+        if status == "series":
+            return replace(plan, limits=payload, limit_label=label)
+        return book_threshold_reply(plan, status, f"{label}: {detail}" if label else detail)
+
+    async def _period_keys(
+        question: str, rows: list[dict[str, Any]], job_id: str, words: list[str] | None = None
+    ) -> tuple[list[str], bool]:
+        """Периоды строки: ключи и годы вопроса плюс периоды словами (``words``)."""
+        axes = await _book_axes(job_id)
+        if words and month_named(question):
+            question = strip_month_phrase(question)
         named = periods_named_in_question(question, axes)
         years = calendar_years_in_question(question)
         axis_ids = _axis_ids(rows, axes)
+        # Диапазон «2026–2030»: ключи оси называют только его концы, годы внутри добавляются.
+        ranged = [{"year": year} for year in year_ranges(without_file_names(question))[0]]
+        if ranged:
+            known = {item["period_key"] for item in named}
+            named = [*named, *[item for item in ranged if item["year"] not in known]]
+        if words and not (named or years):
+            return list(words), False
         if named or years:
             resolved, error = resolve_periods(named or years, axes, axis_ids)
+            resolved = list(dict.fromkeys([*resolved, *(words or [])])) if resolved else resolved
+            order = axis_keys(axes, axis_ids)
+            # Порядок оси, а не порядок слов вопроса: ряд агрегата идёт по времени.
+            resolved.sort(key=lambda key: order.index(key) if key in order else len(order))
             if error or not resolved:
                 logger.info(
                     "row periods miss reason=unresolved error=%s axis_ids=%d",
@@ -3890,7 +4206,11 @@ def build_graph(
             named_rows=None if skipped else named_rows,
             row_cap=rows_limit(settings, len(criteria)),
             book_names=None if skipped else book_names,
-            book_cap=books_limit(settings, len(criteria)),
+            book_cap=books_limit(
+                settings,
+                len(criteria),
+                phrase_count(question, [metric_name(criteria, k) for k in criteria]),
+            ),
         )
         route = replace(
             route, ready_books=cache.get("books"), ready_failed=str(cache.get("books_failed") or "")
@@ -4729,10 +5049,9 @@ def build_graph(
                     catalogs[part_job] = None
             return catalogs[part_job]
 
-        def part_question_of(period: tuple[str, ...]) -> str:
-            return question_with_periods(question, list(period)) if period else question
-
-        groups: dict[tuple[tuple[str, ...], str], list[str]] = {}
+        # Вопрос части целиком: период, агрегат, условие и ссылка «в эти годы» — её собственные
+        # (``part_question``), а не всего вопроса; части с одним вопросом читаются вместе.
+        groups: dict[tuple[str, str], list[str]] = {}
         for label in rest.rows:
             subject = f"row:{label}"
             book = books.get(subject)
@@ -4740,12 +5059,12 @@ def build_graph(
                 out = book_problem_note(out, messages, subject, book)
                 continue
             source = source_of(book, job_id, book_name)
-            period = tuple(slots_of(rest, subject).get(SLOT_PERIOD) or ())
-            groups.setdefault((period, source.job_id if source else job_id), []).append(label)
+            asked = part_question(rest, subject, question)
+            groups.setdefault((asked, source.job_id if source else job_id), []).append(label)
         # Подпись в нескольких местах: человек выбирает место, остальные части уже отвечены.
         # Спрашивается первая такая подпись открытой книги, остальные называются с gap.
         asking: tuple[list[dict[str, Any]], str] | None = None
-        for (period, part_job), labels in groups.items():
+        for (part_asked, part_job), labels in groups.items():
             catalog = await catalog_of(part_job)
             if catalog is None:
                 unread(labels, "rows_catalog_failed", "каталог книги не прочитался.")
@@ -4760,19 +5079,18 @@ def build_graph(
                     unread([label], "row_not_found", "такой строки в книге уже нет.")
                 elif len(_row_places(found)) > 1:
                     if asking is None and part_job == job_id and not mode:
-                        asking = (found, part_question_of(period))
+                        asking = (found, part_asked)
                     else:
                         unread([label], "row_places", "подпись стоит в нескольких местах книги.")
                 else:
                     matched.extend(found)
             if not matched:
                 continue
-            part_question = part_question_of(period)
             try:
                 read = await _read_matched(
                     matched,
                     messages,
-                    question=part_question,
+                    question=part_asked,
                     steps=list(out.get("steps") or []),
                     job_id=part_job,
                     book_name=part_book.name if part_book else book_name,
@@ -4800,7 +5118,7 @@ def build_graph(
             logger.info(
                 "router rows answered count=%d period=%s",
                 len(labels),
-                ",".join(period) or "-",
+                ",".join(slots_of(rest, f"row:{labels[0]}").get(SLOT_PERIOD) or ()) or "-",
             )
             if part_book is not None:
                 read = in_book(read, part_book, job_id, book_name)
@@ -5589,6 +5907,7 @@ def build_graph(
                     job_id=job_id,
                     evidence=evidence,
                     settings=settings,
+                    anchor_chooser=_anchor_chooser,
                 )
                 result = outcome.get("result")
                 if outcome.get("job_id"):
@@ -5766,6 +6085,7 @@ _NUMBER_INSTEAD = "число вместо формулы"
 # идут в один ход направления (``_direction_turn``), а не в таблицу формулы.
 _TRACE_ASPECTS = frozenset({"inputs", "dependents"})
 _ASPECT_ASKED = ("formula", "adjustments")
+_ASPECT_NAMES = {"formula": "формуле строки", "adjustments": "корректировках строки"}
 # Строка перед таблицей значений, когда таблица аспекта пуста: причина → текст.
 # Причину решают данные строк (``_empty_reason``), а не спрошенный аспект.
 _ASPECT_EMPTY = {
@@ -6351,19 +6671,21 @@ def metrics_limit(settings: Settings, catalog: int) -> Callable[..., int]:
     для агента и для оценки роутера; числа в настройках нет.
     """
     steps = _clm_steps(catalog)
-    return lambda free, rows=0, books=0: settings.metric_list_limit(steps, free, rows, books)
+    return lambda free, rows=0, books=0, periods=0: settings.metric_list_limit(
+        steps, free, rows, books, periods
+    )
 
 
-def rows_limit(settings: Settings, catalog: int) -> Callable[[int], int]:
+def rows_limit(settings: Settings, catalog: int) -> Callable[..., int]:
     """Потолок строк в вопросе с показателем по тому же бюджету (``Settings.metric_rows_limit``):
     функция от числа других книг в частях (их время уже занято, ``books_worst``)."""
     steps = _clm_steps(catalog)
-    return lambda books=0: settings.metric_rows_limit(steps, 1, books)
+    return lambda books=0, periods=0: settings.metric_rows_limit(steps, 1, books, periods)
 
 
-def books_limit(settings: Settings, catalog: int) -> int:
+def books_limit(settings: Settings, catalog: int, periods: int = 0) -> int:
     """Потолок других книг в частях вопроса по тому же бюджету (``Settings.part_books_limit``)."""
-    return settings.part_books_limit(_clm_steps(catalog))
+    return settings.part_books_limit(_clm_steps(catalog), periods)
 
 
 async def find_more_metrics(
@@ -6540,13 +6862,22 @@ async def check_metrics_named(
     period_vals, book_vals, unknown_vals = slot_values(
         question, filenames, [(start, end) for start, end, _key in hits], beside
     )
+    agg_vals, cond_vals = ask_slot_values(
+        question, [(start, end) for start, end, _key in hits] + [(a, b) for _l, a, b in beside]
+    )
     others = other_books([*book_vals, *unknown_vals], open_name)
     book_over = set(others[max(book_cap, 0) :])
     if book_over:
         logger.warning(
             "router part books ceiling books=%d limit=%d", len(others), max(book_cap, 0)
         )
-    cap = max(row_cap(len(others) - len(book_over)), 0) if row_cap is not None else 0
+    phrases = phrase_count(
+        question,
+        spans=[(start, end) for start, end, _key in hits] + [(a, b) for _l, a, b in beside],
+    )
+    cap = (
+        max(row_cap(len(others) - len(book_over), phrases), 0) if row_cap is not None else 0
+    )
     rows_found, over = beside[:cap], beside[cap:]
     rows_over = [label for label, _start, _end in over]
     if rows_over:
@@ -6591,7 +6922,7 @@ async def check_metrics_named(
     # шагов цикла не стоит.
     first_exists = bool(first) or decision.get("act") == "menu" or not taken_path
     free = len(coded) + (1 if first_exists else 0)
-    ceiling = limit(free, len(rows_found), len(others) - len(book_over))
+    ceiling = limit(free, len(rows_found), len(others) - len(book_over), phrases)
     # Шагов цикла ровно столько, сколько заложено в бюджет: по одному на каждый ещё нужный
     # показатель и один на «больше нет»; нет шагов — упёрлись в потолок, не спрашивая CLM.
     steps = ceiling - free + 1
@@ -6719,6 +7050,8 @@ async def check_metrics_named(
         unknown_vals,
         book_over,
         menu_first=not first_key,
+        aggregates=agg_vals,
+        conditions=cond_vals,
     )
     logger.info(
         "router metrics count=%d stopped=%s unshown=%d",
@@ -7581,13 +7914,95 @@ def _periods_in_question(question: str, rows: list[dict[str, Any]]) -> list[tupl
             add(token, by_year(token))
         elif _period_key(token) not in targets:
             add(token, [])
-    for pattern in (YEAR_RANGE, YEAR_RANGE_WORDS):
-        for match in pattern.finditer(question):
-            first, last = int(match.group(1)), int(match.group(2))
-            if first <= last and last - first <= RANGE_YEARS_CAP:
-                for year in range(first, last + 1):
-                    add(str(year), by_year(str(year)))
+    # Диапазон годов разбирает ``periods.year_ranges`` (негодный отвергает ``period_scope``).
+    for year in year_ranges(question)[0]:
+        add(year, by_year(year))
     return [(label, sorted(found)) for label, found in targets.values()]
+
+
+def _row_series(
+    items: list[dict[str, Any]], keys: list[str]
+) -> list[tuple[str, str | None]]:
+    """Ряд строки для агрегата и условия: период и полное значение, ``None`` — пусто.
+
+    ``keys`` — запрошенные периоды в порядке оси: те, которых парсер не вернул, идут без значения.
+    Значение — ``normalized_value`` ячейки (как показывает таблица), без пересчёта шкалы.
+    """
+    found: dict[str, str | None] = {}
+    for item in items:
+        period = str(item.get("period_id") or "")
+        if not period or period in found:
+            continue
+        raw = item.get("normalized_value")
+        shown = raw if raw not in (None, "") else item.get("value")
+        found[period] = None if _observation_blank(item) else fold_decimal(shown)
+    ordered = [*keys, *[period for period in found if period not in keys]]
+    return [(period, found.get(period)) for period in ordered]
+
+
+def _series_unit(items: list[dict[str, Any]]) -> str:
+    """Единицы значений ряда («тыс.», «млн.»), если в данных строки шкала не единичная.
+
+    Порог условия сравнивается в этих единицах, ответ их называет. Шкалы строки разные —
+    единицы не называются (пусто): ряд один, смешанных шкал в нём не бывает.
+    """
+    scales = {
+        str((item.get("unit") or {}).get("scale") or "").casefold()
+        for item in items
+        if isinstance(item.get("unit"), dict)
+    } - {"", "unit"}
+    return scale_display(next(iter(scales))) if len(scales) == 1 else ""
+
+
+def _row_reasons(series: list[tuple[str, str | None]]) -> dict[str, str]:
+    return {period: " (нет значения)" for period, value in series if value is None}
+
+
+def _ask_series(
+    rows: list[dict[str, Any]],
+    shown: list[dict[str, Any]],
+    targets: list[tuple[str, list[str]]],
+    unconfirmed: list[str],
+    metric: str,
+) -> tuple[list[tuple[str, str | None]], dict[str, str]]:
+    """Ряд для агрегата и условия: период и полное значение, ``None`` — значения нет.
+
+    Ряд — показанные периоды; подтверждённость та же, что у таблицы (§5): неподтверждённый период
+    в расчёт не идёт и назван отдельно. Периоды названного диапазона, которых сервис не вернул,
+    уже названы текстом об отсутствии. Причины пустого значения — по статусу строки.
+    """
+    series: list[tuple[str, str | None]] = []
+    reasons: dict[str, str] = {}
+    seen: set[str] = set()
+    for row in shown:
+        period = str(row.get("period_id") or "")
+        if period in seen:
+            continue
+        seen.add(period)
+        if f"unconfirmed:{metric}:{period}" in unconfirmed:
+            series.append((period, None))
+            reasons[period] = " (не подтверждено)"
+            continue
+        series.append((period, _full_value(row.get("value_f"))))
+    if targets:
+        # Названные периоды с ``status`` не computed есть среди строк, но не среди показанных.
+        shown_ids = set(seen)
+        for _label, ids in targets:
+            for period in ids:
+                if period in shown_ids:
+                    continue
+                shown_ids.add(period)
+                series.append((period, None))
+                reasons[period] = _absence_reason(rows, [period])
+    else:
+        # Период не назван: ряд — все периоды, в том числе без значения.
+        for row in rows:
+            period = str(row.get("period_id") or "")
+            if period and period not in seen:
+                seen.add(period)
+                series.append((period, None))
+                reasons[period] = _absence_reason(rows, [period])
+    return series, reasons
 
 
 def _absence_reason(rows: list[dict[str, Any]], period_ids: list[str]) -> str:
@@ -7792,6 +8207,11 @@ def _book_check_failed(name: str) -> str:
 
 
 # Сбои чтения списка и поиска книги: сеть, разбор ответа, реестр (Redis). Ход из-за них не падает.
+# Оси книги, уже прочитанные в этом узле хода: ключ — job_id. Значение живёт, пока живёт задача
+# узла, поэтому устаревшей осью следующий ход не ответит.
+_AXES_MEMO: ContextVar[dict[str, list[dict[str, Any]]] | None] = ContextVar(
+    "axes_memo", default=None
+)
 _BOOK_READ_ERRORS = (httpx.HTTPError, ValueError, OSError, RedisError)
 
 

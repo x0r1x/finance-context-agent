@@ -312,8 +312,33 @@ class Settings(BaseSettings):
             + self.parser_timeout_sec
         )
 
+    def periods_worst(self, phrases: int, parts: int) -> float:
+        """Добавка за периоды словами (фаза 6в, шаги 3–5), секунды.
+
+        ``phrases`` — фразы периода в вопросе (``anchors.period_phrases``), ``parts`` — части,
+        каждая читает оси книги один раз (PARSER_TIMEOUT_SEC). Выбор CLM опорной точки — один
+        запрос на фразу (RANKER_TIMEOUT_SEC) в каждой части: у частей на разных осях точки разные,
+        кэш выбора их не склеивает, поэтому худший случай — части × фразы, а не фразы. Нет фраз —
+        нет добавки.
+        """
+        if phrases <= 0:
+            return 0.0
+        return max(parts, 1) * (self.parser_timeout_sec + phrases * self.ranker_timeout_sec)
+
+    def read_phrases_worst(self, phrases: int) -> float:
+        """``read_cells`` с фразами периода: оси и выбор CLM на каждую фразу, секунды."""
+        if phrases <= 0:
+            return 0.0
+        return self.parser_timeout_sec + phrases * self.ranker_timeout_sec
+
     def metric_list_worst(
-        self, metrics: int, steps: int = 1, free: int = 1, rows: int = 0, books: int = 0
+        self,
+        metrics: int,
+        steps: int = 1,
+        free: int = 1,
+        rows: int = 0,
+        books: int = 0,
+        periods: int = 0,
     ) -> float:
         """Худший случай хода с ``metrics`` показателями в вопросе, секунды.
 
@@ -340,17 +365,18 @@ class Settings(BaseSettings):
             + (loops * steps + steps) * self.ranker_timeout_sec
             + self.rows_worst(rows)
             + self.books_worst(books)
+            + self.periods_worst(periods, metrics + rows)
         )
 
     def metric_list_limit(
-        self, steps: int = 1, free: int = 1, rows: int = 0, books: int = 0
+        self, steps: int = 1, free: int = 1, rows: int = 0, books: int = 0, periods: int = 0
     ) -> int:
         """Потолок показателей в одном вопросе: наибольшее n, при котором худший случай короче
         блокировки чата (минимум 1: первый показатель считается всегда). Числа в настройках нет.
         ``rows`` — строки того же вопроса, ``books`` — другие книги частей: их время уже занято
         (``rows_worst``, ``books_worst``)."""
         return self._largest_under_lock(
-            1, lambda n: self.metric_list_worst(n, steps, free, rows, books)
+            1, lambda n: self.metric_list_worst(n, steps, free, rows, books, periods)
         )
 
     def _largest_under_lock(self, start: int, worst: Callable[[int], float]) -> int:
@@ -362,19 +388,23 @@ class Settings(BaseSettings):
             count += 1
         return count
 
-    def part_books_limit(self, steps: int = 1) -> int:
+    def part_books_limit(self, steps: int = 1, periods: int = 0) -> int:
         """Потолок других книг в частях вопроса: наибольшее число, при котором ход с одним
         показателем короче блокировки чата. Строки потом получают потолок поверх занятого книгами
         времени (``metric_rows_limit(steps, 1, books)``). 0 — книгам места нет: книга сверх
         потолка не открывается, часть называется в ответе с gap ``part_book_ceiling``."""
-        return self._largest_under_lock(0, lambda n: self.metric_list_worst(1, steps, 1, 0, n))
+        return self._largest_under_lock(
+            0, lambda n: self.metric_list_worst(1, steps, 1, 0, n, periods)
+        )
 
-    def metric_rows_limit(self, steps: int = 1, free: int = 1, books: int = 0) -> int:
+    def metric_rows_limit(
+        self, steps: int = 1, free: int = 1, books: int = 0, periods: int = 0
+    ) -> int:
         """Потолок строк рядом с показателем: наибольшее число строк, при котором ход с одним
         показателем (минимум, который считается всегда) короче блокировки чата. 0 — строкам
         места нет: их вопрос называет, но не показывает."""
         return self._largest_under_lock(
-            0, lambda n: self.metric_list_worst(1, steps, free, n, books)
+            0, lambda n: self.metric_list_worst(1, steps, free, n, books, periods)
         )
 
     @model_validator(mode="after")

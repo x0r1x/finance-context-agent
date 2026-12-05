@@ -5,7 +5,8 @@ from finance_context_agent.periods import (
     periods_named_in_question,
     resolve_periods,
 )
-from tests.fakes import two_first_years, year_axes
+from tests.axes import real_axes
+from tests.fakes import year_axes
 
 _PL = [{"id": "P&L!r2", "periods": [{"period_key": "Y1"}, {"period_key": "Y2"}]}]
 _Y1_Y10 = [{"id": "forecast", "periods": [{"period_key": "Y1"}, {"period_key": "Y10"}]}]
@@ -13,30 +14,18 @@ _Y1_Y2 = [{"id": "forecast", "periods": [{"period_key": "Y1"}, {"period_key": "Y
 _Y5_Y10 = [{"id": "forecast", "periods": [{"period_key": "Y5"}, {"period_key": "Y10"}]}]
 _ONLY_Y1 = [{"id": "forecast", "periods": [{"period_key": "Y1"}]}]
 _CALENDAR_KEY = [{"id": "forecast", "periods": [{"period_key": "2030"}]}]
-_TIMELINE = [
-    {
-        "id": "timeline",
-        "periods": [
-            {"period_key": "2024", "phase": "construction", "phase_year": 1},
-            {"period_key": "2026", "phase": "operation", "phase_year": 1},
-        ],
-    }
-]
 _BARE = [{"period_key": "Y1"}, {"period_key": "Y5"}]
 _TBA = [
     {
         "period_key": "Y1",
-        "phase": "construction",
-        "phase_year": 1,
         "flags": {"repayment start date": False},
     },
     {
         "period_key": "Y5",
-        "phase": "operation",
-        "phase_year": 1,
         "flags": {"repayment start date": True, "repayment": True},
     },
 ]
+_PACKT = real_axes("packt")
 _SIBLING = [{"id": "P&L!r2", "periods": _BARE}, {"id": "TBA!r2", "periods": _TBA}]
 
 
@@ -47,18 +36,15 @@ _SIBLING = [{"id": "P&L!r2", "periods": _BARE}, {"id": "TBA!r2", "periods": _TBA
             [{"year": "2030"}], year_axes(), ["forecast"], ["2030"], None, id="calendar-2030"
         ),
         pytest.param(
-            [{"phase_year": "1"}], year_axes(), ["forecast"], ["Y1"], None, id="phase-year-string"
+            [{"anchor": "flag_first:operation"}], _PACKT, ["Ratios!r3"], ["Y5"], None,
+            id="first-operational-anchor",
         ),
         pytest.param(
-            ["первый операционный год"],
-            year_axes(),
-            ["forecast"],
-            ["Y1"],
-            None,
-            id="first-operational-phrase",
+            [{"anchor": "flag_all:construction"}], _PACKT, ["Ratios!r3"],
+            ["Y1", "Y2", "Y3", "Y4"], None, id="flag-all-is-the-flagged-periods",
         ),
         pytest.param(
-            [{"phase_year": 1}], two_first_years(), ["forecast"], [], "many", id="two-phase-years"
+            [{"phase_year": 1}], year_axes(), ["forecast"], [], "none", id="phase-field-is-gone"
         ),
         pytest.param(
             [{"flag": "repayment"}], year_axes(), ["forecast"], ["R1"], None, id="repayment-flag"
@@ -97,15 +83,11 @@ _SIBLING = [{"id": "P&L!r2", "periods": _BARE}, {"id": "TBA!r2", "periods": _TBA
             id="blank-spec-keeps-next",
         ),
         pytest.param(
-            periods_from_question("Какой EBITDA в первый операционный год?", _TIMELINE),
-            _TIMELINE,
-            ["timeline"],
-            ["2026"],
-            None,
+            [{"anchor": "flag_first:construction"}], _PACKT, ["Ratios!r3"], ["Y1"], None,
             id="construction-is-not-first-operation",
         ),
         pytest.param(
-            periods_from_question("Какой Debt service в год начала погашения?", _SIBLING),
+            [{"anchor": "flag_first:repayment start date"}],
             _SIBLING,
             ["P&L!r2"],
             ["Y5"],

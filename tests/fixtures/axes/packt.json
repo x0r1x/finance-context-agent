@@ -1,0 +1,1627 @@
+{
+"axes": [
+{
+"id": "TBA!r2",
+"sheet": "TBA",
+"grain": "model_year",
+"periods": [
+{
+"period_key": "Y1",
+"flags": {
+"active (availability start date)": true,
+"active (repayment start date)": false,
+"availability end date": false,
+"availability start date": true,
+"beginning of construction": true,
+"construction": true,
+"end of construction": false,
+"operation": false,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y2",
+"flags": {
+"active (availability start date)": true,
+"active (repayment start date)": false,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": true,
+"end of construction": false,
+"operation": false,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y3",
+"flags": {
+"active (availability start date)": true,
+"active (repayment start date)": false,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": true,
+"end of construction": false,
+"operation": false,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y4",
+"flags": {
+"active (availability start date)": true,
+"active (repayment start date)": false,
+"availability end date": true,
+"availability start date": false,
+"beginning of construction": false,
+"construction": true,
+"end of construction": true,
+"operation": false,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y5",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": true
+}
+},
+{
+"period_key": "Y6",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y7",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y8",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y9",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y10",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y11",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y12",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y13",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y14",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y15",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y16",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y17",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y18",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y19",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y20",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y21",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y22",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y23",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y24",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y25",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y26",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y27",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y28",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y29",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y30",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y31",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y32",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y33",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y34",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y35",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y36",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y37",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y38",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y39",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": false,
+"repayment start date": false
+}
+},
+{
+"period_key": "Y40",
+"flags": {
+"active (availability start date)": false,
+"active (repayment start date)": true,
+"availability end date": false,
+"availability start date": false,
+"beginning of construction": false,
+"construction": false,
+"end of construction": false,
+"operation": true,
+"repayment end date": true,
+"repayment start date": false
+}
+}
+]
+},
+{
+"id": "Construction!r2",
+"sheet": "Construction",
+"grain": "model_year",
+"periods": [
+{
+"period_key": "Y1"
+},
+{
+"period_key": "Y2"
+},
+{
+"period_key": "Y3"
+},
+{
+"period_key": "Y4"
+},
+{
+"period_key": "Y5"
+},
+{
+"period_key": "Y6"
+},
+{
+"period_key": "Y7"
+},
+{
+"period_key": "Y8"
+},
+{
+"period_key": "Y9"
+},
+{
+"period_key": "Y10"
+},
+{
+"period_key": "Y11"
+},
+{
+"period_key": "Y12"
+},
+{
+"period_key": "Y13"
+},
+{
+"period_key": "Y14"
+},
+{
+"period_key": "Y15"
+},
+{
+"period_key": "Y16"
+},
+{
+"period_key": "Y17"
+},
+{
+"period_key": "Y18"
+},
+{
+"period_key": "Y19"
+},
+{
+"period_key": "Y20"
+},
+{
+"period_key": "Y21"
+},
+{
+"period_key": "Y22"
+},
+{
+"period_key": "Y23"
+},
+{
+"period_key": "Y24"
+},
+{
+"period_key": "Y25"
+},
+{
+"period_key": "Y26"
+},
+{
+"period_key": "Y27"
+},
+{
+"period_key": "Y28"
+},
+{
+"period_key": "Y29"
+},
+{
+"period_key": "Y30"
+},
+{
+"period_key": "Y31"
+},
+{
+"period_key": "Y32"
+},
+{
+"period_key": "Y33"
+},
+{
+"period_key": "Y34"
+},
+{
+"period_key": "Y35"
+},
+{
+"period_key": "Y36"
+},
+{
+"period_key": "Y37"
+},
+{
+"period_key": "Y38"
+},
+{
+"period_key": "Y39"
+},
+{
+"period_key": "Y40"
+}
+]
+},
+{
+"id": "Operation!r2",
+"sheet": "Operation",
+"grain": "model_year",
+"periods": [
+{
+"period_key": "Y1"
+},
+{
+"period_key": "Y2"
+},
+{
+"period_key": "Y3"
+},
+{
+"period_key": "Y4"
+},
+{
+"period_key": "Y5"
+},
+{
+"period_key": "Y6"
+},
+{
+"period_key": "Y7"
+},
+{
+"period_key": "Y8"
+},
+{
+"period_key": "Y9"
+},
+{
+"period_key": "Y10"
+},
+{
+"period_key": "Y11"
+},
+{
+"period_key": "Y12"
+},
+{
+"period_key": "Y13"
+},
+{
+"period_key": "Y14"
+},
+{
+"period_key": "Y15"
+},
+{
+"period_key": "Y16"
+},
+{
+"period_key": "Y17"
+},
+{
+"period_key": "Y18"
+},
+{
+"period_key": "Y19"
+},
+{
+"period_key": "Y20"
+},
+{
+"period_key": "Y21"
+},
+{
+"period_key": "Y22"
+},
+{
+"period_key": "Y23"
+},
+{
+"period_key": "Y24"
+},
+{
+"period_key": "Y25"
+},
+{
+"period_key": "Y26"
+},
+{
+"period_key": "Y27"
+},
+{
+"period_key": "Y28"
+},
+{
+"period_key": "Y29"
+},
+{
+"period_key": "Y30"
+},
+{
+"period_key": "Y31"
+},
+{
+"period_key": "Y32"
+},
+{
+"period_key": "Y33"
+},
+{
+"period_key": "Y34"
+},
+{
+"period_key": "Y35"
+},
+{
+"period_key": "Y36"
+},
+{
+"period_key": "Y37"
+},
+{
+"period_key": "Y38"
+},
+{
+"period_key": "Y39"
+},
+{
+"period_key": "Y40"
+}
+]
+},
+{
+"id": "Amortization!r2",
+"sheet": "Amortization",
+"grain": "model_year",
+"periods": [
+{
+"period_key": "Y1"
+},
+{
+"period_key": "Y2"
+},
+{
+"period_key": "Y3"
+},
+{
+"period_key": "Y4"
+},
+{
+"period_key": "Y5"
+},
+{
+"period_key": "Y6"
+},
+{
+"period_key": "Y7"
+},
+{
+"period_key": "Y8"
+},
+{
+"period_key": "Y9"
+},
+{
+"period_key": "Y10"
+},
+{
+"period_key": "Y11"
+},
+{
+"period_key": "Y12"
+},
+{
+"period_key": "Y13"
+},
+{
+"period_key": "Y14"
+},
+{
+"period_key": "Y15"
+},
+{
+"period_key": "Y16"
+},
+{
+"period_key": "Y17"
+},
+{
+"period_key": "Y18"
+},
+{
+"period_key": "Y19"
+},
+{
+"period_key": "Y20"
+},
+{
+"period_key": "Y21"
+},
+{
+"period_key": "Y22"
+},
+{
+"period_key": "Y23"
+},
+{
+"period_key": "Y24"
+},
+{
+"period_key": "Y25"
+},
+{
+"period_key": "Y26"
+},
+{
+"period_key": "Y27"
+},
+{
+"period_key": "Y28"
+},
+{
+"period_key": "Y29"
+},
+{
+"period_key": "Y30"
+},
+{
+"period_key": "Y31"
+},
+{
+"period_key": "Y32"
+},
+{
+"period_key": "Y33"
+},
+{
+"period_key": "Y34"
+},
+{
+"period_key": "Y35"
+},
+{
+"period_key": "Y36"
+},
+{
+"period_key": "Y37"
+},
+{
+"period_key": "Y38"
+},
+{
+"period_key": "Y39"
+},
+{
+"period_key": "Y40"
+}
+]
+},
+{
+"id": "Debt!r3",
+"sheet": "Debt",
+"grain": "model_year",
+"periods": [
+{
+"period_key": "Y1"
+},
+{
+"period_key": "Y2"
+},
+{
+"period_key": "Y3"
+},
+{
+"period_key": "Y4"
+},
+{
+"period_key": "Y5"
+},
+{
+"period_key": "Y6"
+},
+{
+"period_key": "Y7"
+},
+{
+"period_key": "Y8"
+},
+{
+"period_key": "Y9"
+},
+{
+"period_key": "Y10"
+},
+{
+"period_key": "Y11"
+},
+{
+"period_key": "Y12"
+},
+{
+"period_key": "Y13"
+},
+{
+"period_key": "Y14"
+},
+{
+"period_key": "Y15"
+},
+{
+"period_key": "Y16"
+},
+{
+"period_key": "Y17"
+},
+{
+"period_key": "Y18"
+},
+{
+"period_key": "Y19"
+},
+{
+"period_key": "Y20"
+},
+{
+"period_key": "Y21"
+},
+{
+"period_key": "Y22"
+},
+{
+"period_key": "Y23"
+},
+{
+"period_key": "Y24"
+},
+{
+"period_key": "Y25"
+},
+{
+"period_key": "Y26"
+},
+{
+"period_key": "Y27"
+},
+{
+"period_key": "Y28"
+},
+{
+"period_key": "Y29"
+},
+{
+"period_key": "Y30"
+},
+{
+"period_key": "Y31"
+},
+{
+"period_key": "Y32"
+},
+{
+"period_key": "Y33"
+},
+{
+"period_key": "Y34"
+},
+{
+"period_key": "Y35"
+},
+{
+"period_key": "Y36"
+},
+{
+"period_key": "Y37"
+},
+{
+"period_key": "Y38"
+},
+{
+"period_key": "Y39"
+},
+{
+"period_key": "Y40"
+}
+]
+},
+{
+"id": "P&L!r2",
+"sheet": "P&L",
+"grain": "model_year",
+"periods": [
+{
+"period_key": "Y1"
+},
+{
+"period_key": "Y2"
+},
+{
+"period_key": "Y3"
+},
+{
+"period_key": "Y4"
+},
+{
+"period_key": "Y5"
+},
+{
+"period_key": "Y6"
+},
+{
+"period_key": "Y7"
+},
+{
+"period_key": "Y8"
+},
+{
+"period_key": "Y9"
+},
+{
+"period_key": "Y10"
+},
+{
+"period_key": "Y11"
+},
+{
+"period_key": "Y12"
+},
+{
+"period_key": "Y13"
+},
+{
+"period_key": "Y14"
+},
+{
+"period_key": "Y15"
+},
+{
+"period_key": "Y16"
+},
+{
+"period_key": "Y17"
+},
+{
+"period_key": "Y18"
+},
+{
+"period_key": "Y19"
+},
+{
+"period_key": "Y20"
+},
+{
+"period_key": "Y21"
+},
+{
+"period_key": "Y22"
+},
+{
+"period_key": "Y23"
+},
+{
+"period_key": "Y24"
+},
+{
+"period_key": "Y25"
+},
+{
+"period_key": "Y26"
+},
+{
+"period_key": "Y27"
+},
+{
+"period_key": "Y28"
+},
+{
+"period_key": "Y29"
+},
+{
+"period_key": "Y30"
+},
+{
+"period_key": "Y31"
+},
+{
+"period_key": "Y32"
+},
+{
+"period_key": "Y33"
+},
+{
+"period_key": "Y34"
+},
+{
+"period_key": "Y35"
+},
+{
+"period_key": "Y36"
+},
+{
+"period_key": "Y37"
+},
+{
+"period_key": "Y38"
+},
+{
+"period_key": "Y39"
+},
+{
+"period_key": "Y40"
+}
+]
+},
+{
+"id": "CFS!r3",
+"sheet": "CFS",
+"grain": "model_year",
+"periods": [
+{
+"period_key": "Y1"
+},
+{
+"period_key": "Y2"
+},
+{
+"period_key": "Y3"
+},
+{
+"period_key": "Y4"
+},
+{
+"period_key": "Y5"
+},
+{
+"period_key": "Y6"
+},
+{
+"period_key": "Y7"
+},
+{
+"period_key": "Y8"
+},
+{
+"period_key": "Y9"
+},
+{
+"period_key": "Y10"
+},
+{
+"period_key": "Y11"
+},
+{
+"period_key": "Y12"
+},
+{
+"period_key": "Y13"
+},
+{
+"period_key": "Y14"
+},
+{
+"period_key": "Y15"
+},
+{
+"period_key": "Y16"
+},
+{
+"period_key": "Y17"
+},
+{
+"period_key": "Y18"
+},
+{
+"period_key": "Y19"
+},
+{
+"period_key": "Y20"
+},
+{
+"period_key": "Y21"
+},
+{
+"period_key": "Y22"
+},
+{
+"period_key": "Y23"
+},
+{
+"period_key": "Y24"
+},
+{
+"period_key": "Y25"
+},
+{
+"period_key": "Y26"
+},
+{
+"period_key": "Y27"
+},
+{
+"period_key": "Y28"
+},
+{
+"period_key": "Y29"
+},
+{
+"period_key": "Y30"
+},
+{
+"period_key": "Y31"
+},
+{
+"period_key": "Y32"
+},
+{
+"period_key": "Y33"
+},
+{
+"period_key": "Y34"
+},
+{
+"period_key": "Y35"
+},
+{
+"period_key": "Y36"
+},
+{
+"period_key": "Y37"
+},
+{
+"period_key": "Y38"
+},
+{
+"period_key": "Y39"
+},
+{
+"period_key": "Y40"
+}
+]
+},
+{
+"id": "Balance Sheet!r3",
+"sheet": "Balance Sheet",
+"grain": "model_year",
+"periods": [
+{
+"period_key": "Y1"
+},
+{
+"period_key": "Y2"
+},
+{
+"period_key": "Y3"
+},
+{
+"period_key": "Y4"
+},
+{
+"period_key": "Y5"
+},
+{
+"period_key": "Y6"
+},
+{
+"period_key": "Y7"
+},
+{
+"period_key": "Y8"
+},
+{
+"period_key": "Y9"
+},
+{
+"period_key": "Y10"
+},
+{
+"period_key": "Y11"
+},
+{
+"period_key": "Y12"
+},
+{
+"period_key": "Y13"
+},
+{
+"period_key": "Y14"
+},
+{
+"period_key": "Y15"
+},
+{
+"period_key": "Y16"
+},
+{
+"period_key": "Y17"
+},
+{
+"period_key": "Y18"
+},
+{
+"period_key": "Y19"
+},
+{
+"period_key": "Y20"
+},
+{
+"period_key": "Y21"
+},
+{
+"period_key": "Y22"
+},
+{
+"period_key": "Y23"
+},
+{
+"period_key": "Y24"
+},
+{
+"period_key": "Y25"
+},
+{
+"period_key": "Y26"
+},
+{
+"period_key": "Y27"
+},
+{
+"period_key": "Y28"
+},
+{
+"period_key": "Y29"
+},
+{
+"period_key": "Y30"
+},
+{
+"period_key": "Y31"
+},
+{
+"period_key": "Y32"
+},
+{
+"period_key": "Y33"
+},
+{
+"period_key": "Y34"
+},
+{
+"period_key": "Y35"
+},
+{
+"period_key": "Y36"
+},
+{
+"period_key": "Y37"
+},
+{
+"period_key": "Y38"
+},
+{
+"period_key": "Y39"
+},
+{
+"period_key": "Y40"
+}
+]
+},
+{
+"id": "Ratios!r3",
+"sheet": "Ratios",
+"grain": "model_year",
+"periods": [
+{
+"period_key": "Y1"
+},
+{
+"period_key": "Y2"
+},
+{
+"period_key": "Y3"
+},
+{
+"period_key": "Y4"
+},
+{
+"period_key": "Y5"
+},
+{
+"period_key": "Y6"
+},
+{
+"period_key": "Y7"
+},
+{
+"period_key": "Y8"
+},
+{
+"period_key": "Y9"
+},
+{
+"period_key": "Y10"
+},
+{
+"period_key": "Y11"
+},
+{
+"period_key": "Y12"
+},
+{
+"period_key": "Y13"
+},
+{
+"period_key": "Y14"
+},
+{
+"period_key": "Y15"
+},
+{
+"period_key": "Y16"
+},
+{
+"period_key": "Y17"
+},
+{
+"period_key": "Y18"
+},
+{
+"period_key": "Y19"
+},
+{
+"period_key": "Y20"
+},
+{
+"period_key": "Y21"
+},
+{
+"period_key": "Y22"
+},
+{
+"period_key": "Y23"
+},
+{
+"period_key": "Y24"
+},
+{
+"period_key": "Y25"
+},
+{
+"period_key": "Y26"
+},
+{
+"period_key": "Y27"
+},
+{
+"period_key": "Y28"
+},
+{
+"period_key": "Y29"
+},
+{
+"period_key": "Y30"
+},
+{
+"period_key": "Y31"
+},
+{
+"period_key": "Y32"
+},
+{
+"period_key": "Y33"
+},
+{
+"period_key": "Y34"
+},
+{
+"period_key": "Y35"
+},
+{
+"period_key": "Y36"
+},
+{
+"period_key": "Y37"
+},
+{
+"period_key": "Y38"
+},
+{
+"period_key": "Y39"
+},
+{
+"period_key": "Y40"
+}
+]
+}
+]
+}

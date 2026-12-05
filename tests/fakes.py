@@ -121,43 +121,15 @@ def year_axes() -> list[dict[str, Any]]:
             "periods": [
                 {
                     "period_key": "2030",
-                    "phase": "operations",
-                    "phase_year": 6,
                     "start_date": "2030-01-01",
                 },
                 {
                     "period_key": "Y1",
-                    "phase": "operations",
-                    "phase_year": 1,
                     "start_date": "2025-01-01",
                 },
                 {
                     "period_key": "R1",
-                    "phase": "repayment",
-                    "phase_year": 2,
                     "flags": {"repayment": True},
-                },
-            ],
-        }
-    ]
-
-
-def two_first_years() -> list[dict[str, Any]]:
-    return [
-        {
-            "id": "forecast",
-            "periods": [
-                {
-                    "period_key": "Y1",
-                    "phase": "operations",
-                    "phase_year": 1,
-                    "start_date": "2025-01-01",
-                },
-                {
-                    "period_key": "Y1b",
-                    "phase": "operations",
-                    "phase_year": 1,
-                    "start_date": "2025-06-01",
                 },
             ],
         }
@@ -170,6 +142,9 @@ class FakeParser:
         self.list_calls: list[dict[str, Any]] = []
         self.summary: dict[str, Any] = {"marker": "passport", "coverage": {"mapped": 1}}
         self.axes: list[dict[str, Any]] = []
+        # Сбой чтения осей (только они) и число чтений: проверка «оси читаются раз за ход».
+        self.axes_error: Exception | None = None
+        self.axes_calls = 0
         self.book_etag = "etag-1"
         self.summary_etag = "sum-1"
         self.pages: dict[tuple[str, str], dict[str, Any]] = {}
@@ -246,6 +221,9 @@ class FakeParser:
 
     async def get_axes(self, job_id: str) -> tuple[dict[str, Any], str]:
         self._raise()
+        self.axes_calls += 1
+        if self.axes_error is not None:
+            raise self.axes_error
         return {
             "schema_version": "catalog-1",
             "page_marker": "CATALOG_PAGE",

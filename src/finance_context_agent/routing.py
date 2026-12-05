@@ -612,6 +612,11 @@ def label_spans(question: str, label: str) -> list[tuple[int, int]]:
 # --- Часть вопроса = предмет + слоты (фаза 6в, шаг 6; docs/architecture.md §8) -----------------
 SLOT_PERIOD = "period"
 SLOT_BOOK = "book"
+# Агрегат (минимум, среднее…) и условие (ниже 1.2) части: слова грамматики в ``aggregates``.
+SLOT_AGGREGATE = "aggregate"
+SLOT_CONDITION = "condition"
+# Ссылка части на периоды условной части («в эти годы»): значение одно — ``same``.
+SLOT_REFERENCE = "reference"
 # Книги части сверх потолка бюджета (``Settings.part_books_limit``): не читаются, ответ называет.
 SLOT_BOOK_OVER = "book_over"
 VIA_OWN = "own"

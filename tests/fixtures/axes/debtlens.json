@@ -1,0 +1,26 @@
+{
+"axes": [
+{
+"id": "Operating Forecast!r6",
+"sheet": "Operating Forecast",
+"grain": "model_year",
+"periods": [
+{
+"period_key": "Y1"
+},
+{
+"period_key": "Y2"
+},
+{
+"period_key": "Y3"
+},
+{
+"period_key": "Y4"
+},
+{
+"period_key": "Y5"
+}
+]
+}
+]
+}

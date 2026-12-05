@@ -11,14 +11,28 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any
 
+from finance_context_agent.aggregates import (
+    SOURCE_BOOK,
+    aggregate_mentions,
+    condition_value,
+    detect_conditions,
+    strip_aggregate_words,
+    with_aggregate,
+    with_conditions,
+)
+from finance_context_agent.anchors import period_phrases
 from finance_context_agent.periods import period_spans, question_with_periods
 from finance_context_agent.routing import (
+    SLOT_AGGREGATE,
     SLOT_BOOK,
     SLOT_BOOK_OVER,
+    SLOT_CONDITION,
     SLOT_PERIOD,
+    SLOT_REFERENCE,
     VIA_ASKED,
     MetricRest,
     SlotValue,
@@ -27,6 +41,7 @@ from finance_context_agent.routing import (
     bind_slot,
     bounded_spans,
     label_may_name_metric,
+    label_spans,
 )
 from finance_context_agent.select import book_key, xlsx_names
 from finance_context_agent.text_numbers import NUMBER
@@ -67,6 +82,78 @@ _CONJUNCTIONS = ("и", "или", "and", "or")
 _CONTRAST = re.compile(r"(?<!\w)(?:а|но|but|while)(?!\w)", re.IGNORECASE)
 # Одно число или токен периода книгой не бывает: «в 2026 году», «в Q3».
 _NOT_A_BOOK = re.compile(r"(?:(?:19|20)\d{2}|\d+|q[1-4]|[1-4]q|h[12])", re.IGNORECASE)
+
+
+# --- Зависимые части: «какая выручка в эти годы» берёт периоды условной части ---
+
+_REFERENCE = re.compile(
+    r"(?<!\w)(?:(?:в|за|на)\s+(?:эти|эт[иоы]х|те\s+же|тех\s+же|указанные|названные)\s+"
+    r"(?:год\w*|лет|период\w*|квартал\w*|месяц\w*)|в\s+них|"
+    r"in\s+(?:these|those|the\s+same)\s+(?:years|periods|quarters|months))(?!\w)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class ConditionResult:
+    """Итог условия части: где оно выполнено и сколько периодов проверено."""
+
+    subject: str
+    periods: tuple[str, ...]
+    checked: int
+
+
+# Последний итог условия хода: (messages хода, итог). Ход узнаётся по объекту ``messages``, а не по
+# значению: итог прошлого хода зависимой части не достаётся.
+_CONDITION_RESULT: ContextVar[tuple[Any, ConditionResult] | None] = ContextVar(
+    "condition_result", default=None
+)
+
+
+def has_period_reference(question: str) -> bool:
+    """Вопрос части ссылается на периоды другой части: «в эти годы», «в те же периоды»."""
+    return _REFERENCE.search(question) is not None
+
+
+def record_condition(messages: Any, result: ConditionResult) -> None:
+    logger.info(
+        "condition result recorded hits=%d checked=%d", len(result.periods), result.checked
+    )
+    _CONDITION_RESULT.set((messages, result))
+
+
+def reference_periods(
+    question: str, messages: Any, subject: str
+) -> tuple[str, str, list[str]]:
+    """Периоды по ссылке «в эти годы»: ``(вопрос, ответ-причина, gaps)``.
+
+    Нет ссылки — вопрос как был. Ссылка есть, условия в этом ходе нет или оно не выполнилось
+    нигде — ответ называет причину (``period_reference_unresolved`` / ``period_reference_empty``),
+    часть не показывается по всем периодам. Иначе слова ссылки заменяются периодами условия.
+    """
+    if not has_period_reference(question):
+        return question, "", []
+    stored = _CONDITION_RESULT.get()
+    if stored is None or stored[0] is not messages:
+        logger.warning("period reference unresolved reason=no_condition subject=%s", subject)
+        return (
+            question,
+            f"«{subject}»: названы «те же периоды», а условия, из которого их взять, в этом "
+            "вопросе нет или оно не посчитано. Назовите периоды явно.",
+            ["period_reference_unresolved"],
+        )
+    result = stored[1]
+    if not result.periods:
+        logger.info("period reference empty subject=%s checked=%d", subject, result.checked)
+        return (
+            question,
+            f"«{subject}»: условие выше не выполнено ни в одном из проверенных периодов "
+            f"({result.checked}), поэтому набор «тех же периодов» пуст и значения не показаны.",
+            ["period_reference_empty"],
+        )
+    stripped = _REFERENCE.sub(" ", question)
+    logger.info("period reference applied subject=%s periods=%d", subject, len(result.periods))
+    return question_with_periods(stripped, list(result.periods)), "", []
 
 
 def union(*groups: Any) -> list[Any]:
@@ -194,6 +281,70 @@ def slot_values(
     return periods, books, unknown
 
 
+def blank_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    """Текст вопроса, где отрезки предметов заменены пробелами: смещения не меняются."""
+    chars = list(text)
+    for start, end in spans:
+        chars[start:end] = " " * (end - start)
+    return "".join(chars)
+
+
+def file_spans(question: str) -> list[tuple[int, int]]:
+    """Отрезки имён файлов в ``_words(question)``: слово из имени («Max_plan.xlsx») не оператор."""
+    haystack = _words(question)
+    names = [*xlsx_names(question), *(m.group(1) for m in _SPACED_XLSX.finditer(question))]
+    return [span for name in names for span in bounded_spans(haystack, _words(name))]
+
+
+def operator_text(question: str, labels: Iterable[str] = ()) -> str:
+    """Вопрос (в ``_words``), где подписи предметов и имена файлов заменены пробелами.
+
+    Слова агрегата, условия и периода («минимум», «ниже», «начало строительства») ищутся только
+    здесь: в подписи показателя или строки («Minimum DSCR», «Начало строительства») они не
+    операторы. Единственное место этого правила: его зовут все три пути (показатель, строка, части).
+    """
+    spans = [span for label in labels if label for span in label_spans(question, label)]
+    return blank_spans(_words(question), [*spans, *file_spans(question)])
+
+
+def phrase_count(
+    question: str, labels: Iterable[str] = (), spans: Iterable[tuple[int, int]] = ()
+) -> int:
+    """Сколько фраз периода в вопросе вне подписей предметов (метка ``labels`` и ``spans`` в
+    ``_words``) и имён файлов: число идёт в бюджет времени («N выборов CLM»)."""
+    text = blank_spans(operator_text(question, labels), list(spans))
+    # Порог из книги — два чтения парсера (2 × PARSER_TIMEOUT_SEC), не больше одного выбора CLM:
+    # в бюджете он идёт как одна фраза.
+    books = sum(
+        1 for item in detect_conditions(text) if item.source == SOURCE_BOOK and item.phrase
+    )
+    return len(period_phrases(text)) + books
+
+
+def ask_slot_values(
+    question: str, taken: list[tuple[int, int]]
+) -> tuple[list[SlotValue], list[SlotValue]]:
+    """Слова агрегата и условия вопроса как значения слотов: ``(агрегаты, условия)``.
+
+    Слово внутри отрезка показателя или подписи строки («Average daily rate») слотом не
+    считается, как год внутри подписи. Значение агрегата — его вид (``min``), условия — запись
+    «ниже 1.2»; условие без числа в слот не идёт (его спрашивает ``period_ask.plan_ask``).
+    Координаты — в вопросе, приведённом к ``_words``.
+    """
+    haystack = blank_spans(_words(question), [*taken, *file_spans(question)])
+    aggregates = [
+        SlotValue(item.kind, item.start, item.end)
+        for item in aggregate_mentions(haystack)
+        if not _overlaps(item.start, item.end, taken)
+    ]
+    conditions: list[SlotValue] = []
+    for cond in detect_conditions(haystack):
+        value = condition_value(cond)
+        if value is not None and not _overlaps(cond.start, cond.end, taken):
+            conditions.append(SlotValue(value, cond.start, cond.end))
+    return aggregates, conditions
+
+
 def _introduced(haystack: str, books: list[SlotValue]) -> list[SlotValue]:
     """Книги, которых вводит слово-маркер или союз после уже введённой книги (по порядку текста)."""
     kept: list[SlotValue] = []
@@ -254,9 +405,33 @@ def slots_of(rest: MetricRest, subject: str) -> dict[str, list[str]]:
 
 
 def part_question(rest: MetricRest, subject: str, question: str) -> str:
-    """Вопрос для части: периоды заменены её собственными (слот ``period``), если они есть."""
-    values = slots_of(rest, subject).get(SLOT_PERIOD)
-    return question_with_periods(question, list(values)) if values else question
+    """Вопрос для части: периоды заменены её собственными (слот ``period``), если они есть.
+
+    Слова агрегата и условия убираются и пишутся заново только вне подписей предметов: «Minimum
+    DSCR» чужой части не теряет слово «Minimum».
+    """
+    slots = slots_of(rest, subject)
+    values = slots.get(SLOT_PERIOD)
+    text = question_with_periods(question, list(values)) if values else question
+    labels = [
+        subject_name(item) for item in (subject, *rest.more, *[f"row:{r}" for r in rest.rows])
+    ]
+    # Слово условия или агрегата у чужой части этой части не принадлежит: без своего слота оно
+    # убирается («DSCR ниже 1,2 и какая выручка»: условие считает только DSCR).
+    owned = {name for value in rest.slots.values() for name in value}
+    if SLOT_REFERENCE in owned and not slots.get(SLOT_REFERENCE):
+        text = _REFERENCE.sub(" ", text)
+    if slots.get(SLOT_CONDITION) or SLOT_CONDITION in owned:
+        folded = _words(text)
+        found = detect_conditions(operator_text(folded, labels))
+        text = with_conditions(folded, found, list(slots.get(SLOT_CONDITION) or []))
+    if slots.get(SLOT_AGGREGATE):
+        folded = _words(text)
+        text = with_aggregate(folded, list(slots[SLOT_AGGREGATE]), operator_text(folded, labels))
+    elif SLOT_AGGREGATE in owned:
+        folded = _words(text)
+        text = strip_aggregate_words(folded, operator_text(folded, labels))
+    return text
 
 
 def part_subjects(rest: MetricRest, first: str) -> list[str]:
@@ -281,6 +456,8 @@ def bind_parts(
     book_over: set[str],
     *,
     menu_first: bool,
+    aggregates: list[SlotValue] | None = None,
+    conditions: list[SlotValue] | None = None,
 ) -> MetricRest:
     """Слоты частей вопроса (период, книга): одно правило привязки ``bind_slot``.
 
@@ -318,6 +495,9 @@ def bind_parts(
     for name, values, share in (
         (SLOT_PERIOD, periods, True),
         (SLOT_BOOK, sorted([*books, *unknown], key=lambda item: item.start), False),
+        (SLOT_AGGREGATE, aggregates or [], True),
+        # Условие не бывает общим: «DSCR ниже 1,2 и какая выручка» — условие у одной части.
+        (SLOT_CONDITION, conditions or [], False),
     ):
         bound, lacking = bind_slot(name, subjects, values, breaks=breaks, share_default=share)
         everything = list(dict.fromkeys(item.text for item in values))
@@ -329,6 +509,8 @@ def bind_parts(
                 ",".join(slot.values),
                 slot.via,
             )
+            if name in (SLOT_AGGREGATE, SLOT_CONDITION) and len(subjects) < 2:
+                continue
             if name == SLOT_BOOK:
                 # Книга сверх потолка бюджета не читается: часть называется с gap (``_part_books``).
                 kept = [value for value in slot.values if value not in book_over]
@@ -336,7 +518,7 @@ def bind_parts(
                 slots.setdefault(subject_id, {})[name] = kept
                 if over:
                     slots[subject_id][SLOT_BOOK_OVER] = over
-            elif list(slot.values) != everything:
+            elif list(slot.values) != everything or not share:
                 slots.setdefault(subject_id, {})[name] = list(slot.values)
         for subject_id in lacking:
             logger.info(
@@ -344,12 +526,28 @@ def bind_parts(
             )
         if lacking:
             ambiguous[name] = (lacking, everything)
+    # «какая выручка в эти годы»: ссылка принадлежит ближайшей части слева от неё.
+    for match in _REFERENCE.finditer(haystack):
+        before = [
+            item for item in subjects if item.start is not None and item.start < match.start()
+        ]
+        if not before:
+            logger.warning("router part reference skipped reason=no_part_before")
+            continue
+        owner = max(before, key=lambda item: item.start or 0)
+        slots.setdefault(owner.id, {})[SLOT_REFERENCE] = ["same"]
+        logger.info("router part subject=%s slot=%s value=same via=own", owner.id, SLOT_REFERENCE)
     if soft:
         slots[SHARED_KEY] = {SLOT_BOOK_SOFT: soft}
     return replace(rest, slots=slots, ambiguous=ambiguous)
 
 
-_SLOT_NAMES = {SLOT_PERIOD: "периоды", SLOT_BOOK: "книги"}
+_SLOT_NAMES = {
+    SLOT_PERIOD: "периоды",
+    SLOT_BOOK: "книги",
+    SLOT_AGGREGATE: "агрегаты",
+    SLOT_CONDITION: "условия",
+}
 
 
 def slot_clarification(
@@ -587,7 +785,8 @@ def merge_row_reply(
     """Ответ по строкам к ответу по показателям: тексты подряд, у каждого свои цитаты.
 
     ``row`` читался поверх состояния ``first``: шаги и доказательства в нём уже накопились.
-    Расчёты остаются из ``first``; числа строки сверяются по её доказательствам. Предупреждения,
+    Расчёты обеих сторон сливаются (агрегат строки — число, посчитанное кодом); числа значений
+    строки сверяются по её доказательствам. Предупреждения,
     допущения и приложения обеих сторон сливаются, а не затираются.
     """
     text = f"{first['draft']}\n\n{row['draft']}"
@@ -597,7 +796,7 @@ def merge_row_reply(
     merged["steps"] = row.get("steps", first.get("steps"))
     merged["evidence"] = row.get("evidence", first.get("evidence"))
     literals = [] if first.get("calculations") else [literals_calculation([first["draft"]])]
-    merged["calculations"] = union(first.get("calculations"), literals)
+    merged["calculations"] = union(first.get("calculations"), row.get("calculations"), literals)
     merged["brief_values"] = union(first.get("brief_values"), row.get("brief_values"))
     merged["warnings"] = union(first.get("warnings"), row.get("warnings"))
     merged["assumptions"] = union(first.get("assumptions"), row.get("assumptions"))

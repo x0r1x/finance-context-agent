@@ -142,6 +142,32 @@ def labels_named(
     return _unique(rows, picked)
 
 
+_STEM = 5
+
+
+def _stems(text: str) -> set[str]:
+    """Основы слов (первые пять знаков): «порога» и «порог» — одна основа."""
+    return {word[:_STEM] for word in re.findall(r"[^\W_]+", text.casefold()) if len(word) >= 3}
+
+
+def rows_for_phrase(phrase: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Строки, чья подпись целиком названа фразой с любыми падежами («ниже порога полного
+    покрытия» — строка «Порог полного покрытия»). Подпись из двух основ и больше (одно слово
+    называет что угодно); из совпавших берутся самые длинные подписи."""
+    wanted = _stems(phrase)
+    found: list[tuple[int, dict[str, Any]]] = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("hidden") is True or not _value_row(row):
+            continue
+        own = _stems(str(row.get("label") or ""))
+        if len(own) >= 2 and own <= wanted:
+            found.append((len(own), row))
+    if not found:
+        return []
+    top = max(size for size, _row in found)
+    return _unique(rows, [row for size, row in found if size == top])
+
+
 def rows_labeled(rows: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:
     """Живые строки с этой подписью: выбор человека в меню «показатель или строка».
 

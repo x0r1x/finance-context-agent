@@ -183,3 +183,76 @@ def test_the_book_list_is_needed_only_with_a_book_sign() -> None:
 def test_ordinary_phrases_make_no_false_book_slot(question: str) -> None:
     _p, books, unknown = slot_values(question, BOOKS, [(0, 4)], [])
     assert _texts(books) == [] and _texts(unknown) == []
+
+
+# --- Агрегат и условие — слоты части (шаги 3 и 4) ---
+
+
+def _bound(question: str, parts: list[tuple[str, str]]):
+    """Слоты агрегата и условия частей вопроса: ``{часть: {слот: значения}}``."""
+    from finance_context_agent.parts import ask_slot_values, bind_parts
+    from finance_context_agent.routing import _words
+
+    haystack = _words(question)
+    hits = []
+    for key, word in parts:
+        start = haystack.index(word)
+        hits.append((start, start + len(word), key))
+    aggs, conds = ask_slot_values(question, [(s, e) for s, e, _ in hits])
+    rest = bind_parts(
+        MetricRest(more=[key for key, _ in parts[1:]]), question, parts[0][0],
+        [key for key, _ in parts[1:]], [], hits, [], [], [], set(), menu_first=False,
+        aggregates=aggs, conditions=conds,
+    )
+    return rest
+
+
+def test_two_parts_with_different_aggregates_get_their_own() -> None:
+    rest = _bound(
+        "минимальный DSCR и средний ICR", [("dscr", "dscr"), ("icr", "icr")]
+    )
+    assert rest.slots["dscr"]["aggregate"] == ["min"]
+    assert rest.slots["icr"]["aggregate"] == ["avg"]
+
+
+def test_one_aggregate_for_all_parts_stays_in_the_question() -> None:
+    rest = _bound("минимальные DSCR и ICR", [("dscr", "dscr"), ("icr", "icr")])
+    assert "aggregate" not in str(rest.slots)
+
+
+def test_conditions_are_bound_to_their_parts_and_written_into_the_part_question() -> None:
+    from finance_context_agent.aggregates import detect_conditions
+    from finance_context_agent.parts import part_question
+
+    question = "DSCR ниже 1,2 и ICR выше 3"
+    rest = _bound(question, [("dscr", "dscr"), ("icr", "icr")])
+    assert rest.slots["dscr"]["condition"] == ["ниже 1.2"]
+    assert rest.slots["icr"]["condition"] == ["выше 3"]
+    own = part_question(rest, "icr", question)
+    assert [(c.op, c.threshold) for c in detect_conditions(own)] == [("gt", "3")]
+
+
+def test_the_part_question_has_only_its_own_aggregate_word() -> None:
+    from finance_context_agent.aggregates import detect_aggregates
+    from finance_context_agent.parts import part_question
+
+    question = "минимальный DSCR и средний ICR"
+    rest = _bound(question, [("dscr", "dscr"), ("icr", "icr")])
+    assert detect_aggregates(part_question(rest, "dscr", question)) == ["min"]
+    assert detect_aggregates(part_question(rest, "icr", question)) == ["avg"]
+
+
+def test_an_aggregate_word_inside_a_row_label_is_not_a_slot() -> None:
+    from finance_context_agent.parts import ask_slot_values
+
+    question = "Average daily rate и DSCR"
+    aggs, _conds = ask_slot_values(question, [(0, 18)])
+    assert aggs == []
+
+
+def test_a_pause_from_before_the_aggregate_slots_is_read_as_before() -> None:
+    rest = MetricRest.from_ask({"metrics": ["icr"], "metric_slots": {"icr": {"period": ["2026"]}}})
+    assert rest.slots == {"icr": {"period": ["2026"]}}
+    rest = MetricRest.from_ask({"metric_slots": {"icr": {"aggregate": ["avg"]}}})
+    assert rest.slots == {"icr": {"aggregate": ["avg"]}}
+    assert MetricRest(slots=rest.slots).to_ask()["metric_slots"] == {"icr": {"aggregate": ["avg"]}}

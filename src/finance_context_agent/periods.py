@@ -7,11 +7,7 @@ from typing import Any
 
 from finance_context_agent.select import _EXCEL_NAME, without_file_names
 
-_FIRST_OPERATION = ("первый операцион", "first operational")
-_PHASE_YEAR_ONLY = ("phase year 1", "год 1")
-_REPAYMENT_START = ("начала погашен", "начало погашен", "repayment start")
 _REPAYMENT = ("repayment", "погашен")
-_OPERATION_PHASES = {"operation", "operations", "operating"}
 YEAR = r"(?:19|20)\d{2}"
 _CALENDAR_YEAR = re.compile(rf"(?<!\d){YEAR}(?!\d)")
 # Год или квартал/месяц, написанные целым токеном; «2016Q3» не год 2016.
@@ -96,33 +92,52 @@ def periods_from_question(question: str, axes: list[dict[str, Any]]) -> list[dic
     named = periods_named_in_question(question, axes)
     if named:
         return named
-    folded = question.casefold()
-    if any(phrase in folded for phrase in _REPAYMENT_START):
-        return [{"flag": "repayment_start"}]
-    if any(phrase in folded for phrase in _FIRST_OPERATION):
-        return [{"phase": "operation", "phase_year": "1"}]
-    years: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for match in _CALENDAR_YEAR.finditer(question):
-        year = match.group(0)
-        if year in seen:
-            continue
-        seen.add(year)
-        years.append({"year": year})
-    return years
+    return calendar_years_in_question(question)
 
 
 def calendar_years_in_question(question: str) -> list[dict[str, str]]:
-    """Calendar years written in the question. Phrases such as repayment are not years."""
+    """Calendar years written in the question, a range gives every year in it.
+
+    Phrases such as repayment are not years: they are anchors (``anchors.build_anchors``).
+    """
+    text = without_file_names(question)
     years: list[dict[str, str]] = []
     seen: set[str] = set()
-    for match in _CALENDAR_YEAR.finditer(without_file_names(question)):
-        year = match.group(0)
-        if year in seen:
+
+    def add(year: str) -> None:
+        if year not in seen:
+            seen.add(year)
+            years.append({"year": year})
+
+    ranged, _bad = year_ranges(text)
+    spans = [(m.start(), m.end()) for pattern in (YEAR_RANGE, YEAR_RANGE_WORDS)
+             for m in pattern.finditer(text)]
+    for match in _CALENDAR_YEAR.finditer(text):
+        if any(start <= match.start() < end for start, end in spans):
             continue
-        seen.add(year)
-        years.append({"year": year})
+        add(match.group(0))
+    for year in ranged:
+        add(year)
     return years
+
+
+def year_ranges(text: str) -> tuple[list[str], list[str]]:
+    """Годы диапазонов вопроса («2026–2030», «с 2026 по 2030») и негодные диапазоны.
+
+    Негодный — обратный или длиннее ``RANGE_YEARS_CAP``: его годы не берутся, а текст
+    диапазона возвращается вторым значением, чтобы ответ назвал его, а не молча показал всё.
+    Единственное место разбора диапазонов: его зовут ряд метрики и ряд строки.
+    """
+    years: list[str] = []
+    bad: list[str] = []
+    for pattern in (YEAR_RANGE, YEAR_RANGE_WORDS):
+        for match in pattern.finditer(text):
+            first, last = int(match.group(1)), int(match.group(2))
+            if first <= last and last - first <= RANGE_YEARS_CAP:
+                years.extend(str(year) for year in range(first, last + 1))
+            else:
+                bad.append(match.group(0))
+    return list(dict.fromkeys(years)), bad
 
 
 def resolve_periods(
@@ -136,9 +151,15 @@ def resolve_periods(
     chosen: list[str] = []
     for item in requested:
         raw = _spec(item)
+        if raw.get("anchor"):
+            keys = _anchor_periods(str(raw["anchor"]), axes, axis_ids)
+            if not keys:
+                return [], "none"
+            chosen.extend(keys)
+            continue
         spec = _clean_spec(raw)
         if not spec:
-            if _unknown_flag_only(raw):
+            if _unknown_only(raw):
                 return [], "none"
             continue
         pool = _pool(axes, axis_ids, spec)
@@ -154,6 +175,16 @@ def resolve_periods(
     if not chosen:
         return [], None
     return chosen, None
+
+
+def _anchor_periods(anchor_id: str, axes: list[dict[str, Any]], axis_ids: list[str]) -> list[str]:
+    """Периоды опорной точки по её id (``anchors.build_anchors``); нет такой точки — пусто."""
+    from finance_context_agent.anchors import anchor_keys, build_anchors
+
+    for anchor in build_anchors(axes, axis_ids, cap=10_000):
+        if anchor.id == anchor_id:
+            return anchor_keys(anchor, axes)
+    return []
 
 
 def _pool(
@@ -191,22 +222,17 @@ def _signature(axes: list[dict[str, Any]]) -> tuple[str, ...]:
 
 
 def _annotated(periods: list[dict[str, Any]]) -> bool:
-    for period in periods:
-        if period.get("phase"):
-            return True
-        if period.get("flags"):
-            return True
-    return False
+    return any(period.get("flags") for period in periods)
 
 
 def _needs_sibling(spec: dict[str, Any]) -> bool:
-    return "phase" in spec or "flag" in spec
+    return "flag" in spec
 
 
 def _clean_spec(spec: dict[str, Any]) -> dict[str, Any]:
     """Drop blanks and flags the axis code does not understand."""
     cleaned: dict[str, Any] = {}
-    for key in ("period_key", "year", "phase", "phase_year", "flag"):
+    for key in ("period_key", "year", "flag"):
         if key not in spec:
             continue
         value = spec[key]
@@ -221,18 +247,13 @@ def _clean_spec(spec: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
-def _unknown_flag_only(raw: dict[str, Any]) -> bool:
-    flag = raw.get("flag")
-    if flag is None or (isinstance(flag, str) and not str(flag).strip()):
-        return False
-    if str(flag).casefold() in ("repayment", "repayment_start"):
-        return False
-    for key in ("period_key", "year", "phase", "phase_year"):
-        value = raw.get(key)
-        if value is None or (isinstance(value, str) and not str(value).strip()):
-            continue
-        return False
-    return True
+def _unknown_only(raw: dict[str, Any]) -> bool:
+    """В запросе есть заполненное поле, которого код не знает («phase_year», неизвестный флаг):
+    такой запрос периодом не считается и ответом «нет такого периода», а не пропуском."""
+    return any(
+        not (value is None or (isinstance(value, str) and not value.strip()))
+        for value in raw.values()
+    )
 
 
 def _spec(item: Any) -> dict[str, Any]:
@@ -240,12 +261,6 @@ def _spec(item: Any) -> dict[str, Any]:
         return item
     text = str(item).strip()
     folded = text.casefold()
-    if any(phrase in folded for phrase in _REPAYMENT_START):
-        return {"flag": "repayment_start"}
-    if any(phrase in folded for phrase in _FIRST_OPERATION):
-        return {"phase": "operation", "phase_year": "1"}
-    if any(phrase in folded for phrase in _PHASE_YEAR_ONLY):
-        return {"phase_year": 1}
     if any(phrase in folded for phrase in _REPAYMENT):
         return {"flag": "repayment"}
     if folded.isdigit() and len(folded) == 4:
@@ -258,21 +273,9 @@ def _matches(spec: dict[str, Any], period: dict[str, Any]) -> bool:
         return False
     if "year" in spec and not _year_hit(str(spec["year"]), period):
         return False
-    if "phase" in spec and not _phase_is(str(spec["phase"]), period.get("phase")):
-        return False
-    if "phase_year" in spec and period.get("phase_year") != _as_int(spec["phase_year"]):
-        return False
     if "flag" in spec and not _flag_hit(str(spec["flag"]), period):
         return False
-    return any(key in spec for key in ("period_key", "year", "phase", "phase_year", "flag"))
-
-
-def _phase_is(wanted: str, actual: Any) -> bool:
-    folded = wanted.casefold()
-    text = str(actual or "").casefold()
-    if folded == "operation":
-        return text in _OPERATION_PHASES or text.startswith("operation")
-    return text == folded
+    return any(key in spec for key in ("period_key", "year", "flag"))
 
 
 def _flag_hit(flag: str, period: dict[str, Any]) -> bool:
@@ -284,16 +287,6 @@ def _flag_hit(flag: str, period: dict[str, Any]) -> bool:
                 return True
         return False
     return bool(flags.get(flag))
-
-
-def _as_int(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
-        return int(value.strip())
-    return None
 
 
 def _year_hit(year: str, period: dict[str, Any]) -> bool:

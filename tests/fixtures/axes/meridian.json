@@ -1,0 +1,51 @@
+{
+"axes": [
+{
+"id": "DCF!r4",
+"sheet": "DCF",
+"grain": "year",
+"periods": [
+{
+"period_key": "2025"
+},
+{
+"period_key": "2026"
+},
+{
+"period_key": "2027"
+},
+{
+"period_key": "2028"
+},
+{
+"period_key": "2029"
+},
+{
+"period_key": "2030"
+}
+]
+},
+{
+"id": "DCF!r22",
+"sheet": "DCF",
+"grain": "model_year",
+"periods": [
+{
+"period_key": "Y1"
+},
+{
+"period_key": "Y2"
+},
+{
+"period_key": "Y3"
+},
+{
+"period_key": "Y4"
+},
+{
+"period_key": "Y5"
+}
+]
+}
+]
+}
