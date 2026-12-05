@@ -110,6 +110,11 @@ from finance_context_agent.prompts import (
     system_prompt,
     tool_reminder,
 )
+from finance_context_agent.rankings import (
+    RANKING_ROWS_GAP,
+    RANKING_ROWS_NOTE,
+    wants_rows_ranking,
+)
 from finance_context_agent.routing import (
     FOLLOW_CRITERIA,
     FOLLOW_INSTRUCTIONS,
@@ -6304,6 +6309,24 @@ def build_graph(
             gaps=gaps,
         )
 
+    def _ranking_gate(state: dict[str, Any]) -> dict[str, Any] | None:
+        """Рейтинг строк («самые большие статьи расходов») — честный отказ, без вызовов (шаг 7)."""
+        if state.get("turn_messages") or state.get("nudged"):
+            return None
+        question = str(state.get("question") or "")
+        if not wants_rows_ranking(question, _op_labels(state)):
+            return None
+        logger.info("ranking rows unsupported outcome=refused")
+        return _spoken(
+            _gate_messages(state, question),
+            RANKING_ROWS_NOTE,
+            steps=list(state.get("steps") or []),
+            job_id=str(state.get("job_id") or ""),
+            book_name=str(state.get("book_name") or ""),
+            evidence=list(state.get("evidence") or []),
+            gaps=[RANKING_ROWS_GAP],
+        )
+
     async def model_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
         was_open = bool(state.get("what_if_open"))
         if state.get("operator_labels") is None and not state.get("turn_messages"):
@@ -6318,6 +6341,8 @@ def build_graph(
         state, early = _what_if_gate(state)
         if early is None:
             early = _subject_gate(state)
+        if early is None:
+            early = _ranking_gate(state)
         if early is not None:
             early.setdefault("what_if_open", False)
             early["operator_labels"] = carried_labels

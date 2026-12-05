@@ -91,12 +91,36 @@ class AggregateMention:
     end: int
 
 
+# Рейтинг периодов (шаг 7): «самый большой год» — период максимума, «самый низкий квартал» —
+# минимума. «Слабый», «сильный», «лучший», «худший» зависят от показателя (у долга лучше меньше):
+# направление не угадывается, ``which_without_extremum`` спрашивает его.
+_PERIOD_NOUN = r"(?:год\w*|лет|период\w*|квартал\w*|месяц\w*|year|period|quarter|month)"
+_RANK_PERIOD_WORDS: dict[str, str] = {
+    KIND_ARGMAX: r"самы\w+\s+(?:больш|высок)\w*",
+    KIND_ARGMIN: r"самы\w+\s+(?:маленьк|низк|мал)\w*",
+}
+_RANK_PERIOD: dict[str, re.Pattern[str]] = {
+    kind: re.compile(
+        rf"(?<!\w)(?:{words}\s+{_PERIOD_NOUN}|{_PERIOD_NOUN}\s+{words})(?!\w)", re.IGNORECASE
+    )
+    for kind, words in _RANK_PERIOD_WORDS.items()
+}
+_JUDGEMENT = r"(?:слаб|сильн|лучш|худш)\w*"
+_RANK_JUDGEMENT = re.compile(
+    rf"(?<!\w)(?:(?:самы\w+\s+)?{_JUDGEMENT}\s+{_PERIOD_NOUN}|{_PERIOD_NOUN}\s+самы\w+\s+{_JUDGEMENT})"
+    r"(?!\w)",
+    re.IGNORECASE,
+)
+
+
 def aggregate_mentions(question: str) -> list[AggregateMention]:
     """Слова агрегата по порядку текста; «в каком году» + минимум/максимум — период экстремума."""
     found: list[AggregateMention] = []
     for kind, pattern in _AGGREGATE_WORDS.items():
         for match in pattern.finditer(question):
             found.append(AggregateMention(kind, match.start(), match.end()))
+    for kind, pattern in _RANK_PERIOD.items():
+        found.extend(AggregateMention(kind, m.start(), m.end()) for m in pattern.finditer(question))
     found.sort(key=lambda item: item.start)
     if _WHICH.search(question):
         found = [
@@ -117,7 +141,7 @@ def detect_aggregates(question: str) -> list[str]:
 
 def which_without_extremum(question: str) -> bool:
     """Спрошен период («в каком году …»), а какой экстремум, не названо и условия нет."""
-    match = _WHICH_PERIOD.search(question)
+    match = _WHICH_PERIOD.search(question) or _RANK_JUDGEMENT.search(question)
     return bool(
         match
         and not aggregate_mentions(question)
