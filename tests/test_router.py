@@ -113,16 +113,13 @@ def _lines(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [record.getMessage() for record in caplog.records]
 
 
-def test_the_router_is_on_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    # conftest выключает флаг для тестов правил; значение продукта — без переменной.
-    monkeypatch.delenv("ROUTER_ENABLED", raising=False)
-    assert Settings(_env_file=None).router_enabled is True
+def test_the_router_is_off_by_default() -> None:
+    assert Settings(_env_file=None).router_enabled is False
 
 
-def test_a_blank_router_value_keeps_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("ROUTER_ENABLED", raising=False)
-    assert Settings(_env_file=None, router_enabled="").router_enabled is True
-    assert Settings(_env_file=None, router_enabled="false").router_enabled is False
+def test_a_blank_router_value_keeps_the_default() -> None:
+    assert Settings(_env_file=None, router_enabled="").router_enabled is False
+    assert Settings(_env_file=None, router_enabled="true").router_enabled is True
 
 
 async def test_a_disabled_router_is_never_asked() -> None:
