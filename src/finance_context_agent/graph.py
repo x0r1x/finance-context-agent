@@ -56,6 +56,7 @@ from finance_context_agent.routing import (
     THEN_INSTRUCTIONS,
     RouteChoice,
     build_route,
+    effective_act,
     path_menu_ask,
     path_menu_text,
     second_part,
@@ -1957,10 +1958,11 @@ def build_graph(
             route.metric2 or "-",
             route.kind_decision.get("act"),
         )
-        act = route.kind_decision.get("act")
-        if act == "take":
+        act, taken = effective_act(route.kind_decision)
+        single = route.kind_decision.get("act") == "menu"
+        if act == "take" and not single:
             return await _follow(
-                str(route.kind_decision["key"]),
+                taken,
                 route,
                 state,
                 messages,
@@ -1974,17 +1976,20 @@ def build_graph(
                 catalog=None,
             )
         keys = [key for key in route.kind_decision.get("keys") or [] if key in PATH_LABELS]
-        if act == "menu" and len(keys) == 1:
+        if act == "take":
             # Выбирать нечего: идём единственным путём. Меню показателя спросим, как у выбора
             # человека, а «показателя нет» (chosen=False) — не отказ: ход строки, как у роутера.
             logger.info(
                 "router ask skipped reason=single_option kind=%s kind_top=%.2f",
-                keys[0],
+                taken,
                 route.kind_top,
             )
+            # Показатель, который роутер уже взял, не спрашиваем второй раз; не взял
+            # (меню или промах) — ход показателя смотрит ещё раз, как после выбора человека.
+            reuse = taken != "metric" or route.metric_decision.get("act") == "take"
             return await _follow(
-                keys[0],
-                None,
+                taken,
+                route if reuse else None,
                 state,
                 messages,
                 question=question,

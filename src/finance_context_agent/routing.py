@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 
 from finance_context_agent.clients.ranker import Choice, decide_margin
+
+logger = logging.getLogger(__name__)
 
 # Тексты выбраны прогоном scripts/router_eval.py на настроечной части набора
 # (docs/roadmap.md, фаза 5, шаг 6); менять — только с новым прогоном.
@@ -105,6 +108,29 @@ def build_route(
         definitions=definitions,
         metrics_skipped=metrics_skipped,
     )
+
+
+def effective_act(decision: dict[str, Any]) -> tuple[str, str]:
+    """Во что превращается решение роутера по ``kind``: ``(действие, ключ)``.
+
+    Меню из одного пункта — выбирать нечего, это ``take`` этого пункта. Одно место для агента
+    и для скрипта оценки, чтобы они не расходились. Остальное — как в решении, ключ пуст.
+    """
+    act = str(decision.get("act") or "")
+    if not act:
+        logger.warning("router decision without act")
+        return "miss", ""
+    if act == "take":
+        key = str(decision.get("key") or "")
+        if not key:
+            logger.warning("router take without key")
+            return "miss", ""
+        return "take", key
+    if act == "menu":
+        keys = [key for key in decision.get("keys") or [] if key in PATH_LABELS]
+        if len(keys) == 1:
+            return "take", keys[0]
+    return act, ""
 
 
 def second_part(then: str) -> str:
