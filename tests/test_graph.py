@@ -2909,7 +2909,7 @@ async def test_a_trace_500_is_logged_without_a_step(caplog: pytest.LogCaptureFix
     assert "Книга не найдена." not in text
     assert "500" not in text
     assert "parser_boom" not in text
-    assert snap.values["gaps"] == ["trace:error"]
+    assert snap.values["gaps"] == ["trace:error:parser_boom"]
     assert snap.values["satisfactory"] is False
     assert all(step.get("name") != "trace_dependents" for step in snap.values["steps"])
     assert all(step.get("kind") in {"tool", "verdict"} for step in snap.values["steps"])
@@ -2930,7 +2930,7 @@ async def test_a_building_book_is_not_logged_as_a_trace_failure(
     with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
         snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
     assert snap.values["draft"] == "Книга ещё собирается."
-    assert snap.values["gaps"] == ["report_not_ready"]
+    assert snap.values["gaps"] == ["trace:not_ready"]
     assert all(step.get("name") != "trace_dependents" for step in snap.values["steps"])
     assert "trace dependents failed" not in caplog.text
 

@@ -535,7 +535,7 @@ async def test_one_of_three_that_the_service_failed_on_is_named_and_gapped_singl
 # --- режим «почему» список не считает, но называет -----------------------------------------------
 
 
-async def test_the_why_mode_names_the_metrics_it_did_not_compute() -> None:
+async def test_the_why_mode_counts_every_metric_and_names_the_breakdown_it_did_not_build() -> None:
     from tests import test_why_metric as why
 
     fas = why._fas()
@@ -544,8 +544,10 @@ async def test_the_why_mode_names_the_metrics_it_did_not_compute() -> None:
     ranker = FakeRanker().push("books", BOOKS).push_route("metric", then="why", metric=why.METRIC)
     snap = await why._ask(fas, "Почему net_debt_ebitda такой и какой ICR?", ranker, ScriptedModel())
     text = snap.values["draft"]
-    # Разложение «почему» по первому показателю есть, ICR назван в вопросе и не посчитан.
-    assert "Показатели icr в этом ответе не посчитаны: спросите про них отдельно." in text
-    assert "metrics_not_shown:icr" in snap.values["gaps"]
-    assert _ratio_metrics(fas) == [[why.METRIC]]
+    # Шаг 9: у каждой части свой разбор в пределах бюджета. Первому он есть, у ICR — значения и
+    # названная причина, почему разбора нет (на второй разбор не хватает времени хода).
+    assert "Разбор «почему» для icr не строил" in text
+    assert "trace_chain:icr:skipped" in snap.values["gaps"]
+    assert _ratio_metrics(fas) == [[why.METRIC], ["icr"]]
+    assert "metrics_not_shown:icr" not in snap.values["gaps"]
     assert snap.values["satisfactory"] is False

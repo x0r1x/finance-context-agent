@@ -707,3 +707,11 @@ def mode_books_note(names: list[str], open_name: str) -> tuple[str, str]:
     text = f"Разбор «почему» делаю по {where}, {word} {listed} не учёл."
     gap = "part_book_unsupported_mode:" + ", ".join(book_key(name) for name in names)
     return text, gap
+
+
+def blank_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    """Текст вопроса, где отрезки предметов заменены пробелами: смещения не меняются."""
+    chars = list(text)
+    for start, end in spans:
+        chars[start:end] = " " * (end - start)
+    return "".join(chars)
