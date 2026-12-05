@@ -34,6 +34,12 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
         "user_question": "",
         "asked_questions": [],
         "metric_declined": False,
+        # Гипотеза «если ставка 12%» вырезана из вопроса этого хода (``AgentState.what_if``).
+        "what_if": False,
+        "what_if_clauses": [],
+        # Подписи предметов вопроса для слов-операторов: ``None`` — в этом ходе ещё не искали.
+        "operator_labels": None,
+        "operator_metrics": [],
         # Выбор пути из меню роутера действует один ход (ask_user ставит его после этого вызова).
         "route": {},
         # Прошлый ход, одобренный в этом ходе (``AgentState.turn_prior``): новый ход без него.

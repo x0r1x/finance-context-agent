@@ -23,6 +23,9 @@ _BLANK_INTS = (
     "catalog_search_limit",
     "precedent_depth",
     "dependent_depth",
+    "trace_deep_depth",
+    "trace_chain_rows",
+    "trace_chain_inputs",
     "max_dependent_rows",
     "dependent_observation_limit",
     "compare_books_max",
@@ -162,6 +165,12 @@ class Settings(BaseSettings):
     catalog_search_limit: int = Field(default=32, ge=1, le=100)
     precedent_depth: int = Field(default=2, ge=0, le=3)
     dependent_depth: int = Field(default=2, ge=1, le=3)
+    # Цепочка «откуда цифра» (фаза 6в, шаг 8): глубина обхода входов одним вызовом парсера
+    # (парсер принимает до 32), сколько строк цепочки названо в ответе и у скольки входов
+    # показателя сервиса анализа цепочка идёт отдельной трассой парсера (``chain_worst``).
+    trace_deep_depth: int = Field(default=8, ge=2, le=32)
+    trace_chain_rows: int = Field(default=12, ge=1, le=40)
+    trace_chain_inputs: int = Field(default=3, ge=1, le=8)
     max_dependent_rows: int = Field(default=4, ge=1, le=8)
     dependent_observation_limit: int = Field(default=8, ge=1, le=48)
     langgraph_strict_msgpack: bool = True
@@ -331,6 +340,40 @@ class Settings(BaseSettings):
             return 0.0
         return self.parser_timeout_sec + phrases * self.ranker_timeout_sec
 
+    def chain_worst(self, inputs: int) -> float:
+        """Добавка цепочки «откуда цифра» для показателя, секунды (фаза 6в, шаг 8).
+
+        Слагаемые: каталог строк для подписей (PARSER_TIMEOUT_SEC) и по одной трассе парсера на
+        каждый из ``inputs`` входов показателя (PARSER_TIMEOUT_SEC; глубину задаёт параметр
+        вызова, лишних вызовов она не стоит). Чисел у входов цепочка не читает. Цепочка по строке
+        (не показателю) вызовов не добавляет: тот же один вызов трассы, что и без неё.
+        """
+        return self.parser_timeout_sec * (1 + max(inputs, 0))
+
+    def why_worst(self) -> float:
+        """Вызовы сервиса анализа, которые стоит разбор показателя («почему», цепочка, вклады).
+
+        След показателя, замечания книги и названия правил: три вызова (FAS_WAIT_SEC каждый).
+        """
+        return 3 * self.fas_wait_sec
+
+    def sections_limit(
+        self, metrics: int, steps: int = 1, free: int = 1, rows: int = 0, books: int = 0
+    ) -> int:
+        """Сколько показателей списка из ``metrics`` получают секцию трассы (цепочку «откуда» или
+        вклады): наибольшее число, при котором худший случай хода короче блокировки чата.
+
+        Секция стоит ``why_worst`` и ``chain_worst`` (``metric_list_worst(chain=k)``). Первая
+        секция есть всегда: потолок списка (``metric_list_limit(chain=True)``) считает её.
+        """
+        count = 1
+        while count < metrics and (
+            self.metric_list_worst(metrics, steps, free, rows, books, 0, count + 1)
+            < self.lock_ttl_sec
+        ):
+            count += 1
+        return count
+
     def metric_list_worst(
         self,
         metrics: int,
@@ -339,6 +382,7 @@ class Settings(BaseSettings):
         rows: int = 0,
         books: int = 0,
         periods: int = 0,
+        chain: int | bool = 0,
     ) -> float:
         """Худший случай хода с ``metrics`` показателями в вопросе, секунды.
 
@@ -352,7 +396,13 @@ class Settings(BaseSettings):
           один вопрос (``MAX_OPTIONS``), иначе один. Показатели, найденные кодом (названные в
           вопросе дословно, первый среди них; ``free`` — их число), шагов цикла не стоят: шаг
           нужен на каждый остальной и один на «больше нет», то есть ``max(metrics - free + 1, 0)``
-          шагов.
+          шагов;
+        - подписи предметов для слов-операторов (``trace_words.subject_labels``): каталог строк
+          читается ещё раз (PARSER_TIMEOUT_SEC), только когда в тексте вопроса мог быть оператор.
+          Вопрос с «откуда» (``chain``) всегда кандидат, и этот вызов закладывается; вопросы с
+          гипотезой или «связан» потолок списка не меняют (в них один показатель или строка);
+        - ``chain`` — число показателей с секцией трассы (цепочка «откуда» или вклады):
+          ``why_worst`` и ``chain_worst`` на каждую.
         """
         loops = max(metrics - free + 1, 0)
         calls = metrics if metrics > 1 else 0
@@ -366,17 +416,28 @@ class Settings(BaseSettings):
             + self.rows_worst(rows)
             + self.books_worst(books)
             + self.periods_worst(periods, metrics + rows)
+            + int(chain) * (self.why_worst() + self.chain_worst(self.trace_chain_inputs))
+            # Подписи для слов-операторов: каталог строк ещё раз; вопрос с «откуда» всегда
+            # кандидат, поэтому цепочка закладывает его.
+            + (self.parser_timeout_sec if chain else 0.0)
         )
 
     def metric_list_limit(
-        self, steps: int = 1, free: int = 1, rows: int = 0, books: int = 0, periods: int = 0
+        self,
+        steps: int = 1,
+        free: int = 1,
+        rows: int = 0,
+        books: int = 0,
+        periods: int = 0,
+        chain: bool = False,
     ) -> int:
         """Потолок показателей в одном вопросе: наибольшее n, при котором худший случай короче
         блокировки чата (минимум 1: первый показатель считается всегда). Числа в настройках нет.
         ``rows`` — строки того же вопроса, ``books`` — другие книги частей: их время уже занято
-        (``rows_worst``, ``books_worst``)."""
+        (``rows_worst``, ``books_worst``); ``chain`` — вопрос просит цепочку до вводных
+        (``chain_worst``)."""
         return self._largest_under_lock(
-            1, lambda n: self.metric_list_worst(n, steps, free, rows, books, periods)
+            1, lambda n: self.metric_list_worst(n, steps, free, rows, books, periods, chain)
         )
 
     def _largest_under_lock(self, start: int, worst: Callable[[int], float]) -> int:
@@ -388,23 +449,23 @@ class Settings(BaseSettings):
             count += 1
         return count
 
-    def part_books_limit(self, steps: int = 1, periods: int = 0) -> int:
+    def part_books_limit(self, steps: int = 1, periods: int = 0, chain: bool = False) -> int:
         """Потолок других книг в частях вопроса: наибольшее число, при котором ход с одним
         показателем короче блокировки чата. Строки потом получают потолок поверх занятого книгами
         времени (``metric_rows_limit(steps, 1, books)``). 0 — книгам места нет: книга сверх
         потолка не открывается, часть называется в ответе с gap ``part_book_ceiling``."""
         return self._largest_under_lock(
-            0, lambda n: self.metric_list_worst(1, steps, 1, 0, n, periods)
+            0, lambda n: self.metric_list_worst(1, steps, 1, 0, n, periods, chain)
         )
 
     def metric_rows_limit(
-        self, steps: int = 1, free: int = 1, books: int = 0, periods: int = 0
+        self, steps: int = 1, free: int = 1, books: int = 0, periods: int = 0, chain: bool = False
     ) -> int:
         """Потолок строк рядом с показателем: наибольшее число строк, при котором ход с одним
         показателем (минимум, который считается всегда) короче блокировки чата. 0 — строкам
         места нет: их вопрос называет, но не показывает."""
         return self._largest_under_lock(
-            0, lambda n: self.metric_list_worst(1, steps, free, n, books, periods)
+            0, lambda n: self.metric_list_worst(1, steps, free, n, books, periods, chain)
         )
 
     @model_validator(mode="after")

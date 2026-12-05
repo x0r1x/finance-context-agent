@@ -175,7 +175,7 @@ _OPERATORS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 # Слова «порог»: без числа в вопросе порог берётся из книги или спрашивается, но только при них:
 # «что больше: DSCR или ICR» условием не становится.
-_THRESHOLD_WORDS = re.compile(
+THRESHOLD_WORDS = re.compile(
     r"(?<!\w)(?:порог\w*|норм[аыуе]|нормат\w*|ковенант\w*|covenant\w*|threshold|limit\w*|лимит\w*|"
     r"допущен\w*|assumption\w*|target|floor|минимальн\w*\s+\w+\s+из)(?!\w)",
     re.IGNORECASE,
@@ -236,7 +236,7 @@ def _condition_at(question: str, op: str, match: re.Match[str]) -> Condition:
             op, _clean(anywhere.group(1)), SOURCE_QUESTION, percent=anywhere.group(2) == "%",
             start=match.start(), end=match.end(),
         )
-    if _THRESHOLD_WORDS.search(question):
+    if THRESHOLD_WORDS.search(question):
         phrase = re.split(r"[?.!;]", rest, maxsplit=1)[0].strip()
         return Condition(
             op, None, SOURCE_BOOK if phrase else SOURCE_NONE, phrase,
@@ -276,7 +276,7 @@ def detect_conditions(question: str) -> list[Condition]:
             "", _clean(bare.group(1)), SOURCE_QUESTION, percent=bare.group(2) == "%",
             start=bare.start(), end=bare.end(),
         )]
-    if _THRESHOLD_WORDS.search(question) and re.search(
+    if THRESHOLD_WORDS.search(question) and re.search(
         r"нарушает|нарушен|violat|breach", question, re.IGNORECASE
     ):
         return [Condition("", None, SOURCE_NONE)]
