@@ -116,6 +116,9 @@ Active only when `FAS_BASE_URL` is set. Without it the agent answers from the bo
 | `DEPENDENT_DEPTH` | `2` | Dependent graph depth for an influence question, from 1 to 3 |
 | `MAX_DEPENDENT_ROWS` | `4` | Dependent rows for an influence question, from 1 to 8 |
 | `DEPENDENT_OBSERVATION_LIMIT` | `8` | Observations requested per dependent row, from 1 to 48 |
+| `TRACE_DEEP_DEPTH` | `8` | Depth of the chain for a "where does this number come from" question, from 2 to 32 |
+| `TRACE_CHAIN_ROWS` | `12` | Rows named in such a chain, from 1 to 40 |
+| `TRACE_CHAIN_INPUTS` | `3` | Inputs of an analysis metric whose chain is walked to the inputs, from 1 to 8 |
 | `LANGGRAPH_STRICT_MSGPACK` | `true` | Strict checkpoint serialization |
 
 Copy `.env.example` to `.env` to override a default. `uv run` and Compose both read that file. The file is optional for Compose. A blank value keeps the default. A value in the file replaces the default. A number outside the range in the table stops the process at startup. The process environment wins over `.env`. In Compose, `REDIS_URL` and `REDIS_PASSWORD` come from the shell, not from this file; an unset `REDIS_URL` is `redis://:devpassword@agent-redis:6379/0`. Inside the container, loopback hosts of the parser, the model, and the ranker become `host.docker.internal`.
