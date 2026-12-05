@@ -337,7 +337,8 @@ async def test_the_place_reply_reads_the_row_of_that_place(
     assert value in snap.values["draft"] and other not in snap.values["draft"]
     # Исходный вопрос, без пометки о неудаче: пауза не оставляет gap после ответа.
     assert snap.values["question"] == "загрузка отеля"
-    assert snap.values["gaps"] == []
+    # Значение из контекста книги без цитаты ячейки: причина названа (#31), другой gap не остаётся.
+    assert snap.values["gaps"] == ["citation:none"]
     assert "ask answered kind=row_place choice=place via=code" in _infos(caplog)
 
 

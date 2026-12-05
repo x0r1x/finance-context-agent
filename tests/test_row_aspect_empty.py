@@ -185,7 +185,8 @@ async def test_adjustments_on_one_row_and_no_formula_on_another_show_the_table()
     text = snap.values["draft"]
     assert "=7" in text
     assert "введённое значение" not in text
-    assert _gaps(snap) == []
+    # Таблица без цитат: неудовлетворительно с названной причиной (#31).
+    assert _gaps(snap) == ["citation:none"]
 
 
 async def test_an_unknown_cause_does_not_claim_a_typed_value() -> None:
@@ -197,7 +198,7 @@ async def test_an_unknown_cause_does_not_claim_a_typed_value() -> None:
     text = snap.values["draft"]
     assert "17" in text
     assert "введённое значение" not in text
-    assert _gaps(snap) == ["aspect_empty:formula"]
+    assert _gaps(snap) == ["aspect_empty:formula", "citation:none"]
 
 
 # --- таблица аспекта есть хотя бы для одной строки ----------------------------------------------

@@ -176,14 +176,23 @@ def literals_calculation(labels: Iterable[Any]) -> dict[str, Any]:
 
 
 def first_with_note(
-    first: dict[str, Any], messages: list[dict[str, Any]], note: str, gap: str
+    first: dict[str, Any],
+    messages: list[dict[str, Any]],
+    note: str,
+    gap: str,
+    labels: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Ответ по первому показателю, а к нему строка о том, чего не дали, и gap."""
+    """Ответ по первому показателю, а к нему строка о том, чего не дали, и gap.
+
+    ``labels`` — подписи из данных, которые код вписал в ``note`` (см. ``_say``): их цифры
+    сверка не принимает за числа без источника.
+    """
     text = f"{first['draft']}\n\n{note}"
     noted = dict(first)
     noted["draft"] = text
     noted["messages"] = [*messages, {"role": "assistant", "content": text}]
     noted["gaps"] = [*list(first.get("gaps") or []), gap]
+    noted["shown_labels"] = [*list(first.get("shown_labels") or []), *(labels or [])]
     return noted
 
 
@@ -564,9 +573,14 @@ def slot_clarification(
     """
     lines: list[str] = []
     gaps: list[str] = []
+    said: list[str] = []
     for slot, (lacking, values) in rest.ambiguous.items():
         names = ", ".join(
             f"«{item[4:]}»" if item.startswith("row:") else item.upper() for item in lacking
+        )
+        # Значения и названия вписал код в текст: сверка не принимает их за числа без источника.
+        said.extend(
+            [*values, *(item[4:] if item.startswith("row:") else item.upper() for item in lacking)]
         )
         logger.info(
             "router part clarify slot=%s parts=%d values=%d", slot, len(lacking), len(values)
@@ -577,7 +591,8 @@ def slot_clarification(
             f"относится каждое. Для {names} значения нет: напишите его рядом с каждой частью."
         )
         gaps.append(f"part_slot_ambiguous:{slot}")
-    return ask_text_payload(state, messages, "\n\n".join(lines), gaps, job_id, book_name)
+    text = "\n\n".join(lines)
+    return ask_text_payload(state, messages, text, gaps, job_id, book_name, said)
 
 
 def ask_text_payload(
@@ -587,8 +602,12 @@ def ask_text_payload(
     gaps: list[str],
     job_id: str,
     book_name: str,
+    labels: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Ответ-уточнение обычным текстом (как ``dual_clarification``): ход закончен, ask нет."""
+    """Ответ-уточнение обычным текстом (как ``dual_clarification``): ход закончен, ask нет.
+
+    ``labels`` — подписи из данных и вопроса, которые код вписал в ``text`` (см. ``_say``).
+    """
     return {
         "messages": [*messages, {"role": "assistant", "content": text}],
         "turn_messages": [],
@@ -600,6 +619,7 @@ def ask_text_payload(
         "brief_values": [],
         "evidence": list(state.get("evidence") or []),
         "gaps": gaps,
+        "shown_labels": list(labels or []),
         "nudge_now": False,
         "outside": False,
         "summary_nudged": True,
@@ -729,10 +749,11 @@ def in_book(reply: dict[str, Any], book: PartBook, job_id: str, book_name: str) 
     return out
 
 
-def ask_note(metric: str, subject: str, book: str = "") -> tuple[str, str]:
+def ask_note(metric: str, subject: str, book: str = "") -> tuple[str, str, list[str]]:
     """Вопрос сервиса у не первой части или из другой книги паузой не становится.
 
-    Результат: ``(строка, gap)``.
+    Результат: ``(строка, gap, подписи)``: подписи — то, что код вписал в строку из данных (см.
+    ``_say``): имя показателя по числу вхождений, понятие, имя книги.
 
     Одно место для ``_first_part`` и цикла остальных показателей. ``book`` — имя книги, если часть
     читалась не из открытой.
@@ -742,7 +763,8 @@ def ask_note(metric: str, subject: str, book: str = "") -> tuple[str, str]:
         f"Для {metric}{where} сервис анализа спрашивает, какая строка соответствует "
         f"понятию «{subject}»: спросите про {metric}{' по этой книге' if book else ''} отдельно."
     )
-    return text, f"metric_needs_input:{metric}"
+    labels = [metric, metric, subject, *([book] if book else [])]
+    return text, f"metric_needs_input:{metric}", labels
 
 
 # --- Строки: подпись, которая называет показатель ---
