@@ -5,6 +5,6 @@
 {"id": "t1", "part": "tune", "question": "Дай DSCR и ICR и сравни их", "book": "demo-north.xlsx", "kind": "metric", "then": "compare", "metric": "dscr", "metric2": "icr", "group": "two_intents"}
 {"id": "o1", "part": "tune", "question": "Привет, как дела?", "book": "demo-north.xlsx", "kind": "other", "group": "off_topic"}
 {"id": "n1", "part": "tune", "question": "Чему равен DSCR?", "book": "", "kind": "metric", "group": "no_data"}
-{"id": "f1", "part": "tune", "question": "А почему так?", "book": "demo-north.xlsx", "kind": "why", "prior": "Каков DSCR проекта Север?", "group": "followup"}
+{"id": "f1", "part": "tune", "question": "А почему так?", "book": "demo-north.xlsx", "kind": "why", "prior": "Каков DSCR проекта Север?", "group": "followup", "needs_prior": true}
 {"id": "p1", "part": "tune", "question": "Какое значение у коэффициента DSCR в проекте Север?", "book": "demo-north.xlsx", "kind": "metric", "metric": "dscr", "paraphrase_of": "k1", "group": "paraphrase"}
 {"id": "c1", "part": "control", "question": "Что лежит в книге Север?", "book": "demo-north.xlsx", "kind": "overview", "group": "kind"}
