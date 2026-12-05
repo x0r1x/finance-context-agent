@@ -84,6 +84,18 @@ async def test_a_named_row_with_the_metric_name_asks_which_one(
     assert snap.values["steps"] == []
 
 
+async def test_a_single_option_path_menu_asks_metric_or_row_like_a_take() -> None:
+    # Меню пути из одного пункта — принятие (``effective_act``): тот же вопрос про строку.
+    ranker = FakeRanker().push("books", BOOKS).push_route(
+        "metric", metric="dscr", kind_probabilities={"metric": 0.50, "other": 0.20}
+    )
+    graph = _graph(ranker, fas=_fas(), parser=_book(DSCR_ROW))
+    snap = await _ask(graph, ASK_ROW)
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["kind"] == ROUTE_PICK
+    assert [kind for kind, _ in _options(snap)] == ["metric", "row"]
+
+
 async def test_the_menu_is_asked_without_the_model_and_without_a_second_clm_question() -> None:
     ranker = _router()
     model = ScriptedModel()

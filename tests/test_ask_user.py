@@ -617,6 +617,15 @@ async def test_another_service_error_closes_the_pause_with_its_code(
     assert f"code={error.code}" in refused[0].getMessage()
 
 
+async def test_a_refusal_without_a_code_has_no_empty_brackets() -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_error = FasError(422, "")
+    snap = await _reply(graph, "1")
+    assert snap.values["draft"] == "Сервис анализа отказал."
+
+
 @pytest.mark.parametrize(
     "error",
     [FasError(503, "unavailable", unavailable=True), FasPending(504, "deadline_exceeded")],

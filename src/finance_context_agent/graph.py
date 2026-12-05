@@ -1998,7 +1998,7 @@ def build_graph(
                     exc.code or "-",
                 )
                 return kept_open(
-                    f"Не удалось записать выбор ({exc.code}). Ответьте ещё раз.",
+                    f"Не удалось записать выбор{_code_note(exc.code)}. Ответьте ещё раз.",
                     f"error_{exc.status}",
                     exc.code,
                 )
@@ -2012,7 +2012,7 @@ def build_graph(
             )
             return refused(
                 str(exc.code or "-"),
-                f"Сервис анализа отказал ({exc.code}).",
+                f"Сервис анализа отказал{_code_note(exc.code)}.",
                 log_reason="refused",
             )
         if outcome.status == "rejected":
@@ -2030,7 +2030,9 @@ def build_graph(
                     outcome.code,
                 )
             return kept_open(
-                f"Сервис анализа не принял выбор ({outcome.code}).", outcome.status, outcome.code
+                f"Сервис анализа не принял выбор{_code_note(outcome.code)}.",
+                outcome.status,
+                outcome.code,
             )
         if outcome.status == "not_loaded":
             return kept_open(
@@ -2057,7 +2059,7 @@ def build_graph(
             # Новый исход, которого здесь не знают, записью не считаем.
             logger.error("fas decision unknown outcome job_id=%s status=%s", job_id, outcome.status)
             return kept_open(
-                f"Не удалось записать выбор ({outcome.status}). Ответьте ещё раз.",
+                f"Не удалось записать выбор{_code_note(outcome.status)}. Ответьте ещё раз.",
                 outcome.status,
                 outcome.code,
             )
@@ -3797,23 +3799,23 @@ def build_graph(
             route.kind_decision.get("act"),
         )
         act, taken = effective_act(route.kind_decision)
-        # Меню из одного пункта ``effective_act`` считает принятием, но показатель и вопрос
-        # «показатель или строка» у него свои (ниже).
+        # Меню из одного пункта ``effective_act`` считает принятием: вопрос «показатель или
+        # строка» у него тот же; остальное (``chosen=False``, допущение) — в своей ветке ниже.
         single = route.kind_decision.get("act") == "menu"
+        catalog = None
+        if act == "take" and taken in ("metric", "why", "compare"):
+            asked, catalog = await _metric_or_row(
+                route,
+                state,
+                messages,
+                kind=taken,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+            )
+            if asked is not None:
+                return carried(asked)
         if act == "take" and not single:
-            catalog = None
-            if taken in ("metric", "why", "compare"):
-                asked, catalog = await _metric_or_row(
-                    route,
-                    state,
-                    messages,
-                    kind=taken,
-                    question=question,
-                    job_id=job_id,
-                    book_name=book_name,
-                )
-                if asked is not None:
-                    return carried(asked)
             followed_path = await _follow(
                 taken,
                 route,
@@ -3856,7 +3858,7 @@ def build_graph(
                 prior_answer=prior_answer,
                 owner=owner,
                 config=config,
-                catalog=None,
+                catalog=catalog,
                 chosen=False,
                 then=route.then,
                 metric2=route.metric2,
@@ -6175,6 +6177,11 @@ def _absence_reason(rows: list[dict[str, Any]], period_ids: list[str]) -> str:
         else:
             reasons.append("нет значения")
     return f" ({', '.join(dict.fromkeys(reasons))})" if reasons else ""
+
+
+def _code_note(code: Any) -> str:
+    """Код в скобках для текста ответа; пустой код — без скобок (в логе он ``-``)."""
+    return f" ({code})" if code else ""
 
 
 def _say(template: str, **labels: str) -> tuple[str, list[str]]:
