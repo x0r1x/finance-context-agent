@@ -1844,3 +1844,70 @@ def test_then_note_and_unmet_for_llm_say_nothing_about_then_none(
         noted = _unmet_for_llm({}, {}, ("why", "no_book", "none"))
     assert noted["gaps"] == ["then_unanswered:why"]
     assert not any("then=none" in line for line in _lines(caplog))
+
+
+# --- Меню из одного пункта: одно решение для агента и скрипта оценки ------------------------
+
+_ONE_KEY_PROBABILITIES = {"row": 0.50, "metric": 0.20, "other": 0.10}
+
+
+def test_a_menu_of_one_key_is_a_take_of_that_key() -> None:
+    from finance_context_agent.clients.ranker import Margins, decide_margin
+    from finance_context_agent.routing import effective_act
+
+    # Пороги 0.55 / 0.15 / 0.25: лидер row=0.50 ниже порога принятия, остальные ниже порога меню.
+    margins = Margins.from_settings(Settings(_env_file=None))
+    decision = decide_margin({"row": 0.50, "metric": 0.20, "other": 0.10}, set(KIND_CRITERIA),
+                             menu_open=False, margins=margins)
+    assert decision == {"act": "menu", "keys": ["row"]}
+    assert effective_act(decision) == ("take", "row")
+
+
+@pytest.mark.parametrize(
+    ("decision", "expected"),
+    [
+        ({"act": "take", "key": "why"}, ("take", "why")),
+        ({"act": "menu", "keys": ["row", "metric"]}, ("menu", "")),
+        ({"act": "menu", "keys": []}, ("menu", "")),
+        ({"act": "menu", "keys": ["weird"]}, ("menu", "")),
+        ({"act": "miss"}, ("miss", "")),
+        ({}, ("miss", "")),
+    ],
+)
+def test_effective_act_leaves_everything_else_as_it_was(decision, expected) -> None:
+    from finance_context_agent.routing import effective_act
+
+    assert effective_act(decision) == expected
+
+
+async def test_a_single_metric_option_follows_the_metric_the_router_already_took() -> None:
+    # Роутер выбрал и путь (единственный пункт меню), и показатель: второй раз его не спрашиваем.
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("metric", kind_probabilities=_SINGLE_METRIC, metric="dscr",
+                    metric_probabilities={"dscr": 0.90, "icr": 0.05})
+    )
+    snap = await _ask(_graph(ranker, fas=_fas()), "Какой DSCR?")
+    assert snap.next == ()
+    assert "| 2016 | 1.88 |" in snap.values["draft"]
+    assert len(ranker.calls) == 2
+
+
+def test_a_decision_without_an_act_is_a_warned_miss(caplog: pytest.LogCaptureFixture) -> None:
+    from finance_context_agent.routing import effective_act
+
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.routing"):
+        assert effective_act({}) == ("miss", "")
+    assert "router decision without act" in _lines(caplog)
+
+
+@pytest.mark.parametrize("decision", [{"act": "take"}, {"act": "take", "key": ""}])
+def test_a_take_without_a_key_is_a_warned_miss(
+    caplog: pytest.LogCaptureFixture, decision: dict[str, Any]
+) -> None:
+    from finance_context_agent.routing import effective_act
+
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.routing"):
+        assert effective_act(decision) == ("miss", "")
+    assert "router take without key" in _lines(caplog)

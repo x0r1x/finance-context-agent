@@ -81,6 +81,7 @@ def _record(rid: str, kind: str, **extra: Any) -> dict[str, Any]:
         "paraphrase_of": "",
         "period": "",
         "prior": "",
+        "needs_prior": False,
         "group": "kind",
         **extra,
     }
@@ -598,3 +599,153 @@ def test_the_json_names_status_and_reason_per_id() -> None:
     assert saved["status"] == "routed" and saved["unscored"] == {"metric": "no_book"}
     crashed = router_eval.answers_by_id(records, {"r1": router_eval.Answer(None, "crash")})
     assert crashed["r1"] == {"status": "crash", "unscored": {}}
+
+
+# --- Меню из одного пункта: для оценки это принятие, как у агента ---------------------------
+
+
+def _single_menu_route(key: str) -> RouteChoice:
+    from finance_context_agent.clients.ranker import decide_margin
+
+    route = _route(key, act="menu")
+    route.kind_decision = decide_margin(
+        {key: 0.50, "other": 0.20},
+        set(KIND_CRITERIA),
+        menu_open=False,
+        margins=Margins.from_settings(Settings(_env_file=None)),
+    )
+    assert route.kind_decision == {"act": "menu", "keys": [key]}
+    return route
+
+
+def test_a_single_option_menu_is_a_right_take_not_an_extra_menu() -> None:
+    records = [_record("r1", "row")]
+    total = router_eval.score(records, {"r1": _single_menu_route("row")})["total"]
+    assert (total["kind_ok"], total["wrong"], total["menu"], total["menu_extra"]) == (1, 0, 0, 0)
+
+
+def test_a_single_option_menu_is_a_wrong_route_when_the_kind_differs() -> None:
+    records = [_record("r1", "metric", clarify=True)]
+    total = router_eval.score(records, {"r1": _single_menu_route("row")})["total"]
+    assert (total["kind_ok"], total["wrong"], total["menu_right"]) == (0, 1, 0)
+
+
+@pytest.mark.parametrize("state", ["routed_without_route", "missing"])
+def test_an_incomplete_run_is_never_exit_zero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: str
+) -> None:
+    async def fake_run(records, **_kwargs):
+        answers = {}
+        for item in records:
+            if item["id"] == "k1" and state == "missing":
+                continue
+            route = None if item["id"] == "k1" else _route(item["kind"])
+            answers[item["id"]] = router_eval.Answer(route, "routed")
+        return router_eval.Run(answers)
+
+    monkeypatch.setattr(router_eval, "run_routes", fake_run)
+    monkeypatch.setenv("OUT_DIR", str(tmp_path))
+    assert router_eval.main([str(SAMPLE)]) == 3
+
+
+def _prior_record(rid: str, **extra: Any) -> dict[str, Any]:
+    return _record(rid, "metric", metric="dscr", prior="Какой DSCR в 2026?", **extra)
+
+
+def test_continuations_are_outside_every_share_and_reported_apart() -> None:
+    records = [_record("r1", "row"), _prior_record("r2", needs_prior=True, clarify=False)]
+    routes = {"r1": _route("row"), "r2": _route("metric", act="menu")}
+    result = router_eval.score(records, routes)
+    total = result["total"]
+    assert total["continuations"] == 1
+    assert (total["routed"], total["kind_ok"], total["menu_extra"], total["clarify_false"]) == (
+        1, 1, 0, 1,
+    )
+    report = router_eval.format_report(result, "tune")
+    assert "продолжения — 1, не оцениваются" in report
+
+
+def test_needs_prior_without_a_prior_is_an_input_error(tmp_path: Path) -> None:
+    path = _write(tmp_path, _row(needs_prior=True))
+    with pytest.raises(router_eval.EvalInputError, match="line 1"):
+        router_eval.load_questions(path)
+
+
+def test_every_row_with_a_prior_is_marked_either_way() -> None:
+    # Правило, не список id: у строки с prior есть needs_prior или явное prior_needed=false.
+    records = router_eval.load_questions(router_eval.DEFAULT_QUESTIONS)
+    with_prior = [item for item in records if item["prior"]]
+    assert with_prior
+    for item in with_prior:
+        assert item["needs_prior"] or item["prior_checked"], item["id"]
+    assert all(item["prior"] for item in records if item["needs_prior"])
+    assert any(item["needs_prior"] for item in with_prior)
+
+
+def test_a_row_with_a_prior_and_no_mark_is_an_input_error(tmp_path: Path) -> None:
+    path = _write(tmp_path, _row(prior="Какой DSCR?"))
+    with pytest.raises(router_eval.EvalInputError, match="line 1"):
+        router_eval.load_questions(path)
+
+
+def test_prior_needed_false_is_a_valid_mark_and_true_is_not(tmp_path: Path) -> None:
+    ok = router_eval.load_questions(_write(tmp_path, _row(prior="Какой DSCR?", prior_needed=False)))
+    assert ok[0]["needs_prior"] is False and ok[0]["prior_checked"] is True
+    for bad in ({"prior_needed": True}, {"prior_needed": False, "needs_prior": True}):
+        path = _write(tmp_path, _row(prior="Какой DSCR?", **bad))
+        with pytest.raises(router_eval.EvalInputError, match="line 1"):
+            router_eval.load_questions(path)
+
+
+def test_pairs_with_a_continuation_are_named_in_the_report() -> None:
+    original = _prior_record("o1", needs_prior=True)
+    paraphrase = _prior_record("p1", needs_prior=True, paraphrase_of="o1", group="paraphrase")
+    plain = _record("o2", "row")
+    plain_para = _record("p2", "row", paraphrase_of="o2", group="paraphrase")
+    routes = {
+        "o1": _route("metric"), "p1": _route("metric"), "o2": _route("row"), "p2": _route("row"),
+    }
+    result = router_eval.score([original, paraphrase, plain, plain_para], routes)
+    robust = result["robustness"]
+    assert robust["pairs"] == 1
+    assert robust["continuation_pairs"] == ["p1"]
+    assert "пар с продолжением: 1 (p1)" in router_eval.format_report(result, "tune")
+
+
+def test_unscored_metric_of_a_continuation_does_not_change_the_exit_code(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    async def fake_run(records, **_kwargs):
+        answers = {}
+        for item in records:
+            unscored = {"metric": "no_book"} if item["needs_prior"] else {}
+            answers[item["id"]] = router_eval.Answer(_route(item["kind"]), "routed", unscored)
+        return router_eval.Run(answers)
+
+    monkeypatch.setattr(router_eval, "run_routes", fake_run)
+    monkeypatch.setenv("OUT_DIR", str(tmp_path))
+    assert router_eval.main([str(SAMPLE)]) == 0
+
+
+def test_a_clm_error_on_a_continuation_is_still_exit_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    async def fake_run(records, **_kwargs):
+        return router_eval.Run(
+            {
+                item["id"]: router_eval.Answer(
+                    None if item["needs_prior"] else _route(item["kind"]),
+                    "clm_error" if item["needs_prior"] else "routed",
+                )
+                for item in records
+            }
+        )
+
+    monkeypatch.setattr(router_eval, "run_routes", fake_run)
+    monkeypatch.setenv("OUT_DIR", str(tmp_path))
+    assert router_eval.main([str(SAMPLE)]) == 1
+
+
+def test_the_report_names_the_denominator_of_every_share() -> None:
+    result = router_eval.score([_record("r1", "row")], {"r1": _route("row")})
+    assert "Знаменатели" in router_eval.format_report(result, "tune")
