@@ -125,12 +125,13 @@ async def run_tool(
             settings=settings,
         )
         result = outcome.get("result")
-        failed = isinstance(result, dict) and (
-            bool(result.get("error")) or result.get("ok") is False
-        )
+        # Сбой — само наличие ключа error: пустой код (503 {"error": ""}) тоже сбой.
+        failed = isinstance(result, dict) and ("error" in result or result.get("ok") is False)
         verdict = "error" if failed else "ok"
     except ParserError as exc:
-        logger.warning("tool parser failure name=%s status=%s code=%s", name, exc.status, exc.code)
+        logger.warning(
+            "tool parser failure name=%s status=%s code=%s", name, exc.status, exc.code or "-"
+        )
         outcome = {"result": _parser_failure(exc)}
         verdict = "parser_failure"
     # Без аргументов: в них бывает текст запроса пользователя (search_rows.query).

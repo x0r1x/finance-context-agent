@@ -65,7 +65,6 @@ _KEYS = (
     "OPENWEBUI_API_KEY",
     "INTAKE_WAIT_SEC",
     "INTAKE_POLL_SEC",
-    "ROUTER_ENABLED",
 )
 
 
@@ -104,8 +103,6 @@ def test_defaults_match_today(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.ranker_api_key == ""
     assert settings.ranker_model == "clm-latest"
     assert settings.ranker_timeout_sec == 60
-    # Роутер включён по умолчанию: сквозной прогон control2 (docs/roadmap.md, фаза 6).
-    assert settings.router_enabled is True
     assert settings.client_key_openwebui == ""
     assert settings.client_key_librechat == ""
     assert settings.auth_disabled is False

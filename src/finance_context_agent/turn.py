@@ -15,6 +15,7 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
         "pending_tools": [],
         "evidence": [],
         "calculations": [],
+        "shown_labels": [],
         "brief_values": [],
         "steps": [],
         "draft": "",

@@ -98,7 +98,8 @@ async def test_a_word_form_of_a_long_label_is_found_by_meaning() -> None:
     ranker = _ranker("Parking income, annual", 0.8)
     snap = await _turn(_graph(parser, ScriptedModel(), ranker), "сколько приносит парковка")
     assert "540" in snap.values["draft"]
-    assert _gaps(snap) == []
+    # Значение из контекста книги без цитаты ячейки: причина названа (#31).
+    assert _gaps(snap) == ["citation:none"]
 
 
 async def test_units_in_words_find_the_label_with_an_abbreviation() -> None:

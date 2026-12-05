@@ -749,3 +749,13 @@ async def test_a_model_error_with_the_same_text_is_still_a_clm_failure(
     lines = [r.getMessage() for r in caplog.records]
     assert "metric clm failed error=ModelError:too_many_options" in lines
     assert not any(r.levelno == logging.ERROR for r in caplog.records)
+
+
+async def test_a_missing_concept_with_digits_in_its_name_is_not_a_number_without_a_source() -> None:
+    analysis = _analysis([{"metric": "dscr", "period_id": "2015", "status": "input_absent"}])
+    analysis["needs_input"] = [
+        {"kind": "concept", "reason": "concept_unknown", "subject": "CFADS 2024"}
+    ]
+    snap = await _turn(_graph(_fas(analysis), _ranker()), QUESTION)
+    assert "CFADS 2024" in snap.values["draft"]
+    assert snap.values["gaps"] == ["missing_input:CFADS 2024"]

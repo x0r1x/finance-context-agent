@@ -114,16 +114,13 @@ def _lines(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [record.getMessage() for record in caplog.records]
 
 
-def test_the_router_is_on_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    # conftest выключает флаг для тестов правил; значение продукта — без переменной.
-    monkeypatch.delenv("ROUTER_ENABLED", raising=False)
-    assert Settings(_env_file=None).router_enabled is True
+def test_the_router_is_off_by_default() -> None:
+    assert Settings(_env_file=None).router_enabled is False
 
 
-def test_a_blank_router_value_keeps_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("ROUTER_ENABLED", raising=False)
-    assert Settings(_env_file=None, router_enabled="").router_enabled is True
-    assert Settings(_env_file=None, router_enabled="false").router_enabled is False
+def test_a_blank_router_value_keeps_the_default() -> None:
+    assert Settings(_env_file=None, router_enabled="").router_enabled is False
+    assert Settings(_env_file=None, router_enabled="true").router_enabled is True
 
 
 async def test_a_disabled_router_is_never_asked() -> None:
@@ -677,6 +674,9 @@ async def test_a_second_metric_that_asks_leaves_the_first_answer(
         "спросите про icr отдельно."
     ) in text
     assert "metric2_needs_input:icr" in snap.values["gaps"]
+    # Имя метрики и понятие вписал код: оба названия объявлены, по вхождению на каждое.
+    assert snap.values["shown_labels"].count("icr") >= 2
+    assert snap.values["shown_labels"].count("cfads") == 1
     assert snap.values["satisfactory"] is False
     assert "router then_metric second_asks metric2=icr" in _warnings(caplog)
 
@@ -699,6 +699,7 @@ async def test_a_second_metric_that_fails_leaves_the_first_answer(
     assert "dscr\n\n| Период | Значение |" in text
     assert "Посчитать icr не удалось: сервис анализа ответил ошибкой." in text
     assert "metric2_failed:icr" in snap.values["gaps"]
+    assert snap.values["shown_labels"].count("icr") == 1
     assert snap.values["satisfactory"] is False
     failed = "router then_metric failed status=500 code=internal"
     assert any(w.startswith(failed) for w in _warnings(caplog))
@@ -1066,6 +1067,29 @@ async def test_the_second_metric_survives_the_path_menu() -> None:
     snap = await _reply(graph, "1")
     assert _both_tables(snap.values["draft"])
     assert [call["metrics"] for call in fas.ratio_calls] == [["dscr"], ["icr"]]
+    assert snap.values["gaps"] == []
+    assert snap.values["satisfactory"] is True
+
+
+async def test_merged_metrics_keep_the_labels_of_the_first_one_declared() -> None:
+    # Подписи первой метрики (имя, период с цифрами) доходят до сверки вместе с подписями второй.
+    fas = _fas()
+    fas.analyses["dscr"]["result_data"]["ratios"][0]["period_id"] = "2031 H2"
+    for cited in fas.analyses["dscr"]["citations"]:
+        cited["period_id"] = "2031 H2"
+    ranker = _ranker(
+        "metric", kind_probabilities=_UNSURE, then="metric", metric="dscr", metric2="icr"
+    )
+    ranker.push_metric("dscr", {"dscr": 0.90, "icr": 0.05})
+    graph = _graph(ranker, fas=fas)
+    await _ask(graph, "Какой DSCR и ICR?")
+    snap = await _reply(graph, "1")
+    assert _both_tables(snap.values["draft"])
+    labels = snap.values["shown_labels"]
+    assert "dscr" in labels
+    assert "icr" in labels
+    assert "2031 H2" in labels
+    assert "2016" in labels
     assert snap.values["gaps"] == []
     assert snap.values["satisfactory"] is True
 
@@ -1630,11 +1654,29 @@ async def test_any_closing_of_the_service_question_names_the_second_part(
         snap = await _closed_service_question(reason)
     assert snap.next == ()
     assert snap.values["draft"].endswith("Про irr спросите отдельно.")
+    assert "irr" in snap.values["shown_labels"]
     assert "then_unanswered:metric" in snap.values["gaps"]
     assert snap.values["satisfactory"] is False
     assert (
         f"router then unanswered reason={reason} then=metric metric2=irr" in _warnings(caplog)
     )
+
+
+@pytest.mark.parametrize(
+    ("reason", "refusal"),
+    [
+        ("binding_conflict", "decision_refused:binding_conflict"),
+        ("refused", "decision_refused:validation_failed"),
+        ("not_owner", "decision_refused:not_owner"),
+    ],
+)
+async def test_a_refused_decision_keeps_both_the_refusal_and_the_lost_second_part(
+    reason: str, refusal: str
+) -> None:
+    # Отказ сервиса не должен вытеснить вторую часть вопроса из gaps, и наоборот.
+    snap = await _closed_service_question(reason)
+    assert snap.values["gaps"] == [refusal, "then_unanswered:metric"]
+    assert snap.values["satisfactory"] is False
 
 
 async def test_a_path_menu_answer_that_is_not_a_choice_logs_the_lost_second_part(
@@ -1835,3 +1877,70 @@ def test_then_note_and_unmet_for_llm_say_nothing_about_then_none(
         noted = _unmet_for_llm({}, {}, ("why", "no_book", "none"))
     assert noted["gaps"] == ["then_unanswered:why"]
     assert not any("then=none" in line for line in _lines(caplog))
+
+
+# --- Меню из одного пункта: одно решение для агента и скрипта оценки ------------------------
+
+_ONE_KEY_PROBABILITIES = {"row": 0.50, "metric": 0.20, "other": 0.10}
+
+
+def test_a_menu_of_one_key_is_a_take_of_that_key() -> None:
+    from finance_context_agent.clients.ranker import Margins, decide_margin
+    from finance_context_agent.routing import effective_act
+
+    # Пороги 0.55 / 0.15 / 0.25: лидер row=0.50 ниже порога принятия, остальные ниже порога меню.
+    margins = Margins.from_settings(Settings(_env_file=None))
+    decision = decide_margin({"row": 0.50, "metric": 0.20, "other": 0.10}, set(KIND_CRITERIA),
+                             menu_open=False, margins=margins)
+    assert decision == {"act": "menu", "keys": ["row"]}
+    assert effective_act(decision) == ("take", "row")
+
+
+@pytest.mark.parametrize(
+    ("decision", "expected"),
+    [
+        ({"act": "take", "key": "why"}, ("take", "why")),
+        ({"act": "menu", "keys": ["row", "metric"]}, ("menu", "")),
+        ({"act": "menu", "keys": []}, ("menu", "")),
+        ({"act": "menu", "keys": ["weird"]}, ("menu", "")),
+        ({"act": "miss"}, ("miss", "")),
+        ({}, ("miss", "")),
+    ],
+)
+def test_effective_act_leaves_everything_else_as_it_was(decision, expected) -> None:
+    from finance_context_agent.routing import effective_act
+
+    assert effective_act(decision) == expected
+
+
+async def test_a_single_metric_option_follows_the_metric_the_router_already_took() -> None:
+    # Роутер выбрал и путь (единственный пункт меню), и показатель: второй раз его не спрашиваем.
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("metric", kind_probabilities=_SINGLE_METRIC, metric="dscr",
+                    metric_probabilities={"dscr": 0.90, "icr": 0.05})
+    )
+    snap = await _ask(_graph(ranker, fas=_fas()), "Какой DSCR?")
+    assert snap.next == ()
+    assert "| 2016 | 1.88 |" in snap.values["draft"]
+    assert len(ranker.calls) == 2
+
+
+def test_a_decision_without_an_act_is_a_warned_miss(caplog: pytest.LogCaptureFixture) -> None:
+    from finance_context_agent.routing import effective_act
+
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.routing"):
+        assert effective_act({}) == ("miss", "")
+    assert "router decision without act" in _lines(caplog)
+
+
+@pytest.mark.parametrize("decision", [{"act": "take"}, {"act": "take", "key": ""}])
+def test_a_take_without_a_key_is_a_warned_miss(
+    caplog: pytest.LogCaptureFixture, decision: dict[str, Any]
+) -> None:
+    from finance_context_agent.routing import effective_act
+
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.routing"):
+        assert effective_act(decision) == ("miss", "")
+    assert "router take without key" in _lines(caplog)

@@ -82,7 +82,7 @@ class ParserClient:
                 filename,
                 len(data),
                 exc.status,
-                exc.code,
+                exc.code or "-",
             )
             raise
         body = response.json()
