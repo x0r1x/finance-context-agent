@@ -355,6 +355,7 @@ def _decimal(value: str | None) -> Decimal | None:
     try:
         return Decimal(folded)
     except InvalidOperation:
+        logger.debug("aggregate value not a number value_type=%s", type(value).__name__)
         return None
 
 

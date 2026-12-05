@@ -3694,3 +3694,22 @@ def test_say_declares_a_label_once_per_place_it_is_written() -> None:
     text, declared = _say(template, metric="DSCR", period="2028")
     assert text == "DSCR за 2028. DSCR не рассчитан."
     assert sorted(declared) == ["2028", "DSCR", "DSCR"]
+
+
+@pytest.mark.asyncio
+async def test_axes_memo_does_not_survive_into_the_next_turn() -> None:
+    """Перезалили книгу под тем же job_id: второй ход читает оси заново, а не из памяти первого."""
+    parser = FakeParser()
+    parser.rows["job-1"] = [catalog_row("capex", "CAPEX")]
+    parser.axes = _forecast("Y1", "Y2")
+    parser.observations[("job-1", "capex")] = [
+        observation("capex", "Y1", "1", "C1", label="CAPEX"),
+        observation("capex", "Y2", "2", "C2", label="CAPEX"),
+    ]
+    graph = _graph(parser, ScriptedModel(), FakeRanker())
+    await _turn(graph, "Выведи мне Capex", thread="t-1")
+    first = parser.axes_calls
+    assert first > 0
+    parser.axes = _forecast("Y1", "Y2", "Y3")
+    await _turn(graph, "Выведи мне Capex", thread="t-2")
+    assert parser.axes_calls > first

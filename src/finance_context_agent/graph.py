@@ -6456,6 +6456,7 @@ def build_graph(
         )
 
     async def model_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+        _AXES_MEMO.set({})  # память осей живёт один узел хода
         was_open = bool(state.get("what_if_open"))
         if state.get("operator_labels") is None and not state.get("turn_messages"):
             found_labels, found_metrics = await _turn_labels(state, _owner(config))
@@ -6762,6 +6763,7 @@ def build_graph(
         return payload
 
     async def tools_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+        _AXES_MEMO.set({})  # память осей живёт один узел хода
         owner = _owner(config)
         turn = list(state.get("turn_messages") or [])
         evidence = list(state.get("evidence") or [])
