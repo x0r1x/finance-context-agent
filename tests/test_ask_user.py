@@ -840,6 +840,25 @@ async def test_an_unknown_outcome_status_keeps_the_question_open(
     assert any("fas decision unknown outcome" in r.getMessage() for r in caplog.records)
 
 
+@pytest.mark.parametrize(
+    ("status", "gap"),
+    [("apply_failed", "recompute_failed:dscr"), ("recorded_pending", "recompute_pending:dscr")],
+)
+async def test_a_recorded_decision_with_unconfirmed_application_closes_the_question(
+    status: str, gap: str
+) -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome(status)
+    snap = await _reply(graph, "1")
+    assert snap.next == ()
+    assert snap.values["draft"].startswith("Выбор записан")
+    assert snap.values["gaps"] == [gap]
+    assert snap.values["satisfactory"] is False
+    assert len(fas.decisions) == 1
+
+
 async def test_a_shape_the_service_rejects_after_a_recorded_decision_says_it_was_recorded() -> None:
     fas = _fas()
     graph = _graph(fas, _ranker())

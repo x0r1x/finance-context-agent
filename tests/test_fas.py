@@ -538,6 +538,93 @@ async def test_202_waits_for_the_load_and_sends_the_decision_again_with_a_new_ke
     # Операции загрузки не нужен analysis_id: пустой result — не ошибка.
 
 
+@pytest.mark.parametrize("after_load", [False, True])
+async def test_202_decision_operation_is_polled_without_reposting(after_load: bool) -> None:
+    script = _Script().push("GET", _DECISIONS, _journal())
+    if after_load:
+        script.push("POST", _DECISIONS, _LOAD_202)
+        script.push("GET", "/v1/operations/op9", httpx.Response(200, json={"status": "succeeded"}))
+    script.push(
+        "POST",
+        _DECISIONS,
+        httpx.Response(
+            202,
+            json={
+                "id": "op-decision",
+                "kind": "book.decisions",
+                "status": "running",
+            },
+        ),
+    )
+    script.push(
+        "GET",
+        "/v1/operations/op-decision",
+        httpx.Response(200, json={"status": "succeeded", "result": {"results": [_accepted()]}}),
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("accepted", None)
+    expected_keys = ["k-1", _after_load_key("k-1")] if after_load else ["k-1"]
+    assert [call.headers["idempotency-key"] for call in _posts(script)] == expected_keys
+
+
+async def test_a_failed_application_reports_that_the_decision_was_recorded() -> None:
+    script = (
+        _Script()
+        .push("GET", _DECISIONS, _journal())
+        .push(
+            "POST",
+            _DECISIONS,
+            httpx.Response(
+                202,
+                json={
+                    "id": "op-decision",
+                    "kind": "book.decisions",
+                },
+            ),
+        )
+        .push(
+            "GET",
+            "/v1/operations/op-decision",
+            httpx.Response(
+                200,
+                json={
+                    "status": "failed",
+                    "payload": {"stage": "decisions.apply", "recorded_state_seq": 1},
+                },
+            ),
+        )
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("apply_failed", "operation_failed")
+    assert len(_posts(script)) == 1
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+async def test_an_interrupted_decision_poll_checks_the_journal(recorded: bool) -> None:
+    script = (
+        _Script()
+        .push(
+            "POST",
+            _DECISIONS,
+            httpx.Response(
+                202,
+                json={
+                    "id": "op-decision",
+                    "kind": "book.decisions",
+                },
+            ),
+        )
+        .push("GET", "/v1/operations/op-decision", _problem(500, "poll_failed"))
+        .push("GET", _DECISIONS, _journal(), _journal(_EVENT) if recorded else _journal())
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == ("recorded_pending" if recorded else "unknown")
+    assert len(_posts(script)) == 1
+
+
 async def test_202_that_never_finishes_loading_is_not_loaded() -> None:
     script = (
         _Script()

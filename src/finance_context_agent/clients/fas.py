@@ -64,7 +64,7 @@ class DecisionOutcome:
     """Чем кончилась отправка решения (architecture.md §7, §9).
 
     ``status``: ``accepted``, ``rejected``, ``not_loaded``, ``busy``, ``not_written``
-    или ``unknown``.
+    ``recorded_pending``, ``apply_failed`` или ``unknown``.
     ``code``: причина (``errors[].code``, код problem+json, ``unexpected_needs_confirm``…).
     ``results``: ``results[]`` сервиса, если был ответ 200.
     """
@@ -497,6 +497,14 @@ class FasClient:
                 )
             raise
         if response.status_code == 202:
+            try:
+                body = self._json(response)
+            except FasError:
+                body = None
+            if isinstance(body, dict) and body.get("kind") == "book.decisions":
+                return await self._after_decision(
+                    user, job_id, decisions, deadline, reserve, snapshot, response
+                )
             if after_load:
                 return self._outcome(job_id, "not_loaded", "load_not_finished")
             return await self._after_load(
@@ -534,6 +542,43 @@ class FasClient:
         return await self._decide(
             user, job_id, decisions, after_key, deadline, reserve, snapshot, after_load=True
         )
+
+    async def _after_decision(
+        self,
+        user: str,
+        job_id: str,
+        decisions: list[dict[str, Any]],
+        deadline: float,
+        reserve: float,
+        snapshot: int | None,
+        response: httpx.Response,
+    ) -> DecisionOutcome:
+        try:
+            operation = await self._wait_operation(
+                user, self._operation_id(response), deadline, reserve, return_terminal=True
+            )
+            if operation["status"] == "succeeded":
+                return self._parse_results(job_id, decisions, operation.get("result"))
+        except FasError as exc:
+            checked = await self._check_journal(
+                user, job_id, decisions, deadline, snapshot, exc.code
+            )
+            status = "recorded_pending" if checked.status == "accepted" else "unknown"
+            return self._outcome(job_id, status, checked.code)
+
+        payload = operation.get("payload")
+        recorded_seq = payload.get("recorded_state_seq") if isinstance(payload, dict) else None
+        error = operation.get("error")
+        code = error.get("code") if isinstance(error, dict) else None
+        reason = code if isinstance(code, str) and code else f"operation_{operation['status']}"
+        if type(recorded_seq) is int and recorded_seq > 0 and len(decisions) == 1:
+            return self._outcome(job_id, "apply_failed", reason)
+        if isinstance(error, dict) and error.get("status") in (409, 412):
+            raise FasError(error["status"], reason)
+        checked = await self._check_journal(user, job_id, decisions, deadline, snapshot, reason)
+        if checked.status == "accepted":
+            return self._outcome(job_id, "apply_failed", reason)
+        return checked
 
     async def _check_journal(
         self,
@@ -648,7 +693,13 @@ class FasClient:
         return analysis_id
 
     async def _wait_operation(
-        self, user: str, operation_id: str, deadline: float, reserve: float = 0.0
+        self,
+        user: str,
+        operation_id: str,
+        deadline: float,
+        reserve: float = 0.0,
+        *,
+        return_terminal: bool = False,
     ) -> dict[str, Any]:
         """Ждёт, пока операция станет ``succeeded``, и отдаёт её тело как есть.
 
@@ -669,6 +720,8 @@ class FasClient:
             if status == "succeeded":
                 return body
             if status in _DONE:
+                if return_terminal:
+                    return body
                 logger.warning("fas operation ended id=%s status=%s", operation_id, status)
                 raise FasError(502, f"operation_{status}")
 
