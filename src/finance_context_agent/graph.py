@@ -9004,7 +9004,7 @@ def _periods_in_question(question: str, rows: list[dict[str, Any]]) -> list[tupl
         if found:
             add(found[0], found)
     for match in PERIOD_TOKEN.finditer(question):
-        token = match.group(0)
+        token = match.group(0).upper()
         if re.fullmatch(YEAR, token):
             add(token, by_year(token))
         elif _period_key(token) not in targets:
