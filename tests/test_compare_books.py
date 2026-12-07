@@ -472,6 +472,7 @@ async def test_a_different_marker_blocks_the_difference() -> None:
     assert "Сравнивается fact с forecast, разницу не считаю." in text
     assert f"compare_blocked:{METRIC}:marker" in snap.values["gaps"]
     assert "| 2026 | 1.80 | 2.10 | — | — |" in text
+    assert f"units_unchecked:{METRIC}" not in snap.values["gaps"]
 
 
 async def test_an_unconfirmed_row_of_book_b_blocks_the_difference() -> None:
@@ -517,6 +518,27 @@ async def test_money_is_compared_with_the_units_warning() -> None:
         "code": "units_unchecked",
         "message": None,
     } in snap.values["warnings"]
+
+
+async def test_shown_money_pair_warns_even_when_fact_forecast_blocks_delta() -> None:
+    fas = _money(
+        base_extra={"period_marker": "fact"}, other_extra={"period_marker": "forecast"}
+    )
+    snap = await _ask(fas, "Сравни NPV с old.xlsx", ranker=_kind_compare(metric="npv"))
+    assert "| 2026 | 1000.50 | 1200.50 | — | — |" in snap.values["draft"]
+    assert UNITS_LINE in snap.values["draft"]
+    assert "compare_blocked:npv:marker" in snap.values["gaps"]
+    assert "units_unchecked:npv" in snap.values["gaps"]
+    assert any(w["code"] == "units_unchecked" for w in snap.values["warnings"])
+
+
+async def test_money_without_a_shown_pair_does_not_warn_about_currency() -> None:
+    fas = _money()
+    fas.analyses["npv"] = _analysis(_values("npv", {"2030": 1200.5}))
+    snap = await _ask(fas, "Сравни NPV с old.xlsx", ranker=_kind_compare(metric="npv"))
+    assert "compare_blocked:npv:periods" in snap.values["gaps"]
+    assert UNITS_LINE not in snap.values["draft"]
+    assert "units_unchecked:npv" not in snap.values["gaps"]
 
 
 async def test_a_different_scale_of_the_inputs_does_not_block_the_difference() -> None:

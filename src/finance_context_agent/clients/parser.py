@@ -6,6 +6,7 @@ body may be reused only for the same URL that produced it.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 from urllib.parse import urlencode
@@ -40,7 +41,8 @@ class ParserClient:
     ) -> None:
         self._base = base_url.rstrip("/")
         seconds = field_default("parser_timeout_sec") if timeout is None else timeout
-        self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(float(seconds)))
+        self._timeout = float(seconds)
+        self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(self._timeout))
         self._owns_client = client is None
         self._bodies: dict[str, Any] = {}
         self._etags: dict[str, str] = {}
@@ -144,9 +146,17 @@ class ParserClient:
         return body
 
     async def list_rows(self, job_id: str) -> list[dict[str, Any]]:
-        """Every catalog row of one book, without values and without concept_id."""
+        """Every labeled catalog row, under one timeout for all pages."""
+        try:
+            async with asyncio.timeout(self._timeout):
+                return await self._list_rows(job_id)
+        except (TimeoutError, httpx.TimeoutException):
+            raise ParserError(504, "catalog_timeout") from None
+
+    async def _list_rows(self, job_id: str) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         offset = 0
+        expected_total: int | None = None
         for _page in range(_CATALOG_PAGES):
             body, _etag = await self._get(
                 f"/v1/context-jobs/{job_id}/catalog",
@@ -168,9 +178,16 @@ class ParserClient:
                 rows.append(compact)
             total = body.get("total")
             offset += len(page)
-            if not page or len(page) < _CATALOG_PAGE:
-                return rows
-            if isinstance(total, int) and not isinstance(total, bool) and offset >= total:
+            if isinstance(total, int) and not isinstance(total, bool):
+                if expected_total is not None and total != expected_total:
+                    raise ParserError(502, "bad_catalog")
+                expected_total = total
+            if expected_total is not None:
+                if offset == expected_total:
+                    return rows
+                if not page or offset > expected_total:
+                    raise ParserError(502, "bad_catalog")
+            elif len(page) < _CATALOG_PAGE:
                 return rows
         raise ParserError(502, "bad_catalog")
 

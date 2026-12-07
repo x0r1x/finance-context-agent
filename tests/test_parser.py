@@ -1,3 +1,5 @@
+import asyncio
+
 import httpx
 import pytest
 
@@ -324,3 +326,45 @@ async def test_create_job_logs_the_name_size_status_and_job_id_but_no_bytes(
     assert ok in lines
     assert "parser create_job name='book.xlsx' size=12 status=413 code=file_too_large" in lines
     assert "SECRET-BYTES" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_list_rows_uses_one_deadline_for_all_pages() -> None:
+    offsets = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        offsets.append(offset)
+        if offset:
+            await asyncio.Event().wait()
+        return httpx.Response(200, json={
+            "total": 1001,
+            "rows": [{"row_key": str(i), "label": "row"} for i in range(1000)],
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        parser = ParserClient("http://parser", client=client, timeout=0.1)
+        with pytest.raises(ParserError, match="504 catalog_timeout"):
+            await asyncio.wait_for(parser.list_rows("job"), 0.5)
+    assert offsets == [0, 1000]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_tail", [True, False])
+async def test_list_rows_never_returns_partial_catalog_with_known_total(has_tail: bool) -> None:
+    offsets = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        offsets.append(offset)
+        page = [{"row_key": str(offset), "label": "row"}] if not offset or has_tail else []
+        return httpx.Response(200, json={"total": 2, "rows": page})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        parser = ParserClient("http://parser", client=client)
+        if has_tail:
+            assert [row["row_key"] for row in await parser.list_rows("job")] == ["0", "1"]
+        else:
+            with pytest.raises(ParserError, match="502 bad_catalog"):
+                await parser.list_rows("job")
+    assert offsets == [0, 1]

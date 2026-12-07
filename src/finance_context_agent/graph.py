@@ -1149,7 +1149,14 @@ def build_graph(
         done = [entry for entry in entries if entry["done"]]
         total_delta = sum(int(entry["delta"]) for entry in done)
         unit = "-"
-        if total_delta:
+        # Обе суммы остаются видны, даже если проверка пары заблокировала дельту.
+        hidden = {"—", _NOT_CONFIRMED}
+        shown_pair = any(
+            a_cells.get(period, "—") not in hidden and cell not in hidden
+            for entry in done
+            for period, cell in entry["cells"].items()
+        )
+        if shown_pair:
             unit, unchecked = await _metric_unit(owner, metric)
             if unchecked:
                 lines.append(_UNITS_LINE)
@@ -5276,8 +5283,7 @@ async def load_metrics(
     definitions: dict[str, str] = {}
     try:
         # Id — из capabilities, определения — одним запросом каталога, без карточек.
-        metric_ids = await fas.metric_ids(owner)
-        catalog = await fas.metric_catalog(owner)
+        metric_ids, catalog = await fas.metric_registry(owner)
     except FasError as exc:
         # Сервис анализа не должен ломать ответы по строкам книги.
         logger.warning(

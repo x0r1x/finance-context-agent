@@ -593,6 +593,9 @@ class FakeFas:
             raise self.error
         return list(self.metrics)
 
+    async def metric_registry(self, user: str) -> tuple[list[str], dict[str, str]]:
+        return await self.metric_ids(user), await self.metric_catalog(user)
+
     async def metric_catalog(self, user: str) -> dict[str, str]:
         """Определения активных метрик одним вызовом, как ``GET /v1/metrics``."""
         self.catalog_calls.append(user)
