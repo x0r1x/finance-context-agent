@@ -1275,6 +1275,7 @@ def build_graph(
             variant,
             by_cell,
             missing_trace=not steps and bool(built["inputs"]),
+            steps=steps,
         )
         gaps: list[str] = list(note_gaps)
         parts = []
@@ -5466,11 +5467,12 @@ def _why_notes(
     by_cell: dict[str, dict[str, Any]],
     *,
     missing_trace: bool,
+    steps: list[dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Что осталось без разложения: строки ответа, gaps и подписи в них.
 
-    Период с другим вариантом расчёта и вход из ``components``, ячейки которого не названы
-    или не все подтверждены, — каждый своей строкой и своим gap.
+    Период с другим вариантом расчёта, вход из ``components`` и обязательный вход
+    из запасной трассы с неподтверждёнными ячейками — каждый своей строкой и своим gap.
     """
     lines: list[str] = []
     gaps: list[str] = []
@@ -5505,7 +5507,15 @@ def _why_notes(
                 period=period,
             )
         row_cells = {str(cell) for cell in row.get("cell_ids") or []}
-        for name, cells, broken in groups or []:
+        if groups is None:
+            # Трасса относится ко всей книге; проверяем обязательные шаги только в строке периода.
+            # Отсутствие отдельной альтернативы one_of не доказывает пропуск входа.
+            groups = [
+                (str(step.get("concept") or "*"), _why_trace_cells(row, step), False)
+                for step in steps or []
+                if step.get("role") == "all_of"
+            ]
+        for name, cells, broken in groups:
             problems = [_why_cell_problem(cell, row, row_cells, by_cell) for cell in cells]
             if broken:
                 problems.append("malformed")
@@ -5539,15 +5549,13 @@ def _why_notes(
     return lines, gaps, labels
 
 
-def _why_input_cells(
-    row: dict[str, Any], step: dict[str, Any], by_cell: dict[str, dict[str, Any]]
-) -> list[dict[str, Any]]:
-    """Цитаты входа за период строки: ячейки шага трассы, которые есть и в строке ``ratios``."""
+def _why_trace_cells(row: dict[str, Any], step: dict[str, Any]) -> list[str]:
+    """Ячейки шага трассы, которые есть в строке ``ratios``, в порядке строки."""
     step_cells = {str(cell) for cell in step.get("cell_ids") or []}
     return [
-        by_cell[cell_id]
+        cell_id
         for cell_id in (str(cell) for cell in row.get("cell_ids") or [])
-        if cell_id in step_cells and cell_id in by_cell
+        if cell_id in step_cells
     ]
 
 
@@ -5594,11 +5602,11 @@ def _why_table(
             for index, (_name, step) in enumerate(columns):
                 if step is None:
                     continue
-                inputs = row_cells.intersection(str(cell) for cell in step.get("cell_ids") or [])
+                inputs = _why_trace_cells(row, step)
                 cells.update(inputs)
                 if inputs and step.get("binding_key"):
                     keys.add(str(step["binding_key"]))
-                items = _why_input_cells(row, step, by_cell)
+                items = [by_cell[cell_id] for cell_id in inputs if cell_id in by_cell]
                 entries: list[dict[str, Any] | None] = []
                 for item in items:
                     if _citation_state(item, row) in ("no_period", "foreign"):

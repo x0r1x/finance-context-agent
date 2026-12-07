@@ -9,10 +9,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
+from finance_context_agent.app import create_app
 from finance_context_agent.clients.fas import FasError, FasPending
+from finance_context_agent.clients.lock import MemoryThreadLock
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
 from finance_context_agent.settings import Settings
@@ -217,7 +220,93 @@ async def test_an_input_without_a_cell_in_the_row_is_a_dash() -> None:
     analysis = _analysis([_ratio("2026"), _ratio("2027", cell_ids=["Model!D54"])])
     snap = await _ask(_fas(analysis=analysis), NAMED)
     assert "| 2027 | 2.50 | 1350 | — |" in snap.values["draft"]
-    assert not _gaps_with_colon(snap)
+    assert f"why_input_unconfirmed:{METRIC}:2027:ebitda" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+
+
+@pytest.mark.parametrize("complete", [True, False], ids=["full-trace", "missing-input"])
+async def test_why_quick_ratio_checks_required_trace_inputs_at_chat_api(complete: bool) -> None:
+    metric = "quick_ratio"
+    period = "2016Q4"
+    inputs = [
+        ("current_assets_total", "D14", "124"),
+        ("inventory", "D18", "24"),
+        ("current_liabilities_total", "D43", "50"),
+    ]
+    row = {
+        "metric": metric,
+        "axis_id": "Model!r1",
+        "period_id": period,
+        "value_f": 2.0,
+        "status": "computed",
+        "cell_ids": [f"Model!{cell}" for _, cell, _ in inputs],
+    }
+    analysis = {
+        "analysis_id": "a1",
+        "result_data": {"ratios": [row]},
+        "citations": [
+            {
+                **_citation("ebitda", "2027", value, f"Model|{cell[1:]}|Model!r1"),
+                "cell_id": f"Model!{cell}",
+                "cell": cell,
+                "period_id": period,
+                "label": concept,
+                "binding_key": f"bk-{concept}",
+            }
+            for concept, cell, value in inputs
+        ],
+        "needs_input": [],
+    }
+    steps = [
+        {"concept": concept, "role": "all_of", "cell_ids": [f"Model!{cell}"]}
+        for concept, cell, _ in inputs
+    ]
+    if not complete:
+        # Keep the step and the calculation citation; only the trace loses this period.
+        steps[-1]["cell_ids"] = ["Model!C43"]
+    fas = FakeFas().add_metric(metric, "Быстрая ликвидность")
+    fas.analyses[metric] = analysis
+    fas.traces[metric] = {"steps": steps}
+    ranker = FakeRanker().push("books", BOOKS).push_route("metric", metric=metric, then="why")
+    settings = Settings(_env_file=None, auth_disabled=True, router_enabled=True)
+    parser = FakeParser()
+    registry = MemoryBookRegistry({owner_key("local", "local"): [JOB]})
+    graph = build_graph(
+        parser,
+        ScriptedModel(),
+        InMemorySaver(),
+        settings,
+        registry=registry,
+        ranker=ranker,
+        fas=fas,
+    )
+    app = create_app(
+        settings, graph=graph, lock=MemoryThreadLock(), registry=registry, parser=parser, redis=None
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "finance-context-agent",
+                "messages": [
+                    {"role": "user", "content": f"Какой {metric} в {period} и почему такой?"}
+                ],
+                "thread_id": "quick-ratio",
+                "job_id": JOB,
+            },
+        )
+    assert response.status_code == 200
+    body = response.json()
+    text = body["choices"][0]["message"]["content"]
+    assert [call["metric"] for call in fas.trace_calls] == [metric]
+    assert body["satisfactory"] is complete
+    if complete:
+        assert body["gaps"] == []
+        assert f"| {period} | 2.00 | 124 | 24 | 50 |" in text
+    else:
+        assert f"why_input_unconfirmed:{metric}:{period}:current_liabilities_total" in body["gaps"]
+        assert f"Вход «current_liabilities_total» за {period} не подтверждён" in text
+        assert f"| {period} | 2.00 | 124 | 24 | — |" in text
 
 
 @pytest.mark.parametrize("period", ["", "2026"])
