@@ -5409,7 +5409,7 @@ def _why_components(row: dict[str, Any]) -> list[tuple[str, list[str], bool]] | 
 
     def take(name: str, cells: Any) -> None:
         found = groups.setdefault(name, [])
-        if not isinstance(cells, list):
+        if not isinstance(cells, list) or not cells:
             broken.add(name)
             return
         for cell in cells:
@@ -5508,11 +5508,11 @@ def _why_notes(
             )
         row_cells = {str(cell) for cell in row.get("cell_ids") or []}
         if groups is None:
-            # Отсутствие отдельной альтернативы one_of не доказывает пропуск входа.
+            roles = _why_required_trace_roles(steps or [])
             required = (
                 (str(step.get("concept") or "*"), *_why_trace_cells(row, step, by_cell))
                 for step in steps or []
-                if step.get("role") == "all_of"
+                if step.get("role") in roles
             )
             inputs = ((name, cells, False, missing) for name, cells, missing in required)
         else:
@@ -5553,10 +5553,19 @@ def _why_notes(
     return lines, gaps, labels
 
 
+def _why_required_trace_roles(steps: list[dict[str, Any]]) -> tuple[str, ...]:
+    """Единственный шаг one_of — уже выбранный сервисом вход, а не список альтернатив."""
+    if sum(step.get("role") == "one_of" for step in steps) == 1:
+        return ("all_of", "one_of")
+    return ("all_of",)
+
+
 def _why_trace_cells(
     row: dict[str, Any],
     step: dict[str, Any],
     by_cell: dict[str, dict[str, Any]],
+    *,
+    required: bool = True,
 ) -> tuple[list[str], list[str]]:
     """Ячейки шага в строке и ячейки обязательного входа, пропущенные общей трассой."""
     step_cells = {str(cell) for cell in step.get("cell_ids") or []}
@@ -5567,7 +5576,7 @@ def _why_trace_cells(
         cell_id = str(cell)
         if cell_id in step_cells:
             traced.append(cell_id)
-        elif step.get("role") == "all_of" and (citation := by_cell.get(cell_id)):
+        elif required and (citation := by_cell.get(cell_id)):
             # Привязка точнее физической строки; по строке сверяем, только когда ключа нет.
             citation_key = citation.get("binding_key")
             same_input = (
@@ -5615,6 +5624,7 @@ def _why_table(
     cells: set[str] = set()
     keys: set[str] = set()
     # По строке: столбец → (цитаты, ``None`` вместо неподтверждённой; нужен ли период у чисел).
+    required_roles = _why_required_trace_roles(steps)
     filled: list[dict[int, tuple[list[dict[str, Any] | None], bool]]] = []
     for row, groups in rows:
         found: dict[int, tuple[list[dict[str, Any] | None], bool]] = {}
@@ -5623,7 +5633,9 @@ def _why_table(
             for index, (_name, step) in enumerate(columns):
                 if step is None:
                     continue
-                inputs, missing = _why_trace_cells(row, step, by_cell)
+                inputs, missing = _why_trace_cells(
+                    row, step, by_cell, required=step.get("role") in required_roles
+                )
                 cells.update(inputs)
                 if inputs and step.get("binding_key"):
                     keys.add(str(step["binding_key"]))

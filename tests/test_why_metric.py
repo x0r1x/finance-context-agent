@@ -321,6 +321,8 @@ async def _ask_why_api(fas: FakeFas, metric: str, period: str) -> dict[str, Any]
         ("partial-row", False),
         ("other-row", True),
         ("one-of", True),
+        ("one-of-partial", False),
+        ("one-of-missing", False),
     ],
 )
 async def test_why_checks_remaining_cells_of_a_partially_traced_input_at_chat_api(
@@ -346,10 +348,15 @@ async def test_why_checks_remaining_cells_of_a_partially_traced_input_at_chat_ap
         extra.update(binding_key="bk-other", row_key="other-row")
     else:
         step["role"] = "one_of"
+        if case == "one-of-missing":
+            step["cell_ids"] = ["Model!C6"]
+    row_cells = ["Model!D54", "Model!D6"]
+    if case != "one-of":
+        row_cells.insert(1, "Model!D7")
     analysis = {
         "analysis_id": "a1",
         "result_data": {
-            "ratios": [_ratio("2027", value_f=2.0, cell_ids=["Model!D54", "Model!D7", "Model!D6"])]
+            "ratios": [_ratio("2027", value_f=2.0, cell_ids=row_cells)]
         },
         "citations": [debt, ebitda, extra, _citation("ebitda", "2026", "99", "ebitda-row")],
         "needs_input": [],
@@ -368,7 +375,38 @@ async def test_why_checks_remaining_cells_of_a_partially_traced_input_at_chat_ap
     else:
         assert body["gaps"] == [f"why_input_unconfirmed:{METRIC}:2027:ebitda"]
         assert NOT_CONFIRMED in table_row
-        assert "35" in table_row and "15" not in table_row
+        assert ("35" in table_row) is (case != "one-of-missing")
+        assert "15" not in table_row
+
+
+@pytest.mark.parametrize(
+    ("metadata", "confirmed"),
+    [
+        ({}, False),
+        ({"included": False}, True),
+        ({"value": "0", "source": "confirmed_zero"}, True),
+        ({"value": "0", "source": "inferred_zero"}, True),
+    ],
+    ids=["included-without-cells", "excluded", "confirmed-zero", "inferred-zero"],
+)
+async def test_an_empty_component_cannot_hide_behind_another_component_of_its_role(
+    metadata: dict[str, Any], confirmed: bool
+) -> None:
+    parts = [
+        {"role": "numerator", "cells": ["Model!D54"], "value": "100"},
+        {"role": "denominator", "cells": ["Model!D6"], "value": "35"},
+        {"role": "denominator", "cells": [], "value": "15", **metadata},
+    ]
+    row = _ratio("2027", components=parts, value_f=2.0 if not confirmed else 100 / 35)
+    analysis = _analysis([row])
+    for cell_id, value in [("Model!D54", "100"), ("Model!D6", "35")]:
+        _cit(analysis, cell_id).update(value=value, normalized_value=value)
+    body = await _ask_why_api(_fas(analysis=analysis), METRIC, "2027")
+    assert body["satisfactory"] is confirmed
+    expected = [] if confirmed else [f"why_input_unconfirmed:{METRIC}:2027:denominator"]
+    assert body["gaps"] == expected
+    text = body["choices"][0]["message"]["content"].split(f"Разложение {METRIC} по входам", 1)[1]
+    assert (NOT_CONFIRMED in text) is not confirmed
 
 
 @pytest.mark.parametrize("period", ["", "2026"])
