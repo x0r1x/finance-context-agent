@@ -7390,8 +7390,7 @@ async def load_metrics(
     definitions: dict[str, str] = {}
     try:
         # Id — из capabilities, определения — одним запросом каталога, без карточек.
-        metric_ids = await fas.metric_ids(owner)
-        catalog = await fas.metric_catalog(owner)
+        metric_ids, catalog = await fas.metric_registry(owner)
     except FasError as exc:
         # Сервис анализа не должен ломать ответы по строкам книги.
         logger.warning(

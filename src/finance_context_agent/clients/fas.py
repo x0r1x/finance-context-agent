@@ -207,6 +207,17 @@ class FasClient:
             self._metric_ids = [item for item in items if isinstance(item, str) and item]
         return list(self._metric_ids)
 
+    async def metric_registry(self, user: str) -> tuple[list[str], dict[str, str]]:
+        """Capabilities and definitions together cost at most one FAS_WAIT_SEC."""
+        try:
+            async with asyncio.timeout(self._wait):
+                ids = await self.metric_ids(user)
+                catalog = await self.metric_catalog(user)
+                return ids, catalog
+        except TimeoutError:
+            logger.warning("fas metric registry timeout")
+            raise FasPending(504, "timeout") from None
+
     async def metric_catalog(self, user: str) -> dict[str, str]:
         """Определения активных метрик (id → текст) одним ``GET /v1/metrics``.
 
