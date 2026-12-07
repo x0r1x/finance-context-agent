@@ -503,7 +503,14 @@ class FasClient:
                 body = None
             if isinstance(body, dict) and body.get("kind") == "book.decisions":
                 return await self._after_decision(
-                    user, job_id, decisions, deadline, reserve, snapshot, response
+                    user,
+                    job_id,
+                    decisions,
+                    deadline,
+                    reserve,
+                    snapshot,
+                    response,
+                    recorded=self._decision_was_recorded(body, len(decisions)),
                 )
             if after_load:
                 return self._outcome(job_id, "not_loaded", "load_not_finished")
@@ -543,6 +550,13 @@ class FasClient:
             user, job_id, decisions, after_key, deadline, reserve, snapshot, after_load=True
         )
 
+    @staticmethod
+    def _decision_was_recorded(operation: dict[str, Any], count: int) -> bool:
+        payload = operation.get("payload")
+        seq = payload.get("recorded_state_seq") if isinstance(payload, dict) else None
+        # Последний seq пакета не подтверждает, что записаны все его решения.
+        return count == 1 and type(seq) is int and seq > 0
+
     async def _after_decision(
         self,
         user: str,
@@ -552,6 +566,8 @@ class FasClient:
         reserve: float,
         snapshot: int | None,
         response: httpx.Response,
+        *,
+        recorded: bool,
     ) -> DecisionOutcome:
         try:
             operation = await self._wait_operation(
@@ -560,18 +576,18 @@ class FasClient:
             if operation["status"] == "succeeded":
                 return self._parse_results(job_id, decisions, operation.get("result"))
         except FasError as exc:
+            if recorded:
+                return self._outcome(job_id, "recorded_pending", exc.code)
             checked = await self._check_journal(
                 user, job_id, decisions, deadline, snapshot, exc.code
             )
             status = "recorded_pending" if checked.status == "accepted" else "unknown"
             return self._outcome(job_id, status, checked.code)
 
-        payload = operation.get("payload")
-        recorded_seq = payload.get("recorded_state_seq") if isinstance(payload, dict) else None
         error = operation.get("error")
         code = error.get("code") if isinstance(error, dict) else None
         reason = code if isinstance(code, str) and code else f"operation_{operation['status']}"
-        if type(recorded_seq) is int and recorded_seq > 0 and len(decisions) == 1:
+        if recorded or self._decision_was_recorded(operation, len(decisions)):
             return self._outcome(job_id, "apply_failed", reason)
         if isinstance(error, dict) and error.get("status") in (409, 412):
             raise FasError(error["status"], reason)
