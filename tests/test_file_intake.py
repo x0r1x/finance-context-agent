@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import re
-import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from finance_context_agent.api.routes import chat
 from finance_context_agent.clients.openwebui import OpenWebUIClient
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
@@ -37,10 +39,23 @@ BOOK = b"PK\x03\x04 workbook bytes"
 NEW_JOB = "job-new"
 
 
+@pytest.fixture(autouse=True)
+def _intake_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Двигаем часы только для опроса книги, без зависимости от таймеров ОС."""
+    now = 0.0
+
+    async def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(chat, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(chat, "asyncio", SimpleNamespace(sleep=sleep, gather=asyncio.gather))
+
+
 def _settings(**extra) -> Settings:
-    """Ожидание без пауз: опрос каждую миллисекунду, не дольше 30 мс."""
-    extra.setdefault("intake_wait_sec", 0.03)
-    extra.setdefault("intake_poll_sec", 0.001)
+    extra.setdefault("intake_wait_sec", 3)
+    extra.setdefault("intake_poll_sec", 1)
     return _auth_settings(**extra)
 
 
@@ -140,7 +155,7 @@ async def test_a_book_that_is_not_ready_in_time_is_reported_and_is_not_bound_to_
     parser.status_script = ["running"]
     registry = MemoryBookRegistry()
     model = ScriptedModel()
-    app, graph = _app(parser, model, _settings(), registry)
+    app, graph = _app(parser, model, _settings(intake_wait_sec=2), registry)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
         response = await _send(
             client, _with_file(MODEL_QUESTION, _part("book.xlsx")), _bearer(KEY_LC)
@@ -151,7 +166,7 @@ async def test_a_book_that_is_not_ready_in_time_is_reported_and_is_not_bound_to_
     )
     assert response.json()["thread_id"] == THREAD
     assert model.seen == []
-    assert len(parser.status_calls) >= 2
+    assert parser.status_calls == [NEW_JOB, NEW_JOB]
     assert await registry.jobs(owner_key("librechat", "alice")) == [NEW_JOB]
     assert not (await _state(graph, "librechat", "alice")).get("job_id")
 
@@ -315,22 +330,31 @@ async def test_several_files_with_a_mixed_outcome_get_a_line_per_file() -> None:
 
 
 @pytest.mark.asyncio
-async def test_several_files_are_awaited_in_parallel() -> None:
+async def test_several_files_are_awaited_in_parallel(monkeypatch: pytest.MonkeyPatch) -> None:
     parser = _parser(**{"a.xlsx": "job-a", "b.xlsx": "job-b"})
     parser.upload_status = "queued"
     parser.status_scripts = {"job-a": ["running"], "job-b": ["running"]}
-    settings = _settings(intake_wait_sec=0.2, intake_poll_sec=0.01)
-    app, _graph = _app(parser, ScriptedModel(), settings, MemoryBookRegistry())
+    entered: set[str] = set()
+    both_polling = asyncio.Event()
+    real_get_job = parser.get_job
+
+    async def get_job(job_id: str) -> dict:
+        entered.add(job_id)
+        if entered == {"job-a", "job-b"}:
+            both_polling.set()
+        await both_polling.wait()
+        return await real_get_job(job_id)
+
+    monkeypatch.setattr(parser, "get_job", get_job)
+    app, _graph = _app(parser, ScriptedModel(), _settings(), MemoryBookRegistry())
     content = _with_file(MODEL_QUESTION, _part("a.xlsx"), _part("b.xlsx"))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
-        started = time.monotonic()
-        response = await _send(client, content, _bearer(KEY_LC))
-        elapsed = time.monotonic() - started
+        response = await asyncio.wait_for(_send(client, content, _bearer(KEY_LC)), timeout=5)
     assert _reply(response).split("\n") == [
         "Книга a.xlsx собирается. Большие книги собираются до 40 минут — спросите о ней позже.",
         "Книга b.xlsx собирается. Большие книги собираются до 40 минут — спросите о ней позже.",
     ]
-    assert elapsed < 0.35
+    assert entered == {"job-a", "job-b"}
 
 
 @pytest.mark.asyncio
