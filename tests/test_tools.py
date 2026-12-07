@@ -5,7 +5,7 @@ import pytest
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.settings import Settings
-from finance_context_agent.tools import run_tool
+from finance_context_agent.tools import find_own_book, run_tool
 from tests.fakes import FakeParser, catalog_row, observation, page, year_axes
 
 OWNER = owner_key("local", "local")
@@ -544,6 +544,14 @@ async def test_open_book_prefers_the_ready_book_over_a_building_one_of_the_same_
     registry = MemoryBookRegistry({OWNER: ["d1", "d2"]})
     found = await _open_named(parser, registry, "same.xlsx")
     assert found["job_id"] == "d2"
+
+
+@pytest.mark.asyncio
+async def test_find_own_book_has_no_side_effects() -> None:
+    registry = MemoryBookRegistry({OWNER: ["a", "r"]})
+    found = await find_own_book(_building_shelf(), registry, OWNER, "alpha.xlsx")
+    assert found["hits"] == [{"job_id": "a", "source_filename": "alpha.xlsx"}]
+    assert await registry.jobs(OWNER) == ["a", "r"]
 
 
 @pytest.mark.asyncio

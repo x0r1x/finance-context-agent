@@ -211,7 +211,7 @@ async def test_the_books_kind_goes_to_the_model_with_tools(
     assert "router path=books via=llm" in _lines(caplog)
 
 
-async def test_the_compare_kind_goes_to_the_word_rules_until_phase_six(
+async def test_the_compare_kind_without_a_metric_goes_to_the_word_rules(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     question = "Сравни DSCR 2015 и 2016"
@@ -224,9 +224,14 @@ async def test_the_compare_kind_goes_to_the_word_rules_until_phase_six(
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(_graph(ranker, model=model, fas=_fas()), question)
     assert expected.values["draft"].startswith("dscr\n\n| Период | Значение |")
-    assert snap.values["draft"] == expected.values["draft"]
+    # Ответ правил тот же, но к нему строка: сравнение не сделано.
+    not_compared = "Сравнение не сделал: назовите показатель и два периода."
+    assert not_compared in snap.values["draft"]
+    assert snap.values["draft"].replace(f"\n\n{not_compared}", "") == expected.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
     assert model.seen == []
-    assert "router path=compare via=rules reason=not_in_phase5" in _lines(caplog)
+    assert "router path=metric reason=no_leader" in _lines(caplog)
+    assert "router path=compare via=rules" in _lines(caplog)
 
 
 async def test_the_other_kind_goes_to_the_model() -> None:
@@ -740,19 +745,20 @@ async def test_a_first_metric_without_the_period_does_not_cost_the_second_table(
     assert snap.values["satisfactory"] is False
 
 
-@pytest.mark.parametrize("then", ["why", "compare"])
+@pytest.mark.parametrize("then", ["compare"])
 async def test_a_later_part_of_the_question_is_not_lost_silently(
     then: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     ranker = _ranker("metric", then=then, metric="dscr")
+    # Сравнение книг (имя файла) отвечает вторую часть: книги b.xlsx среди своих нет, и это названо.
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
-        snap = await _ask(_graph(ranker, fas=_fas()), "DSCR за 2016 и почему")
+        snap = await _ask(_graph(ranker, fas=_fas()), "DSCR за 2016 и сравни с b.xlsx")
     text = snap.values["draft"]
     assert "dscr\n\n| Период | Значение |" in text
-    assert "Вторую часть вопроса („почему“ / „сравнить“) спросите отдельно." in text
-    assert f"then_unanswered:{then}" in snap.values["gaps"]
+    assert "Книги b.xlsx нет среди ваших." in text
+    assert "compare_sides:dscr" in snap.values["gaps"]
     assert snap.values["satisfactory"] is False
-    assert f"router then skipped then={then} reason=not_in_phase5" in _lines(caplog)
+    assert "compare skipped reason=book_not_found" in _lines(caplog)
 
 
 # --- Выбор человека живёт один ход -----------------------------------------------------------
@@ -812,10 +818,10 @@ async def test_an_empty_metric_menu_is_not_no_leader(
 
     real = routing.decide_margin
 
-    def ghost(probabilities, keys, *, menu_open):
+    def ghost(probabilities, keys, *, menu_open, margins):
         if "dscr" in keys:
             return {"act": "menu", "keys": ["ghost"]}
-        return real(probabilities, keys, menu_open=menu_open)
+        return real(probabilities, keys, menu_open=menu_open, margins=margins)
 
     monkeypatch.setattr(routing, "decide_margin", ghost)
     ranker = _ranker("metric", metric="dscr")
@@ -1363,10 +1369,10 @@ async def test_a_picked_metric_with_an_empty_menu_says_so(
 
     real = graph_module.decide_margin
 
-    def ghost(probabilities, keys, *, menu_open):
+    def ghost(probabilities, keys, *, menu_open, margins):
         if "dscr" in keys:
             return {"act": "menu", "keys": ["ghost"]}
-        return real(probabilities, keys, menu_open=menu_open)
+        return real(probabilities, keys, menu_open=menu_open, margins=margins)
 
     monkeypatch.setattr(graph_module, "decide_margin", ghost)
     snap = await _picked_metric(
@@ -1756,18 +1762,100 @@ def test_router_variant_keys_and_question_text_are_fixed() -> None:
     assert KIND_INSTRUCTIONS == "Что именно спрашивает пользователь о финансовой модели?"
 
 
+async def test_declining_the_metric_menu_names_the_second_part_in_the_answer() -> None:
+    # «0» в меню показателя: ход строки ответит вместо паузы и скажет, что вторую часть не считал.
+    ranker = _ranker(
+        "metric",
+        then="metric",
+        metric="dscr",
+        metric_probabilities={"dscr": 0.40, "icr": 0.30},
+        metric2="icr",
+    )
+    model = ScriptedModel().push_text("ок")
+    graph = _graph(ranker, model=model, fas=_fas(), parser=_traffic_parser())
+    await _ask(graph, "Какой DSCR и ICR за 2016?")
+    snap = await _reply(graph, "0")
+    assert snap.next == ()
+    assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+    assert "then_unanswered:metric" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+
+
+async def test_a_metric_that_falls_back_to_the_row_names_the_second_part_in_the_answer() -> None:
+    ranker = _ranker("metric", then="metric", metric="dscr", metric2="icr")
+    graph = _graph(ranker, fas=None, parser=_traffic_parser())
+    snap = await _ask(graph, _ROW_QUESTION)
+    assert snap.next == ()
+    assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
+    assert "then_unanswered:metric" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+
+
+# --- then="none" в приёмниках кода фазы 6 (класс ошибок из ревью #30) ---
+
+
+async def test_a_paused_ask_with_then_none_closes_without_a_then_gap(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Пауза со старым или чужим значением then=none: второй части нет, закрытие её не называет.
+    ranker = _ranker("metric", metric="dscr", metric_probabilities={"dscr": 0.40, "icr": 0.30})
+    graph = _graph(ranker, model=ScriptedModel().push_text("ок"), fas=_fas())
+    snap = await _ask(graph, "Какой показатель?")
+    await graph.aupdate_state(run_config("t"), {"ask": {**snap.values["ask"], "then": "none"}})
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _reply(graph, "0")
+    assert not any(str(gap).startswith("then_unanswered") for gap in snap.values["gaps"])
+    assert "Вторую часть вопроса спросите отдельно." not in snap.values["draft"]
+    assert not any("then=none" in line for line in _lines(caplog))
+
+
+def test_ask_with_mode_drops_then_none(caplog: pytest.LogCaptureFixture) -> None:
+    from finance_context_agent.graph import _ask_with_mode
+
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        with_mode = _ask_with_mode({"kind": "metric_pick"}, "why", "none")
+        without_mode = _ask_with_mode({"kind": "metric_pick"}, "", "none", "icr")
+    assert "then" not in with_mode and "then" not in without_mode
+    assert "metric2" not in without_mode
+    assert not any("then=none" in line for line in _lines(caplog))
+
+
+def test_ask_mode_reads_a_saved_then_none_as_no_second_part(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from finance_context_agent.graph import _ask_mode
+
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        assert _ask_mode({"mode": "why", "then": "none"}) == (True, False, "")
+    assert not any("ask then unknown" in line for line in _lines(caplog))
+
+
+def test_then_note_and_unmet_for_llm_say_nothing_about_then_none(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from finance_context_agent.graph import _then_note, _unmet_for_llm
+
+    payload: dict[str, Any] = {"draft": "ответ"}
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        assert _then_note(payload, [], "none", "why_first") is payload
+        noted = _unmet_for_llm({}, {}, ("why", "no_book", "none"))
+    assert noted["gaps"] == ["then_unanswered:why"]
+    assert not any("then=none" in line for line in _lines(caplog))
+
+
 # --- Меню из одного пункта: одно решение для агента и скрипта оценки ------------------------
 
 _ONE_KEY_PROBABILITIES = {"row": 0.50, "metric": 0.20, "other": 0.10}
 
 
 def test_a_menu_of_one_key_is_a_take_of_that_key() -> None:
-    from finance_context_agent.clients.ranker import decide_margin
+    from finance_context_agent.clients.ranker import Margins, decide_margin
     from finance_context_agent.routing import effective_act
 
     # Пороги 0.55 / 0.15 / 0.25: лидер row=0.50 ниже порога принятия, остальные ниже порога меню.
+    margins = Margins.from_settings(Settings(_env_file=None))
     decision = decide_margin({"row": 0.50, "metric": 0.20, "other": 0.10}, set(KIND_CRITERIA),
-                             menu_open=False)
+                             menu_open=False, margins=margins)
     assert decision == {"act": "menu", "keys": ["row"]}
     assert effective_act(decision) == ("take", "row")
 

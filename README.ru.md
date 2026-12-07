@@ -80,6 +80,7 @@ Excel разбирает finance-context-builder. Загрузка идёт в �
 | `FAS_BASE_URL` | пусто | Сервис анализа. Пусто — сервис выключен, агент отвечает только по строкам книги. Внутри контейнера loopback-хост переписывается на `host.docker.internal`. Путь `/v1` к базе не дописывается |
 | `FAS_TIMEOUT_SEC` | `30` | Таймаут одного HTTP-запроса к сервису анализа, секунды. Больше 0. Держите выше 20: столько сервис держит запрос, пока грузит книгу |
 | `FAS_WAIT_SEC` | `60` | Общий срок вызова с повторами (сервис ещё грузит книгу), секунды. Больше 0 |
+| `COMPARE_BOOKS_MAX` | `4` | Сколько других книг сравнивается с открытой за один вопрос. Урезается при старте (WARNING в логе), если худший случай по `FAS_WAIT_SEC`, `PARSER_TIMEOUT_SEC` и `RANKER_TIMEOUT_SEC` не укладывается в `LOCK_TTL_SEC`; при `RANKER_TIMEOUT_SEC=300` — 2. Не меньше 1 |
 | `LLM_BASE_URL` | `http://127.0.0.1:1234/v1` | Модель. Внутри контейнера loopback-хост переписывается на `host.docker.internal` |
 | `LLM_API_KEY` | пусто | Уходит как `Authorization: Bearer …`, если ключ задан |
 | `LLM_MODEL` | `local` | Имя модели в запросе к серверу LLM |
@@ -88,6 +89,9 @@ Excel разбирает finance-context-builder. Загрузка идёт в �
 | `RANKER_BASE_URL` | `http://127.0.0.1:8700/v1/systemone` | Выбор CLM. Внутри контейнера loopback-хост переписывается на `host.docker.internal`. Путь сохраняется. Каждый ход выбирает `books` или `other`. Несколько подписей или имён файлов спрашивают его ещё раз |
 | `RANKER_API_KEY` | пусто | Уходит как `Authorization: Bearer …`, если задан |
 | `RANKER_MODEL` | `clm-latest` | Имя модели в запросе ранкера |
+| `RANKER_PICK_FLOOR`, `RANKER_PICK_GAP` | `0.55`, `0.15` | Выбор CLM принимается, если у лидера не меньше `PICK_FLOOR` и он опережает второго на `PICK_GAP`. Менять только после прогона `scripts/router_eval.py`: он читает те же переменные и пишет их в результат |
+| `RANKER_MENU_FLOOR`, `RANKER_MENU_CAP` | `0.25`, `8` | В меню — варианты не ниже `MENU_FLOOR`, не больше `MENU_CAP` (от 1 до 26, предел протокола CLM). `MENU_FLOOR` выше `PICK_FLOOR` — агент не стартует |
+| `WHY_FINDINGS_SHOWN` | `5` | Сколько замечаний аудита перечисляет ответ «почему»; остальные — строкой «и ещё N». Не меньше 1 |
 | `CLIENT_KEY_OPENWEBUI` | пусто | Ключ клиента Open WebUI. Запрос с `Authorization: Bearer <ключ>` считается запросом этого клиента. Пустой ключ не принимается никогда |
 | `CLIENT_KEY_LIBRECHAT` | пусто | Ключ клиента LibreChat, правило то же |
 | `AUTH_DISABLED` | `false` | `true` отключает проверку ключа: клиент `local`, а без заголовка пользователя пользователь `local`. Только для локальной отладки. Если ключей нет и значение `false`, все запросы к `/v1/chat/completions` и `/v1/models` получают 401 |
@@ -240,6 +244,8 @@ curl -sS http://127.0.0.1:8090/v1/chat/completions \
   "awaiting_user": false,
   "satisfactory": true,
   "gaps": [],
+  "warnings": [],
+  "assumptions": [],
   "citations": [
     {
       "row_key": "row-dscr",
@@ -287,6 +293,8 @@ curl -sS http://127.0.0.1:8090/v1/chat/completions \
 Книга, которая ещё собирается, — обычный ответ 200. Текст ассистента: `Книга ещё собирается.`, `satisfactory` ложно. Неизвестный id джобы — `Книга не найдена.`, тоже 200. У пользователя нет книг для выбора: `У вас пока нет книг.` Сеть, таймаут или HTTP 5xx парсера или модели — 503 `upstream_unavailable`. Клиент парсера ждёт 15 секунд (`PARSER_TIMEOUT_SEC`). Клиент модели ждёт 60 секунд (`LLM_TIMEOUT_SEC`).
 
 `gaps` называет, что не сошлось. Примеры: `report_not_ready`, `not_found`, `number:…`, `cell:…`, `scale:…`, `precedent`, `compare_sides`, `schema`, `clarify`. Цитата несёт `row_key`, `period_id`, `cell` и, когда они есть, `value` и `value_status` (`cached`, `empty`, `zero_explicit`, `not_applicable`). `steps` записывает поиск и вызовы наблюдений этого хода.
+
+`warnings` несёт предупреждения сервиса анализа к метрике: `{"source": "fas", "metric", "code", "message"}` (у предупреждения о другой сравниваемой книге есть ещё её `job_id`); `{"source": "agent", "metric", "code": "units_unchecked", "message": null}`, когда сравниваются суммы книг, валюту которых сервис не отдаёт. Например `dscr_reported`, когда показан DSCR строки книги, потому что вариант формулы не посчитан. `assumptions` — что агент принял сам: `metric_chosen` (метрику выбрала модель, а не человек), `period_all` (период не назван, показаны все посчитанные), `path_single_option` (у роутера был один путь, и он по нему пошёл). Новый ход начинает с пустых, в сверку чисел они не входят.
 
 ## Чаты
 

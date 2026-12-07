@@ -141,7 +141,8 @@ async def test_a_picked_metric_gives_a_table_with_citations() -> None:
     assert "| 2016 | 2.00 | Outputs!V14 = 130; Outputs!V22 = 65 |" in text
     assert snap.values["satisfactory"] is True
     assert {item["cell"] for item in snap.values["citations"]} == {"U14", "U22", "V14", "V22"}
-    assert {"kind": "metric", "metric": "dscr", "periods": ["2015", "2016"]} in snap.values["steps"]
+    expected = {"kind": "metric", "metric": "dscr", "periods": ["2015", "2016"]}
+    assert any(expected.items() <= step.items() for step in snap.values["steps"])
     assert len(fas.ratio_calls) == 1
     call = fas.ratio_calls[0]
     assert (call["user"], call["job_id"], call["metrics"]) == ("local:local", JOB, ["dscr"])
@@ -156,7 +157,8 @@ async def test_a_period_named_in_the_question_narrows_the_table() -> None:
     text = snap.values["draft"]
     assert "| 2015 |" in text
     assert "2016" not in text
-    assert {"kind": "metric", "metric": "dscr", "periods": ["2015"]} in snap.values["steps"]
+    expected = {"kind": "metric", "metric": "dscr", "periods": ["2015"]}
+    assert any(expected.items() <= step.items() for step in snap.values["steps"])
 
 
 async def test_a_small_value_keeps_four_significant_digits() -> None:

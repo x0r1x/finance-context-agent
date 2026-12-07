@@ -10,6 +10,7 @@ from langgraph.types import Command
 
 from finance_context_agent import app as app_module
 from finance_context_agent.clients.parser import ParserError
+from finance_context_agent.clients.ranker import Margins
 from finance_context_agent.clients.registry import MemoryBookRegistry, RedisBookRegistry
 from finance_context_agent.session import input_kind
 from finance_context_agent.settings import Settings
@@ -90,6 +91,30 @@ def test_disabled_auth_is_announced(caplog: pytest.LogCaptureFixture) -> None:
     app_module.log_auth_mode(Settings(_env_file=None))
     lines = _lines(caplog)
     assert lines == ["auth disabled: every request runs as client=local user=local"]
+
+
+def test_the_compare_limit_is_announced_and_a_cut_is_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app_module.log_compare_limit(Settings(_env_file=None))
+    app_module.log_compare_limit(Settings(_env_file=None, ranker_timeout_sec=300))
+    records = [r for r in caplog.records if r.getMessage().startswith("compare books limit")]
+    assert [(r.levelname, r.getMessage()) for r in records] == [
+        ("INFO", "compare books limit=4"),
+        (
+            "WARNING",
+            "compare books limit reduced configured=4 effective=2 worst=1635 lock_ttl=900",
+        ),
+    ]
+
+
+def test_the_ranker_margins_are_announced_at_start(caplog: pytest.LogCaptureFixture) -> None:
+    margins = Margins.from_settings(Settings(_env_file=None, ranker_pick_floor=0.7))
+    app_module.log_ranker_margins(margins)
+    records = [r for r in caplog.records if r.getMessage().startswith("ranker margins")]
+    assert [(r.levelname, r.getMessage()) for r in records] == [
+        ("INFO", "ranker margins pick=0.7 gap=0.15 menu_floor=0.25 menu_cap=8")
+    ]
 
 
 # ---- реестр ----

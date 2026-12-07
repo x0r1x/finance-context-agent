@@ -1676,7 +1676,7 @@ async def test_an_empty_series_does_not_read_unrelated_children() -> None:
     ]
     assert draft == "не нашёл"
     # Значений не дали: ответ не удовлетворительный, причина названа.
-    assert snap.values["gaps"] == ["no_values"]
+    assert snap.values["gaps"] == ["row_empty"]
     assert snap.values["satisfactory"] is False
     assert "Maintenance Capex" not in draft
     assert "not_applicable" not in draft

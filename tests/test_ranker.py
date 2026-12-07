@@ -1,7 +1,16 @@
 import pytest
 
 from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.clients.ranker import TooManyOptionsError, _choice, _hold, _sheets
+from finance_context_agent.clients.ranker import (
+    Margins,
+    TooManyOptionsError,
+    _choice,
+    _hold,
+    _sheets,
+)
+from finance_context_agent.settings import Settings
+
+_MARGINS = Margins.from_settings(Settings(_env_file=None))
 
 
 def test_too_many_options_is_a_model_error_of_its_own_type() -> None:
@@ -104,7 +113,7 @@ async def test_more_than_26_options_are_not_sent(count: int, sent: bool) -> None
         )
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http, margins=_MARGINS)
     criteria = {f"o{i}": f"вариант {i}" for i in range(count)}
     if sent:
         assert (await ranker.choose("вопрос", criteria)).key == "o0"
@@ -136,7 +145,7 @@ async def test_choose_many_sends_every_question_in_one_request() -> None:
         )
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http, margins=_MARGINS)
     answers = await ranker.choose_many(
         "вопрос",
         {
@@ -166,7 +175,7 @@ async def test_choose_many_refuses_a_question_with_more_than_26_options() -> Non
     http = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: calls.append(request) or httpx.Response(500))
     )
-    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http, margins=_MARGINS)
     many = {f"o{i}": "x" for i in range(27)}
     with pytest.raises(TooManyOptionsError):
         await ranker.choose_many("в", {"kind": ("?", {"a": "a"}), "metric": ("?", many)})
@@ -183,7 +192,7 @@ async def test_choose_many_rejects_a_missing_answer() -> None:
             lambda request: httpx.Response(200, json={"answers": {"kind": _PICK_KIND}})
         )
     )
-    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http, margins=_MARGINS)
     with pytest.raises(ModelError, match="ranker schema"):
         await ranker.choose_many(
             "в", {"kind": ("?", {"metric": "m", "other": "o"}), "metric": ("?", {"dscr": "d"})}
@@ -202,7 +211,7 @@ async def test_a_body_that_is_not_json_is_a_model_error(many: bool) -> None:
     http = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, text="<html>oops</html>"))
     )
-    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http)
+    ranker = RankerClient("http://clm/v1/systemone", "", "clm", http, margins=_MARGINS)
     with pytest.raises(ModelError, match="ranker bad json") as caught:
         if many:
             await ranker.choose_many("в", {"kind": ("?", {"a": "a"})})

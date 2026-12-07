@@ -19,7 +19,7 @@ from finance_context_agent.clients.llm import OpenAIChat
 from finance_context_agent.clients.lock import RedisThreadLock
 from finance_context_agent.clients.openwebui import OpenWebUIClient
 from finance_context_agent.clients.parser import ParserClient
-from finance_context_agent.clients.ranker import RankerClient
+from finance_context_agent.clients.ranker import Margins, RankerClient
 from finance_context_agent.clients.registry import RedisBookRegistry
 from finance_context_agent.graph import build_graph
 from finance_context_agent.request_id import (
@@ -41,10 +41,39 @@ def log_auth_mode(settings: Settings) -> None:
         logger.warning("auth disabled: every request runs as client=local user=local")
 
 
+def log_compare_limit(settings: Settings) -> None:
+    """Один раз при старте: действующий лимит сравнения книг; урезанный — WARNING."""
+    effective = settings.compare_books_limit()
+    if effective < settings.compare_books_max:
+        logger.warning(
+            "compare books limit reduced configured=%d effective=%d worst=%g lock_ttl=%d",
+            settings.compare_books_max,
+            effective,
+            settings.compare_books_worst(settings.compare_books_max),
+            settings.lock_ttl_sec,
+        )
+    else:
+        logger.info("compare books limit=%d", effective)
+
+
+def log_ranker_margins(margins: Margins) -> None:
+    """Один раз при старте: пороги, по которым агент принимает ответы CLM."""
+    logger.info(
+        "ranker margins pick=%g gap=%g menu_floor=%g menu_cap=%d",
+        margins.pick_floor,
+        margins.pick_gap,
+        margins.menu_floor,
+        margins.menu_cap,
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings: Settings = app.state.settings
     log_auth_mode(settings)
+    log_compare_limit(settings)
+    margins = Margins.from_settings(settings)
+    log_ranker_margins(margins)
     parser = ParserClient(settings.resolved_parser_base_url(), timeout=settings.parser_timeout_sec)
     openwebui = OpenWebUIClient(
         settings.resolved_openwebui_base_url(),
@@ -62,6 +91,7 @@ async def lifespan(app: FastAPI):
         settings.resolved_ranker_base_url(),
         settings.ranker_api_key,
         settings.ranker_model,
+        margins=margins,
         timeout=settings.ranker_timeout_sec,
     )
     fas = (

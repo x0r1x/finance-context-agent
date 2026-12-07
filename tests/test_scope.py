@@ -1,7 +1,11 @@
 import pytest
 
+from finance_context_agent.clients.ranker import Margins
 from finance_context_agent.scope import outside, topic_query
+from finance_context_agent.settings import Settings
 from tests.fakes import FakeRanker
+
+_MARGINS = Margins.from_settings(Settings(_env_file=None))
 
 
 @pytest.mark.asyncio
@@ -18,7 +22,7 @@ async def test_only_a_clear_other_is_outside(
     key: str, probabilities: dict[str, float], is_outside: bool
 ) -> None:
     ranker = FakeRanker().push(key, probabilities)
-    assert await outside(ranker, "Расскажи 2+2", "", "") is is_outside
+    assert await outside(ranker, "Расскажи 2+2", "", "", margins=_MARGINS) is is_outside
     assert ranker.calls[0]["state"] == topic_query("Расскажи 2+2", "", "")
     assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
     assert ranker.calls[0]["ask_act"] is False
@@ -28,12 +32,15 @@ async def test_only_a_clear_other_is_outside(
 @pytest.mark.asyncio
 async def test_a_dead_ranker_stays_inside() -> None:
     ranker = FakeRanker().fail()
-    assert await outside(ranker, "Какой EBITDA?", "packt.xlsx", "Книга открыта.") is False
+    outcome = await outside(
+        ranker, "Какой EBITDA?", "packt.xlsx", "Книга открыта.", margins=_MARGINS
+    )
+    assert outcome is False
 
 
 @pytest.mark.asyncio
 async def test_a_missing_ranker_stays_inside() -> None:
-    assert await outside(None, "привет", "", "") is False
+    assert await outside(None, "привет", "", "", margins=_MARGINS) is False
 
 
 def test_a_promise_asks_for_the_tool() -> None:

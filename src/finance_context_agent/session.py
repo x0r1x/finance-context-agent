@@ -144,6 +144,8 @@ def render_completion(snapshot: Any, *, thread_id: str) -> dict[str, Any]:
         "awaiting_user": awaiting,
         "satisfactory": False if awaiting else bool(values.get("satisfactory")),
         "gaps": list(values.get("gaps") or []),
+        "warnings": list(values.get("warnings") or []),
+        "assumptions": list(values.get("assumptions") or []),
         "citations": public_citations(list(values.get("citations") or [])),
         "steps": list(values.get("steps") or []),
     }
