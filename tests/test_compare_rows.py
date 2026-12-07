@@ -10,8 +10,12 @@ from __future__ import annotations
 import logging
 
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
 
-from tests.fakes import observation
+from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
+from finance_context_agent.graph import build_graph
+from finance_context_agent.settings import Settings
+from tests.fakes import ScriptedModel, observation
 from tests.test_router import _ask
 from tests.test_why_direction import (
     JOB,
@@ -107,3 +111,32 @@ async def test_a_plain_why_about_one_row_is_not_a_comparison() -> None:
     snap = await _ask(_graph(ranker, _book()), "Почему Cash available for sweep такой маленький?")
     assert "| Период |" not in snap.values["draft"] or "Repayment" not in snap.values["draft"]
     assert "compare_rows" not in " ".join(snap.values["gaps"])
+
+
+@pytest.mark.parametrize(("ttl", "fits"), [(389, False), (390, False), (391, True)])
+async def test_two_row_comparison_reserves_four_parser_calls(ttl: int, fits: bool) -> None:
+    parser = _book()
+    graph = build_graph(
+        parser,
+        ScriptedModel(),
+        InMemorySaver(),
+        Settings(
+            _env_file=None,
+            router_enabled=True,
+            fas_wait_sec=60,
+            ranker_timeout_sec=60,
+            parser_timeout_sec=15,
+            lock_ttl_sec=ttl,
+        ),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
+        ranker=_why(),
+    )
+
+    snap = await _ask(graph, QUESTION)
+    if fits:
+        assert "| 2027 | 29.8 | 45.5 | 15.70 |" in snap.values["draft"]
+        assert len(parser.observation_calls) == len(parser.trace_calls) == 2
+    else:
+        assert "compare_rows:ceiling" in snap.values["gaps"]
+        assert snap.values["satisfactory"] is False
+        assert parser.observation_calls == parser.trace_calls == []

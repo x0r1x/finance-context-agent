@@ -4591,6 +4591,24 @@ def build_graph(
         if sign:
             ordered_rows = _link_rows(question, catalog)
             if len(ordered_rows) == 2:
+                worst = settings.compare_rows_worst()
+                if worst >= settings.lock_ttl_sec:
+                    logger.warning(
+                        "compare rows skipped reason=ceiling worst=%g lock_ttl=%d",
+                        worst,
+                        settings.lock_ttl_sec,
+                    )
+                    payload = _spoken(
+                        messages,
+                        "Для сравнения двух строк и проверки их формул не хватает "
+                        "настроенного времени обработки запроса. Спросите об одной строке.",
+                        steps=list(state.get("steps") or []),
+                        job_id=job_id,
+                        book_name=book_name,
+                        evidence=list(state.get("evidence") or []),
+                        gaps=["compare_rows:ceiling"],
+                    )
+                    return payload, catalog
                 answer = await _compare_rows_turn(
                     state,
                     messages,
