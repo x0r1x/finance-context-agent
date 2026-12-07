@@ -7,8 +7,10 @@ import heapq
 import json
 import logging
 import re
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from string import Formatter
 from typing import Any, TypedDict
@@ -17,7 +19,18 @@ import httpx
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
+from redis.exceptions import RedisError
 
+from finance_context_agent.aggregates import SOURCE_BOOK
+from finance_context_agent.anchors import (
+    Anchor,
+    AnchorChoice,
+    axis_keys,
+    choose_anchor,
+    month_named,
+    period_phrases,
+    strip_month_phrase,
+)
 from finance_context_agent.calculate import calculate
 from finance_context_agent.citations import (
     declared_in,
@@ -38,6 +51,45 @@ from finance_context_agent.clients.ranker import (
     decide_margin,
 )
 from finance_context_agent.clients.registry import owner_key
+from finance_context_agent.parts import (
+    BOOK_PROBLEMS,
+    SHARED_KEY,
+    SLOT_BOOK_SOFT,
+    ConditionResult,
+    PartBook,
+    ask_note,
+    ask_slot_values,
+    bind_parts,
+    book_problem_base,
+    book_problem_note,
+    carried_reply,
+    carried_when_closed,
+    first_with_note,
+    has_book_sign,
+    in_book,
+    is_open_name,
+    literals_calculation,
+    merge_carried,
+    merge_row_reply,
+    mode_books_note,
+    other_books,
+    part_question,
+    part_subjects,
+    phrase_count,
+    read_carried,
+    record_condition,
+    reference_periods,
+    rows_left_note,
+    rows_naming_metric,
+    rows_not_shown,
+    rows_not_shown_note,
+    slot_clarification,
+    slot_values,
+    slots_of,
+    soft_book_notes,
+    source_of,
+    union,
+)
 from finance_context_agent.path_result import (
     NUMBERS_RENDERED,
     PathResult,
@@ -45,10 +97,22 @@ from finance_context_agent.path_result import (
     numbers_mode,
     tool_step,
 )
+from finance_context_agent.period_ask import (
+    AskPlan,
+    answer_ask,
+    axes_failure,
+    book_threshold_reply,
+    period_question,
+    period_scope,
+    plan_ask,
+)
 from finance_context_agent.periods import (
+    PERIOD_TOKEN,
+    YEAR,
     calendar_years_in_question,
     periods_named_in_question,
     resolve_periods,
+    year_ranges,
 )
 from finance_context_agent.prompts import (
     dialogue_state,
@@ -56,11 +120,21 @@ from finance_context_agent.prompts import (
     system_prompt,
     tool_reminder,
 )
+from finance_context_agent.rankings import (
+    RANKING_ROWS_GAP,
+    RANKING_ROWS_NOTE,
+    wants_rows_ranking,
+)
 from finance_context_agent.routing import (
     FOLLOW_CRITERIA,
     FOLLOW_INSTRUCTIONS,
     KIND_CRITERIA,
     KIND_INSTRUCTIONS,
+    METRIC_KINDS,
+    METRIC_NAMED_INSTRUCTIONS,
+    MORE_INSTRUCTIONS,
+    MORE_NONE,
+    MORE_NONE_TEXT,
     PATH_LABELS,
     PICK_NEW,
     PICK_NONE,
@@ -69,18 +143,32 @@ from finance_context_agent.routing import (
     ROW_PLACE_ASK,
     ROW_VERIFY_ASK,
     ROW_VERIFY_DECLINE,
+    SLOT_BOOK,
+    SLOT_BOOK_OVER,
+    SLOT_PERIOD,
+    STOP_CEILING,
+    STOP_CLM_FAILED,
+    STOP_NONE_LEFT,
+    STOP_UNSURE,
     THEN_CRITERIA,
     THEN_INSTRUCTIONS,
     WHY_DIRECTION_ASK,
     WHY_DIRECTION_CRITERIA,
     WHY_DIRECTION_INSTRUCTIONS,
+    MetricRest,
     RouteChoice,
     bounded_label,
     build_route,
     effective_act,
+    label_spans,
+    legacy_metric2,
+    metric_name,
+    metric_named_criteria,
+    metric_named_in,
     metric_or_row_ask,
     metric_or_row_labels,
     metric_or_row_text,
+    metric_then,
     path_menu_ask,
     path_menu_text,
     pick_words_criteria,
@@ -91,14 +179,19 @@ from finance_context_agent.routing import (
     row_place_text,
     row_verify_ask,
     row_verify_text,
+    rows_beside_metrics,
     second_part,
+    verbatim_hits,
+    verbatim_metrics,
     why_direction_ask,
     why_direction_state,
     why_direction_text,
+    without_nested_labels,
 )
 from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
 from finance_context_agent.select import (
     ambiguous_phrases,
+    book_key,
     dual_clarification,
     explicit_roles,
     first_xlsx,
@@ -107,13 +200,14 @@ from finance_context_agent.select import (
     is_summary,
     labels_named,
     markdown_table,
+    rows_for_phrase,
     rows_labeled,
     summary_text,
     without_file_names,
     xlsx_names,
 )
 from finance_context_agent.settings import Settings
-from finance_context_agent.text_numbers import NUMBER, fold_decimal
+from finance_context_agent.text_numbers import NUMBER, fold_decimal, scale_display
 from finance_context_agent.tools import (
     _periods,
     _scalar_figures,
@@ -121,6 +215,29 @@ from finance_context_agent.tools import (
     own_ready_books,
     run_tool,
     tool_schemas,
+)
+from finance_context_agent.trace_words import (
+    CHANGE_ASK,
+    RANKING_GAP,
+    RANKING_NOTE,
+    SUBJECT_ASK,
+    WHAT_IF_ANSWER,
+    WHAT_IF_ASK,
+    WHAT_IF_GAP,
+    WHAT_IF_NOTHING,
+    answers_what_if,
+    has_operator_candidate,
+    link_leftovers,
+    metric_labels,
+    split_what_if,
+    subject_labels,
+    subjectless,
+    wants_compare_rows,
+    wants_link,
+    wants_ranking,
+    wants_source_chain,
+    what_if_clauses_line,
+    what_if_note,
 )
 from finance_context_agent.turn import new_turn_input
 
@@ -179,6 +296,23 @@ class AgentState(TypedDict, total=False):
     # в конце): {"job_id", "question", "kind", "metric", "row"}. Живёт дольше хода:
     # ``new_turn_input`` его не сбрасывает. Ход без пути роутера пишет [].
     prior_turns: list[dict[str, str]]
+    # В вопросе была гипотеза («если ставка 12%»): она вырезана из ``question``, пересчёта нет, и
+    # ``check`` скажет об этом строкой и gap. Живёт один ход: ``new_turn_input`` сбрасывает его,
+    # меню пути и отказ от показателя переносят (``_keep_what_if``).
+    what_if: bool
+    # Вырезанные обороты гипотез («ставка вырастет на 10%»): ``check`` называет их в строке ответа.
+    what_if_clauses: list[str]
+    # Ответили «Что если?» уточнением: следующее сообщение — входы гипотезы. Живёт дольше хода
+    # (``new_turn_input`` его не сбрасывает), его гасит первый же следующий ход.
+    what_if_open: bool
+    # Подписи предметов вопроса (показатели и строки книги), внутри которых слово-оператор
+    # оператором не бывает (``trace_words.subject_labels``). ``None`` — в этом ходе их ещё не
+    # искали; пусто — искали и не нашли. Считаются один раз за ход в ``model_node``;
+    # ``new_turn_input`` сбрасывает их в ``None``.
+    operator_labels: list[str] | None
+    # Из них показатели сервиса анализа (остальное — подписи строк): ``link_leftovers`` отличает
+    # «Y — показатель» от «Y — не найдено». Живёт и сбрасывается вместе с ``operator_labels``.
+    operator_metrics: list[str]
     # Текст прошлого хода, который прошёл «продолжает ли» в этом ходе (``prior_follows``). Нужен,
     # чтобы ход после меню (пути, показателя, «показатель или строка») шёл с тем же прошлым ходом,
     # что и без меню. Живёт один ход: ``new_turn_input`` его сбрасывает, ``ask_user`` переносит.
@@ -197,6 +331,14 @@ def build_graph(
 ) -> Any:
     settings = settings or Settings()
     margins = Margins.from_settings(settings)
+    # Выбор CLM опорной точки по (фраза, точки книги): общая фраза частей — один запрос.
+    anchor_cache: OrderedDict[tuple[str, str, tuple[str, ...]], AnchorChoice] = OrderedDict()
+
+    async def _anchor_chooser(phrase: str, anchors: list[Anchor]) -> AnchorChoice:
+        """Выбор CLM опорной точки периода словами; одно место, его берут оба пути."""
+        return await choose_anchor(
+            ranker, phrase, anchors, margins, anchor_cache, settings.ranker_model
+        )
 
     def _owner(config: RunnableConfig) -> str:
         """Владелец книг из config; без него (тесты, прямой вызов графа) — local:local."""
@@ -299,6 +441,7 @@ def build_graph(
         brief_values: list[str] | None = None,
         evidence: list[dict[str, Any]] | None = None,
         gaps: list[str] | None = None,
+        calculations: list[dict[str, Any]] | None = None,
         labels: list[str] | None = None,
     ) -> PathResult:
         payload: PathResult = {
@@ -318,6 +461,8 @@ def build_graph(
         }
         if gaps:
             payload["gaps"] = gaps
+        if calculations:
+            payload["calculations"] = list(calculations)
         return payload
 
     async def _load_metrics(owner: str) -> tuple[dict[str, str], dict[str, str]] | None:
@@ -340,8 +485,9 @@ def build_graph(
         chosen: bool = False,
         mode: str = "",
         then: str = "",
-        metric2: str = "",
+        rest: MetricRest | None = None,
         preset: str = "",
+        prior: str = "",
         miss: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """Метрика из сервиса анализа: метрику выбирает CLM, значения строит код.
@@ -353,13 +499,18 @@ def build_graph(
         в ход строки.
         ``mode``: режим хода (``why`` или ``compare``), известный до уточнения показателя: он
         идёт в меню и в значения. Правила по словам режима не знают (``""``).
-        ``then`` и ``metric2``: вторая часть вопроса, которую этот ход не ответит сам
-        (``_unanswered_then``), и второй показатель: их несёт пауза, а применяет ``_after_first``.
+        ``then`` и ``rest``: вторая часть вопроса, которую этот ход не ответит сам
+        (``_unanswered_then``), и остальные показатели: их несёт пауза, применяет ``_after_first``.
         ``preset``: показатель назван заранее (человек выбрал «показатель» в меню «показатель или
-        строка», где его взял роутер): CLM его не выбирает; нет в каталоге — выбор CLM.
+        строка», где его взял роутер, а ``route_question`` уже проверил название): CLM его не
+        выбирает; нет в каталоге — выбор CLM.
+        ``prior``: текст прошлого хода (для проверки, что показатель назван, ``judge_named``).
+        Показатель, выбранный CLM здесь, проверяется так же, как выбор роутера: человек выбрал
+        путь, а не показатель. Без проверки остаются только ответы человека на меню показателя.
         ``miss``: сюда кладётся причина, по которой вернулось ``None`` (``_NOT_DONE``).
         """
         then = second_part(then)
+        rest = rest or MetricRest()
 
         def unmet(reason: str) -> dict[str, Any] | None:
             # Человек выбрал «показатель» сам: ответ строкой без сказанной причины недопустим.
@@ -390,7 +541,7 @@ def build_graph(
             reply = await _metric_reply(
                 state,
                 messages,
-                question=question,
+                question=part_question(rest, metric, question),
                 job_id=job_id,
                 book_name=book_name,
                 owner=owner,
@@ -402,7 +553,7 @@ def build_graph(
                 compare=mode == "compare",
             )
             # Показатель выбрала модель или роутер, а не человек: это допущение агента.
-            reply["assumptions"] = _union(
+            reply["assumptions"] = union(
                 reply.get("assumptions"), [_assumption("metric_chosen", "metric", metric)]
             )
             if not force:
@@ -414,7 +565,7 @@ def build_graph(
                 mode=mode,
                 then=then,
                 metric=metric,
-                second_metric=metric2,
+                rest=rest,
                 definition_of=_known_definition(definitions),
                 question=question,
                 job_id=job_id,
@@ -489,6 +640,35 @@ def build_graph(
             logger.info("metric not_chosen reason=kind_not_metric")
             _miss(miss, "no_leader")
             return None
+        if decision.get("act") == "take" and str(decision.get("key") or "") in definitions:
+            taken = str(decision["key"])
+            verdict = (
+                await judge_named(
+                    ranker,
+                    question,
+                    prior,
+                    criteria,
+                    definitions,
+                    {"metric": taken},
+                    settings.metric_named_floor,
+                    settings.metric_ask_floor,
+                )
+            )["metric"]
+            if verdict == "dropped":
+                logger.info("metric not_chosen reason=not_named")
+                return unmet("not_named")
+            if verdict == "menu":
+                runner_up = next(
+                    (
+                        key
+                        for key, _p in sorted(
+                            choice.probabilities.items(), key=lambda item: -item[1]
+                        )
+                        if key != taken and key in definitions
+                    ),
+                    "",
+                )
+                decision = {"act": "menu", "keys": metric_menu_keys(taken, runner_up)}
         if decision.get("act") == "menu":
             menu = [key for key in decision.get("keys") or [] if key in definitions]
             if not menu:
@@ -503,7 +683,7 @@ def build_graph(
                 book_name=book_name,
                 mode=mode,
                 then=then,
-                metric2=metric2,
+                rest=rest,
             )
             if force:
                 logger.info(
@@ -536,8 +716,15 @@ def build_graph(
         after_decision: bool = False,
         why: bool = False,
         compare: bool = False,
+        prefetched: dict[str, Any] | None = None,
+        extra_books: list[str] | None = None,
+        ready_snapshot: tuple[list[dict[str, Any]] | None, str] | None = None,
+        trace_ok: bool = True,
     ) -> PathResult:
         """Значения метрики или вопрос пользователю, если сервису не хватает понятия.
+
+        ``prefetched``: анализ этой метрики из общего вызова ``ratios`` по списку
+        (``_rest_analyses``); без него метрика считается своим вызовом.
 
         ``defer``: любой исход, кроме посчитанных значений, помечается ``deferred_kind``.
         Его покажет ``model_node``, если ход строки строку не найдёт.
@@ -545,6 +732,11 @@ def build_graph(
         ``compare``: к посчитанным значениям добавляется разница двух названных периодов
         (``_compare_section``): единственное место сравнения периодов, откуда его зовут оба
         входа (``then: compare`` и ``kind: compare``).
+        ``extra_books``: книги, названные в слоте «книга» без ``.xlsx`` («сравни с Solar»): вторая
+        сторона сравнения наравне с именами файлов в вопросе.
+        ``trace_ok``: секция трассы (цепочка «откуда», вклады) этому показателю по бюджету хода
+        положена (``Settings.sections_limit``); нет — слова вопроса её просят, а ответ без неё, и
+        вызывающий называет это (``_after_metrics``).
         Любой другой исход (вопрос сервиса, не посчитано, нет периода) идёт как без ``why``
         и ``compare``.
         ``after_decision``: пересчёт после записанного решения. Любой сбой сервиса, в том числе
@@ -555,6 +747,14 @@ def build_graph(
         # Накопленное в ходе: предупреждения и допущения идут в каждый ответ по этому анализу.
         warns = list(state.get("warnings") or [])
         assumed = list(state.get("assumptions") or [])
+        # «Откуда / до вводных» (шаг 8): значения и разложение, затем цепочка входов до вводных.
+        # У каждого показателя списка в пределах потолка секций (``trace_ok``, ``_after_metrics``).
+        op_labels = _op_labels(state)
+        chain = trace_ok and wants_source_chain(question, op_labels)
+        ranking = trace_ok and wants_ranking(question, op_labels)
+        if (chain or ranking) and not why:
+            logger.info("metric why via=trace_words metric=%s", metric)
+            why = True
 
         def spoken(text: str, labels: list[str] | None = None, **extra: Any) -> dict[str, Any]:
             payload = _spoken(
@@ -583,11 +783,15 @@ def build_graph(
             return payload
 
         try:
-            analysis = await fas.ratios(
-                owner,
-                job_id,
-                [metric],
-                key=_action_key(config, messages, f"ratios:{metric}", job_id=job_id),
+            analysis = (
+                prefetched
+                if prefetched is not None
+                else await fas.ratios(
+                    owner,
+                    job_id,
+                    [metric],
+                    key=_action_key(config, messages, f"ratios:{metric}", job_id=job_id),
+                )
             )
         except FasPending as exc:
             if after_decision:
@@ -647,7 +851,7 @@ def build_graph(
                 )
             return deferrable("bad_response", spoken(bad, bad_labels, gaps=["fas_bad_response"]))
         # Предупреждения этого анализа заменяют прежние того же показателя (пересчёт после решения).
-        warns = _union(
+        warns = union(
             [
                 item
                 for item in warns
@@ -734,7 +938,56 @@ def build_graph(
                     "assumptions": list(assumed),
                 },
             )
-        targets = _periods_in_question(question, rows)
+        # Агрегат и условие не для режимов «почему» и «сравни»: там ряд читают иначе.
+        question, ref_reply, ref_gaps = reference_periods(question, messages, metric)
+        if ref_reply:
+            steps.append(metric_step(metric, []))
+            if after_decision:
+                raise _NotRecomputed(ref_reply, ref_gaps, "period_reference", warns)
+            return deferrable(
+                "period_reference",
+                spoken(
+                    ref_reply,
+                    gaps=ref_gaps,
+                    calculations=[literals_calculation([ref_reply])],
+                ),
+            )
+        subjects = [metric, definition]
+        plan = plan_ask(question, subjects) if not (why or compare) else plan_ask("")
+        plan = await _with_book_threshold(plan, job_id)
+        scope = await period_scope(
+            question,
+            parser=parser,
+            job_id=job_id,
+            chooser=_anchor_chooser,
+            period_ids=[str(row.get("period_id") or "") for row in rows],
+            aggregates=bool(plan.aggregates),
+            labels=subjects,
+            axes_reader=_book_axes,
+        )
+        for reply, reply_gaps in ((scope.reply, scope.gaps), (plan.reply, plan.gaps)):
+            if reply:
+                steps.append(metric_step(metric, []))
+                if after_decision:
+                    raise _NotRecomputed(reply, reply_gaps, "period_ask", warns)
+                return deferrable(
+                    "period_ask", spoken(reply, NUMBER.findall(reply), gaps=reply_gaps)
+                )
+        # Месяц с годом («в октябре 2027») — один период, а не «весь 2027» плюс месяц.
+        period_text = period_question(question, subjects)
+        targets = _periods_in_question(
+            strip_month_phrase(period_text) if scope.keys and month_named(period_text)
+            else period_text,
+            rows,
+        )
+        if scope.keys:
+            named = {label for label, _ids in targets}
+            ids_in_rows = {str(row.get("period_id")) for row in rows}
+            targets += [
+                (key, [key] if key in ids_in_rows else [])
+                for key in scope.keys
+                if key not in named
+            ]
         shown = computed
         absent: list[tuple[str, str]] = []
         if targets:
@@ -778,16 +1031,39 @@ def build_graph(
         )
         if absent:
             text += "\n\n" + " ".join(f"За {label} не рассчитан{why}." for label, why in absent)
-            calculations.append(_literals_calculation(label for label, _why in absent))
+            calculations.append(literals_calculation(label for label, _why in absent))
             table_labels = [*table_labels, *(label for label, _why in absent)]
+        ask_gaps: list[str] = list(scope.gaps)
+        if scope.note:
+            text += "\n\n" + scope.note
+            calculations.append(literals_calculation([scope.note]))
+        if plan.aggregates or (
+            plan.condition is not None
+            and (plan.condition.threshold or plan.limits is not None)
+        ):
+            series, reasons = _ask_series(rows, shown, targets, unconfirmed, metric)
+            outcome = answer_ask(plan, metric, series, _rounded_value, reasons)
+            if plan.condition is not None and outcome.checked:
+                record_condition(
+                    messages, ConditionResult(metric, tuple(outcome.hits), outcome.checked)
+                )
+            text += "\n\n" + outcome.text
+            calculations = [
+                *calculations,
+                *outcome.calculations,
+                literals_calculation(outcome.literals),
+            ]
+            ask_gaps.extend(outcome.gaps)
         why_gaps: list[str] = []
         if compare:
             # Имя открытой книги среди названных — не «другая» книга.
-            others = [
-                name
-                for name in xlsx_names(question)
-                if name.casefold() != book_name.strip().casefold()
-            ]
+            others = list(
+                dict.fromkeys(
+                    name
+                    for name in [*xlsx_names(question), *(extra_books or [])]
+                    if not is_open_name(name, book_name)
+                )
+            )
             if others:
                 pair = await _compare_books(
                     metric,
@@ -798,6 +1074,7 @@ def build_graph(
                     job_id=job_id,
                     book_name=book_name,
                     names=others,
+                    ready_snapshot=ready_snapshot,
                     analysis=analysis,
                     computed=computed,
                     shown=shown,
@@ -816,8 +1093,8 @@ def build_graph(
             text += pair["text"]
             calculations = [*calculations, *pair["calculations"]]
             why_gaps = pair["gaps"]
-            cited = _union(cited, pair.get("cited"))
-            warns = _union(warns, pair.get("warnings"))
+            cited = union(cited, pair.get("cited"))
+            warns = union(warns, pair.get("warnings"))
             if pair["step"]:
                 steps.append(pair["step"])
         if why:
@@ -828,12 +1105,14 @@ def build_graph(
                 shown=shown,
                 analysis=analysis,
                 unconfirmed=unconfirmed,
+                chain=chain,
+                ranking=ranking,
             )
             text += section["text"]
-            cited = _union(cited, section["cited"])
+            cited = union(cited, section["cited"])
             calculations = [*calculations, *section["calculations"]]
             why_gaps = section["gaps"]
-            warns = _union(warns, section["warnings"])
+            warns = union(warns, section["warnings"])
             table_labels = [*table_labels, *section.get("labels", [])]
         steps.append(metric_step(metric, [str(row.get("period_id") or "") for row in shown]))
         evidence = [*evidence, *cited]
@@ -842,13 +1121,13 @@ def build_graph(
             "calculations": [*list(state.get("calculations") or []), *calculations],
             "appendix": f"{metric} — {definition}" if definition.strip() else "",
         }
-        gaps = [*unconfirmed, *absent_gaps, *why_gaps]
+        gaps = [*unconfirmed, *absent_gaps, *ask_gaps, *why_gaps]
         if gaps:
             extra["gaps"] = gaps
-        if not targets and len(shown) > 1:
+        if not targets and len(shown) > 1 and not (plan.aggregates or plan.condition):
             # Период не назван: из нескольких показали все (при одном выбора не было).
             period_all = _assumption("period_all", "metric", metric, periods=len(shown))
-            assumed = _union(assumed, [period_all])
+            assumed = union(assumed, [period_all])
         return spoken(text, table_labels, **extra)
 
     async def _other_book(
@@ -858,6 +1137,7 @@ def build_graph(
         owner: str,
         job_id: str,
         ready: list[dict[str, Any]],
+        strict: bool = False,
     ) -> tuple[dict[str, str] | None, str, str]:
         """Другая книга по названному имени: ``(книга, причина, текст)``.
 
@@ -866,14 +1146,21 @@ def build_graph(
         книга из совпадений убирается до выбора, точное имя берётся без CLM.
         """
         try:
-            found = await find_own_book(parser, registry, owner, name, ready=ready)
+            found = await find_own_book(
+                parser, registry, owner, name, ready=ready, strict=strict
+            )
         except ParserError as exc:
             logger.warning(
                 "compare other failed reason=parser status=%s code=%s",
                 exc.status,
                 exc.code or "-",
             )
-            return None, "parser_failed", _book_check_failed(name)
+            return None, "parser_failed", _book_unavailable_text(name, "error") + "."
+        except _BOOK_READ_ERRORS as exc:
+            logger.warning(
+                "compare other failed reason=unavailable error=%s", type(exc).__name__
+            )
+            return None, "parser_failed", _book_unavailable_text(name, "down") + "."
         hits: list[dict[str, str]] = found["hits"]
         if not hits:
             if found["building"]:
@@ -882,7 +1169,7 @@ def build_graph(
         hits = [item for item in hits if item["job_id"] != job_id]
         if not hits:
             return None, "same_book", "Это та же книга."
-        exact = [item for item in hits if item["source_filename"].casefold() == name.casefold()]
+        exact = [item for item in hits if book_key(item["source_filename"]) == book_key(name)]
         if len(exact) == 1:
             return exact[0], "", ""
         pick = hits[0]
@@ -895,6 +1182,149 @@ def build_graph(
                 return None, "several_books", text
             pick = picked
         return pick, "", ""
+
+    async def _read_ready_books(owner: str) -> tuple[list[dict[str, Any]] | None, str]:
+        """Готовые книги владельца и причина сбоя: ``(список, "")`` или ``(None, error|down)``.
+
+        ``error`` — парсер ответил ошибкой, ``down`` — не ответил (сеть, разбор ответа, реестр).
+        Исключение наружу не уходит: причина в WARNING (одно место для списка и поиска книги).
+        """
+        try:
+            return await own_ready_books(parser, registry, owner), ""
+        except ParserError as exc:
+            logger.warning(
+                "router part books failed status=%s code=%s", exc.status, exc.code or "-"
+            )
+            return None, "error"
+        except _BOOK_READ_ERRORS as exc:
+            logger.warning("router part books failed error=%s", type(exc).__name__)
+            return None, "down"
+
+    async def _part_books(
+        rest: MetricRest,
+        subjects: list[str],
+        *,
+        question: str,
+        owner: str,
+        job_id: str,
+        book_name: str,
+        ready: list[dict[str, Any]] | None = None,
+        ready_failed: str = "",
+        mode: str = "",
+    ) -> dict[str, PartBook]:
+        """Книга каждой части вопроса (слот «книга»): ``часть → книга``.
+
+        Пусто, пока в вопросе нет слота «книга» и непонятых названий: части читают открытую, ответ
+        без подписей. Иначе в словаре каждая часть: своя книга, найденная тем же кодом, что при
+        сравнении книг (``_other_book``: только свои, ничего не открывается), или открытая (её тоже
+        подписывает ответ). Не найдена, не готова, неоднозначна, парсер не отдал список (gap
+        ``part_book_unavailable``), больше потолка или несколько книг у части — ``PartBook.kind``:
+        часть не читается из открытой вместо названной. Мягкое название («по Stranger», нет такой
+        книги) читается из открытой, ответ называет причину. Открытая книга — точное имя
+        (``is_open_name``)
+        либо ответ ``find_own_book`` без неё; подстрока имени открытой книгой не считается.
+        ``ready``: список готовых книг, уже прочитанный в этом ходе; нет — читается здесь, один раз.
+        """
+        if mode:
+            # «Почему» и «сравни»: названные книги — сравнение книг, а не слот частей.
+            logger.info("router part book skipped reason=mode_%s", mode)
+            return {}
+        soft_values = {
+            book_key(v) for v in rest.slots.get(SHARED_KEY, {}).get(SLOT_BOOK_SOFT) or []
+        }
+        named_books = any(
+            slots_of(rest, subject).get(SLOT_BOOK) or slots_of(rest, subject).get(SLOT_BOOK_OVER)
+            for subject in subjects
+        )
+        if not named_books:
+            return {}
+        if ready is None and not ready_failed:
+            ready, ready_failed = await _read_ready_books(owner)
+        if not book_name and ready:
+            book_name = next(
+                (str(b.get("source_filename") or "") for b in ready if b.get("job_id") == job_id),
+                "",
+            )
+        # Открытая книга — по ``job_id`` из состояния чата; имя нужно подписи и сравнению имён.
+        own = PartBook(job_id=job_id, name=book_name)
+        result: dict[str, PartBook] = {}
+        wanted: dict[str, list[str]] = {}
+        for subject in subjects:
+            slots = slots_of(rest, subject)
+            over = slots.get(SLOT_BOOK_OVER) or []
+            if over:
+                joined = ", ".join(over)
+                result[subject] = PartBook(
+                    kind="ceiling",
+                    value=joined,
+                    text=f"Книг в одном вопросе больше, чем читаю за ход: {joined} не открывал",
+                )
+                continue
+            values = [v for v in slots.get(SLOT_BOOK) or [] if not is_open_name(v, book_name)]
+            if values:
+                wanted[subject] = values
+        found: dict[str, PartBook] = {}
+        for subject in subjects:
+            if subject in result:
+                continue
+            values = wanted.get(subject, [])
+            if not values:
+                result[subject] = own
+                logger.info("router part book subject=%s outcome=open", subject)
+                continue
+            if len(values) > 1:
+                joined = ", ".join(values)
+                result[subject] = PartBook(
+                    kind="several",
+                    value=joined,
+                    text=f"Названо несколько книг ({joined}): спросите про каждую отдельно",
+                )
+                logger.info("router part book subject=%s outcome=several", subject)
+                continue
+            value = values[0]
+            key = book_key(value)
+            if key not in found:
+                soft = key in soft_values
+                if ready is None:
+                    problem, other = "parser_failed", None
+                    text = _book_unavailable_text(value, ready_failed)
+                else:
+                    other, problem, text = await _other_book(
+                        question, value, owner=owner, job_id=job_id, ready=ready, strict=True
+                    )
+                    if problem == "same_book":
+                        # Подстрока имени открытой книги — не она: такой книги среди своих нет.
+                        problem, text = "book_not_found", f"Книги {value} нет среди ваших"
+                if other is not None:
+                    found[key] = PartBook(
+                        job_id=other["job_id"], name=other["source_filename"] or value, value=value
+                    )
+                else:
+                    kind = BOOK_PROBLEMS.get(problem, problem)
+                    if soft:
+                        text = (
+                            f"Книга «{value}» ещё собирается"
+                            if kind == "not_ready"
+                            else f"Книгу «{value}» среди ваших готовых не нашёл"
+                            if kind == "not_found"
+                            else text.rstrip(".")
+                        )
+                    else:
+                        text = text.rstrip(".")
+                    is_soft = soft and kind != "unavailable"
+                    found[key] = PartBook(
+                        job_id=job_id if is_soft else "",
+                        name=book_name if is_soft else "",
+                        kind=kind,
+                        text=text,
+                        value=value,
+                        soft=is_soft,
+                    )
+            result[subject] = found[key]
+            logger.info(
+                "router part book subject=%s outcome=%s", subject, found[key].kind or "read"
+            )
+        return result
 
     async def _compare_books(
         metric: str,
@@ -910,6 +1340,7 @@ def build_graph(
         computed: list[dict[str, Any]],
         shown: list[dict[str, Any]],
         unconfirmed: list[str],
+        ready_snapshot: tuple[list[dict[str, Any]] | None, str] | None = None,
     ) -> dict[str, Any]:
         """Показатель открытой книги (A) и названных других: ``text``, ``calculations``, ``gaps``,
         ``step``, ``cited``, ``warnings``.
@@ -918,7 +1349,12 @@ def build_graph(
         одной не отменяет остальные. Разницу «другая − A» считает ``calculate`` (``_pair_delta``).
         Книги B ищутся только среди своих; открытая книга чата не меняется.
         """
-        limit = settings.compare_books_limit()
+        # Снимок до первого обращения к FAS: каталог, загруженный самим ходом, не тёплый.
+        catalog_size = (config.get("configurable") or {}).get("compare_catalog_size")
+        limit = settings.compare_books_limit(
+            catalog_cold=catalog_size is None,
+            router_steps=2 if catalog_size is None else _clm_steps(catalog_size),
+        )
         if limit == 0:
             return _compare_skipped(
                 metric,
@@ -931,7 +1367,7 @@ def build_graph(
                 metric,
                 f"too_many_books count={len(names)}",
                 f"Сравниваю не больше {limit} книг с открытой: назовите не больше {limit}.",
-                [_literals_calculation([str(limit)])],
+                [literals_calculation([str(limit)])],
             )
         name_a = book_name.strip() or "открытая книга"
         shown_ids = list(dict.fromkeys(str(row.get("period_id")) for row in shown))
@@ -960,16 +1396,21 @@ def build_graph(
             gaps.append(f"compare_sides:{metric}")
             entries.append({"col": name, "cells": {}, "diffs": {}, "pairs": 0, "done": False})
 
-        # Список готовых книг читается один раз на ход, а не на каждое имя.
-        try:
-            ready: list[dict[str, Any]] | None = await own_ready_books(parser, registry, owner)
-        except ParserError as exc:
-            logger.warning(
-                "compare other failed reason=parser status=%s code=%s",
-                exc.status,
-                exc.code or "-",
-            )
-            ready = None
+        # Роутер уже мог прочитать список. Пустой список и сбой тоже считаются результатом.
+        if ready_snapshot is None:
+            try:
+                ready = await own_ready_books(parser, registry, owner)
+            except ParserError as exc:
+                logger.warning(
+                    "compare other failed reason=parser status=%s code=%s",
+                    exc.status,
+                    exc.code or "-",
+                )
+                ready = None
+        else:
+            ready, failed = ready_snapshot
+            if failed:
+                logger.info("compare reuses ready-book lookup failure reason=%s", failed)
         named_as: dict[str, str] = {}
         warnings: list[dict[str, Any]] = []
         for asked in names:
@@ -1185,7 +1626,7 @@ def build_graph(
             text = f"\n\nСравнение {metric} с книгой {name_a} (A)\n\n{table}"
         if lines:
             text += "\n\n" + "\n\n".join(dict.fromkeys(lines))
-        calculations.append(_literals_calculation(literals))
+        calculations.append(literals_calculation(literals))
         step = None
         if done:
             step = {
@@ -1243,8 +1684,12 @@ def build_graph(
         shown: list[dict[str, Any]],
         analysis: dict[str, Any],
         unconfirmed: list[str],
+        chain: bool = False,
+        ranking: bool = False,
     ) -> dict[str, Any]:
         """Разложение показателя по входам трассы и замечания сервиса. Текст собирает код.
+
+        ``chain``: после разложения цепочка каждого входа до вводных (``_metric_chain``).
 
         Одна функция на оба входа в путь «почему» (``then: why`` и ``kind: why``). Выводов
         о причинах не делает: показывает входы и то, что о строках входа сказал сервис.
@@ -1262,7 +1707,7 @@ def build_graph(
             return {
                 "text": f"\n\n{text}",
                 "cited": [],
-                "calculations": [_literals_calculation(many)],
+                "calculations": [literals_calculation(many)],
                 "gaps": ["why_variant_ambiguous"],
                 "warnings": [],
                 "labels": labels,
@@ -1283,6 +1728,8 @@ def build_graph(
                 "why trace failed metric=%s status=%s code=%s", metric, exc.status, exc.code or "-"
             )
             logger.info("why findings skipped reason=no_trace")
+            if chain:
+                logger.info("trace chain skipped metric=%s reason=no_metric_trace", metric)
             if isinstance(exc, FasPending):
                 text = (
                     f"Сервис анализа ещё загружает книгу, разложить {metric} по входам "
@@ -1314,7 +1761,7 @@ def build_graph(
             return {
                 "text": "\n\n" + "\n\n".join([*parts, *notes]),
                 "cited": built["cited"],
-                "calculations": [_literals_calculation([*built["words"], *said])],
+                "calculations": [literals_calculation([*built["words"], *said])],
                 "gaps": [gap, *note_gaps],
                 "warnings": [],
                 "labels": said,
@@ -1364,9 +1811,23 @@ def build_graph(
             else []
         )
         parts.append("\n".join(lines))
+        if ranking:
+            # Вклады факторов в данных не посчитаны: названо, а не выдумано.
+            logger.info("why ranking unsupported metric=%s", metric)
+            parts.append(RANKING_NOTE)
+            gaps.append(RANKING_GAP)
+        chain_words: list[str] = []
+        if chain:
+            chain_text, chain_gaps, chain_keys, chain_said = await _metric_chain(
+                job_id, metric, steps
+            )
+            parts.append(chain_text)
+            gaps.extend(chain_gaps)
+            # Числа цепочки — счётчики и глубина, которые вывел код (не цифры из подписей строк).
+            chain_words.extend([*_chain_numbers(chain_text), *chain_keys, *chain_said])
         # Подписи цитат разрешает сверка по наблюдениям. Здесь только то, что вывел код сам:
         # имена понятий вместо подписи, периоды, названия правил, ячейки, числа «и ещё N».
-        calculations = [_literals_calculation([*built["words"], *shown_words, *said])]
+        calculations = [literals_calculation([*built["words"], *shown_words, *chain_words, *said])]
         logger.info(
             "why metric=%s periods=%d inputs=%d findings=%d audit=%s",
             metric,
@@ -1383,6 +1844,93 @@ def build_graph(
             "warnings": warnings,
             "labels": said,
         }
+
+    async def _metric_chain(
+        job_id: str, metric: str, steps: list[dict[str, Any]]
+    ) -> tuple[str, list[str], list[str], list[str]]:
+        """Цепочка входов показателя до введённых значений: ``(текст, gaps, ключи, подписи)``.
+
+        ``ключи`` — ключи строк, которые текст назвал вместо подписей (каталог не прочитан):
+        их цифры вывел код, сверка принимает их.
+
+        Входы берёт след сервиса анализа (``row_key`` шагов), цепочку каждого строит трасса
+        парсера глубиной ``trace_deep_depth``. Входов больше ``trace_chain_inputs`` — остальные
+        названы с gap. Вызовов: каталог строк и по трассе на вход (``Settings.chain_worst``); чисел
+        цепочка не читает. Сбой одного входа не отменяет остальные и называется своим текстом.
+        """
+        keys: list[str] = []
+        for step in steps:
+            key = step.get("row_key")
+            if isinstance(key, str) and key and key not in keys:
+                keys.append(key)
+        if not keys:
+            logger.info("trace chain skipped metric=%s reason=no_input_rows", metric)
+            return (
+                "Цепочку до вводных построить не из чего: сервис анализа не назвал строки входов.",
+                [f"trace_chain:{metric}:no_rows"],
+                [],
+                [],
+            )
+        used = keys[: settings.trace_chain_inputs]
+        unread: list[str] = []
+        sections: list[str] = []
+        gaps: list[str] = []
+        said: list[str] = []
+        try:
+            catalog = _plain_rows(await parser.list_rows(job_id))
+        except (ParserError, httpx.HTTPError, ValueError) as exc:
+            # Подписи не прочитаны, но цепочка строится по ключам строк: она не зависит от них.
+            if isinstance(exc, ParserError):
+                _text, catalog_gaps = _catalog_failure(exc)
+            else:
+                logger.warning("catalog read failed error=%s", type(exc).__name__)
+                catalog_gaps = ["catalog:error"]
+            catalog = []
+            gaps.extend([*catalog_gaps, f"trace_chain:{metric}:catalog"])
+            sections.append("Подписи строк не прочитаны: цепочка названа по ключам строк.")
+        depth = settings.trace_deep_depth
+        for key in used:
+            label = _catalog_label(catalog, key) or key
+            _document, walked, failed = await _fetch_trace(job_id, key, "precedents", depth)
+            if failed is not None or walked is None:
+                text, fail_gaps = failed or ("Не удалось прочитать граф зависимостей.", [])
+                sections.append(f"Цепочка входа «{label}»: {text}")
+                said.append(label)
+                gaps.extend([*fail_gaps, f"trace_chain:{metric}:{key}"])
+                continue
+            unread.extend(
+                str(item["row_key"])
+                for item in [{"row_key": key}, *walked["rows"]]
+                if not _catalog_label(catalog, str(item["row_key"]))
+            )
+            if walked["stopped"] == "empty":
+                logger.info("trace chain empty metric=%s", metric)
+                sections.append(f"Цепочка входа «{label}»: строка в графе не найдена.")
+                said.append(label)
+                gaps.append(f"trace_chain:{metric}:{key}")
+                continue
+            body, body_gaps, body_said = _compose_influence(
+                walked,
+                labels=_influence_labels(catalog, walked),
+                blocks={},
+                failures={},
+                max_rows=settings.trace_chain_rows,
+                direction="precedents",
+                origin_label=label,
+                deep_depth=depth,
+            )
+            sections.append(f"Цепочка входа «{label}»\n\n{body}")
+            gaps.extend(body_gaps)
+            said.extend([label, *body_said])
+        if len(keys) > len(used):
+            logger.info(
+                "trace chain inputs cut metric=%s shown=%d total=%d", metric, len(used), len(keys)
+            )
+            sections.append(
+                f"Цепочка показана для {len(used)} из {len(keys)} входов: остальные не разобраны."
+            )
+            gaps.append(f"trace_chain:{metric}:inputs_cut")
+        return "\n\n".join(sections), list(dict.fromkeys(gaps)), unread, said
 
     async def _why_findings(
         owner: str, job_id: str, keys: set[str], cells: set[str]
@@ -1598,7 +2146,7 @@ def build_graph(
             row=row_label,
         )
         # Вторая часть вопроса, которую ход «почему» не отвечает, называется и после меню.
-        _why, _compare, left, _metric2 = _resumed(ask)
+        _why, _compare, left, _rest = _resumed(ask)
         payload = _then_note(payload, messages, left, "why_influence")
         return {
             "ask": {},
@@ -1627,7 +2175,10 @@ def build_graph(
         Возвращает их имена (для gaps отказа); новый вопрос после меню их только логирует.
         """
         _lost_second_part(ask, reason)
-        why, compare, left, _metric2 = _resumed(ask)
+        if ask.get("done"):
+            # Готовые ответы по показателям ждали ответа человека: он ушёл с новым вопросом.
+            logger.info("router part carried closed reason=%s", reason)
+        why, compare, left, _rest = _resumed(ask)
         lost = list(dict.fromkeys(part for part in (_mode_name(why, compare), left) if part))
         if lost:
             logger.warning(
@@ -1653,13 +2204,20 @@ def build_graph(
         if chosen is None:
             logger.info("ask closed reason=not_a_choice kind=%s", kind)
             _row_verify_lost(ask, "not_a_choice")
-            return {
+            shown, shown_gaps, shown_calcs = carried_when_closed(ask)
+            payload = {
                 **new_turn_input(text),
                 "messages": messages,
                 "ask": {},
                 "user_question": "",
                 "asked_questions": [],
             }
+            if shown:
+                # Готовое не пропадает: ``check`` допишет его к ответу на новый вопрос.
+                payload["unmet_note"] = shown
+                payload["gaps"] = shown_gaps
+                payload["calculations"] = shown_calcs
+            return payload
         job_id = str(state.get("job_id") or "")
         book_name = str(state.get("book_name") or "")
         via = chosen.get("via", "-")
@@ -1700,7 +2258,8 @@ def build_graph(
             else None
         )
         messages.append({"role": "user", "content": text})
-        question = str(state.get("question") or "")
+        carried = read_carried(ask)
+        question = str((carried or {}).get("question") or state.get("question") or "")
         picked = await _row_turn(
             state,
             messages,
@@ -1728,8 +2287,15 @@ def build_graph(
             )
         picked.pop("row_not_found", None)
         row_label = str(picked.pop("row_label", "") or "")
+        if carried is not None:
+            if picked.get("ask"):
+                # Ещё одна пауза: готовые ответы едут дальше, а не теряются.
+                picked["ask"] = {**picked["ask"], "done": carried}
+            else:
+                logger.info("router part carried merged reason=answered")
+                picked = merge_carried(carried, picked, messages)
         # Режим «почему» или «сравни», с которым вопрос встал на паузу, ход строки не выполнил.
-        why, compare, left, _metric2 = _resumed(ask)
+        why, compare, left, _rest = _resumed(ask)
         mode = _mode_name(why, compare)
         if mode or left:
             picked = _unmet_answer(picked, messages, [(mode, "no_payload", left)])
@@ -1793,6 +2359,7 @@ def build_graph(
             # Прошлый ход (решение «продолжает ли» до меню) идёт с ним: ход после меню не беднее.
             return {
                 **new_turn_input(question),
+                **_keep_what_if(state),
                 "turn_prior": _resume_prior(state, ROUTE_PICK),
                 "messages": list(state.get("messages") or []),
                 "ask": {},
@@ -1803,7 +2370,7 @@ def build_graph(
                     "question": question,
                     # Что роутер понял до меню: «и ICR» не теряется вместе с паузой.
                     "then": str(ask.get("then") or ""),
-                    "metric2": str(ask.get("metric2") or ""),
+                    **_rest_of(ask).to_ask(),
                     # Меню «показатель или строка»: что выбрал человек, явными полями.
                     "metric": str(chosen.get("option", {}).get("metric") or ""),
                     "row": str(chosen.get("option", {}).get("row") or ""),
@@ -1839,6 +2406,7 @@ def build_graph(
                 # их не выполнил.
                 return {
                     **new_turn_input(str(state.get("question") or "")),
+                    **_keep_what_if(state),
                     "turn_prior": _resume_prior(state, ask_kind),
                     "messages": messages,
                     "ask": {},
@@ -1853,11 +2421,11 @@ def build_graph(
             question = str(state.get("question") or "")
             job_id = str(state.get("job_id") or "")
             book_name = str(state.get("book_name") or "")
-            why, compare, left, metric2 = _resumed(ask)
+            why, compare, left, rest = _resumed(ask)
             payload = await _metric_reply(
                 state,
                 messages,
-                question=question,
+                question=part_question(rest, metric, question),
                 job_id=job_id,
                 book_name=book_name,
                 owner=owner,
@@ -1874,8 +2442,8 @@ def build_graph(
                 mode=_mode_name(why, compare),
                 then=left,
                 metric=metric,
-                second_metric=metric2,
-                definition_of=lambda metric_id: _card_definition(owner, metric_id),
+                rest=rest,
+                definition_of=_catalog_definitions(owner),
                 question=question,
                 job_id=job_id,
                 book_name=book_name,
@@ -1932,23 +2500,28 @@ def build_graph(
             ``reason`` — почему закрыта, он идёт в лог. Тексты и gaps самого закрытия не меняются:
             к ним только дописывается часть про ``then``.
             """
-            then, second_metric = _second_part(ask)
-            if then:
-                logger.warning(
-                    "router then unanswered reason=%s then=%s metric2=%s",
-                    reason,
-                    then,
-                    second_metric or "-",
-                )
-                if then == "metric" and second_metric:
-                    note, note_labels = _say(
-                        "Про {metric} спросите отдельно.", metric=second_metric
-                    )
-                    labels = [*(labels or []), *note_labels]
-                else:
+            then, rest = _unanswered_part(ask, reason)
+            if rest.rows or rest.rows_unshown:
+                row_note, row_gap = rows_not_shown_note([*rest.rows, *rest.rows_unshown])
+                reply_text = f"{reply_text}\n\n{row_note}"
+                gaps = [*(gaps or []), row_gap]
+                labels = [*(labels or []), *rest.rows, *rest.rows_unshown]
+            if then or rest.unshown:
+                if then == "metric" and rest.more:
+                    note = f"Про {', '.join(rest.more)} спросите отдельно."
+                    labels = [*(labels or []), *rest.more]
+                elif then:
                     note = "Вторую часть вопроса спросите отдельно."
-                reply_text = f"{reply_text}\n\n{note}"
-                gaps = [*(gaps or []), f"then_unanswered:{then}"]
+                else:
+                    note = ""
+                if rest.unshown:
+                    names = ", ".join(rest.unshown)
+                    note = f"{note} Показатели {names} не показаны: спросите про них отдельно."
+                    gaps = [*(gaps or []), f"metrics_not_shown:{names}"]
+                    labels = [*(labels or []), *rest.unshown]
+                reply_text = f"{reply_text}\n\n{note.strip()}"
+                if then:
+                    gaps = [*(gaps or []), f"then_unanswered:{then}"]
             return {
                 **done,
                 **_spoken(
@@ -2115,12 +2688,12 @@ def build_graph(
                 outcome.code,
             )
         definition = await _card_definition(owner, metric)
-        why, compare, left, metric2 = _resumed(ask)
+        why, compare, left, rest = _resumed(ask)
         try:
             payload = await _metric_reply(
                 state,
                 messages,
-                question=str(state.get("question") or ""),
+                question=part_question(rest, metric, str(state.get("question") or "")),
                 job_id=job_id,
                 book_name=book_name,
                 owner=owner,
@@ -2174,8 +2747,8 @@ def build_graph(
             mode=_mode_name(why, compare),
             then=left,
             metric=metric,
-            second_metric=metric2,
-            definition_of=lambda metric_id: _card_definition(owner, metric_id),
+            rest=rest,
+            definition_of=_catalog_definitions(owner),
             question=str(state.get("question") or ""),
             job_id=job_id,
             book_name=book_name,
@@ -2211,40 +2784,77 @@ def build_graph(
         entry = _prior_turn(path, payload, job_id=job_id, question=question)
         return {"prior_turns": _next_priors(state_priors, entry, settings.prior_turns)}
 
+    def _unanswered_part(ask: dict[str, Any], reason: str) -> tuple[str, MetricRest]:
+        """Вторая часть и список показателей закрытой паузы: ``(then, rest)``, одна строка лога.
+
+        Единственное место, где закрытие паузы без ответа по показателю вычисляет вторую часть и
+        пишет WARNING ``router then unanswered``; ответ дописывает ``closed`` (там, где ответ
+        строит этот же ход).
+        """
+        then, rest = _second_part(ask)
+        then = metric_then(then, rest)
+        if then or rest.unshown or rest.rows or rest.rows_unshown:
+            logger.warning(
+                "router then unanswered reason=%s then=%s metrics=%s%s",
+                reason,
+                then or "-",
+                ",".join(rest.more) or "-",
+                f" unshown={','.join(rest.unshown)}" if rest.unshown else "",
+            )
+            if rest.rows or rest.rows_unshown:
+                logger.warning(
+                    "router rows unanswered reason=%s count=%d",
+                    reason,
+                    len(rest.rows) + len(rest.rows_unshown),
+                )
+        return then, rest
+
     def _lost_second_part(ask: dict[str, Any], reason: str) -> None:
         """Пауза закрыта, и ход идёт дальше новым вопросом: вторая часть остаётся только в логе.
 
         Назвать её в ответе умеет механизм фазы 6, здесь ход строки или цикл модели.
         """
-        then, second_metric = _second_part(ask)
-        if then:
-            logger.warning(
-                "router then unanswered reason=%s then=%s metric2=%s",
-                reason,
-                then,
-                second_metric or "-",
-            )
+        _unanswered_part(ask, reason)
 
-    def _resumed(ask: dict[str, Any]) -> tuple[bool, bool, str, str]:
-        """Из паузы: ``(why, compare, неотвеченная вторая часть, второй показатель)``.
+    def _resumed(ask: dict[str, Any]) -> tuple[bool, bool, str, MetricRest]:
+        """Из паузы: ``(why, compare, неотвеченная вторая часть, остальные показатели)``.
 
-        Единственное место чтения: роутер выключен после паузы — вторая часть и второй
-        показатель не действуют (``_second_part``), режим хода остаётся.
+        Единственное место чтения: роутер выключен после паузы — вторая часть и показатели
+        не действуют (``_second_part``), режим хода остаётся.
         """
         why, compare, left = _ask_mode(ask)
-        then, metric2 = _second_part(ask)
+        if legacy_metric2(ask):
+            logger.info("ask legacy metric2 read as metrics count=1")
+        then, rest = _second_part(ask)
         if second_part(str(ask.get("then") or "")) and not then:
             left = ""
-        return why, compare, left, metric2
+        return why, compare, left, rest
 
-    def _second_part(ask: dict[str, Any]) -> tuple[str, str]:
-        """``then`` и ``metric2`` из паузы; пауза старого формата — без них."""
+    def _rest_of(ask: dict[str, Any]) -> MetricRest:
+        """Показатели вопроса из паузы; пауза старого формата (``metric2``) — один элемент.
+
+        Строку лога про старый формат пишет тот, кто начинает ход по паузе (``_resumed``), один
+        раз: этот разбор зовут несколько раз за ход.
+        """
+        return MetricRest.from_ask(ask)
+
+    def _second_part(ask: dict[str, Any]) -> tuple[str, MetricRest]:
+        """``then`` и список показателей из паузы; пауза без них — пустое."""
         then = second_part(str(ask.get("then") or ""))
-        if then and not settings.router_enabled:
-            # Роутер выключен после паузы: «и ещё» — его понимание вопроса, оно не действует.
-            logger.info("router then dropped reason=router_off then=%s", then)
-            return "", ""
-        return then, str(ask.get("metric2") or "")
+        rest = _rest_of(ask)
+        if (then or rest) and not settings.router_enabled:
+            # Роутер выключен после паузы: «и ещё» — его понимание вопроса, оно не действует. Но
+            # названные в вопросе показатели не пропадают молча: ответ называет их и ставит gap.
+            logger.info("router then dropped reason=router_off then=%s", then or "-")
+            hidden = [*rest.more, *rest.unshown]
+            if hidden:
+                logger.warning("router metrics unshown reason=router_off count=%d", len(hidden))
+            return "", MetricRest(
+                unshown=hidden,
+                stop=rest.stop,
+                rows_unshown=[*rest.rows, *rest.rows_unshown],
+            )
+        return then, rest
 
     async def _summary_turn(
         state: dict[str, Any],
@@ -2397,8 +3007,7 @@ def build_graph(
             )
 
     async def _asks_period(question: str, job_id: str) -> bool:
-        catalog, _etag = await parser.get_axes(job_id)
-        axes = [axis for axis in (catalog.get("axes") or []) if isinstance(axis, dict)]
+        axes = await _book_axes(job_id)
         named = periods_named_in_question(question, axes)
         return bool(named or calendar_years_in_question(question))
 
@@ -2444,18 +3053,68 @@ def build_graph(
         evidence: list[dict[str, Any]],
         aspect: str,
     ) -> PathResult:
-        asks_period = await _asks_period(question, job_id)
+        question, ref_reply, ref_gaps = reference_periods(
+            question, messages, ", ".join(str(row.get("label") or "") for row in rows[:2])
+        )
+        if ref_reply:
+            return _spoken(
+                messages,
+                ref_reply,
+                steps=steps,
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+                gaps=ref_gaps,
+                calculations=[literals_calculation([ref_reply])],
+            )
+        subjects = [str(row.get("label") or "") for row in rows]
+        plan = plan_ask(question, subjects)
+        plan = await _with_book_threshold(plan, job_id)
+        scope = await period_scope(
+            question,
+            parser=parser,
+            job_id=job_id,
+            chooser=_anchor_chooser,
+            axis_ids=[str(a) for row in rows for a in (row.get("axis_ids") or [])],
+            aggregates=bool(plan.aggregates),
+            labels=subjects,
+            axes_reader=_book_axes,
+        )
+        for reply, reply_gaps in ((scope.reply, scope.gaps), (plan.reply, plan.gaps)):
+            if reply:
+                logger.info("row read asked reason=%s", reply_gaps[0] if reply_gaps else "-")
+                return _spoken(
+                    messages,
+                    reply,
+                    steps=steps,
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=evidence,
+                    gaps=reply_gaps,
+                    # Текст про период целиком написал код: его числа — из вопроса и потолка.
+                    labels=NUMBER.findall(reply),
+                )
+        period_text = period_question(question, subjects)
+        asks_period = await _asks_period(period_text, job_id) or bool(scope.keys)
+        series_by_row: dict[str, list[tuple[str, str | None]]] = {}
         raw: list[dict[str, Any]] = []
         kept: list[dict[str, Any]] = []
         partial = False
         empty_rows: list[dict[str, Any]] = []
+        # Строки, которых нет в расчёте агрегата и условия, и строки с периодами не на своей оси:
+        # ответ называет их, а не показывает остальное молча.
+        dropped: list[str] = []
+        period_miss: list[str] = []
+        unit_by_row: dict[str, str] = {}
         for row in rows:
             row_key = str(row.get("row_key") or "")
+            row_label = str(row.get("label") or row_key or "-")
             if not row_key:
                 logger.info("row read skip reason=no_row_key")
+                dropped.append(row_label)
                 continue
             if _own_axis(row):
-                keys, missed = await _period_keys(question, [row], job_id)
+                keys, missed = await _period_keys(period_text, [row], job_id, scope.keys)
                 if missed or not keys:
                     logger.info(
                         "row read period_miss keys=%d missed=%s",
@@ -2463,12 +3122,15 @@ def build_graph(
                         "yes" if missed else "no",
                     )
                     empty_rows.append(row)
+                    dropped.append(row_label)
+                    period_miss.append(row_label)
                     continue
                 items, cut = await _axis_periods(job_id, row_key, keys)
                 partial = partial or cut
             else:
                 if asks_period:
                     logger.info("row read skip reason=asks_period_no_axis")
+                    dropped.append(row_label)
                     continue
                 items, cut = await _stored_periods(job_id, row_key)
                 partial = partial or cut
@@ -2476,6 +3138,11 @@ def build_graph(
             stamped = [_stamp(item, row) for item in items]
             raw.extend(stamped)
             kept_items = [item for item in stamped if not _observation_blank(item)]
+            if plan.aggregates or plan.condition is not None:
+                series_by_row[str(row.get("label") or row_key)] = _row_series(
+                    stamped, keys if _own_axis(row) else []
+                )
+                unit_by_row[str(row.get("label") or row_key)] = _series_unit(stamped)
             logger.info(
                 "row read items=%d kept=%d cut=%s",
                 len(stamped),
@@ -2506,6 +3173,21 @@ def build_graph(
                         len(empty_rows),
                         aspect,
                     )
+                lost = ", ".join(period_miss)
+                if lost:
+                    # Названный период не лежит на оси строки: ответ называет строку, а не
+                    # молчит «не нашёл» (``row_empty`` остаётся: значений нет).
+                    logger.warning("row read period_miss rows=%d shown=none", len(period_miss))
+                    return _spoken(
+                        messages,
+                        f"не нашёл: названные периоды не найдены на оси строки {lost}.",
+                        steps=steps,
+                        job_id=job_id,
+                        book_name=book_name,
+                        evidence=evidence,
+                        gaps=["row_empty", f"row_period_miss:{lost}"],
+                        calculations=[literals_calculation(period_miss)],
+                    )
                 return _spoken(
                     messages,
                     "не нашёл",
@@ -2520,7 +3202,40 @@ def build_graph(
                 shown = f"{shown}\n\n{scalar}" if shown else scalar
             if partial:
                 shown = f"{shown}\n\nПоказана только часть интервала."
-            gaps: list[str] = []
+            ask_calcs: list[dict[str, Any]] = []
+            ask_gaps: list[str] = []
+            for label, series in series_by_row.items():
+                outcome = answer_ask(
+                    plan, label, series, _rounded_value, _row_reasons(series),
+                    unit_by_row.get(label, ""),
+                )
+                if plan.condition is not None and outcome.checked:
+                    record_condition(
+                        messages, ConditionResult(label, tuple(outcome.hits), outcome.checked)
+                    )
+                if outcome.text:
+                    shown = f"{shown}\n\n{outcome.text}"
+                    ask_calcs += [*outcome.calculations, literals_calculation(outcome.literals)]
+                    ask_gaps += outcome.gaps
+            gaps: list[str] = [*scope.gaps, *ask_gaps]
+            if scope.note:
+                shown = f"{shown}\n\n{scope.note}"
+                ask_calcs.append(literals_calculation([scope.note]))
+            if period_miss:
+                named = ", ".join(period_miss)
+                shown = (
+                    f"{shown}\n\nНазванные периоды не найдены на оси строк: {named}."
+                    " Для них значения не показаны."
+                )
+                ask_calcs.append(literals_calculation(period_miss))
+                gaps.append(f"row_period_miss:{named}")
+                logger.warning("row read period_miss rows=%d", len(period_miss))
+            if (plan.aggregates or plan.condition is not None) and dropped:
+                named = ", ".join(dropped)
+                shown = f"{shown}\n\nБез ряда для расчёта (агрегат и условие их не учли): {named}."
+                ask_calcs.append(literals_calculation(dropped))
+                gaps.append(f"aggregate_rows_missing:{named}")
+                logger.warning("row read aggregate rows_dropped count=%d", len(dropped))
             if aspect in _ASPECT_ASKED:
                 reason = _empty_reason(aspect, raw, rows, partial)
                 logger.info(
@@ -2540,7 +3255,17 @@ def build_graph(
                 evidence=[*evidence, *kept],
                 brief_values=scalar_values,
                 gaps=gaps,
+                calculations=ask_calcs,
             )
+        asked_gaps: list[str] = []
+        if plan.aggregates or plan.condition is not None:
+            # Таблица формулы или корректировок — не ряд значений: агрегат по ней не считается.
+            text += (
+                f"\n\nАгрегат и условие не посчитаны: вопрос о {_ASPECT_NAMES[aspect]}, "
+                "а они считаются по значениям."
+            )
+            asked_gaps.append(f"aggregate_not_for_aspect:{aspect}")
+            logger.warning("row read aggregate skipped aspect=%s", aspect)
         return _spoken(
             messages,
             text,
@@ -2548,6 +3273,7 @@ def build_graph(
             job_id=job_id,
             book_name=book_name,
             evidence=[*evidence, *raw],
+            gaps=asked_gaps,
         )
 
     async def _scalar_lines(
@@ -2617,16 +3343,119 @@ def build_graph(
             return "", values
         return _values_table(records), values
 
-    async def _period_keys(
-        question: str, rows: list[dict[str, Any]], job_id: str
-    ) -> tuple[list[str], bool]:
+    async def _book_axes(job_id: str) -> list[dict[str, Any]]:
+        """Оси книги: один запрос парсеру на книгу за узел хода (``_AXES_MEMO``), а не на строку."""
+        memo = _AXES_MEMO.get()
+        if memo is None:
+            memo = {}
+            _AXES_MEMO.set(memo)
+        if job_id in memo:
+            logger.info("axes memo hit job_id=%s", job_id)
+            return memo[job_id]
         catalog, _etag = await parser.get_axes(job_id)
-        axes = [axis for axis in (catalog.get("axes") or []) if isinstance(axis, dict)]
+        memo[job_id] = [axis for axis in (catalog.get("axes") or []) if isinstance(axis, dict)]
+        return memo[job_id]
+
+    async def _book_threshold(
+        phrase: str, job_id: str
+    ) -> tuple[str, Any, str, str]:
+        """Порог из книги по описанию: ``(исход, значение, подпись строки, подробность)``.
+
+        Исход: ``scalar`` (число), ``series`` (порог на каждый период оси строки), ``none`` (строки
+        с такой подписью нет), ``many`` (подходит несколько), ``empty`` (строка есть, значения
+        нет), ``unreadable`` (парсер не ответил). Строку ищет ``select.rows_for_phrase`` (подпись
+        целиком, в любых падежах), значения читают те же ``_axis_periods`` и контекст книги, что у
+        пути строки. Каждый исход — строка лога без текста вопроса.
+        """
+        try:
+            catalog = _plain_rows(await parser.list_rows(job_id))
+            found = rows_for_phrase(phrase, catalog)
+            keys = {str(row.get("row_key") or "") for row in found}
+            if not found:
+                logger.info("condition threshold book none")
+                return "none", None, "", ""
+            if len(keys) > 1:
+                labels = sorted({str(row.get("label") or "") for row in found})
+                logger.info("condition threshold book many rows=%d", len(keys))
+                return "many", None, "", ", ".join(labels[:3])
+            row = found[0]
+            label = str(row.get("label") or "")
+            row_key = str(row.get("row_key") or "")
+            if _own_axis(row):
+                axes = await _book_axes(job_id)
+                period_keys = axis_keys(axes, [str(a) for a in row.get("axis_ids") or []])
+                items, _cut = await _axis_periods(job_id, row_key, period_keys)
+                limits = {
+                    period: value
+                    for period, value in _row_series(items, period_keys)
+                    if value is not None
+                }
+                if not limits:
+                    logger.info("condition threshold book empty kind=series")
+                    return "empty", None, label, "в её периодах значений нет"
+                logger.info("condition threshold book series periods=%d", len(limits))
+                return "series", limits, label, ""
+            document = await parser.get_context(job_id)
+            numbers: list[str] = []
+            for block in document.get("blocks") or []:
+                for item in (block.get("rows") or []) if isinstance(block, dict) else []:
+                    if isinstance(item, dict) and str(item.get("row_key") or "") == row_key:
+                        numbers = [
+                            folded
+                            for cell in item.get("cells") or []
+                            if isinstance(cell, dict) and cell.get("role") == "value"
+                            for folded in [fold_decimal(cell.get("cached_value"))]
+                            if folded is not None
+                        ]
+            distinct = list(dict.fromkeys(numbers))
+            if len(distinct) == 1:
+                logger.info("condition threshold book scalar")
+                return "scalar", distinct[0], label, ""
+            reason = "значения нет" if not distinct else "в строке несколько разных значений"
+            logger.info("condition threshold book empty kind=scalar values=%d", len(distinct))
+            return "empty", None, label, reason
+        except (ParserError, httpx.HTTPError, ValueError) as exc:
+            reason, why = axes_failure(exc)
+            logger.warning(
+                "condition threshold book failed reason=%s error=%s", reason, type(exc).__name__
+            )
+            return "unreadable", None, "", why
+
+    async def _with_book_threshold(plan: AskPlan, job_id: str) -> AskPlan:
+        """Порог условия, названный описанием, заменяется значением строки книги."""
+        if not plan.book_phrase or plan.condition is None:
+            return plan
+        status, payload, label, detail = await _book_threshold(plan.book_phrase, job_id)
+        if status == "scalar":
+            cond = replace(plan.condition, threshold=payload, source=SOURCE_BOOK)
+            return replace(plan, condition=cond, limit_label=label)
+        if status == "series":
+            return replace(plan, limits=payload, limit_label=label)
+        return book_threshold_reply(plan, status, f"{label}: {detail}" if label else detail)
+
+    async def _period_keys(
+        question: str, rows: list[dict[str, Any]], job_id: str, words: list[str] | None = None
+    ) -> tuple[list[str], bool]:
+        """Периоды строки: ключи и годы вопроса плюс периоды словами (``words``)."""
+        axes = await _book_axes(job_id)
+        if words and month_named(question):
+            question = strip_month_phrase(question)
         named = periods_named_in_question(question, axes)
         years = calendar_years_in_question(question)
         axis_ids = _axis_ids(rows, axes)
+        # Диапазон «2026–2030»: ключи оси называют только его концы, годы внутри добавляются.
+        ranged = [{"year": year} for year in year_ranges(without_file_names(question))[0]]
+        if ranged:
+            known = {item["period_key"] for item in named}
+            named = [*named, *[item for item in ranged if item["year"] not in known]]
+        if words and not (named or years):
+            return list(words), False
         if named or years:
             resolved, error = resolve_periods(named or years, axes, axis_ids)
+            resolved = list(dict.fromkeys([*resolved, *(words or [])])) if resolved else resolved
+            order = axis_keys(axes, axis_ids)
+            # Порядок оси, а не порядок слов вопроса: ряд агрегата идёт по времени.
+            resolved.sort(key=lambda key: order.index(key) if key in order else len(order))
             if error or not resolved:
                 logger.info(
                     "row periods miss reason=unresolved error=%s axis_ids=%d",
@@ -2972,8 +3801,10 @@ def build_graph(
     ) -> dict[str, Any]:
         """Читает найденные строки: общий конец поиска по словам и выбора из меню."""
         logger.info("row matched count=%d via=%s", len(matched), found_via)
-        aspect = await _aspect(question)
-        logger.info("row aspect chosen=%s", aspect)
+        op_labels = _op_labels(state)
+        aspect = await _aspect(question, op_labels)
+        if not (wants_source_chain(question, op_labels) or wants_link(question, op_labels)):
+            logger.info("row aspect chosen=%s", aspect)
         if aspect in _TRACE_ASPECTS:
             return await _dependents_of_matched(
                 state,
@@ -3029,6 +3860,16 @@ def build_graph(
             if key and key not in seen and _influence_fact(row):
                 seen.add(key)
                 facts.append(row)
+        link: list[tuple[str, str]] = []
+        if len(facts) > 1 and wants_link(question, _op_labels(state)):
+            ordered = _link_rows(question, catalog)
+            if len(ordered) > 1:
+                facts = ordered[:1]
+                link = [
+                    (str(row.get("row_key") or ""), " ".join(str(row.get("label") or "").split()))
+                    for row in ordered[1:]
+                ]
+                logger.info("row aspect link origin=1 targets=%d", len(link))
         if len(facts) == 1:
             answer, direction = await _direction_turn(
                 {**state, "steps": steps, "evidence": evidence},
@@ -3039,6 +3880,7 @@ def build_graph(
                 origin=str(facts[0]["row_key"]),
                 catalog=catalog,
                 mark_row=True,
+                link=link or None,
             )
             logger.info(
                 "row aspect handoff=trace direction=%s matched=%d facts=%d",
@@ -3186,7 +4028,12 @@ def build_graph(
                 )
         return decided
 
-    async def _aspect(question: str) -> str:
+    async def _aspect(question: str, op_labels: list[str]) -> str:
+        if wants_source_chain(question, op_labels) or wants_link(question, op_labels):
+            # «Откуда / до вводных / как связан» — вопрос о входах строки: слова однозначны, CLM
+            # не зовём.
+            logger.info("row aspect chosen=inputs via=words")
+            return "inputs"
         if ranker is None:
             logger.info("row aspect fallback reason=no_ranker stage=coarse")
             return "values"
@@ -3261,6 +4108,59 @@ def build_graph(
             menu = smaller
             shrunk = True
 
+    async def _fetch_trace(
+        job_id: str, origin: str, direction: str, depth: int
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, tuple[str, list[str]] | None]:
+        """Трасса парсера и её проверка: ``(документ, обход, сбой)``; сбой — ``(текст, gaps)``.
+
+        Одно место для хода по строке и для цепочки входов показателя: каждый код парсера свой
+        текст (книга собирается, не найдена, остальное — сбой чтения), схема — отдельный gap.
+        """
+        try:
+            document = await parser.trace(job_id, origin, direction=direction, depth=depth)
+        except ParserError as exc:
+            if exc.code == "report_not_ready":
+                logger.info("trace %s skipped code=report_not_ready", direction)
+                return None, None, ("Книга ещё собирается.", ["trace:not_ready"])
+            if exc.code == "not_found":
+                logger.warning("trace %s skipped code=not_found", direction)
+                return None, None, ("Книга не найдена.", ["trace:not_found"])
+            logger.warning(
+                "trace %s failed job_id=%s origin=%s depth=%s status=%s code=%s",
+                direction,
+                job_id,
+                origin,
+                depth,
+                exc.status,
+                exc.code or "-",
+            )
+            return (
+                None,
+                None,
+                (
+                    "Не удалось прочитать граф зависимостей.",
+                    [f"trace:error:{exc.code or exc.status}"],
+                ),
+            )
+        except (httpx.HTTPError, ValueError) as exc:
+            # ``ParserClient._get`` не оборачивает таймаут, обрыв и битый JSON в ``ParserError``.
+            logger.warning("trace %s unavailable error=%s", direction, type(exc).__name__)
+            return (
+                None,
+                None,
+                ("Парсер не ответил: граф зависимостей не прочитан.", ["trace:unavailable"]),
+            )
+        walked = walk_trace(document, origin=origin, depth=depth, direction=direction)
+        if walked["schema"]:
+            logger.warning(
+                "trace walk direction=%s outcome=schema job_id=%s origin=%s",
+                direction,
+                job_id,
+                origin,
+            )
+            return None, None, ("Не удалось прочитать граф зависимостей.", ["schema"])
+        return document, walked, None
+
     async def _influence_turn(
         state: dict[str, Any],
         messages: list[dict[str, Any]],
@@ -3272,14 +4172,35 @@ def build_graph(
         catalog: list[dict[str, Any]],
         direction: str,
         mark_row: bool = False,
+        link: list[tuple[str, str]] | None = None,
     ) -> dict[str, Any]:
         """Ход по трассе: ``precedents`` — входы строки, ``dependents`` — строки, что её читают.
 
+        ``link``: ``(ключ, подпись)`` строк вопроса «как X связан с Y и Z»; ответ говорит про
+        каждую, входит ли она в трассу X (``_link_lines``).
+
         ``mark_row``: путь строки просит явный признак ``row_label`` для прошлого хода; он есть
         только у обхода, дошедшего до списка строк (не у сбоя, пустой или нечитаемой трассы).
+
+        Слова «откуда / до вводных» (``wants_source_chain``) у входов строки просят цепочку
+        (фаза 6в, шаг 8): тот же один вызов парсера, но глубиной ``trace_deep_depth``. Строк в
+        ответе до ``trace_chain_rows``, значения читаются не у большего числа строк, чем
+        ``max_dependent_rows``: время хода то же, что без цепочки.
         """
-        scoped = bool(calendar_years_in_question(question))
-        depth = settings.dependent_depth
+        op_labels = [*_op_labels(state), _catalog_label(catalog, origin) or ""]
+        scoped_question = period_question(question, op_labels)
+        scoped = bool(
+            PERIOD_TOKEN.search(scoped_question)
+            or period_phrases(scoped_question)
+            or month_named(scoped_question)
+        )
+        deep = direction == "precedents" and (
+            wants_source_chain(question, op_labels)
+            or bool(link)
+            or wants_link(question, op_labels)
+        )
+        depth = settings.trace_deep_depth if deep else settings.dependent_depth
+        row_cap = settings.trace_chain_rows if deep else settings.max_dependent_rows
         steps = list(state.get("steps") or [])
         evidence = list(state.get("evidence") or [])
 
@@ -3303,32 +4224,10 @@ def build_graph(
                 labels=shown,
             )
 
-        try:
-            document = await parser.trace(job_id, origin, direction=direction, depth=depth)
-        except ParserError as exc:
-            if exc.code == "report_not_ready":
-                return finish("Книга ещё собирается.", ["report_not_ready"])
-            if exc.code == "not_found":
-                return finish("Книга не найдена.", ["not_found"])
-            logger.warning(
-                "trace %s failed job_id=%s origin=%s depth=%s status=%s code=%s",
-                direction,
-                job_id,
-                origin,
-                depth,
-                exc.status,
-                exc.code or "-",
-            )
-            return finish("Не удалось прочитать граф зависимостей.", ["trace:error"])
-        walked = walk_trace(document, origin=origin, depth=depth, direction=direction)
-        if walked["schema"]:
-            logger.warning(
-                "trace walk direction=%s outcome=schema job_id=%s origin=%s",
-                direction,
-                job_id,
-                origin,
-            )
-            return finish("Не удалось прочитать граф зависимостей.", ["schema"])
+        document, walked, failed = await _fetch_trace(job_id, origin, direction, depth)
+        if failed is not None or document is None or walked is None:
+            text, gaps = failed or ("Не удалось прочитать граф зависимостей.", ["trace:error"])
+            return finish(text, gaps)
         stopped = walked["stopped"]
         logger.info(
             "trace walk direction=%s nodes=%d edges=%d stopped=%s rows=%d blank=%d unexpanded=%d",
@@ -3357,8 +4256,11 @@ def build_graph(
         labels = _influence_labels(catalog, walked)
         blocks: dict[str, str] = {}
         failures: dict[str, str] = {}
-        shown = walked["rows"][: settings.max_dependent_rows]
-        for row in ([] if scoped else shown):
+        shown = walked["rows"][:row_cap]
+        # Значения читаются у первых строк, которым хватает бюджета; остальные строки цепочки
+        # названы без чисел (их число ответ называет).
+        readable = shown[: settings.max_dependent_rows]
+        for row in ([] if scoped else readable):
             key = str(row["row_key"])
             try:
                 observed = await parser.get_observations(
@@ -3398,10 +4300,35 @@ def build_graph(
             labels=labels,
             blocks=blocks,
             failures=failures,
-            max_rows=settings.max_dependent_rows,
+            max_rows=row_cap,
             direction=direction,
             origin_label=_catalog_label(catalog, origin) or origin,
+            deep_depth=depth if deep else 0,
         )
+        if not scoped and deep and len(shown) > len(readable):
+            logger.info("trace chain values skipped rows=%d", len(shown) - len(readable))
+            text = (
+                f"{text}\n\nЗначения прочитаны у {len(readable)} из {len(shown)} строк цепочки, "
+                "остальные названы без чисел."
+            )
+            gaps = [*gaps, "trace:values"]
+        if link and direction == "precedents":
+            link_text, link_gaps = _link_lines(
+                link, walked, labels, origin_label=_catalog_label(catalog, origin) or origin,
+                depth=depth, cut=[gap for gap in gaps if gap in _LINK_INCOMPLETE],
+            )
+            text = f"{text}\n\n{link_text}"
+            gaps = [*gaps, *link_gaps]
+        if direction == "precedents" and wants_link(question, op_labels):
+            # Вторая сторона связи, которой нет среди строк книги, не пропадает молча.
+            lost_text, lost_gaps = _link_unresolved(state, question)
+            if lost_gaps:
+                text = f"{text}\n\n{lost_text}"
+                gaps = [*gaps, *lost_gaps]
+        if wants_ranking(question, op_labels):
+            logger.info("why ranking unsupported direction=%s", direction)
+            text = f"{text}\n\n{RANKING_NOTE}"
+            gaps = [*gaps, RANKING_GAP]
         if scoped:
             logger.info("trace period skipped reason=row_level_trace direction=%s", direction)
             text = (
@@ -3421,6 +4348,29 @@ def build_graph(
         if mark_row and blocks:
             answer["row_label"] = _catalog_label(catalog, origin) or origin
         return answer
+
+    def _link_unresolved(state: dict[str, Any], question: str) -> tuple[str, list[str]]:
+        """Названное после «связан с», чего нет среди строк: строки ответа и gaps.
+
+        Не найдено как строка — «связь не проверена» (``link_unresolved:<имя>``); показатель
+        сервиса анализа — «связь показателя со строкой не проверяется» (``link_metric:<имя>``).
+        """
+        metrics = [str(item) for item in state.get("operator_metrics") or []]
+        rows = [label for label in _op_labels(state) if label not in metrics]
+        unresolved, as_metrics = link_leftovers(question, rows, metrics)
+        lines: list[str] = []
+        gaps: list[str] = []
+        for name in unresolved:
+            logger.info("link unresolved reason=no_row")
+            lines.append(f"Строку «{name}» в книге не нашёл, связь не проверена.")
+            gaps.append(f"link_unresolved:{name}")
+        for name in as_metrics:
+            logger.info("link unresolved reason=metric")
+            lines.append(
+                f"{name} — показатель сервиса анализа: связь показателя со строкой не проверяется."
+            )
+            gaps.append(f"link_metric:{name}")
+        return "\n".join(lines), gaps
 
     async def _influence_catalog(
         state: dict[str, Any],
@@ -3445,15 +4395,21 @@ def build_graph(
             )
         return _plain_rows(loaded), None
 
-    async def _trace_direction(question: str, label: str) -> str:
+    async def _trace_direction(question: str, label: str, op_labels: list[str]) -> str:
         """Направление трассы для «почему» про строку; пусто — человеку меню.
 
         Слова «на что влияет» (``wants_influence``) однозначны: зависимые строки, CLM не зовём.
         Остальное решает один вопрос CLM (``why_direction``); сбой CLM — меню, не угадка.
         """
-        if wants_influence(question, ""):
+        influence = wants_influence(question, "")
+        source = wants_source_chain(question, op_labels) or wants_link(question, op_labels)
+        if influence and not source:
             logger.info("why direction outcome=words chosen=dependents via=words")
             return "dependents"
+        if source and not influence:
+            # «Откуда / до вводных» — входы строки; слова обоих видов сразу решает CLM.
+            logger.info("why direction outcome=words chosen=precedents via=words")
+            return "precedents"
         direction, _outcome = await why_direction(
             ranker, question, label, settings.why_direction_floor
         )
@@ -3470,6 +4426,7 @@ def build_graph(
         catalog: list[dict[str, Any]],
         then: str = "",
         mark_row: bool = False,
+        link: list[tuple[str, str]] | None = None,
     ) -> tuple[dict[str, Any], str]:
         """Строка найдена: направление (``_trace_direction``), затем ход по трассе или меню.
 
@@ -3477,7 +4434,7 @@ def build_graph(
         Возвращает ответ и направление (``precedents`` / ``dependents``; пусто — это меню).
         """
         label = _catalog_label(catalog, origin) or origin
-        direction = await _trace_direction(question, label)
+        direction = await _trace_direction(question, label, _op_labels(state))
         if not direction:
             ask = _ask_with_mode(why_direction_ask(origin, label), "why", then)
             if mark_row:
@@ -3504,8 +4461,197 @@ def build_graph(
             catalog=catalog,
             direction=direction,
             mark_row=mark_row,
+            link=link,
         )
         return answer, direction
+
+    async def _compare_rows_turn(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        job_id: str,
+        book_name: str,
+        rows: list[dict[str, Any]],
+        sign: int,
+        catalog: list[dict[str, Any]],
+        question: str,
+    ) -> dict[str, Any]:
+        """«Почему A меньше (больше) B» про две строки: значения, разница, входы обеих (шаг 9).
+
+        Причин ответ не выдумывает: он показывает значения по общим периодам, разницу
+        (``calculate``, ``_pair_delta``), проверяет посылку («меньше») по значениям и по данным
+        трасс входов называет общие входы и входы только одной строки. Вызовов парсера: значения
+        и трасса на каждую из двух строк (до 4, ``PARSER_TIMEOUT_SEC`` каждый), плюс разбор
+        периода словами, только если он спрошен.
+        """
+        evidence = list(state.get("evidence") or [])
+        names = [" ".join(str(row.get("label") or "").split()) for row in rows]
+        keys = [str(row.get("row_key") or "") for row in rows]
+        scope = await period_scope(
+            question,
+            parser=parser,
+            job_id=job_id,
+            chooser=_anchor_chooser,
+            axis_ids=[str(axis) for row in rows for axis in (row.get("axis_ids") or [])],
+            labels=names,
+            axes_reader=_book_axes,
+        )
+        if scope.reply:
+            return _spoken(
+                messages,
+                scope.reply,
+                steps=list(state.get("steps") or []),
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+                gaps=scope.gaps,
+                calculations=[literals_calculation([scope.reply])],
+            )
+        period_text = period_question(question, names)
+        if scope.keys and month_named(period_text):
+            period_text = strip_month_phrase(period_text)
+        gaps: list[str] = list(scope.gaps)
+        lines: list[str] = [scope.note] if scope.note else []
+        calculations: list[dict[str, Any]] = (
+            [literals_calculation([scope.note])] if scope.note else []
+        )
+        values: list[dict[str, dict[str, Any]]] = []
+        for row, name, key in zip(rows, names, keys, strict=True):
+            by_period: dict[str, dict[str, Any]] = {}
+            try:
+                observed = await parser.get_observations(
+                    job_id,
+                    row_key=key,
+                    precedent_depth=0,
+                    limit=settings.dependent_observation_limit,
+                )
+            except (ParserError, httpx.HTTPError, ValueError) as exc:
+                logger.warning("compare rows read failed error=%s", type(exc).__name__)
+                lines.append(f"Строку «{name}» прочитать не удалось.")
+                gaps.append("compare_rows:read_failed")
+                values.append(by_period)
+                continue
+            for item in _observation_items(observed):
+                stamped = _stamp(item, row)
+                period = str(stamped.get("period_id") or "")
+                if period and _full_value(_shown_value(stamped)) is not None:
+                    by_period.setdefault(period, stamped)
+            values.append(by_period)
+        targets = _periods_in_question(
+            period_text, [item for side in values for item in side.values()]
+        )
+        common = [period for period in values[0] if period in values[1]]
+        scoped = bool(targets or scope.keys)
+        if scoped:
+            wanted = set(scope.keys).union(pid for _label, ids in targets for pid in ids)
+            common = [period for period in common if period in wanted]
+            confirmed = set(common)
+            missing = [label for label, ids in targets if not confirmed.intersection(ids)]
+            missing.extend(key for key in scope.keys if key not in confirmed and key not in missing)
+            if missing:
+                note = f"Нет значений обеих строк за: {', '.join(missing)}."
+                lines.append(note)
+                calculations.append(literals_calculation([note]))
+                gaps.extend(f"period_absent:{label}" for label in missing)
+        evidence.extend(side[period] for period in common for side in values)
+        text_parts: list[str] = []
+        for name, by_period in zip(names, values, strict=True):
+            if not by_period and "compare_rows:read_failed" not in gaps:
+                lines.append(f"У строки «{name}» значений нет: сравнивать нечего.")
+                gaps.append("compare_rows:no_values")
+        if not values[0] or not values[1]:
+            pass
+        elif not common:
+            logger.info("compare rows skipped reason=no_common_period")
+            lines.append(
+                "За запрошенный период сравнить значения нельзя." if scoped
+                else "Общих периодов у этих строк нет: сравнить значения нельзя."
+            )
+            gaps.append("compare_rows:no_common_period")
+        else:
+            word = "меньше" if sign < 0 else "больше"
+            table = [f"| Период | {names[0]} | {names[1]} | Разница |", "| --- | --- | --- | --- |"]
+            verdicts: list[str] = []
+            for period in common:
+                first, second = values[0][period], values[1][period]
+                a_full = _full_value(_shown_value(first)) or ""
+                b_full = _full_value(_shown_value(second)) or ""
+                # Посылка «A меньше B»: большее минус меньшее должно быть положительным.
+                low, high = (a_full, b_full) if sign < 0 else (b_full, a_full)
+                delta = _pair_delta(low, high, f"{names[0]}:{period}", f"{names[1]}:{period}")
+                calculations.extend(delta["calculations"])
+                shown_delta = delta["delta"] or "—"
+                table.append(
+                    f"| {period} | {_shown_value(first)} | {_shown_value(second)} | {shown_delta} |"
+                )
+                if delta["failed"]:
+                    gaps.append("compare_rows:calc_failed")
+                elif Decimal(delta["delta"]) > 0:
+                    verdicts.append(
+                        f"«{names[0]}» {word} «{names[1]}» на {delta['delta']} ({period})."
+                    )
+                else:
+                    verdicts.append(
+                        f"В {period} «{names[0]}» не {word} «{names[1]}»: "
+                        f"значения {_shown_value(first)} и {_shown_value(second)}."
+                    )
+                    gaps.append(f"compare_rows:premise_false:{period}")
+            text_parts.extend(["\n".join(table), "\n".join(verdicts)])
+        # Входы обеих строк по данным трассы: что общее, что только у одной.
+        reached: list[dict[str, str]] = []
+        if scoped and common:
+            lines.append(
+                "Входы ниже относятся ко всей строке, а не к выбранному периоду. "
+                "За этот период граф их не подтверждает."
+            )
+            gaps.append("trace:period_unverified")
+        trace_rows = list(zip(keys, names, strict=True)) if not scoped or common else []
+        for key, name in trace_rows:
+            document, walked, failed = await _fetch_trace(
+                job_id, key, "precedents", settings.dependent_depth
+            )
+            if failed is not None or walked is None:
+                lines.append(f"Входы «{name}» прочитать не удалось: {failed[0] if failed else ''}")
+                gaps.extend(failed[1] if failed else ["trace:error"])
+                reached.append({})
+                continue
+            labelled = _influence_labels(catalog, walked)
+            reached.append(
+                {
+                    str(row["row_key"]): labelled.get(str(row["row_key"])) or str(row["row_key"])
+                    for row in walked["rows"]
+                    if str(row["row_key"]) not in keys
+                }
+            )
+            if walked["unexpanded"] or walked["stopped"] not in ("input", "leaf"):
+                lines.append(f"Обход входов «{name}» неполный: названо то, до чего он дошёл.")
+                gaps.append("compare_rows:trace_partial")
+        if len(reached) == 2 and all(reached):
+            shared = [label for key, label in reached[0].items() if key in reached[1]]
+            lines.append(
+                f"Общие входы: {', '.join(shared)}." if shared else "Общих входов в трассах нет."
+            )
+            for index in (0, 1):
+                only = [
+                    label for key, label in reached[index].items() if key not in reached[1 - index]
+                ]
+                if only:
+                    lines.append(f"Только у «{names[index]}»: {', '.join(only)}.")
+            logger.info("compare rows periods=%d shared_inputs=%d", len(common), len(shared))
+        else:
+            logger.info("compare rows periods=%d shared_inputs=-", len(common))
+        text = "\n\n".join([*[part for part in text_parts if part], *lines])
+        payload = _spoken(
+            messages,
+            text,
+            steps=list(state.get("steps") or []),
+            job_id=job_id,
+            book_name=book_name,
+            evidence=evidence,
+            gaps=list(dict.fromkeys(gaps)),
+        )
+        payload["calculations"] = [*list(state.get("calculations") or []), *calculations]
+        return payload
 
     async def _influence_path(
         state: dict[str, Any],
@@ -3526,7 +4672,33 @@ def build_graph(
         )
         if failed is not None:
             return failed, None
+        sign = wants_compare_rows(question, _op_labels(state))
+        if sign:
+            ordered_rows = _link_rows(question, catalog)
+            if len(ordered_rows) == 2:
+                answer = await _compare_rows_turn(
+                    state,
+                    messages,
+                    job_id=job_id,
+                    book_name=book_name,
+                    rows=ordered_rows,
+                    sign=sign,
+                    catalog=catalog,
+                    question=question,
+                )
+                return answer, catalog
+            logger.info("compare rows skipped reason=rows_named count=%d", len(ordered_rows))
         origin, clarification, clarified = _influence_choice(question, catalog)
+        link: list[tuple[str, str]] = []
+        if not origin and wants_link(question, _op_labels(state)):
+            ordered = _link_rows(question, catalog)
+            if len(ordered) > 1:
+                origin = str(ordered[0].get("row_key") or "")
+                link = [
+                    (str(row.get("row_key") or ""), " ".join(str(row.get("label") or "").split()))
+                    for row in ordered[1:]
+                ]
+                logger.info("why link origin=1 targets=%d", len(link))
         if origin:
             answer, _direction = await _direction_turn(
                 state,
@@ -3537,6 +4709,7 @@ def build_graph(
                 origin=origin,
                 catalog=catalog,
                 then=then,
+                link=link or None,
             )
             return answer, catalog
         if clarification:
@@ -3684,7 +4857,13 @@ def build_graph(
         return True
 
     async def _route(
-        question: str, *, job_id: str, owner: str, prior_turns: Any = None
+        question: str,
+        *,
+        job_id: str,
+        owner: str,
+        prior_turns: Any = None,
+        rows_cache: dict[str, Any] | None = None,
+        labels: list[str] | None = None,
     ) -> tuple[RouteChoice, str]:
         """Запросы CLM: «продолжает ли» (если есть прошлый ход этой книги), затем роутер.
 
@@ -3719,10 +4898,100 @@ def build_graph(
             prior, _outcome = await prior_follows(
                 ranker, question, priors[-settings.prior_turns :], criteria, settings.follow_floor
             )
+        cache = rows_cache if rows_cache is not None else {}
+        # Цепочка до вводных стоит вызовов парсера: потолки списков считаются с ней.
+        chain = wants_source_chain(question, labels or [])
+
+        async def named_rows() -> list[tuple[str, int, int]]:
+            return await _named_rows(question, job_id, cache)
+
+        async def book_names() -> tuple[list[str], str]:
+            return await _book_names(owner, job_id, cache)
+
         route = await route_question(
-            ranker, question, criteria, definitions, margins, skipped, prior
+            ranker,
+            question,
+            criteria,
+            definitions,
+            margins,
+            skipped,
+            prior,
+            named_floor=settings.metric_named_floor,
+            ask_floor=settings.metric_ask_floor,
+            metrics_limit=metrics_limit(settings, len(criteria), chain),
+            named_rows=None if skipped else named_rows,
+            row_cap=rows_limit(settings, len(criteria), chain),
+            book_names=None if skipped else book_names,
+            book_cap=books_limit(
+                settings,
+                len(criteria),
+                phrase_count(question, [metric_name(criteria, k) for k in criteria]),
+                chain,
+            ),
+        )
+        route = replace(
+            route, ready_books=cache.get("books"), ready_failed=str(cache.get("books_failed") or "")
         )
         return route, prior
+
+    async def _book_names(owner: str, job_id: str, cache: dict[str, Any]) -> tuple[list[str], str]:
+        """Имена готовых книг владельца и имя открытой (слот «книга»): список читается раз за ход.
+
+        Сбой парсера: книги по имени без ``.xlsx`` не распознаются, полные имена файлов — да; ход
+        не падает (WARNING). Имя открытой берётся из того же списка.
+        """
+        if "books" not in cache and not cache.get("books_failed"):
+            ready, why = await _read_ready_books(owner)
+            if ready is None:
+                cache["books_failed"] = why
+            else:
+                cache["books"] = ready
+        books: list[dict[str, Any]] = cache.get("books") or []
+        names = [str(item.get("source_filename") or "") for item in books]
+        opened = next(
+            (str(b.get("source_filename") or "") for b in books if b.get("job_id") == job_id), ""
+        )
+        return [name for name in names if name], opened
+
+    async def _named_rows(
+        question: str, job_id: str, cache: dict[str, Any]
+    ) -> list[tuple[str, int, int]]:
+        """Строки, чья подпись стоит в вопросе целым словом: ``(подпись, начало, конец)``.
+
+        Каталог строк читается один раз за ход (``cache``): его берёт и меню «показатель или
+        строка». Строки ищет тот же ``labels_named``, что и путь строки. Строка, найденная не по
+        подписи (раздел, лист), места в вопросе не имеет и в части вопроса не берётся (лог).
+        Каталог не прочитан — пусто, причина в логе, повторно он не читается.
+        """
+        if "catalog" not in cache and not cache.get("failed"):
+            try:
+                cache["catalog"] = _plain_rows(await parser.list_rows(job_id))
+            except (ParserError, httpx.HTTPError, ValueError) as exc:
+                # Ошибку несёт кэш: меню «показатель или строка» разберёт её своей веткой и
+                # строкой лога (повторно каталог не читается).
+                logger.warning(
+                    "router mixed skipped reason=rows_unavailable error=%s", type(exc).__name__
+                )
+                cache["failed"] = exc
+        catalog: list[dict[str, Any]] = cache.get("catalog") or []
+        if not catalog:
+            return []
+        matched = labels_named(question, catalog, explicit_roles(question, catalog))
+        found: list[tuple[str, int, int]] = []
+        seen: set[str] = set()
+        without_span = 0
+        for row in matched:
+            label = str(row.get("label") or "").strip()
+            if not label or label in seen:
+                continue
+            seen.add(label)
+            spans = label_spans(question, label)
+            if not spans:
+                without_span += 1
+            found.extend((label, start, end) for start, end in spans)
+        if without_span:
+            logger.info("router mixed rows skipped reason=no_label_span count=%d", without_span)
+        return sorted(found, key=lambda item: item[1])
 
     async def _metric_or_row(
         route: RouteChoice,
@@ -3733,6 +5002,7 @@ def build_graph(
         question: str,
         job_id: str,
         book_name: str,
+        rows_cache: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None]:
         """Меню «показатель или строка?» (docs/architecture.md §8): ``(пауза или None, каталог)``.
 
@@ -3767,8 +5037,16 @@ def build_graph(
                 route.then,
             )
             return None, None
+        cache = rows_cache or {}
         try:
-            catalog = _plain_rows(await parser.list_rows(job_id))
+            if cache.get("failed"):
+                # Каталог уже не прочитался в этом ходе (``_named_rows``): та же ошибка и ветка.
+                raise cache["failed"]
+            catalog = (
+                cache["catalog"]
+                if "catalog" in cache
+                else _plain_rows(await parser.list_rows(job_id))
+            )
         except ParserError as exc:
             # Показатель идёт как раньше: каталог строк ему не нужен.
             logger.warning(
@@ -3789,6 +5067,10 @@ def build_graph(
         named = labels_named(question, catalog, roles) if catalog else []
         criteria = {metric: _named_definition(metric, route.definitions[metric])}
         labels, reason = metric_or_row_labels(criteria, metric, named, route.definitions)
+        if route.rest.same_rows:
+            # Подпись, которую CLM считает самим показателем (``_rows_naming_metric``): по данным, а
+            # не по словам подписи. Остальные строки вопроса ждут в паузе (``rest.rows``).
+            labels, reason = list(route.rest.same_rows), ""
         if not labels:
             logger.info(
                 "router metric_or_row skipped reason=%s catalog=%d named=%d",
@@ -3798,7 +5080,7 @@ def build_graph(
             )
             return None, catalog
         ask = metric_or_row_ask(
-            criteria, metric, labels, cap=margins.menu_cap, then=then, metric2=route.metric2
+            criteria, metric, labels, cap=margins.menu_cap, then=then, rest=route.rest
         )
         if ask.get("more"):
             logger.warning(
@@ -3835,9 +5117,15 @@ def build_graph(
         поэтому допущение кладётся сюда, а ``model_node`` дописывает его в итоговое состояние.
         ``rules_gap``: режим, который путь не выполнил (см. ``_follow``).
         """
+        rows_cache: dict[str, Any] = {}
         try:
             route, prior = await _route(
-                question, job_id=job_id, owner=owner, prior_turns=state.get("prior_turns")
+                question,
+                job_id=job_id,
+                owner=owner,
+                prior_turns=state.get("prior_turns"),
+                rows_cache=rows_cache,
+                labels=_op_labels(state),
             )
         except TooManyOptionsError:
             # Ошибка агента, а не сбой CLM: запрос не уместился в протокол.
@@ -3858,22 +5146,35 @@ def build_graph(
 
         logger.info(
             "router choice kind=%s kind_top=%.2f kind_second=%.2f then=%s "
-            "metric=%s metric_top=%.2f metric2=%s kind_act=%s",
+            "metric=%s metric_top=%.2f more=%s kind_act=%s",
             route.kind,
             route.kind_top,
             route.kind_second,
             route.then,
             route.metric or "-",
             route.metric_top,
-            route.metric2 or "-",
+            ",".join(route.rest.more) or "-",
             route.kind_decision.get("act"),
         )
+        if route.rest.ambiguous:
+            return carried(
+                slot_clarification(route.rest, state, messages, job_id=job_id, book_name=book_name)
+            )
         act, taken = effective_act(route.kind_decision)
         # Меню из одного пункта ``effective_act`` считает принятием: вопрос «показатель или
         # строка» у него тот же; остальное (``chosen=False``, допущение) — в своей ветке ниже.
         single = route.kind_decision.get("act") == "menu"
         catalog = None
-        if act == "take" and taken in ("metric", "why", "compare"):
+        if act == "take" and route.rest.rows and not route.rest.same_rows:
+            # Показатель и строка в одном вопросе: меню «показатель или строка» не нужно, обе
+            # части отвечает ход (``_after_first``).
+            logger.info(
+                "router metric_or_row skipped reason=mixed catalog=%d named=%d",
+                len(rows_cache.get("catalog") or []),
+                len(route.rest.rows),
+            )
+            catalog = rows_cache.get("catalog")
+        elif act == "take" and taken in METRIC_KINDS:
             asked, catalog = await _metric_or_row(
                 route,
                 state,
@@ -3882,6 +5183,7 @@ def build_graph(
                 question=question,
                 job_id=job_id,
                 book_name=book_name,
+                rows_cache=rows_cache,
             )
             if asked is not None:
                 return carried(asked)
@@ -3931,7 +5233,7 @@ def build_graph(
                 catalog=catalog,
                 chosen=False,
                 then=route.then,
-                metric2=route.metric2,
+                rest=route.rest,
                 answered=answered,
                 rules_gap=rules_gap,
                 prior=prior,
@@ -3949,7 +5251,7 @@ def build_graph(
             ask = path_menu_ask(
                 keys,
                 then=route.then if route.then in _ASK_THENS else "",
-                metric2=route.metric2,
+                rest=route.rest,
             )
             logger.info("router ask options=%d", len(keys))
             return carried(
@@ -3997,7 +5299,7 @@ def build_graph(
             )
             if mode:
                 logger.warning("router %s unanswered reason=%s", mode, reason)
-                refusal = _first_with_note(
+                refusal = first_with_note(
                     refusal,
                     messages,
                     _not_done_text(mode, _MISS_REASON.get(reason, reason)),
@@ -4008,16 +5310,25 @@ def build_graph(
         logger.info("router path=metric reason=no_metrics")
         return None
 
-    def _known_definition(definitions: dict[str, str]) -> Callable[[str], Awaitable[str]]:
-        async def definition_of(metric_id: str) -> str:
-            return definitions.get(metric_id, "")
+    def _known_definition(
+        definitions: dict[str, str],
+    ) -> Callable[[list[str]], Awaitable[tuple[dict[str, str], bool]]]:
+        """Определения, уже известные ходу (``route.definitions``): без запроса, сбоя не бывает."""
 
-        return definition_of
+        async def definitions_of(metric_ids: list[str]) -> tuple[dict[str, str], bool]:
+            return {key: definitions.get(key, "") for key in metric_ids}, False
+
+        return definitions_of
 
     async def _card_definition(owner: str, metric_id: str) -> str:
         """Определение метрики из карточки; не дошла — пустое (подпись метрики без неё)."""
         try:
-            return str((await fas.metric(owner, metric_id)).get("definition") or "")
+            card = await fas.metric(owner, metric_id)
+            if not isinstance(card, dict):
+                # Сервис ответил не объектом: не падаем, подпись остаётся без определения.
+                logger.warning("metric card skipped metric=%s reason=bad_body", metric_id)
+                return ""
+            return str(card.get("definition") or "")
         except FasError as exc:
             logger.warning(
                 "metric card skipped metric=%s status=%s code=%s",
@@ -4027,6 +5338,378 @@ def build_graph(
             )
             return ""
 
+    def _catalog_definitions(
+        owner: str,
+    ) -> Callable[[list[str]], Awaitable[tuple[dict[str, str], bool]]]:
+        """Определения остальных показателей из каталога сервиса анализа: ``(определения, сбой)``.
+
+        Один запрос каталога на весь список (он кэшируется на процесс), а не по карточке на
+        показатель: «n показателей × срок каталога» бюджет хода (``Settings.metric_list_worst``)
+        не считает. Каталог не дошёл — одна строка WARNING на ход и пустые определения (подпись
+        без определения), вызывающий называет причину в ответе один раз. Показателя нет в
+        каталоге — WARNING на него и пустое определение.
+        """
+
+        async def definitions_of(metric_ids: list[str]) -> tuple[dict[str, str], bool]:
+            try:
+                catalog = await fas.metric_catalog(owner)
+            except FasError as exc:
+                logger.warning(
+                    "metric definitions unavailable metrics=%d status=%s code=%s",
+                    len(metric_ids),
+                    exc.status,
+                    exc.code or "-",
+                )
+                return {key: "" for key in metric_ids}, True
+            found: dict[str, str] = {}
+            for key in metric_ids:
+                if key not in catalog:
+                    logger.warning(
+                        "metric definition missing metric=%s reason=not_in_catalog", key
+                    )
+                found[key] = catalog.get(key, "")
+            return found, False
+
+        return definitions_of
+
+    async def _rest_analyses(
+        todo: list[str],
+        *,
+        job_id: str,
+        owner: str,
+        config: RunnableConfig,
+        messages: list[dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        """Один ``ratios`` на все остальные показатели: ``показатель → его анализ``.
+
+        Ответ сервиса по списку несёт строки с ``metric``, а ``needs_input`` — без привязки к
+        показателю (``{kind, reason, subject}``: ``finance-analysis-service``
+        ``domain/resolved_plan.py:151``, ``application/analyses.py:1542`` склеивает их в один
+        список). Поэтому показатель с посчитанными значениями берёт свои строки из общего ответа,
+        а показатель без значений при непустом ``needs_input`` считается своим вызовом (вопрос
+        сервиса надо привязать к нему). Сбой общего вызова и тело не по контракту — тоже каждый
+        сам (``{}``), причина в WARNING; пустой ``ratios`` на список — тоже сбой (считаем по
+        одному). Предупреждения с ``params.metric`` идут своему показателю, без него — первому,
+        кто берёт общий ответ. Показатель без значений при ``needs_input`` в ответ не попадает
+        (``views``) и считается сам.
+        """
+        if len(todo) < 2:
+            return {}
+        try:
+            analysis = await fas.ratios(
+                owner,
+                job_id,
+                list(todo),
+                key=_action_key(config, messages, "ratios:" + ",".join(todo), job_id=job_id),
+            )
+        except FasError as exc:
+            logger.warning(
+                "router then_metric batch failed metrics=%d status=%s code=%s fallback=single",
+                len(todo),
+                exc.status,
+                exc.code or "-",
+            )
+            return {}
+        data = analysis.get("result_data")
+        items = data.get("ratios") if isinstance(data, dict) else None
+        if isinstance(items, list) and not items:
+            # Пустой результат на список из нескольких показателей — не «ничего не посчитано», а
+            # повод пересчитать по одному: так же ведёт себя сервис, когда не смог собрать список.
+            logger.warning(
+                "router then_metric batch empty metrics=%d fallback=single", len(todo)
+            )
+            return {}
+        valid = isinstance(items, list) and all(
+            isinstance(item, dict) and item.get("metric") in todo and item.get("period_id")
+            for item in items
+        )
+        if not valid or not isinstance(data, dict):
+            logger.warning(
+                "router then_metric batch bad_body metrics=%d fallback=single", len(todo)
+            )
+            return {}
+        needs = analysis.get("needs_input")
+        raw_warnings = analysis.get("warnings")
+        sharing: list[str] = []
+        for key in todo:
+            rows = [item for item in items if item.get("metric") == key]
+            if needs and not any(
+                row.get("status") == "computed" and _has_value(row) for row in rows
+            ):
+                logger.info("router then_metric batch single metric=%s reason=needs_input", key)
+                continue
+            sharing.append(key)
+        # Предупреждения без показателя (книга целиком) идут первому из тех, кто берёт общий
+        # ответ: один раз; своему показателю — предупреждения с его ``params.metric``.
+        bare: list[Any] = []
+        by_metric: dict[str, list[Any]] = {key: [] for key in sharing}
+        if isinstance(raw_warnings, list):
+            for item in raw_warnings:
+                owner_metric = (
+                    item["params"].get("metric")
+                    if isinstance(item, dict) and isinstance(item.get("params"), dict)
+                    else None
+                )
+                if owner_metric in by_metric:
+                    by_metric[owner_metric].append(item)
+                elif not owner_metric:
+                    bare.append(item)
+        views: dict[str, dict[str, Any]] = {}
+        for position, key in enumerate(sharing):
+            if isinstance(raw_warnings, list):
+                own: Any = by_metric[key] + (bare if position == 0 else [])
+            else:
+                own = raw_warnings if position == 0 else None
+            views[key] = {
+                **analysis,
+                "result_data": {**data, "ratios": [i for i in items if i.get("metric") == key]},
+                "needs_input": [],
+                "warnings": own,
+            }
+        logger.info(
+            "router then_metric batch metrics=%d shared=%d single=%d",
+            len(todo),
+            len(views),
+            len(todo) - len(views),
+        )
+        return views
+
+    async def _after_metrics(
+        first: dict[str, Any],
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        mode: str,
+        then: str,
+        metric: str,
+        rest: MetricRest,
+        definition_of: Callable[[list[str]], Awaitable[tuple[dict[str, str], bool]]],
+        question: str,
+        job_id: str,
+        book_name: str,
+        owner: str,
+        config: RunnableConfig,
+        lost_note: str = _SECOND_UNCLEAR,
+        books: dict[str, PartBook] | None = None,
+    ) -> dict[str, Any]:
+        """Что роутер понял в вопросе сверх первого показателя: режим хода и остальные показатели.
+
+        Единственное место для прямого пути и для продолжения любой паузы пути «показатель»
+        (меню пути, меню показателя, вопрос сервиса анализа): режим ``mode`` (``why`` /
+        ``compare``), ``then`` и ``rest`` живут в паузе (``_ask_with_mode``).
+        ``first`` — ответ по первому показателю ``metric``: посчитанный или новая пауза; новая
+        пауза получает эти поля дальше, и остальное применяется после неё этой же функцией.
+        ``then`` — вторая часть, которую режим не ответит (``_unanswered_then``). Без режима
+        показатели ``rest.more`` считаются по одному после первого, сколько бы их ни было:
+        значения, пауза (вопрос сервиса анализа) или названная причина с gap — молча ни один не
+        теряется. С режимом они не считаются, ответ называет их (``_metrics_note``).
+        """
+        rest = rest.without(metric)
+        then = metric_then(then, rest)
+        if first.get("ask"):
+            # Первый показатель ещё спрашивает человека: режим и остальное ждут в паузе.
+            if mode or then or rest:
+                first["ask"] = _ask_with_mode(first["ask"], mode, then, rest)
+            return first
+        # «Почему X упал в 2028, а Y нет»: режим «почему» разбирает и остальные показатели, у
+        # каждого по своему периоду (шаг 9); «сравни» остальные по-прежнему только называет.
+        why_parts = mode == "why" and bool(rest.more)
+        if (mode and not why_parts) or (not mode and then != "metric" and not rest.more):
+            # Разложение или разница уже в ответе (или причина, почему их нет, в логе
+            # ``why skipped`` / ``compare skipped``). Вторую часть ход не отвечает: говорим.
+            hidden = [*rest.more, *rest.unshown] if mode else rest.unshown
+            if hidden:
+                logger.warning(
+                    "router metrics not_shown reason=%s count=%d", mode or "unshown", len(hidden)
+                )
+            noted = _then_note(
+                first,
+                messages,
+                "" if hidden and then == "metric" else then,
+                f"{mode}_first" if mode else "unknown_mode",
+            )
+            return _metrics_note(noted, messages, hidden, rest.stop, shown_note=bool(mode))
+        # Остальные показатели считаются поверх накопленного: шаги, доказательства, расчёты.
+        todo = [key for key in dict.fromkeys(rest.more) if key != metric]
+        if len(todo) != len(rest.more):
+            logger.info("router metrics skipped reason=same_metric metric=%s", metric)
+        if not todo:
+            logger.warning(
+                "router then_metric skipped reason=%s",
+                "second_not_taken" if not rest.more else "same_metric",
+            )
+            noted = (
+                first_with_note(first, messages, lost_note, "metrics_unclear")
+                if then == "metric"
+                else first
+            )
+            return _metrics_note(noted, messages, rest.unshown, rest.stop)
+        current = first
+        taken = 1
+        books = books or {}
+        # Один общий ``ratios`` на книгу: показатели из одной книги считаются вместе.
+        by_job: dict[str, list[str]] = {}
+        for key in todo:
+            source = source_of(books.get(key), job_id, book_name)
+            if books.get(key) is None or not books[key].unread:
+                by_job.setdefault(source.job_id if source else job_id, []).append(key)
+        views: dict[str, dict[str, Any]] = {}
+        for part_job, keys in by_job.items():
+            views.update(
+                await _rest_analyses(
+                    keys, job_id=part_job, owner=owner, config=config, messages=messages
+                )
+            )
+        # Определения берём один раз до цикла: сбой запоминаем на ход, а не ждём срок на каждый.
+        definitions, definitions_failed = await definition_of(todo)
+        sections = await _section_budget(
+            state, owner, question, rest, todo, books=books, job_id=job_id, mode=mode
+        )
+        for key in todo:
+            book = books.get(key)
+            if book is not None and book.unread:
+                current = book_problem_note(current, messages, key, book)
+                continue
+            source = source_of(book, job_id, book_name)
+            part_asks = _wants_section(state, part_question(rest, key, question), mode)
+            trace_ok = sections.take(part_asks)
+            carried = {
+                **state,
+                "steps": current["steps"],
+                "evidence": current["evidence"],
+                "calculations": current.get("calculations")
+                or list(state.get("calculations") or []),
+                "warnings": current.get("warnings") or [],
+                "assumptions": current.get("assumptions") or [],
+            }
+            try:
+                reply = await _metric_reply(
+                    carried,
+                    messages,
+                    question=part_question(rest, key, question),
+                    job_id=source.job_id if source else job_id,
+                    book_name=source.name if source else book_name,
+                    owner=owner,
+                    metric=key,
+                    definition=definitions.get(key, ""),
+                    config=config,
+                    prefetched=views.get(key),
+                    trace_ok=trace_ok,
+                    why=why_parts and trace_ok,
+                )
+            except FasError as exc:
+                # Накопленное уже посчитано: сбой одного показателя его не отменяет.
+                logger.warning(
+                    "router then_metric failed metric=%s status=%s code=%s",
+                    key,
+                    exc.status,
+                    exc.code or "-",
+                )
+                current = first_with_note(
+                    current,
+                    messages,
+                    f"Посчитать {key} не удалось: сервис анализа ответил ошибкой.",
+                    f"metric_failed:{key}",
+                    [key],
+                )
+                continue
+            if reply.get("ask"):
+                logger.warning("router then_metric asks metric=%s", key)
+                note, gap, said = ask_note(
+                    key,
+                    str(reply["ask"].get("subject") or ""),
+                    source.name if source and source.job_id != job_id else "",
+                )
+                current = first_with_note(current, messages, note, gap, said)
+                continue
+            reply["assumptions"] = union(
+                reply.get("assumptions"), [_assumption("metric_chosen", "metric", key)]
+            )
+            if source is not None:
+                reply = in_book(reply, source, job_id, book_name)
+            current = _merge_metric_replies(current, reply, messages)
+            taken += 1
+            if not trace_ok:
+                current = _section_skipped(current, messages, key, part_asks, sections.limit)
+        logger.info("router then_metric merged metrics=%d asked=%d", taken, len(todo) + 1)
+        if definitions_failed:
+            current = first_with_note(
+                current,
+                messages,
+                "Определения показателей не загрузились: подписи в ответе без них.",
+                "metric_definitions_unavailable",
+            )
+        return _metrics_note(current, messages, rest.unshown, rest.stop)
+
+    def _wants_section(state: dict[str, Any], question: str, mode: str = "") -> str:
+        """Вопрос просит секцию трассы показателя: ``why`` (режим), ``chain``, ``ranking``."""
+        if mode == "why":
+            return "why"
+        labels = _op_labels(state)
+        if wants_source_chain(question, labels):
+            return "chain"
+        return "ranking" if wants_ranking(question, labels) else ""
+
+    async def _section_budget(
+        state: dict[str, Any],
+        owner: str,
+        question: str,
+        rest: MetricRest,
+        todo: list[str],
+        *,
+        books: dict[str, PartBook],
+        job_id: str,
+        mode: str = "",
+    ) -> _Sections:
+        """Сколько показателей списка получают секцию трассы (``Settings.sections_limit``).
+
+        Первый показатель уже построил свою, если вопрос её просит. Размер каталога сервиса
+        анализа задаёт шаг цикла CLM (``_clm_steps``); каталог не прочитан — берётся худший шаг.
+        Вопрос без слов секции бюджета не считает и ничего не читает.
+        """
+        asked = [_wants_section(state, part_question(rest, key, question), mode) for key in todo]
+        if not any(asked):
+            return _Sections(0, 0)
+        try:
+            catalog = len(await fas.metric_catalog(owner))
+        except FasError as exc:
+            logger.warning(
+                "section budget catalog unavailable status=%s code=%s", exc.status, exc.code or "-"
+            )
+            catalog = MAX_OPTIONS
+        other = {
+            part.job_id for part in books.values() if part.job_id and part.job_id != job_id
+        }
+        limit = settings.sections_limit(
+            1 + len(todo), _clm_steps(catalog), 1, len(rest.rows), len(other)
+        )
+        used = 1 if _wants_section(state, question, mode) else 0
+        logger.info("section budget limit=%d used=%d metrics=%d", limit, used, 1 + len(todo))
+        return _Sections(limit, used)
+
+    def _section_skipped(
+        reply: dict[str, Any],
+        messages: list[dict[str, Any]],
+        metric: str,
+        kind: str,
+        limit: int,
+    ) -> dict[str, Any]:
+        """Секция показателя сверх бюджета хода не строилась: строка ответа, gap и лог."""
+        logger.info(
+            "trace chain skipped metric=%s reason=ceiling limit=%d kind=%s", metric, limit, kind
+        )
+        what = {
+            "chain": "Цепочку «откуда»",
+            "why": "Разбор «почему»",
+        }.get(kind, "Разбор вкладов факторов")
+        return first_with_note(
+            reply,
+            messages,
+            f"{what} для {metric} не строил: на всё в одном вопросе не хватает времени хода "
+            "(показал значения). Спросите про него отдельно.",
+            f"trace_chain:{metric}:skipped",
+        )
+
     async def _after_first(
         first: dict[str, Any],
         state: dict[str, Any],
@@ -4035,88 +5718,233 @@ def build_graph(
         mode: str,
         then: str,
         metric: str,
-        second_metric: str,
-        definition_of: Callable[[str], Awaitable[str]],
+        rest: MetricRest,
+        definition_of: Callable[[list[str]], Awaitable[tuple[dict[str, str], bool]]],
         question: str,
         job_id: str,
         book_name: str,
         owner: str,
         config: RunnableConfig,
+        lost_note: str = _SECOND_UNCLEAR,
+        books: dict[str, PartBook] | None = None,
     ) -> dict[str, Any]:
-        """Что роутер понял в вопросе сверх первого показателя: режим хода и вторая часть.
+        """Части вопроса после первого показателя: остальные показатели, затем строки.
 
-        Единственное место для прямого пути и для продолжения любой паузы пути «показатель»
-        (меню пути, меню показателя, вопрос сервиса анализа): режим ``mode`` (``why`` /
-        ``compare``), ``then`` и ``metric2`` живут в паузе (``_ask_with_mode``).
-        ``first`` — ответ по первому показателю ``metric``: посчитанный или новая пауза; новая
-        пауза получает эти поля дальше, и вторая часть применяется после неё этой же функцией.
-        ``then`` — вторая часть, которую режим не ответит (``_unanswered_then``); без режима
-        это ``metric``: второй показатель ``second_metric`` считается после первого.
+        Показатели — ``_after_metrics``; строки того же вопроса (``rest.rows``, шаг 6) читаются
+        после них своим путём строки, и ответ сводится в один: у каждой части свои таблица и
+        цитаты. Пауза показателя несёт строки в ``ask`` (``MetricRest.to_ask``): после ответа
+        человека сюда приходит тот же ``rest``. Режим ``why`` / ``compare`` строки не читает:
+        ответ называет их. Единственное место, где строки отвечаются или называются.
+        ``books``: книги частей из слота «книга» (``_part_books``); не переданы — определяются здесь
+        (продолжение паузы). Часть из другой книги читается из неё, а не из открытой.
         """
-        then = second_part(then)
-        if first.get("ask"):
-            # Первый показатель ещё спрашивает человека: режим и вторая часть ждут в паузе.
-            if mode or then:
-                first["ask"] = _ask_with_mode(first["ask"], mode, then, second_metric)
-            return first
-        if mode or then != "metric":
-            # Разложение или разница уже в ответе (или причина, почему их нет, в логе
-            # ``why skipped`` / ``compare skipped``). Вторую часть ход не отвечает: говорим.
-            return _then_note(first, messages, then, f"{mode}_first" if mode else "unknown_mode")
-        if not second_metric or second_metric == metric:
-            reason = "same_metric" if second_metric else "second_not_taken"
-            logger.warning("router then_metric skipped reason=%s", reason)
-            return _first_with_note(first, messages, _SECOND_UNCLEAR, "metric2_unclear")
-        # Второй показатель считается поверх накопленного первым: шаги, доказательства, расчёты.
-        carried = {
-            **state,
-            "steps": first["steps"],
-            "evidence": first["evidence"],
-            "calculations": first.get("calculations") or list(state.get("calculations") or []),
-            "warnings": first.get("warnings") or [],
-            "assumptions": first.get("assumptions") or [],
-        }
-        try:
-            second = await _metric_reply(
-                carried,
+        if books is None:
+            books = await _part_books(
+                rest,
+                part_subjects(rest, metric),
+                question=question,
+                owner=owner,
+                job_id=job_id,
+                book_name=book_name,
+                mode=mode,
+            )
+        out = await _after_metrics(
+            first,
+            state,
+            messages,
+            mode=mode,
+            then=then,
+            metric=metric,
+            rest=rest,
+            definition_of=definition_of,
+            question=question,
+            job_id=job_id,
+            book_name=book_name,
+            owner=owner,
+            config=config,
+            lost_note=lost_note,
+            books=books,
+        )
+        if out.get("ask"):
+            # Названия книг и причины пересчитает продолжение паузы: слоты едут в ``ask``.
+            logger.info("router part book note deferred reason=pause")
+            return out
+        out = _with_soft_books(out, messages, books, job_id, book_name)
+        if mode == "why":
+            ignored = _mode_books(rest, metric, book_name)
+            if ignored:
+                note, gap = mode_books_note(ignored, book_name)
+                logger.warning("router part book unsupported mode=why count=%d", len(ignored))
+                out = first_with_note(out, messages, note, gap)
+        if rest.rows or rest.rows_unshown:
+            out = await _rows_part(
+                out,
+                state,
                 messages,
+                rest=rest,
+                mode=mode,
                 question=question,
                 job_id=job_id,
                 book_name=book_name,
-                owner=owner,
-                metric=second_metric,
-                definition=await definition_of(second_metric),
-                config=config,
+                books=books,
             )
-        except FasError as exc:
-            # Первый ответ уже посчитан: сбой второго его не отменяет.
-            logger.warning(
-                "router then_metric failed status=%s code=%s", exc.status, exc.code or "-"
+        return out
+
+    async def _rows_part(
+        current: dict[str, Any],
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        rest: MetricRest,
+        mode: str,
+        question: str,
+        job_id: str,
+        book_name: str,
+        books: dict[str, PartBook] | None = None,
+    ) -> dict[str, Any]:
+        """Строки, названные рядом с показателем: значение или названная причина с gap у каждой.
+
+        ``current`` — ответ по показателям. Строка читается по подписи из вопроса
+        (``rows_labeled``, как выбор человека в меню «показатель или строка»), период — свой у
+        строки (``rest.slots``), иначе общий вопроса. Строки с одним периодом читаются одним
+        вызовом ``_read_matched``; строка из другой книги (слот «книга») читается из неё. Пауза и
+        уточнение части-строки (место подписи, зависимости)
+        ответ не прерывают: строка называется с gap и «спросите про неё отдельно». Каждая ветка
+        пишет строку лога ``router rows``.
+        """
+        out = current
+        if rest.rows_unshown:
+            logger.warning("router rows not_shown reason=ceiling count=%d", len(rest.rows_unshown))
+            out = rows_not_shown(out, messages, rest.rows_unshown)
+        if not rest.rows:
+            return out
+        if mode:
+            logger.warning("router rows not_shown reason=%s count=%d", mode, len(rest.rows))
+            return rows_not_shown(out, messages, rest.rows, why="в этом ответе")
+
+        def unread(labels: list[str], reason: str, why: str) -> None:
+            nonlocal out
+            names = ", ".join(labels)
+            logger.warning("router rows unanswered reason=%s count=%d", reason, len(labels))
+            out = first_with_note(
+                out,
+                messages,
+                f"Строки {names}: {why} Спросите про них отдельно.",
+                f"{reason}:{names}",
             )
-            note, note_labels = _say(
-                "Посчитать {metric} не удалось: сервис анализа ответил ошибкой.",
-                metric=second_metric,
+
+        books = books or {}
+        catalogs: dict[str, list[dict[str, Any]] | None] = {}
+
+        async def catalog_of(part_job: str) -> list[dict[str, Any]] | None:
+            """Каталог строк книги: один раз на книгу; ``None`` — не прочитался (причина в логе)."""
+            if part_job not in catalogs:
+                try:
+                    catalogs[part_job] = _plain_rows(await parser.list_rows(part_job))
+                except ParserError as exc:
+                    logger.warning(
+                        "router rows failed reason=catalog status=%s code=%s",
+                        exc.status,
+                        exc.code or "-",
+                    )
+                    catalogs[part_job] = None
+                except (httpx.HTTPError, ValueError) as exc:
+                    logger.warning(
+                        "router rows failed reason=catalog error=%s", type(exc).__name__
+                    )
+                    catalogs[part_job] = None
+            return catalogs[part_job]
+
+        # Вопрос части целиком: период, агрегат, условие и ссылка «в эти годы» — её собственные
+        # (``part_question``), а не всего вопроса; части с одним вопросом читаются вместе.
+        groups: dict[tuple[str, str], list[str]] = {}
+        for label in rest.rows:
+            subject = f"row:{label}"
+            book = books.get(subject)
+            if book is not None and book.unread:
+                out = book_problem_note(out, messages, subject, book)
+                continue
+            source = source_of(book, job_id, book_name)
+            asked = part_question(rest, subject, question)
+            groups.setdefault((asked, source.job_id if source else job_id), []).append(label)
+        # Подпись в нескольких местах: человек выбирает место, остальные части уже отвечены.
+        # Спрашивается первая такая подпись открытой книги, остальные называются с gap.
+        asking: tuple[list[dict[str, Any]], str] | None = None
+        for (part_asked, part_job), labels in groups.items():
+            catalog = await catalog_of(part_job)
+            if catalog is None:
+                unread(labels, "rows_catalog_failed", "каталог книги не прочитался.")
+                continue
+            part_book = next(
+                (b for b in books.values() if b.job_id == part_job and not b.unread), None
             )
-            return _first_with_note(
-                first, messages, note, f"metric2_failed:{second_metric}", note_labels
+            matched: list[dict[str, Any]] = []
+            for label in labels:
+                found = rows_labeled(catalog, label)
+                if not found:
+                    unread([label], "row_not_found", "такой строки в книге уже нет.")
+                elif len(_row_places(found)) > 1:
+                    if asking is None and part_job == job_id and not mode:
+                        asking = (found, part_asked)
+                    else:
+                        unread([label], "row_places", "подпись стоит в нескольких местах книги.")
+                else:
+                    matched.extend(found)
+            if not matched:
+                continue
+            try:
+                read = await _read_matched(
+                    matched,
+                    messages,
+                    question=part_asked,
+                    steps=list(out.get("steps") or []),
+                    job_id=part_job,
+                    book_name=part_book.name if part_book else book_name,
+                    evidence=list(out.get("evidence") or []),
+                    found_via="mixed",
+                    catalog=catalog,
+                    state={**state, "steps": out.get("steps"), "evidence": out.get("evidence")},
+                )
+            except ParserError as exc:
+                logger.warning(
+                    "router rows failed reason=read status=%s code=%s", exc.status, exc.code or "-"
+                )
+                unread(labels, "rows_read_failed", "парсер ответил ошибкой.")
+                continue
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning("router rows failed reason=read error=%s", type(exc).__name__)
+                unread(labels, "rows_read_failed", "парсер не ответил.")
+                continue
+            if read.get("ask"):
+                unread(labels, "row_needs_input", "для ответа нужно уточнение.")
+                continue
+            if "row_empty" in (read.get("gaps") or []):
+                unread(labels, "row_empty", "значений в книге не нашёл.")
+                continue
+            logger.info(
+                "router rows answered count=%d period=%s",
+                len(labels),
+                ",".join(slots_of(rest, f"row:{labels[0]}").get(SLOT_PERIOD) or ()) or "-",
             )
-        if second.get("ask"):
-            logger.warning("router then_metric second_asks metric2=%s", second_metric)
-            subject = str(second["ask"].get("subject") or "")
-            note, note_labels = _say(
-                "Для {metric} сервис анализа спрашивает, какая строка соответствует "
-                "понятию «{subject}»: спросите про {metric} отдельно.",
-                metric=second_metric,
-                subject=subject,
+            if part_book is not None:
+                read = in_book(read, part_book, job_id, book_name)
+            out = merge_row_reply(out, read, messages)
+        if asking is not None:
+            found, ask_question = asking
+            logger.warning("router rows paused reason=row_places count=1")
+            paused = _places_ask(
+                found,
+                "mixed",
+                state,
+                messages,
+                steps=list(out.get("steps") or []),
+                job_id=job_id,
+                book_name=book_name,
+                evidence=list(out.get("evidence") or []),
             )
-            return _first_with_note(
-                first, messages, note, f"metric2_needs_input:{second_metric}", note_labels
-            )
-        second["assumptions"] = _union(
-            second.get("assumptions"), [_assumption("metric_chosen", "metric", second_metric)]
-        )
-        logger.info("router then_metric merged metrics=2")
-        return _merge_metric_replies(first, second, messages)
+            paused["ask"] = {**paused["ask"], "done": carried_reply(out, ask_question)}
+            return paused
+        return out
 
     async def _metric_path(
         route: RouteChoice,
@@ -4175,17 +6003,34 @@ def build_graph(
                 book_name=book_name,
                 mode=mode,
                 then=left,
-                metric2=route.metric2,
+                rest=route.rest,
             )
         metric = str(decision.get("key") or "")
+        if decision.get("act") == "miss" and decision.get("reason") == "not_named":
+            # Роутер взял показатель, которого в вопросе нет (``check_metrics_named``).
+            logger.info("router path=metric reason=not_named")
+            _miss(miss, "not_named")
+            return None
         if decision.get("act") != "take" or metric not in route.definitions:
             logger.info("router path=metric reason=no_leader")
             _miss(miss, "no_leader")
             return None
-        first = await _metric_reply(
+        books = await _part_books(
+            route.rest,
+            part_subjects(route.rest, metric),
+            question=question,
+            owner=owner,
+            job_id=job_id,
+            book_name=book_name,
+            ready=route.ready_books,
+            ready_failed=route.ready_failed,
+            mode=_mode_name(why, compare),
+        )
+        first = await _first_part(
+            books.get(metric),
             state,
             messages,
-            question=question,
+            question=part_question(route.rest, metric, question),
             job_id=job_id,
             book_name=book_name,
             owner=owner,
@@ -4194,26 +6039,101 @@ def build_graph(
             config=config,
             why=why,
             compare=compare,
+            extra_books=_mode_books(route.rest, metric, book_name) if compare else None,
+            ready_snapshot=(
+                (route.ready_books, route.ready_failed)
+                if compare and (route.ready_books is not None or route.ready_failed)
+                else None
+            ),
         )
         # Показатель выбрал роутер, а не человек: допущение агента.
-        first["assumptions"] = _union(
+        first["assumptions"] = union(
             first.get("assumptions"), [_assumption("metric_chosen", "metric", metric)]
         )
-        return await _after_first(
+        out = await _after_first(
             first,
             state,
             messages,
             mode=mode,
             then=left,
             metric=metric,
-            second_metric=route.metric2,
+            rest=route.rest,
+            lost_note=_ONE_UNCLEAR if route.metric_promoted else _SECOND_UNCLEAR,
             definition_of=_known_definition(route.definitions),
             question=question,
             job_id=job_id,
             book_name=book_name,
             owner=owner,
             config=config,
+            books=books,
         )
+        return out
+
+    def _mode_books(rest: MetricRest, metric: str, book_name: str) -> list[str]:
+        """Книги слота «книга» первого показателя, кроме открытой (режимы «сравни» и «почему»)."""
+        values = slots_of(rest, metric).get(SLOT_BOOK) or []
+        return [v for v in dict.fromkeys(values) if not is_open_name(v, book_name)]
+
+    def _with_soft_books(
+        out: dict[str, Any],
+        messages: list[dict[str, Any]],
+        books: dict[str, PartBook],
+        job_id: str,
+        book_name: str,
+    ) -> dict[str, Any]:
+        """Названия книг, которых среди своих нет: ответ говорит, что показал открытую."""
+        if not any(book.soft and book.kind for book in books.values()):
+            return out
+        if out.get("ask"):
+            logger.warning("router part book note skipped reason=pause")
+            return out
+        opened = next((b.name for b in books.values() if b.job_id == job_id and b.name), book_name)
+        return soft_book_notes(out, messages, books, opened)
+
+    async def _first_part(
+        book: PartBook | None,
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        job_id: str,
+        book_name: str,
+        metric: str,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Первый показатель: из открытой книги или из названной в его слоте «книга».
+
+        Книга не найдена (``kind``) — читать нечего: основой ответа становится строка с причиной
+        и gap, остальные части отвечаются поверх неё. Вопрос сервиса из другой книги ответ не
+        останавливает: пауза привязана к открытой книге, поэтому часть называется с gap.
+        """
+        if book is not None and book.unread:
+            return book_problem_base(state, messages, metric, book, job_id, book_name)
+        source = source_of(book, job_id, book_name)
+        if source is None:
+            return await _metric_reply(
+                state, messages, job_id=job_id, book_name=book_name, metric=metric, **kwargs
+            )
+        reply = await _metric_reply(
+            state, messages, job_id=source.job_id, book_name=source.name, metric=metric, **kwargs
+        )
+        if reply.get("ask") and source.job_id != job_id:
+            logger.warning("router part book ask skipped subject=%s", metric)
+            text, gap, said = ask_note(metric, str(reply["ask"].get("subject") or ""), source.name)
+            base = _spoken(
+                messages,
+                text,
+                steps=list(state.get("steps") or []),
+                job_id=job_id,
+                book_name=book_name,
+                evidence=list(state.get("evidence") or []),
+                gaps=[gap],
+                labels=said,
+            )
+            base["calculations"] = [literals_calculation([text])]
+            return base
+        if reply.get("ask"):
+            return reply
+        return in_book(reply, source, job_id, book_name)
 
     async def _follow(
         kind: str,
@@ -4231,7 +6151,7 @@ def build_graph(
         catalog: list[dict[str, Any]] | None,
         chosen: bool = False,
         then: str = "",
-        metric2: str = "",
+        rest: MetricRest | None = None,
         answered: list[str] | None = None,
         rules_gap: list[Unmet] | None = None,
         prior: str = "",
@@ -4245,7 +6165,7 @@ def build_graph(
         человек в меню пути, ``False`` — код (единственный вариант меню, решение роутера).
         Это явный признак, а не вывод из ``route``: от него зависит, ответит ли путь
         «показатель» отказом без числа или уйдёт в ход строки.
-        ``then`` и ``metric2`` — что роутер понял до меню (только для пути «показатель»): их
+        ``then`` и ``rest`` — что роутер понял до меню (только для пути «показатель»): их
         принесла пауза меню видов в ``state.route``, когда путь выбрал человек (``route`` пуст).
         ``answered``: сюда кладётся, чем ответил ход: ключ пути или ``llm`` / ``rules`` — запасной
         путь (``books`` и ``other`` отвечают циклом модели, это их собственный путь).
@@ -4262,6 +6182,9 @@ def build_graph(
 
         # Вторая часть вопроса по роутеру: если путь выбрал человек, её принесла пауза меню видов.
         router_then = route.then if route is not None else then
+        # Показатели вопроса после первого: у роутера в ``route``, у выбора человека — в паузе.
+        rest = route.rest if route is not None else (rest or MetricRest())
+        router_then = metric_then(router_then, rest)
 
         async def by_metric(mode: str, miss: list[str]) -> PathResult | None:
             """Показатель для хода ``why`` / ``compare``: путь роутера или выбор человека."""
@@ -4277,6 +6200,7 @@ def build_graph(
                     force=True,
                     mode=mode,
                     then=_unanswered_then(mode, then),
+                    prior=prior,
                     miss=miss,
                 )
             return await _metric_path(
@@ -4311,8 +6235,9 @@ def build_graph(
                     chosen=chosen,
                     mode=metric_mode,
                     then=_unanswered_then(metric_mode, router_then),
-                    metric2=metric2,
+                    rest=rest,
                     preset=metric,
+                    prior=prior,
                     miss=miss,
                 )
             else:
@@ -4334,10 +6259,13 @@ def build_graph(
             logger.warning("router path=metric fallback=row")
             if rules_gap is not None and router_then in ("why", "compare", "metric"):
                 # Вторая часть вопроса (или режим) после показателя без ответа: ход строки её не
-                # выполняет, ответ скажет об этом. «Ещё один показатель» — запись без режима.
+                # выполняет, ответ скажет об этом. «Ещё один показатель» — запись без режима;
+                # показатели списка при режиме — третьим полем записи.
                 reason = miss[-1] if miss else "no_payload"
                 rules_gap.append(
-                    (router_then, reason, "") if router_then != "metric" else ("", reason, "metric")
+                    (router_then, reason, "metric" if rest.more else "")
+                    if router_then != "metric"
+                    else ("", reason, "metric")
                 )
             lost = second_part(then) or (second_part(route.then) if route is not None else "")
             if lost:
@@ -4477,7 +6405,7 @@ def build_graph(
         picked.pop("row_not_found", None)
         logger.info("router path=row via=code")
         used("row")
-        return picked
+        return rows_left_note(picked, messages, rest)
 
     async def _rules_prelude(
         state: dict[str, Any],
@@ -4497,11 +6425,233 @@ def build_graph(
             )
         return None, None
 
+    def _op_labels(state: dict[str, Any]) -> list[str]:
+        """Подписи предметов вопроса этого хода (``_turn_labels``); не искали — пусто."""
+        return [str(item) for item in state.get("operator_labels") or []]
+
+    async def _turn_labels(
+        state: dict[str, Any], owner: str
+    ) -> tuple[list[str], list[str]]:
+        """Подписи показателей и строк, названных в вопросе: один раз за ход (шаг 8, 9, 11).
+
+        Слова-операторы («откуда», «связан», «если», «при») ищутся вне этих подписей
+        (``trace_words.operator_text``). Читает каталог показателей и каталог строк (один вызов
+        парсера, ``Settings.metric_list_worst``) только тогда, когда в тексте вопроса оператор
+        вообще мог быть (``has_operator_candidate``): обычный вопрос ничего лишнего не стоит.
+        Сбой каталога — WARNING и подписи из того, что прочитано: защита слабее, ход идёт.
+        Возвращает ``(все подписи, из них показатели)``; пусто — не искал или не нашёл (лог).
+        """
+        question = str(state.get("question") or "")
+        opened = bool(state.get("what_if_open"))
+        if not has_operator_candidate(question, opened=opened):
+            logger.info("operator labels skipped reason=no_candidates")
+            return [], []
+        criteria: dict[str, str] = {}
+        if fas is not None:
+            loaded = await _load_metrics(owner)
+            if loaded is not None:
+                criteria = loaded[0]
+        catalog: list[dict[str, Any]] = []
+        job_id = str(state.get("job_id") or "")
+        if job_id:
+            try:
+                catalog = _plain_rows(await parser.list_rows(job_id))
+            except (ParserError, httpx.HTTPError, ValueError) as exc:
+                logger.warning(
+                    "operator labels catalog unavailable error=%s", type(exc).__name__
+                )
+        found = subject_labels(question, criteria, catalog)
+        logger.info("operator labels count=%d", len(found))
+        return found, metric_labels(question, criteria)
+
+    def _keep_what_if(state: dict[str, Any]) -> dict[str, Any]:
+        """Продолжение того же вопроса (меню пути, отказ от показателя): гипотеза остаётся."""
+        if state.get("what_if"):
+            logger.info("what if carried reason=same_question")
+            return {
+                "what_if": True,
+                "what_if_clauses": [str(item) for item in state.get("what_if_clauses") or []],
+            }
+        return {}
+
+    def _gate_messages(state: dict[str, Any], question: str) -> list[dict[str, Any]]:
+        messages = list(state.get("messages") or [])
+        last = messages[-1] if messages else {}
+        if last.get("role") != "user" or last.get("content") != question:
+            messages = [*messages, {"role": "user", "content": question}]
+        return messages
+
+    def _what_if_gate(state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Гипотеза в первом вопросе хода (шаг 11): ``(состояние, ответ)``.
+
+        Пересчёта модели с другими входами нет ни в сервисе анализа, ни в парсере. Входов нет
+        («Что если?», «пессимистичный сценарий») — уточнение текстом, и следующее сообщение с
+        числами или словом изменения — входы гипотезы (``what_if_open``). Вход назван, а
+        спрошенного не осталось — «не поддержано» с gap. Иначе из вопроса вырезаны все обороты
+        гипотез: дальше идёт обычный путь с этим вопросом, ``what_if`` и ``what_if_clauses``
+        просят ``check`` назвать их строкой и поставить gap. Вопрос в состоянии заменён
+        вырезанным, поэтому меню, паузы и повторный вход в модель видят один и тот же текст.
+        Периоды и файлы в поиске не участвуют; подписи строк не загружаются (вызова парсера
+        на каждый ход нет, грамматика требует маркер, вход и значение с единицей).
+        """
+        if state.get("turn_messages") or state.get("nudged") or state.get("what_if"):
+            return state, None
+        question = str(state.get("question") or "")
+        opened = bool(state.get("what_if_open"))
+        op_labels = _op_labels(state)
+        found = split_what_if(question, op_labels)
+        job_id = str(state.get("job_id") or "")
+        book_name = str(state.get("book_name") or "")
+        steps = list(state.get("steps") or [])
+        evidence = list(state.get("evidence") or [])
+        if found is None:
+            if opened and answers_what_if(question, op_labels):
+                # Человек ответил на «какие входы менять»: пересчёта всё равно нет.
+                logger.info("what if outcome=unsupported kind=answer rest=yes")
+                return {
+                    **state,
+                    "what_if": True,
+                    "what_if_clauses": [WHAT_IF_ANSWER],
+                    "what_if_open": False,
+                }, None
+            if opened:
+                logger.info("what if open dropped reason=not_inputs")
+                return {**state, "what_if_open": False}, None
+            return state, None
+        messages = _gate_messages(state, question)
+        if found.kind == "scenario":
+            logger.info("what if outcome=clarify kind=scenario")
+            early = _spoken(
+                messages, WHAT_IF_ASK, steps=steps, job_id=job_id, book_name=book_name,
+                evidence=evidence, gaps=[],
+            )
+            early["what_if_open"] = True
+            return state, early
+        if not found.rest:
+            logger.info("what if outcome=unsupported kind=hypothesis rest=no")
+            return state, _spoken(
+                messages, f"{WHAT_IF_NOTHING} {what_if_clauses_line(found.clauses)}".strip(),
+                steps=steps, job_id=job_id, book_name=book_name,
+                evidence=evidence, gaps=[WHAT_IF_GAP],
+            )
+        logger.info(
+            "what if outcome=unsupported kind=hypothesis rest=yes clauses=%d", len(found.clauses)
+        )
+        return {
+            **state,
+            "question": found.rest,
+            "what_if": True,
+            "what_if_clauses": list(found.clauses),
+            "what_if_open": False,
+        }, None
+
+    def _subject_gate(state: dict[str, Any]) -> dict[str, Any] | None:
+        """Вопрос без предмета («откуда эта цифра», «почему изменилось») — уточнение (шаг 9).
+
+        Есть прошлый ход этой книги — вопрос о нём, его решает путь «продолжает ли» (роутер,
+        поиск строки по прошлому ходу). Прошлый ответ в истории чата с числом — тоже: предмет
+        остался в нём. Приветствие и ответ без числа предмета не дают. Вырезанная гипотеза
+        (``what_if``) не теряется: строка о ней и gap идут вместе с уточнением.
+        """
+        if state.get("turn_messages") or state.get("nudged"):
+            return None
+        question = str(state.get("question") or "")
+        kind = subjectless(question)
+        if not kind:
+            return None
+        job_id = str(state.get("job_id") or "")
+        priors = _valid_priors(state.get("prior_turns"), warn=False)
+        if any(item["job_id"] == job_id for item in priors):
+            logger.info("subject gate skipped reason=prior_turn kind=%s", kind)
+            return None
+        answers = [
+            str(item.get("content") or "")
+            for item in state.get("messages") or []
+            if item.get("role") == "assistant"
+        ]
+        if answers and NUMBER.search(answers[-1]):
+            # Роутер выключен или прошлый ход без пути: предмет остался в истории чата.
+            logger.info("subject gate skipped reason=history kind=%s", kind)
+            return None
+        logger.info("subject gate outcome=clarify kind=%s", kind)
+        text = CHANGE_ASK if kind == "change" else SUBJECT_ASK
+        gaps: list[str] = []
+        if state.get("what_if"):
+            text = f"{text}\n\n{what_if_note(state.get('what_if_clauses') or [])}"
+            gaps.append(WHAT_IF_GAP)
+        return _spoken(
+            _gate_messages(state, question),
+            text,
+            steps=list(state.get("steps") or []),
+            job_id=job_id,
+            book_name=str(state.get("book_name") or ""),
+            evidence=list(state.get("evidence") or []),
+            gaps=gaps,
+        )
+
+    def _ranking_gate(state: dict[str, Any]) -> dict[str, Any] | None:
+        """Рейтинг строк («самые большие статьи расходов») — честный отказ, без вызовов (шаг 7)."""
+        if state.get("turn_messages") or state.get("nudged"):
+            return None
+        question = str(state.get("question") or "")
+        if not wants_rows_ranking(question, _op_labels(state)):
+            return None
+        logger.info("ranking rows unsupported outcome=refused")
+        return _spoken(
+            _gate_messages(state, question),
+            RANKING_ROWS_NOTE,
+            steps=list(state.get("steps") or []),
+            job_id=str(state.get("job_id") or ""),
+            book_name=str(state.get("book_name") or ""),
+            evidence=list(state.get("evidence") or []),
+            gaps=[RANKING_ROWS_GAP],
+        )
+
     async def model_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+        _AXES_MEMO.set({})  # память осей живёт один узел хода
+        if not state.get("turn_messages"):
+            catalog_size = getattr(fas, "cached_metric_count", None)
+            config = {
+                **config,
+                "configurable": {
+                    **(config.get("configurable") or {}),
+                    "compare_catalog_size": catalog_size,
+                },
+            }
+        was_open = bool(state.get("what_if_open"))
+        if state.get("operator_labels") is None and not state.get("turn_messages"):
+            found_labels, found_metrics = await _turn_labels(state, _owner(config))
+            state = {
+                **state,
+                "operator_labels": found_labels,
+                "operator_metrics": found_metrics,
+            }
+        carried_labels = state.get("operator_labels")
+        carried_metrics = list(state.get("operator_metrics") or [])
+        state, early = _what_if_gate(state)
+        if early is None:
+            early = _subject_gate(state)
+        if early is None:
+            early = _ranking_gate(state)
+        if early is not None:
+            early.setdefault("what_if_open", False)
+            early["operator_labels"] = carried_labels
+            early["operator_metrics"] = carried_metrics
+            return early
         assumed: list[dict[str, Any]] = []
         llm_gap: list[Unmet] = []
         answered: list[str] = []
         payload = await _model_step(state, config, assumed, llm_gap, answered)
+        # Подписи хода едут с состоянием: пауза и следующий вход в модель их не ищут заново.
+        payload["operator_labels"] = carried_labels
+        payload["operator_metrics"] = carried_metrics
+        if was_open:
+            payload["what_if_open"] = False
+        if state.get("what_if"):
+            # Вырезанный вопрос и признак гипотезы остаются в состоянии до конца хода и паузы.
+            payload["question"] = str(state.get("question") or "")
+            payload["what_if"] = True
+            payload["what_if_clauses"] = [str(i) for i in state.get("what_if_clauses") or []]
         row_label = str(payload.pop("row_label", "") or "")
         if not state.get("turn_messages") and not state.get("nudged") and not payload.get("ask"):
             # Первый вызов хода закончил выбор пути (или не выбрал его): пауза хода не кончает,
@@ -4520,7 +6670,7 @@ def build_graph(
             payload = _unmet_for_llm(payload, state, llm_gap[-1])
         if assumed:
             # Допущения пути дописываются к тому, что уже в ответе пути или в состоянии.
-            payload["assumptions"] = _union(
+            payload["assumptions"] = union(
                 payload.get("assumptions", state.get("assumptions")), assumed
             )
         if state.get("route"):
@@ -4569,7 +6719,9 @@ def build_graph(
             if forced_kind:
                 # Человек выбрал путь в меню: тема и роутер этим ходом уже пройдены.
                 use_rules = False
-                unmet = _path_unmet(forced_kind, str(forced.get("then") or ""))
+                unmet = _path_unmet(
+                    forced_kind, metric_then(str(forced.get("then") or ""), _rest_of(forced))
+                )
                 if unmet:
                     # Путь без показателя не выполнит режим и вторую часть: ответ это скажет.
                     rules_gap.append(unmet)
@@ -4589,7 +6741,7 @@ def build_graph(
                     chosen=True,
                     rules_gap=rules_gap,
                     then=str(forced.get("then") or ""),
-                    metric2=str(forced.get("metric2") or ""),
+                    rest=_rest_of(forced),
                     metric=str(forced.get("metric") or ""),
                     row=str(forced.get("row") or ""),
                     answered=answered,
@@ -4772,6 +6924,7 @@ def build_graph(
         return payload
 
     async def tools_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+        _AXES_MEMO.set({})  # память осей живёт один узел хода
         owner = _owner(config)
         turn = list(state.get("turn_messages") or [])
         evidence = list(state.get("evidence") or [])
@@ -4795,6 +6948,7 @@ def build_graph(
                     job_id=job_id,
                     evidence=evidence,
                     settings=settings,
+                    anchor_chooser=_anchor_chooser,
                 )
                 result = outcome.get("result")
                 if outcome.get("job_id"):
@@ -4885,6 +7039,14 @@ def build_graph(
         if unmet_note:
             # Невыполненная часть вопроса названа всегда, и после отказа сверки тоже.
             draft = f"{draft}\n\n{unmet_note}"
+        if state.get("what_if") and not replaced:
+            # Гипотеза вырезана из вопроса (``_what_if_gate``): это названо в ответе и в gaps.
+            declined = any(str(gap).startswith("declined:") for gap in gaps)
+            if not declined:
+                draft = f"{draft}\n\n{what_if_note(state.get('what_if_clauses') or [])}"
+            if WHAT_IF_GAP not in gaps:
+                gaps.append(WHAT_IF_GAP)
+            logger.info("what if note added declined=%s", "yes" if declined else "no")
         satisfactory = satisfactory_of(gaps)
         logger.info(
             "check verdict satisfactory=%s gaps=%d gap_kinds=%s",
@@ -4988,6 +7150,7 @@ _NUMBER_INSTEAD = "число вместо формулы"
 # идут в один ход направления (``_direction_turn``), а не в таблицу формулы.
 _TRACE_ASPECTS = frozenset({"inputs", "dependents"})
 _ASPECT_ASKED = ("formula", "adjustments")
+_ASPECT_NAMES = {"formula": "формуле строки", "adjustments": "корректировках строки"}
 # Строка перед таблицей значений, когда таблица аспекта пуста: причина → текст.
 # Причину решают данные строк (``_empty_reason``), а не спрошенный аспект.
 _ASPECT_EMPTY = {
@@ -5120,8 +7283,8 @@ _KIND_CRITERIA = {
     "other": "строка, лист, книга или другое",
 }
 _METRIC_INSTRUCTIONS = "Какой показатель?"
-_METRIC2_INSTRUCTIONS = "Какой второй показатель?"
 _NAME_IT = "Не удалось выбрать показатель — назовите его по имени."
+_NOT_NAMED = "Не понял, про какой показатель вопрос: назовите его."
 # Показателя нет: причина → (текст, gap). Тексты и gap-имена — в одном месте (docs §6).
 _METRIC_UNMET = {
     "catalog_unavailable": (
@@ -5144,11 +7307,14 @@ _METRIC_UNMET = {
     "clm_failed": (_NAME_IT, "metric_unchosen:clm_failed"),
     "too_many_options": (_NAME_IT, "metric_unchosen:too_many_options"),
     "no_leader": (_NAME_IT, "metric_unchosen:no_leader"),
+    "not_named": (_NOT_NAMED, "metric_unchosen:not_named"),
     "empty_menu": (_NAME_IT, "metric_unchosen:empty_menu"),
 }
 # Модель не дала текста: ответа нет, ход называет это gap ``empty_answer``.
 _EMPTY_ANSWER = "Не удалось получить ответ."
 _SECOND_UNCLEAR = "Второй показатель определить не удалось: назовите его по имени."
+# Первый показатель не назван, второй стал первым: не определён один из двух, а не «второй».
+_ONE_UNCLEAR = "Один из показателей определить не удалось: назовите его по имени."
 # Исходы ``_metric_reply``, после которых разложения «почему» нет: причина в логе.
 _WHY_SKIPPED = {"gap": "not_computed", "concept_ask": "ask", "foreign_ask": "ask"}
 # Ответ роутера «идти правилами по словам»: сбой CLM, нет лидера и нет меню.
@@ -5164,6 +7330,7 @@ async def _choose_with_metrics(
     criteria: dict[str, str],
     names: dict[str, str],
     subject: str = "metric",
+    always: dict[str, str] | None = None,
 ) -> dict[str, Choice]:
     """Ответы CLM на ``fixed`` и по одному вопросу на каждое имя из ``names`` (имя → инструкция).
 
@@ -5171,15 +7338,18 @@ async def _choose_with_metrics(
     он размазывает вероятность между похожими метриками. Метрик больше MAX_OPTIONS — выбор
     в два запроса: первый — ``fixed`` и по вопросу на часть списка (``metric_1``…), второй —
     по одному вопросу на имя среди лидеров его частей. Метрик нет: только ``fixed``.
+    ``always``: один вариант сверх метрик («больше нет», цикл ``find_more_metrics``): он входит
+    в каждую часть и во второй запрос, иначе «нет» не сравнится с метриками чужих частей.
     """
     if not criteria:
         return await ranker.choose_many(question, fixed)
+    extra = always or {}
     ids = list(criteria)
-    if len(ids) <= MAX_OPTIONS:
+    if len(ids) + len(extra) <= MAX_OPTIONS:
         logger.info("%s parts count=1 %ss=%d", subject, subject, len(ids))
         return await ranker.choose_many(
             question,
-            {**fixed, **{name: (text, criteria) for name, text in names.items()}},
+            {**fixed, **{name: (text, {**extra, **criteria}) for name, text in names.items()}},
         )
     parts = [ids[i : i + _METRIC_PART_SIZE] for i in range(0, len(ids), _METRIC_PART_SIZE)]
     logger.info("%s parts count=%d %ss=%d", subject, len(parts), subject, len(ids))
@@ -5188,7 +7358,7 @@ async def _choose_with_metrics(
         {
             **fixed,
             **{
-                f"{name}_{number}": (text, {key: criteria[key] for key in part})
+                f"{name}_{number}": (text, {**extra, **{key: criteria[key] for key in part}})
                 for name, text in names.items()
                 for number, part in enumerate(parts, start=1)
             },
@@ -5200,7 +7370,8 @@ async def _choose_with_metrics(
         for number in range(1, len(parts) + 1):
             probabilities = first[f"{name}_{number}"].probabilities
             winners.append(max(probabilities, key=lambda key: probabilities[key]))
-        second_questions[name] = (text, {key: criteria[key] for key in winners})
+        pool = {**extra, **criteria}
+        second_questions[name] = (text, {key: pool[key] for key in winners})
     second = await ranker.choose_many(question, second_questions)
     return {**{name: first[name] for name in fixed}, **second}
 
@@ -5336,8 +7507,8 @@ async def prior_follows(
 
     Текст идёт без вида ответа (``prior_texts(..., with_kind=False)``): CLM копирует вид в выбор
     пути. Вопросу «продолжает ли» вид нужен: так посторонние прошлые ходы реже проходят порог.
-    ``p(yes)`` — вероятность выбранного варианта: клиент CLM присылает её только для него, нет
-    ``yes`` — значит CLM выбрала «нет», ``p(yes) = 0``. Сбой CLM — WARNING, ход идёт без прошлого.
+    ``p(yes)`` — вероятность варианта ``yes`` из ответа CLM (живая CLM присылает обе: ``yes`` и
+    ``no``); нет ``yes`` в ответе — ``p(yes) = 0``. Сбой CLM — WARNING, ход идёт без прошлого.
     Вызывается из графа и из скрипта оценки роутера.
     """
     try:
@@ -5371,7 +7542,7 @@ async def why_direction(
     Направление: ``precedents`` (из чего считается строка) или ``dependents`` (на что она влияет);
     пустое, если выбрать нельзя. Исход: ``chosen`` (вероятность выбранного варианта не ниже
     ``floor``), ``menu`` (ниже порога: человеку меню из двух пунктов), ``failed`` (нет CLM, сбой,
-    неизвестный ключ: тоже меню). Вероятность приходит только для выбранного варианта клиента CLM.
+    неизвестный ключ: тоже меню). Берётся вероятность выбранного варианта.
     Каждый исход — строка лога без текста вопроса и подписи строки; сбой — WARNING.
     """
     if ranker is None:
@@ -5463,6 +7634,529 @@ async def pick_by_words(
     return None
 
 
+async def judge_named(
+    ranker: Any,
+    question: str,
+    prior: str,
+    criteria: dict[str, str],
+    definitions: dict[str, str],
+    asked: dict[str, str],
+    named_floor: float,
+    ask_floor: float,
+) -> dict[str, str]:
+    """Названы ли показатели ``asked`` (слот → id) в вопросе или прошлом ходе: слот → исход.
+
+    Единственное место правила «показатель берётся, только если назван» (docs §8): его зовут
+    ``check_metrics_named`` (выбор роутера) и ``_metric_turn`` (выбор CLM после меню пути и без
+    роутера). Исходы: ``name`` (имя целым словом, CLM не зовётся), ``clm`` (``p(yes)`` не ниже
+    ``named_floor``), ``menu`` (от ``ask_floor`` до него; сбой CLM — тоже ``menu``), ``dropped``
+    (ниже). Слоты кроме ``metric`` меню не получают: при сомнении они ``dropped``, а при сбое
+    проверки — ``unverified`` (проверить нечем: показатель не берётся, но и не теряется молча).
+    Все имена без целого слова уходят одним запросом ``choose_many`` (вопросы ``named`` и
+    ``named_<слот>``). Каждый исход — строка лога без текста вопроса; сбой — WARNING.
+    """
+    outcomes: dict[str, str] = {}
+    unnamed: dict[str, str] = {}
+    for slot, metric in asked.items():
+        if metric_named_in(criteria, metric, definitions, question, prior):
+            logger.info("metric named via=name slot=%s metric=%s", slot, metric)
+            outcomes[slot] = "name"
+        else:
+            unnamed[slot] = metric
+    if not unnamed:
+        return outcomes
+    probabilities: dict[str, float] = {}
+    failed = ""
+    reason = ""
+    try:
+        answers = await ranker.choose_many(
+            router_state(question, {}, prior),
+            {
+                _named_ask(slot): (
+                    METRIC_NAMED_INSTRUCTIONS,
+                    metric_named_criteria(criteria, definitions, metric),
+                )
+                for slot, metric in unnamed.items()
+            },
+        )
+        if any(_named_ask(slot) not in answers for slot in unnamed):
+            # Клиент CLM не ответил на заданный вопрос: это сбой CLM, а не «нет».
+            reason = "answer_missing"
+            raise ModelError("answer to the named question is missing")
+        probabilities = {
+            slot: answers[_named_ask(slot)].probabilities.get("yes", 0.0) for slot in unnamed
+        }
+    except ModelError as exc:
+        cause = exc.__cause__ or exc
+        failed = f"{type(cause).__name__}:{str(exc)[:120]}"
+        # Причина — ярлык: ответ без вопроса, таймаут или другая ошибка запроса.
+        reason = reason or ("timeout" if isinstance(cause, httpx.TimeoutException) else "error")
+    for slot, metric in unnamed.items():
+        p_yes = probabilities.get(slot, 0.0)
+        where = f"slot={slot} metric={metric} p={p_yes:.2f}"
+        if failed:
+            # Проверить нельзя: первый показатель идёт в меню, остальные не берутся и не
+            # отбрасываются молча — вызывающий назовёт их в ответе (``unverified``).
+            outcome = "menu" if slot == "metric" else "unverified"
+            logger.warning(
+                "metric named outcome=%s %s reason=%s error=%s", outcome, where, reason, failed
+            )
+        elif p_yes >= named_floor:
+            logger.info("metric named via=clm %s", where)
+            outcome = "clm"
+        elif slot == "metric" and p_yes >= ask_floor:
+            logger.info("metric named outcome=menu %s", where)
+            outcome = "menu"
+        else:
+            logger.info("metric named outcome=dropped %s", where)
+            outcome = "dropped"
+        outcomes[slot] = outcome
+    return outcomes
+
+
+def metric_menu_keys(taken: str, runner_up: str, named: str = "") -> list[str]:
+    """Меню показателя, когда взятый не назван: показатель из вопроса (если есть) первым.
+
+    ``named`` — другой показатель, названный в вопросе по имени: он первый, взятый вторым.
+    Иначе — взятый и второй по вероятности (``runner_up``, может быть пустым).
+    """
+    if named and named != taken:
+        return [named, taken]
+    return [taken, runner_up] if runner_up and runner_up != taken else [taken]
+
+
+@dataclass
+class _Sections:
+    """Бюджет секций трассы списка показателей: ``limit`` всего, ``used`` уже занято."""
+
+    limit: int
+    used: int
+
+    def take(self, asked: str) -> bool:
+        """Секцию просили (``asked``): ``True``, если по бюджету она положена (и занята)."""
+        if not asked:
+            return True
+        if self.used >= self.limit:
+            return False
+        self.used += 1
+        return True
+
+
+def _clm_steps(catalog: int) -> int:
+    """Запросов CLM в шаге цикла: два, если каталог с вариантом «больше нет» не влезает в вопрос."""
+    return 1 if catalog + 1 <= MAX_OPTIONS else 2
+
+
+def metrics_limit(settings: Settings, catalog: int, chain: bool = False) -> Callable[..., int]:
+    """Потолок показателей в вопросе по бюджету хода: функция от числа найденных кодом.
+
+    Шаг цикла — один запрос CLM или два: два, если каталог с вариантом «больше нет» не влезает в
+    один вопрос (``_choose_with_metrics``). Показатели, названные в вопросе дословно, шагов CLM
+    не стоят, поэтому потолок зависит от их числа (``Settings.metric_list_limit``). Одно место
+    для агента и для оценки роутера; числа в настройках нет.
+    """
+    steps = _clm_steps(catalog)
+    return lambda free, rows=0, books=0, periods=0: settings.metric_list_limit(
+        steps, free, rows, books, periods, chain
+    )
+
+
+def rows_limit(settings: Settings, catalog: int, chain: bool = False) -> Callable[..., int]:
+    """Потолок строк в вопросе с показателем по тому же бюджету (``Settings.metric_rows_limit``):
+    функция от числа других книг в частях (их время уже занято, ``books_worst``)."""
+    steps = _clm_steps(catalog)
+    return lambda books=0, periods=0: settings.metric_rows_limit(steps, 1, books, periods, chain)
+
+
+def books_limit(
+    settings: Settings, catalog: int, periods: int = 0, chain: bool = False
+) -> int:
+    """Потолок других книг в частях вопроса по тому же бюджету (``Settings.part_books_limit``)."""
+    return settings.part_books_limit(_clm_steps(catalog), periods, chain)
+
+
+async def find_more_metrics(
+    ranker: Any,
+    question: str,
+    prior: str,
+    criteria: dict[str, str],
+    found: list[str],
+    margins: Margins,
+    limit: int,
+) -> tuple[list[str], str]:
+    """Цикл «какой ещё показатель спрошен, кроме уже найденных»: ``(новые показатели, причина)``.
+
+    ``found`` — найденные кодом (названные в вопросе дословно, ``verbatim_metrics``) и первый
+    показатель: цикл ищет только остальные, названные по смыслу.
+
+    Каждый шаг — вопрос CLM с вариантами «остальные показатели каталога» и «больше нет»
+    (``MORE_NONE``): список растёт, пока ответ не «больше нет» (``STOP_NONE_LEFT``). Число
+    шагов не больше ``limit`` — потолок из бюджета хода (``Settings.metric_list_limit``): упёрлись
+    в него — ``STOP_CEILING``; сбой CLM на шаге — ``STOP_CLM_FAILED``, найденное остаётся.
+    Неуверенный ответ (меню или нет лидера: ни «больше нет», ни показатель с запасом) — не
+    «больше нет», а отдельная причина ``STOP_UNSURE``: найденные остаются, ответ говорит, что
+    полноту списка проверить не удалось (WARNING). Названность найденных проверяет вызывающий
+    (``judge_named``), здесь её нет. Каждый шаг — строка лога без текста вопроса.
+    """
+    more: list[str] = []
+    for step in range(1, limit + 1):
+        left = {key: text for key, text in criteria.items() if key not in found and key not in more}
+        if not left:
+            logger.info("router metrics step=%d stop reason=catalog_exhausted", step)
+            return more, STOP_NONE_LEFT
+        try:
+            answers = await _choose_with_metrics(
+                ranker,
+                router_state(question, criteria, prior, [*found, *more]),
+                {},
+                left,
+                {"more": MORE_INSTRUCTIONS},
+                subject="more",
+                always={MORE_NONE: MORE_NONE_TEXT},
+            )
+        except TooManyOptionsError:
+            # Ошибка агента, а не сбой CLM: вопрос не уместился в протокол.
+            logger.error("router metrics step=%d failed reason=too_many_options", step)
+            return more, STOP_CLM_FAILED
+        except ModelError as exc:
+            logger.warning(
+                "router metrics step=%d failed error=%s:%s",
+                step,
+                type(exc).__name__,
+                str(exc)[:120],
+            )
+            return more, STOP_CLM_FAILED
+        decision = decide_margin(
+            answers["more"].probabilities, {*left, MORE_NONE}, menu_open=False, margins=margins
+        )
+        act = decision.get("act")
+        key = str(decision.get("key") or "") if act == "take" else ""
+        if key in left:
+            logger.info("router metrics step=%d taken metric=%s act=%s", step, key, act)
+            more.append(key)
+            continue
+        if key == MORE_NONE:
+            logger.info("router metrics step=%d stop reason=none_left", step)
+            return more, STOP_NONE_LEFT
+        # Неуверенный ответ (меню или нет лидера): это не «больше нет». Показатели, взятые до
+        # него, остаются, а ответ говорит, что полноту списка проверить не удалось.
+        logger.warning("router metrics step=%d stop reason=unsure_%s", step, act)
+        return more, STOP_UNSURE
+    logger.warning("router metrics stop reason=ceiling limit=%d found=%d", limit, len(more))
+    return more, STOP_CEILING
+
+
+# Строки, чья подпись стоит в вопросе целым словом: ``(подпись, начало, конец)``; ``None`` —
+# каталог строк не прочитан (причина в логе). Даёт граф (``_named_rows``), роутеру оценки не нужны.
+NamedRows = Callable[[], Awaitable[list[tuple[str, int, int]]]]
+# Книги владельца для слота «книга»: ``(имена файлов готовых книг, имя открытой книги)``.
+BookNames = Callable[[], Awaitable[tuple[list[str], str]]]
+
+
+async def check_metrics_named(
+    ranker: Any,
+    question: str,
+    prior: str,
+    criteria: dict[str, str],
+    route: RouteChoice,
+    named_floor: float,
+    ask_floor: float,
+    *,
+    margins: Margins,
+    limit: Callable[..., int],
+    named_rows: NamedRows | None = None,
+    row_cap: Callable[[int], int] | None = None,
+    book_names: BookNames | None = None,
+    book_cap: int = 0,
+) -> RouteChoice:
+    """Показатели вопроса: первый и остальные, каждый — только названный и ни один не теряется.
+
+    Сначала код собирает все показатели, названные в вопросе дословно (``verbatim_metrics``), в
+    порядке появления: дословно названный не теряется, как бы ни ответила CLM. Цикл
+    ``find_more_metrics`` ищет только остальные, названные по смыслу. ``limit(free)`` — потолок
+    показателей по числу найденных кодом (``metrics_limit``): шаги CLM считаются только те,
+    что реально нужны.
+
+    Одно правило: всё, что вошло в «спрошенное» (показатель роутера, названные дословно,
+    найденные циклом), становится первым показателем, элементом ``rest.more``, элементом
+    ``rest.unshown`` (названо в ответе, WARNING) или отброшено проверкой «назван ли» (строка
+    лога). Тихих выходов нет.
+
+    Роутер берёт показатель и там, где его не называли (19 из 80 вопросов базового прогона 6в:
+    «почему выручка упала» → DSCR). Правило названности — ``judge_named``; здесь — что делать с
+    исходом. Первый показатель — по порядку вопроса, если роутерный назван дословно; роутерный
+    без имени проверяет ``judge_named``: ``dropped`` — первым становится следующий названный
+    (``RouteChoice.metric_promoted``), ``menu`` (и сбой CLM) — меню с названным в начале, и
+    названные остаются в списке (выбранный человеком уходит из него при продолжении).
+    Роутер показателя не взял — первым становится первый названный дословно или найденный
+    циклом.
+
+    Виды: ``metric`` / ``why`` / ``compare`` взяты роутером — проверяются все показатели.
+    Меню пути с такими видами (или единственный такой вариант) уносит в паузу все названные:
+    первый после меню выбирает CLM (место первого в потолке занято). Остальным путям
+    показатели роутера не нужны.
+
+    Показатель и строка в одном вопросе (шаг 6): ``named_rows`` отдаёт строки, чья подпись стоит в
+    вопросе целым словом. Строки, не пересекающиеся с отрезками показателей, — ещё части вопроса
+    (``rest.rows``, не больше ``row_cap``, остальные в ``rest.rows_unshown``). Вид ``row`` и меню
+    путей с показателем при них проверяются как вид ``metric``: путь решает код, а не доля CLM.
+    Показателя в вопросе нет — маршрут как был. Слоты частей (период, книга) — ``_bind_slots``.
+    """
+    decision = route.metric_decision
+    kind = route.kind_decision
+    keys = [key for key in kind.get("keys") or [] if key in PATH_LABELS]
+    probe = False
+    if kind.get("act") == "take" and kind.get("key") in METRIC_KINDS:
+        taken_path = True
+    elif kind.get("act") == "menu" and any(key in METRIC_KINDS for key in keys):
+        # Выбор пути за человеком; показатели роутера в паузу идут общим списком.
+        taken_path = False
+    elif named_rows is not None and (
+        (kind.get("act") == "take" and kind.get("key") == "row")
+        or (kind.get("act") == "menu" and "row" in keys)
+    ):
+        # Вид строки: показатель проверяется, только если вопрос называет и строку.
+        taken_path = False
+        probe = True
+    else:
+        logger.info("metric named skipped reason=kind_not_metric")
+        return route
+    if not route.definitions:
+        logger.info("metric named skipped reason=no_metric_taken")
+        return route
+    router_first = ""
+    if decision.get("act") == "take" and decision.get("key") in route.definitions:
+        router_first = str(decision["key"])
+    hits = verbatim_hits(criteria, question)
+    named_in_question = verbatim_metrics(criteria, question)
+    rows_found: list[tuple[str, int, int]] = []
+    rows_over: list[str] = []
+    beside: list[tuple[str, int, int]] = []
+    if named_rows is not None and (router_first or named_in_question):
+        occurrences, nested = without_nested_labels(await named_rows())
+        if nested:
+            logger.info("router mixed rows skipped reason=nested_label count=%d", len(nested))
+        beside, dropped = rows_beside_metrics(
+            [(start, end) for start, end, _key in hits], occurrences
+        )
+        if dropped:
+            logger.info("router mixed rows dropped reason=overlaps_metric count=%d", len(dropped))
+    # Книги частей (слот «книга»): их время в бюджете, строки получают потолок поверх него.
+    filenames: list[str] = []
+    open_name = ""
+    if book_names is not None and (router_first or named_in_question) and has_book_sign(question):
+        filenames, open_name = await book_names()
+    period_vals, book_vals, unknown_vals = slot_values(
+        question, filenames, [(start, end) for start, end, _key in hits], beside
+    )
+    agg_vals, cond_vals = ask_slot_values(
+        question, [(start, end) for start, end, _key in hits] + [(a, b) for _l, a, b in beside]
+    )
+    others = other_books([*book_vals, *unknown_vals], open_name)
+    book_over = set(others[max(book_cap, 0) :])
+    if book_over:
+        logger.warning(
+            "router part books ceiling books=%d limit=%d", len(others), max(book_cap, 0)
+        )
+    phrases = phrase_count(
+        question,
+        spans=[(start, end) for start, end, _key in hits] + [(a, b) for _l, a, b in beside],
+    )
+    cap = (
+        max(row_cap(len(others) - len(book_over), phrases), 0) if row_cap is not None else 0
+    )
+    rows_found, over = beside[:cap], beside[cap:]
+    rows_over = [label for label, _start, _end in over]
+    if rows_over:
+        logger.warning("router mixed rows unshown reason=ceiling count=%d", len(rows_over))
+    if probe and not rows_found:
+        logger.info("metric named skipped reason=kind_row_without_named_row")
+        return route
+    if rows_found and not taken_path:
+        # Вопрос называет и строку: путь решает код, роутер уже не выбирает между показателем и
+        # строкой (вид и меню путей заменяются ниже, если показатель нашёлся).
+        taken_path = True
+        probe = True
+    promotable = (
+        taken_path and decision.get("act") != "menu" and decision.get("reason") != "not_named"
+    )
+    updated = route
+    first = ""
+    if taken_path and router_first in named_in_question and router_first:
+        # Роутерный показатель назван дословно: первым идёт самый ранний в вопросе (порядок ответа
+        # — порядок вопроса), роутерный остаётся среди названных.
+        first = named_in_question[0]
+        if first != router_first:
+            logger.info(
+                "metric named first=question_order metric=%s router=%s", first, router_first
+            )
+            updated = replace(route, metric_decision={"act": "take", "key": first}, metric=first)
+    elif taken_path and router_first:
+        first = router_first
+    elif promotable and named_in_question:
+        # Роутер показателя не взял, а в вопросе он назван дословно: его берёт код.
+        first = named_in_question[0]
+        logger.info("metric named promoted=verbatim metric=%s", first)
+        updated = replace(route, metric_decision={"act": "take", "key": first}, metric=first)
+    # Меню видов: показатель роутера не первый (первого выбирает человек), а один из спрошенных.
+    router_extra = [router_first] if router_first and not taken_path else []
+    coded = [
+        key
+        for key in dict.fromkeys([*router_extra, *named_in_question])
+        if key != first
+    ]
+    # Первый показатель (взятый, из меню человека, найденный позже) занимает место в потолке и
+    # шагов цикла не стоит.
+    first_exists = bool(first) or decision.get("act") == "menu" or not taken_path
+    free = len(coded) + (1 if first_exists else 0)
+    ceiling = limit(free, len(rows_found), len(others) - len(book_over), phrases)
+    # Шагов цикла ровно столько, сколько заложено в бюджет: по одному на каждый ещё нужный
+    # показатель и один на «больше нет»; нет шагов — упёрлись в потолок, не спрашивая CLM.
+    steps = ceiling - free + 1
+    if coded or first:
+        logger.info("router metrics verbatim count=%d", len(named_in_question))
+    if steps > 0:
+        extra, stop = await find_more_metrics(
+            ranker, question, prior, criteria, [*([first] if first else []), *coded], margins, steps
+        )
+    else:
+        logger.warning("router metrics stop reason=ceiling limit=%d found=%d", ceiling, free)
+        extra, stop = [], STOP_CEILING
+    found = [*coded, *extra]
+    # Слот → показатель. ``metric`` — первый (ему возможно меню); остальные слоты — ``more_N``.
+    asked: dict[str, str] = {}
+    if first and taken_path:
+        asked["metric"] = first
+    for number, key in enumerate(found, start=1):
+        asked[f"more_{number}"] = key
+    stop_mark = "" if stop == STOP_NONE_LEFT else stop
+    if not asked:
+        logger.info("metric named skipped reason=no_metric_taken")
+        return replace(route, rest=MetricRest(stop=stop_mark))
+    same_rows: list[str] = []
+    if first and taken_path and first not in named_in_question and rows_found:
+        async def judge(label: str) -> str:
+            verdicts = await judge_named(
+                ranker, label, "", criteria, route.definitions, {"metric": first},
+                named_floor, ask_floor
+            )
+            return verdicts["metric"]
+
+        rows_found, same_rows = await rows_naming_metric(judge, first, rows_found)
+    outcomes = await judge_named(
+        ranker, question, prior, criteria, route.definitions, asked, named_floor, ask_floor
+    )
+    named: list[str] = []
+    unverified: list[str] = []
+    for number, key in enumerate(found, start=1):
+        verdict = outcomes.get(f"more_{number}")
+        if verdict in ("name", "clm"):
+            named.append(key)
+        elif verdict == "unverified":
+            # Проверка «назван ли» не состоялась: показатель не берём, но называем в ответе.
+            logger.warning(
+                "router metrics unverified metric=%s reason=name_check_failed", key
+            )
+            unverified.append(key)
+    shown_first = bool(first) and taken_path
+    if shown_first:
+        verdict = outcomes["metric"]
+        if verdict == "dropped":
+            shown_first = False
+            if named:
+                promoted, named = named[0], named[1:]
+                logger.info("metric named promoted=more metric=%s", promoted)
+                updated = replace(
+                    route,
+                    metric_decision={"act": "take", "key": promoted},
+                    metric=promoted,
+                    metric_promoted=True,
+                )
+                shown_first = True
+            else:
+                updated = replace(route, metric_decision={"act": "miss", "reason": "not_named"})
+        elif verdict == "menu":
+            by_name = named[0] if named else ""
+            menu = metric_menu_keys(first, route.metric_runner_up, by_name)
+            # Названный в вопросе стоит в меню первым, но и в списке остаётся: если человек выберет
+            # другой пункт, названный считается следом (выбранный уходит из списка при продолжении).
+            updated = replace(route, metric_decision={"act": "menu", "keys": menu})
+    elif promotable and not first and named:
+        # Роутер показателя не взял, а цикл нашёл названный по смыслу: первым берём его.
+        promoted, named = named[0], named[1:]
+        logger.info("metric named promoted=more metric=%s", promoted)
+        updated = replace(
+            route, metric_decision={"act": "take", "key": promoted}, metric=promoted
+        )
+        shown_first = True
+    if not taken_path and len(named) < 2:
+        # Меню видов: единственный названный показатель — это и есть первый, его выберет человек
+        # в меню (подпись строки «DSCR covenant minimum» не даёт второго показателя «и DSCR»).
+        named = []
+    # Место первого показателя (взятого, из меню, найденного или за человеком) занято в потолке.
+    holds_first = (
+        shown_first or updated.metric_decision.get("act") == "menu" or not taken_path
+    )
+    capacity = max(ceiling - (1 if holds_first else 0), 0)
+    more, over = named[:capacity], named[capacity:]
+    for key in over:
+        logger.warning("router metrics unshown metric=%s reason=ceiling", key)
+    unshown = [*over, *unverified]
+    rest = MetricRest(more=more, unshown=unshown, stop=stop_mark)
+    first_key = (
+        str(updated.metric_decision.get("key") or "")
+        if updated.metric_decision.get("act") == "take"
+        else ""
+    )
+    if probe and not (first_key or updated.metric_decision.get("act") == "menu" or more):
+        logger.info("router mixed skipped reason=no_metric_named rows=%d", len(rows_found))
+        return route
+    if probe:
+        updated = replace(updated, kind_decision={"act": "take", "key": "metric"})
+    if rows_found or rows_over or same_rows:
+        rest = replace(
+            rest,
+            rows=[label for label, _s, _e in rows_found],
+            rows_unshown=rows_over,
+            same_rows=same_rows,
+        )
+        logger.info(
+            "router mixed metrics=%d rows=%d",
+            len(more) + (1 if first_key else 0),
+            len(rows_found),
+        )
+    rest = bind_parts(
+        rest,
+        question,
+        first_key,
+        more,
+        rows_found,
+        hits,
+        period_vals,
+        book_vals,
+        unknown_vals,
+        book_over,
+        menu_first=not first_key,
+        aggregates=agg_vals,
+        conditions=cond_vals,
+    )
+    logger.info(
+        "router metrics count=%d stopped=%s unshown=%d",
+        len(more) + (1 if shown_first else 0),
+        stop,
+        len(unshown),
+    )
+    return replace(updated, rest=rest)
+
+
+
+
+
+
+
+
+
+
 async def route_question(
     ranker: Any,
     question: str,
@@ -5471,13 +8165,25 @@ async def route_question(
     margins: Margins,
     metrics_skipped: str = "",
     prior: str = "",
+    *,
+    named_floor: float,
+    ask_floor: float,
+    metrics_limit: Callable[..., int],
+    named_rows: NamedRows | None = None,
+    row_cap: Callable[[int], int] | None = None,
+    book_names: BookNames | None = None,
+    book_cap: int = 0,
 ) -> RouteChoice:
-    """Один запрос CLM: ``kind``, ``then`` и, если есть ``criteria``, показатели.
+    """Один запрос CLM: ``kind``, ``then`` и, если есть ``criteria``, первый показатель.
 
     Вызывается из графа и из скрипта оценки роутера: оценка идёт по тому же коду, что и агент.
     ``metrics_skipped`` — почему показателей нет (``RouteChoice.metrics_skipped``).
     ``prior`` — текст прошлого хода от ``prior_follows`` (пусто — прошлого нет). Состояние для
     CLM: список показателей (если он есть), прошлый ход и вопрос (``router_state``).
+    Показатель, которого в вопросе нет, не берётся (``check_metrics_named``, пороги ``named_floor``
+    и ``ask_floor``): одно место и для агента, и для оценки роутера. Остальные показатели вопроса
+    находит цикл «какой ещё» (``find_more_metrics``), ``metrics_limit`` — потолок показателей в
+    вопросе (``Settings.metric_list_limit``).
     """
     answers = await _choose_with_metrics(
         ranker,
@@ -5487,9 +8193,29 @@ async def route_question(
             "then": (THEN_INSTRUCTIONS, THEN_CRITERIA),
         },
         criteria,
-        {"metric": _METRIC_INSTRUCTIONS, "metric2": _METRIC2_INSTRUCTIONS},
+        {"metric": _METRIC_INSTRUCTIONS},
     )
-    return build_route(answers, definitions, margins, metrics_skipped)
+    route = build_route(answers, definitions, margins, metrics_skipped)
+    return await check_metrics_named(
+        ranker,
+        question,
+        prior,
+        criteria,
+        route,
+        named_floor,
+        ask_floor,
+        margins=margins,
+        limit=metrics_limit,
+        named_rows=named_rows,
+        row_cap=row_cap,
+        book_names=book_names,
+        book_cap=book_cap,
+    )
+
+
+def _named_ask(slot: str) -> str:
+    """Имя вопроса «назван ли показатель» в запросе CLM по слоту: ``metric`` → ``named``."""
+    return "named" if slot == "metric" else f"named_{slot}"
 
 
 # Предел длины X-User-Id у сервиса анализа.
@@ -5635,13 +8361,13 @@ def _metric_menu_payload(
     book_name: str,
     mode: str = "",
     then: str = "",
-    metric2: str = "",
+    rest: MetricRest | None = None,
 ) -> dict[str, Any]:
     """Ход встаёт на вопрос «какой показатель»: меню из ``menu`` или подтверждение одного.
 
     ``mode``: режим хода (``why`` или ``compare``), который доживёт до ответа человека.
-    ``then`` и ``metric2``: вторая часть вопроса, которую ход не ответит (см.
-    ``_unanswered_then``), и второй показатель; они живут в ``ask`` до ответа человека.
+    ``then`` и ``rest``: вторая часть вопроса, которую ход не ответит (см. ``_unanswered_then``),
+    и остальные показатели; они живут в ``ask`` до ответа человека.
     """
     ask = {
         # Один вариант: вопрос-подтверждение, а не меню из одного пункта.
@@ -5656,7 +8382,7 @@ def _metric_menu_payload(
     return _ask_payload(
         state,
         messages,
-        _ask_with_mode(ask, mode, then, metric2),
+        _ask_with_mode(ask, mode, then, rest),
         _metric_ask_text(ask),
         job_id=job_id,
         book_name=book_name,
@@ -5691,33 +8417,42 @@ def _unanswered_then(mode: str, then: str) -> str:
 
 
 def _ask_with_mode(
-    ask: dict[str, Any], mode: str, then: str = "", metric2: str = ""
+    ask: dict[str, Any], mode: str, then: str = "", rest: MetricRest | None = None
 ) -> dict[str, Any]:
-    """Пауза несёт режим хода, вторую часть вопроса и второй показатель.
+    """Пауза несёт режим хода, вторую часть вопроса и остальные показатели (``rest``).
 
     После ответа человека их читает ``_ask_mode``. Единственное место, где они пишутся в ``ask``.
-    Без режима живёт только ``then=metric`` с ``metric2``: второй показатель считается после
-    первого. Иная вторая часть без режима в паузе жить не может.
+    Без режима живёт только ``then=metric`` со списком: показатели считаются после первого.
+    Иная вторая часть без режима в паузе жить не может. Список в паузе с режимом ``why`` /
+    ``compare`` доживает тоже: ответ после паузы назовёт его, но не посчитает.
     """
-    then = second_part(then)
+    rest = rest or MetricRest()
+    # В паузу пишется то, что сказал роутер (``then``), а не «метрика из-за списка»: человек в
+    # меню может выбрать показатель из списка, тогда в списке ничего не остаётся (``_after_first``).
+    effective = metric_then(then, rest)
     carried = {**ask, "mode": mode} if mode else dict(ask)
-    if not then:
+    if not effective:
+        if rest:
+            # Показателей к счёту нет, но причина (потолок, сбой CLM) должна дожить до ответа.
+            carried.update(rest.to_ask())
         return carried
     if mode:
-        logger.info("router then skipped then=%s reason=paused", then)
-        carried["then"] = then
+        logger.info("router then skipped then=%s reason=paused", effective)
+        if second_part(then):
+            carried["then"] = then
+        carried.update(rest.to_ask())
         return carried
-    if then != "metric":
+    if effective != "metric":
         # Пауза без режима вторую часть не несёт: продолжение её не скажет.
-        logger.warning("router then lost then=%s reason=pause_without_mode", then)
+        logger.warning("router then lost then=%s reason=pause_without_mode", effective)
         return carried
-    carried["then"] = then
-    if metric2:
-        carried["metric2"] = metric2
+    if second_part(then):
+        carried["then"] = then
+    carried.update(rest.to_ask())
     logger.info(
-        "router then carried_in_pause then=%s metric2=%s kind=%s",
-        then,
-        metric2 or "-",
+        "router then carried_in_pause then=%s metrics=%s kind=%s",
+        effective,
+        ",".join(rest.more) or "-",
         carried.get("kind"),
     )
     return carried
@@ -5834,6 +8569,7 @@ _NOT_DONE_HEAD = {"compare": "Сравнение не сделал", "why": "П�
 _NAME_METRIC = {"compare": "назовите показатель и два периода.", "why": "назовите показатель."}
 # Причины, по которым путь показателя не дал ответа (их кладут ``_metric_path`` и ``_metric_turn``):
 #   no_leader — показатель не определён (нет лидера, пустое меню, вопрос не про показатель);
+#   not_named — CLM взяла показатель, которого в вопросе нет (``judge_named``);
 #   unavailable — каталог или сервис анализа недоступен (нет клиента, пустой каталог);
 #   clm_failed — выбор показателя не удался (сбой CLM, вопрос не уместился в протокол);
 # плюс declined (человек ответил «0»), fas_error, no_book, no_payload (причина не названа).
@@ -5841,6 +8577,7 @@ _NOT_DONE_REASONS = {
     "unavailable": "сервис анализа недоступен.",
     "clm_failed": "не удалось выбрать показатель.",
     "declined": "вы не выбрали показатель.",
+    "not_named": "показатель в вопросе не назван, назовите его.",
     "path_chosen": "вы выбрали путь без показателя.",
     "fas_error": "сервис анализа ответил ошибкой.",
     "no_book": "книга не открыта.",
@@ -5881,11 +8618,11 @@ def _path_unmet(path: str, then: str) -> Unmet | None:
 
     Путь ``metric`` / ``why`` / ``compare`` вторую часть выполняет (``_metric_turn``). Остальные
     (``row``, ``overview``, ``books``, ``other``) нет: «почему» и «сравни» становятся режимом
-    невыполненного, «и ещё один показатель» (``then=metric``) — второй частью. ``metric2`` без
-    ``then=metric`` второй частью не считается (``routing.second_metric``). Нечего терять —
+    невыполненного, «и ещё один показатель» (``then=metric``, в том числе по списку показателей:
+    ``routing.metric_then``) — второй частью. Нечего терять —
     ``None``. Одно место для обычного меню пути и меню «показатель или строка».
     """
-    if path in ("metric", "why", "compare"):
+    if path in METRIC_KINDS:
         return None
     mode = then if then in ("why", "compare") else ""
     second = "metric" if then == "metric" else ""
@@ -5914,7 +8651,7 @@ def _unmet_answer(
         logger.warning("router then unanswered then=%s reason=%s", then, reason)
         return _then_note(payload, messages, then, "row_fallback")
     logger.warning("router %s unanswered reason=%s", mode, reason)
-    noted = _first_with_note(
+    noted = first_with_note(
         payload, messages, _not_done_text(mode, reason), f"then_unanswered:{mode}"
     )
     return _then_note(noted, messages, then, f"{mode}_rules")
@@ -5938,7 +8675,7 @@ def _unmet_for_llm(
         gaps.append(f"then_unanswered:{then}")
     old = str(payload.get("unmet_note", state.get("unmet_note")) or "")
     payload["unmet_note"] = "\n".join(item for item in (old, *lines) if item)
-    payload["gaps"] = _union(payload.get("gaps", state.get("gaps")), gaps)
+    payload["gaps"] = union(payload.get("gaps", state.get("gaps")), gaps)
     return payload
 
 
@@ -5953,7 +8690,7 @@ def _then_note(
     if not then or payload.get("ask"):
         return payload
     logger.info("router then skipped then=%s reason=%s", then, reason)
-    return _first_with_note(payload, messages, _WHY_THEN_LATER, f"then_unanswered:{then}")
+    return first_with_note(payload, messages, _WHY_THEN_LATER, f"then_unanswered:{then}")
 
 
 def _ask_payload(
@@ -5981,14 +8718,6 @@ def _ask_payload(
     }
 
 
-def _union(*groups: Any) -> list[Any]:
-    """Элементы всех списков по порядку, без повторов."""
-    merged: list[Any] = []
-    for group in groups:
-        for item in group or []:
-            if item not in merged:
-                merged.append(item)
-    return merged
 
 
 def _assumption(kind: str, field: str, value: str, **extra: Any) -> dict[str, Any]:
@@ -6050,25 +8779,90 @@ def _metric_warnings(analysis: dict[str, Any], metric: str) -> list[dict[str, An
     return found
 
 
-def _first_with_note(
-    first: dict[str, Any],
-    messages: list[dict[str, Any]],
-    note: str,
-    gap: str,
-    labels: list[str] | None = None,
-) -> dict[str, Any]:
-    """Ответ по первому показателю, а к нему строка о том, чего не дали, и gap.
 
-    ``labels`` — подписи из данных, которые код вписал в ``note`` (см. ``_say``): их цифры
-    сверка не принимает за числа без источника.
+
+_METRICS_STOP_NOTES = {
+    STOP_CEILING: (
+        "Показатели в одном вопросе считаю не больше определённого числа за ход: "
+        "если спросили ещё, спросите про них отдельно.",
+        "metrics_ceiling",
+    ),
+    STOP_CLM_FAILED: (
+        "Не удалось проверить, нет ли в вопросе ещё показателей: "
+        "если они были, спросите про них отдельно.",
+        "metrics_clm_failed",
+    ),
+    STOP_UNSURE: (
+        "Не уверен, нет ли в вопросе ещё показателей: если они были, спросите про них отдельно.",
+        "metrics_unsure",
+    ),
+}
+
+
+def _metrics_note(
+    payload: dict[str, Any],
+    messages: list[dict[str, Any]],
+    hidden: list[str],
+    stop: str,
+    *,
+    shown_note: bool = False,
+) -> dict[str, Any]:
+    """Показатели вопроса, которых в ответе нет: имена, причина и gap (одно место).
+
+    ``hidden`` — названные в вопросе показатели, которые не посчитаны (сверх потолка или в ответе
+    режима «почему» / «сравнить»). ``stop`` — почему цикл «какой ещё» встал не от «больше нет»:
+    потолок шагов или сбой CLM. Нечего сказать — ответ как был. На паузе (``ask``) строка не
+    пишется: список ждёт в ней. ``shown_note``: ``hidden`` — не посчитанные в режиме, а не
+    сверх потолка.
     """
-    text = f"{first['draft']}\n\n{note}"
-    noted = dict(first)
-    noted["draft"] = text
-    noted["messages"] = [*messages, {"role": "assistant", "content": text}]
-    noted["gaps"] = [*list(first.get("gaps") or []), gap]
-    noted["shown_labels"] = [*list(first.get("shown_labels") or []), *(labels or [])]
-    return noted
+    if payload.get("ask"):
+        return payload
+    out = payload
+    if hidden:
+        names = ", ".join(hidden)
+        text = (
+            f"Показатели {names} в этом ответе не посчитаны: спросите про них отдельно."
+            if shown_note
+            else f"Показатели {names} не показаны: спросите про них отдельно."
+        )
+        out = first_with_note(out, messages, text, f"metrics_not_shown:{names}")
+    if stop in _METRICS_STOP_NOTES:
+        text, gap = _METRICS_STOP_NOTES[stop]
+        logger.warning("router metrics note reason=%s", stop)
+        out = first_with_note(out, messages, text, gap)
+    return out
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 def _merge_metric_replies(
@@ -6087,14 +8881,14 @@ def _merge_metric_replies(
     # должны дойти до сверки.
     # Текст без таблицы (период, которого нет) собран кодом: его цифры — данные сервиса.
     literals = [
-        _literals_calculation([reply["draft"]])
+        literals_calculation([reply["draft"]])
         for reply in (first, second)
         if not reply.get("calculations")
     ]
-    merged["calculations"] = _union(
+    merged["calculations"] = union(
         first.get("calculations"), second.get("calculations"), literals
     )
-    merged["evidence"] = _union(first.get("evidence"), second.get("evidence"))
+    merged["evidence"] = union(first.get("evidence"), second.get("evidence"))
     # Без дедупликации: подпись объявляется по вхождению (``_say``), повтор в тексте — повтор тут.
     merged["shown_labels"] = [
         *list(first.get("shown_labels") or []),
@@ -6106,8 +8900,8 @@ def _merge_metric_replies(
     if gaps:
         merged["gaps"] = gaps
     # Повтор — одинаковые source, metric, code, message (словари равны).
-    merged["warnings"] = _union(first.get("warnings"), second.get("warnings"))
-    merged["assumptions"] = _union(first.get("assumptions"), second.get("assumptions"))
+    merged["warnings"] = union(first.get("warnings"), second.get("warnings"))
+    merged["assumptions"] = union(first.get("assumptions"), second.get("assumptions"))
     return merged
 
 
@@ -6180,12 +8974,6 @@ def _has_value(row: dict[str, Any]) -> bool:
     return _full_value(row.get("value_f")) is not None
 
 
-_YEAR = r"(?:19|20)\d{2}"
-# Год или квартал/месяц, написанные целым токеном; «2016Q3» не год 2016.
-_PERIOD_TOKEN = re.compile(rf"(?<![\w.]){_YEAR}(?:-?[qQ][1-4]|-\d{{2}})?(?![\w])")
-_YEAR_RANGE = re.compile(rf"(?<![\w.])({_YEAR})\s*[-–—]\s*({_YEAR})(?![\w])")
-_YEAR_RANGE_WORDS = re.compile(rf"(?<!\w)с\s+({_YEAR})\s+по\s+({_YEAR})(?!\w)", re.IGNORECASE)
-_RANGE_YEARS_CAP = 50
 
 
 def _period_key(raw: str) -> str:
@@ -6215,19 +9003,101 @@ def _periods_in_question(question: str, rows: list[dict[str, Any]]) -> list[tupl
         found = [pid for pid in ids if _period_key(pid) == _period_key(token)]
         if found:
             add(found[0], found)
-    for match in _PERIOD_TOKEN.finditer(question):
-        token = match.group(0)
-        if re.fullmatch(_YEAR, token):
+    for match in PERIOD_TOKEN.finditer(question):
+        token = match.group(0).upper()
+        if re.fullmatch(YEAR, token):
             add(token, by_year(token))
         elif _period_key(token) not in targets:
             add(token, [])
-    for pattern in (_YEAR_RANGE, _YEAR_RANGE_WORDS):
-        for match in pattern.finditer(question):
-            first, last = int(match.group(1)), int(match.group(2))
-            if first <= last and last - first <= _RANGE_YEARS_CAP:
-                for year in range(first, last + 1):
-                    add(str(year), by_year(str(year)))
+    # Диапазон годов разбирает ``periods.year_ranges`` (негодный отвергает ``period_scope``).
+    for year in year_ranges(question)[0]:
+        add(year, by_year(year))
     return [(label, sorted(found)) for label, found in targets.values()]
+
+
+def _row_series(
+    items: list[dict[str, Any]], keys: list[str]
+) -> list[tuple[str, str | None]]:
+    """Ряд строки для агрегата и условия: период и полное значение, ``None`` — пусто.
+
+    ``keys`` — запрошенные периоды в порядке оси: те, которых парсер не вернул, идут без значения.
+    Значение — ``normalized_value`` ячейки (как показывает таблица), без пересчёта шкалы.
+    """
+    found: dict[str, str | None] = {}
+    for item in items:
+        period = str(item.get("period_id") or "")
+        if not period or period in found:
+            continue
+        raw = item.get("normalized_value")
+        shown = raw if raw not in (None, "") else item.get("value")
+        found[period] = None if _observation_blank(item) else fold_decimal(shown)
+    ordered = [*keys, *[period for period in found if period not in keys]]
+    return [(period, found.get(period)) for period in ordered]
+
+
+def _series_unit(items: list[dict[str, Any]]) -> str:
+    """Единицы значений ряда («тыс.», «млн.»), если в данных строки шкала не единичная.
+
+    Порог условия сравнивается в этих единицах, ответ их называет. Шкалы строки разные —
+    единицы не называются (пусто): ряд один, смешанных шкал в нём не бывает.
+    """
+    scales = {
+        str((item.get("unit") or {}).get("scale") or "").casefold()
+        for item in items
+        if isinstance(item.get("unit"), dict)
+    } - {"", "unit"}
+    return scale_display(next(iter(scales))) if len(scales) == 1 else ""
+
+
+def _row_reasons(series: list[tuple[str, str | None]]) -> dict[str, str]:
+    return {period: " (нет значения)" for period, value in series if value is None}
+
+
+def _ask_series(
+    rows: list[dict[str, Any]],
+    shown: list[dict[str, Any]],
+    targets: list[tuple[str, list[str]]],
+    unconfirmed: list[str],
+    metric: str,
+) -> tuple[list[tuple[str, str | None]], dict[str, str]]:
+    """Ряд для агрегата и условия: период и полное значение, ``None`` — значения нет.
+
+    Ряд — показанные периоды; подтверждённость та же, что у таблицы (§5): неподтверждённый период
+    в расчёт не идёт и назван отдельно. Периоды названного диапазона, которых сервис не вернул,
+    уже названы текстом об отсутствии. Причины пустого значения — по статусу строки.
+    """
+    series: list[tuple[str, str | None]] = []
+    reasons: dict[str, str] = {}
+    seen: set[str] = set()
+    for row in shown:
+        period = str(row.get("period_id") or "")
+        if period in seen:
+            continue
+        seen.add(period)
+        if f"unconfirmed:{metric}:{period}" in unconfirmed:
+            series.append((period, None))
+            reasons[period] = " (не подтверждено)"
+            continue
+        series.append((period, _full_value(row.get("value_f"))))
+    if targets:
+        # Названные периоды с ``status`` не computed есть среди строк, но не среди показанных.
+        shown_ids = set(seen)
+        for _label, ids in targets:
+            for period in ids:
+                if period in shown_ids:
+                    continue
+                shown_ids.add(period)
+                series.append((period, None))
+                reasons[period] = _absence_reason(rows, [period])
+    else:
+        # Период не назван: ряд — все периоды, в том числе без значения.
+        for row in rows:
+            period = str(row.get("period_id") or "")
+            if period and period not in seen:
+                seen.add(period)
+                series.append((period, None))
+                reasons[period] = _absence_reason(rows, [period])
+    return series, reasons
 
 
 def _absence_reason(rows: list[dict[str, Any]], period_ids: list[str]) -> str:
@@ -6263,15 +9133,6 @@ def _say(template: str, **labels: str) -> tuple[str, list[str]]:
     uses = Counter(name for _text, name, _spec, _conv in Formatter().parse(template) if name)
     declared = [str(value) for name, value in labels.items() for _ in range(uses[name])]
     return template.format(**labels), declared
-
-
-def _literals_calculation(labels: Any) -> dict[str, Any]:
-    """Названия периодов, которые код показал сам: их цифры сверка принимает как данные сервиса."""
-    literals: list[str] = []
-    for label in labels:
-        literals.append(str(label))
-        literals.extend(NUMBER.findall(str(label)))
-    return {"ok": True, "result": "", "literals": list(dict.fromkeys(literals))}
 
 
 def _full_value(raw: Any) -> str | None:
@@ -6387,7 +9248,7 @@ def _metric_table(
             {"Период": period, "Значение": value, "Ячейки входов": "; ".join(inputs)}
         )
     # Id периодов и окон показывает код по данным сервиса; их цифры сверка принимает.
-    calculations.append(_literals_calculation(dict.fromkeys(period_names)))
+    calculations.append(literals_calculation(dict.fromkeys(period_names)))
     table = markdown_table(records, order=["Период", "Значение", "Ячейки входов"])
     text = f"{metric}\n\n{table}" if table else metric
     # Подписи: метрика и id периодов, показанные кодом (в том числе в «цитата за …»).
@@ -6459,6 +9320,21 @@ def _book_check_failed(name: str) -> str:
     return f"Книгу {name} проверить не удалось: парсер ответил ошибкой."
 
 
+# Сбои чтения списка и поиска книги: сеть, разбор ответа, реестр (Redis). Ход из-за них не падает.
+# Оси книги, уже прочитанные в этом узле хода: ключ — job_id. Значение живёт, пока живёт задача
+# узла, поэтому устаревшей осью следующий ход не ответит.
+_AXES_MEMO: ContextVar[dict[str, list[dict[str, Any]]] | None] = ContextVar(
+    "axes_memo", default=None
+)
+_BOOK_READ_ERRORS = (httpx.HTTPError, ValueError, OSError, RedisError)
+
+
+def _book_unavailable_text(name: str, reason: str) -> str:
+    """Книгу проверить не удалось: «парсер ответил ошибкой» (``error``) или «недоступен»."""
+    why = "парсер ответил ошибкой" if reason == "error" else "парсер недоступен"
+    return f"Книгу «{name}» проверить не удалось: {why}"
+
+
 def _ratios_failure(exc: FasError, metric: str, book: str = "") -> str | None:
     """Текст по сбою ``ratios``: одно правило «код сервиса → строка» для открытой книги
     (``book`` пуст) и для другой (с её именем). ``None``: кода с особым текстом нет."""
@@ -6518,7 +9394,7 @@ def _pair_delta(
     ``failed``: причина, если посчитать не вышло (WARNING с кодом в логе). Процент не считается,
     когда база не положительная: ``percent`` — ``None``.
     """
-    literals = _literals_calculation([base_id, other_id])
+    literals = literals_calculation([base_id, other_id])
     if first is None or second is None:
         logger.warning("compare calc failed reason=no_value")
         return {"failed": "нет значения", "calculations": [literals], "delta": "", "percent": None}
@@ -6587,7 +9463,7 @@ def _compare_section(
             metric,
             reason,
             f"Для сравнения назовите два периода. Есть значения за: {', '.join(have)}.",
-            [_literals_calculation(have)],
+            [literals_calculation(have)],
         )
     if absent:
         # Текст «не рассчитан» и gap ``period_absent`` уже в ответе.
@@ -6623,7 +9499,7 @@ def _compare_section(
             metric,
             reason,
             " ".join(many),
-            [_literals_calculation([*have, *(label for label, _ids in named)])],
+            [literals_calculation([*have, *(label for label, _ids in named)])],
         )
     base, other = picked
     base_id, other_id = str(base.get("period_id")), str(other.get("period_id"))
@@ -6633,7 +9509,7 @@ def _compare_section(
             metric,
             "same_period",
             f"Оба названия указывают на один период ({base_id}): назовите два разных.",
-            [_literals_calculation([base_id])],
+            [literals_calculation([base_id])],
         )
     weak = [
         period for period in (base_id, other_id) if f"unconfirmed:{metric}:{period}" in unconfirmed
@@ -6642,7 +9518,7 @@ def _compare_section(
     if blocked:
         for code, _line in blocked:
             logger.info("compare blocked reason=%s", code)
-        literals = [_literals_calculation([base_id, other_id, *_pair_tags(picked)])]
+        literals = [literals_calculation([base_id, other_id, *_pair_tags(picked)])]
         return {
             "text": "\n\n" + " ".join(line for _code, line in blocked),
             "calculations": literals,
@@ -7621,6 +10497,8 @@ _PREFACE_INPUTS = (
 )
 _EMPTY_INPUTS = "В доступном графе не найдено подтверждённых входов строки."
 _INPUT_MARK = "введённое значение"
+_ORIGIN_IS_INPUT = "Строка — введённое значение, формулы у неё нет: брать её не из чего."
+_CHAIN_REACHED = "Цепочка дошла до введённых значений."
 
 
 def _catalog_failure(exc: ParserError) -> tuple[str, list[str]]:
@@ -7680,13 +10558,7 @@ def _influence_choice(
 ) -> tuple[str | None, str | None, list[str]]:
     """A single origin, a clarification with its row labels, or neither (the ordinary path)."""
     folded = _folded(question)
-    facts = _fact_rows_named(question, catalog)
-    labels = [_folded(str(row.get("label") or "")) for row in facts]
-    facts = [
-        row
-        for row, label in zip(facts, labels, strict=True)
-        if not _covered(folded, label, labels)
-    ]
+    facts = _named_facts(question, catalog)
     kept = [_folded(str(row.get("label") or "")) for row in facts]
     headers = [
         row
@@ -7718,6 +10590,25 @@ def _row_labels(rows: list[dict[str, Any]]) -> list[str]:
         found.append(str(row.get("sheet") or ""))
         found.extend(str(item) for item in (row.get("label_path") or []))
     return list(dict.fromkeys(item.strip() for item in found if item.strip()))
+
+
+def _named_facts(question: str, catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Value rows named in the question, without a label that only sits inside a longer one."""
+    folded = _folded(question)
+    facts = _fact_rows_named(question, catalog)
+    labels = [_folded(str(row.get("label") or "")) for row in facts]
+    return [
+        row
+        for row, label in zip(facts, labels, strict=True)
+        if not _covered(folded, label, labels)
+    ]
+
+
+def _link_rows(question: str, catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Строки вопроса «как X связан с Y и Z» в порядке слов вопроса: первая — предмет."""
+    folded = _folded(question)
+    facts = _named_facts(question, catalog)
+    return sorted(facts, key=lambda row: folded.find(_folded(str(row.get("label") or ""))))
 
 
 def _fact_rows_named(question: str, catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -8320,6 +11211,7 @@ def walk_trace(document: Any, *, origin: str, depth: int, direction: str) -> dic
             and node.get("node_type") != "input"
             and str(node["node_id"]) not in has_inputs
         )
+    origin_nodes = [node for node in parsed_nodes if _trace_row_key(node) == origin]
     return {
         "schema": False,
         "rows": rows,
@@ -8329,6 +11221,9 @@ def walk_trace(document: Any, *, origin: str, depth: int, direction: str) -> dic
         "stopped": document.get("stopped"),
         "blank": blank,
         "unexpanded": unexpanded,
+        # Строка сама введённое значение: формулы у неё нет, входов искать не в чем.
+        "origin_input": bool(origin_nodes)
+        and all(node.get("node_type") == "input" for node in origin_nodes),
     }
 
 
@@ -8411,6 +11306,63 @@ def _influence_step(
     }
 
 
+_LINK_INCOMPLETE = frozenset(
+    f"trace:{name}" for name in ("stopped", "edge", "blank", "rows", "depth", "cycle")
+)
+
+
+# Числа, которые код сам пишет в цепочке: «Показаны N из M», «на глубине N», «для N из M входов».
+_CHAIN_NUMBERS = re.compile(r"(?:Показаны|показана для|глубине)\s+(\d+)(?:\s+из\s+(\d+))?")
+
+
+def _chain_numbers(text: str) -> list[str]:
+    """Числа цепочки, выведенные кодом; цифры из подписей строк в них не входят."""
+    return [number for found in _CHAIN_NUMBERS.findall(text) for number in found if number]
+
+
+def _link_lines(
+    link: list[tuple[str, str]],
+    walked: dict[str, Any],
+    labels: dict[str, str],
+    *,
+    origin_label: str,
+    depth: int,
+    cut: list[str],
+) -> tuple[str, list[str]]:
+    """Входит ли каждая названная строка в трассу входов X: ``(строки ответа, gaps)``.
+
+    Решает трасса: строка есть среди достигнутых строк обхода — связь названа (напрямую или через
+    какие строки); нет — «в трассе X нет Y», и если обход неполный (``_LINK_INCOMPLETE``: глубина,
+    цикл, пустые строки, обрыв, потолок), сказано, что дальше связь не проверена.
+    Обратное направление (какие строки читают X) не смотрели.
+    """
+    reached = {str(row["row_key"]): row for row in walked["rows"]}
+    lines: list[str] = []
+    gaps: list[str] = []
+    present = 0
+    for key, name in link:
+        row = reached.get(key)
+        if row is not None:
+            present += 1
+            via = [labels.get(str(item)) or str(item) for item in row["chain"][1:-1] if item]
+            how = f"через {', '.join(via)}" if via else "напрямую"
+            lines.append(f"«{name}» входит в трассу «{origin_label}» {how}.")
+            continue
+        text = f"В трассе «{origin_label}» нет «{name}»: связи по входам не найдено."
+        if cut:
+            why = (
+                f"оборван на глубине {depth}" if "trace:depth" in cut else f"неполный ({cut[0]})"
+            )
+            text += f" Обход {why}, дальше связь не проверена."
+            gaps.append(f"link_unverified:{name}")
+        gaps.append(f"link_absent:{name}")
+        lines.append(text)
+    logger.info("link check present=%d absent=%d", present, len(link) - present)
+    if len(link) - present:
+        lines.append(f"Строки, которые читают «{origin_label}», не смотрел.")
+    return "\n".join(lines), list(dict.fromkeys(gaps))
+
+
 def _blocks_empty(gaps: list[str]) -> bool:
     return any(gap in _EMPTY_BLOCKERS or gap.startswith("observation:") for gap in gaps)
 
@@ -8432,7 +11384,9 @@ def _compose_influence(
     max_rows: int,
     direction: str = "dependents",
     origin_label: str = "",
+    deep_depth: int = 0,
 ) -> tuple[str, list[str], list[str]]:
+    """Текст обхода, gaps и подписи. ``deep_depth`` не ноль — цепочка «до вводных» глубины."""
     rows = list(walked["rows"])
     shown = rows[:max_rows]
     found = len(rows)
@@ -8497,9 +11451,14 @@ def _compose_influence(
     if stopped == "depth" or unexpanded:
         gaps.append("trace:depth")
         what = "входов" if inputs else "зависимостей"
-        extras.append(
-            f"Обход {what} остановлен на глубине. Строки за этой границей не показаны."
-        )
+        if deep_depth:
+            extras.append(
+                f"Цепочка обрезана на глубине {deep_depth}. Строки за этой границей не показаны."
+            )
+        else:
+            extras.append(
+                f"Обход {what} остановлен на глубине. Строки за этой границей не показаны."
+            )
     if blank:
         gaps.append("trace:blank")
         extras.append(f"Ссылок на пустые ячейки: {blank}.")
@@ -8526,9 +11485,32 @@ def _compose_influence(
         else:
             parts.append(_PREFACE)
     if honest:
-        parts.append(_EMPTY_INPUTS if inputs else _EMPTY_GRAPH)
+        if inputs and walked.get("origin_input"):
+            parts.append(_ORIGIN_IS_INPUT)
+        else:
+            parts.append(_EMPTY_INPUTS if inputs else _EMPTY_GRAPH)
     parts.extend(sections)
     parts.extend(extra for extra in extras if extra)
+    if deep_depth:
+        # «Дошла до вводных» — только по данным обхода: парсер сказал ``input``, ни глубина, ни
+        # цикл, ни сбой чтения, ни непроверенная связь не оборвали цепочку.
+        reached = (
+            inputs
+            and stopped == "input"
+            and found > 0
+            and not unexpanded
+            and not failures
+            and not walked["unreached"]
+            and not any(gap.startswith("trace:") for gap in gaps)
+        )
+        logger.info(
+            "trace chain depth=%d reached=%s rows=%d",
+            deep_depth,
+            "input" if reached else "no",
+            found,
+        )
+        if reached:
+            parts.append(_CHAIN_REACHED)
     # Подписи объявляем по вхождениям в разделах (их целиком собрал код из каталога и данных
     # книги) и в строках про неподтверждённые связи; счётчики и тексты парсера не объявляются.
     said = declared_in("\n\n".join(sections), [*labels.values(), *labels])

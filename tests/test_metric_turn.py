@@ -19,6 +19,9 @@ from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
 from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel, catalog_row, observation
 
+# Ответ CLM «показатель назван»: вопрос не называет его дословно (docs §8).
+NAMED_YES = {"named": ("yes", {"yes": 0.9, "no": 0.1})}
+
 JOB = "job-1"
 QUESTION = "Какой DSCR в 2015?"
 BOOKS = {"books": 0.95, "other": 0.01}
@@ -504,7 +507,8 @@ async def test_an_uncomputed_metric_gives_way_to_a_row_that_exists(
 ) -> None:
     fas = _fas(analysis)
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
-        snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), _row_book()), "Какой EBITDA?")
+        graph = _graph(fas, _ranker().push_answers(NAMED_YES), ScriptedModel(), _row_book())
+        snap = await _turn(graph, "Какой EBITDA?")
     assert snap.next == ()
     assert "10" in snap.values["draft"]
     assert "dscr" not in snap.values["draft"]
@@ -527,7 +531,8 @@ async def test_an_uncomputed_metric_without_a_row_says_so(caplog: pytest.LogCapt
 async def test_a_service_question_gives_way_to_a_row_that_exists() -> None:
     fas = _fas(_analysis([_ABSENT], needs_input=[{"kind": "concept", "subject": "cfads"}]))
     fas.question_list = [_concept_question()]
-    snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), _row_book()), "Какой EBITDA?")
+    graph = _graph(fas, _ranker().push_answers(NAMED_YES), ScriptedModel(), _row_book())
+    snap = await _turn(graph, "Какой EBITDA?")
     assert snap.next == ()
     assert snap.values["ask"] == {}
     assert "10" in snap.values["draft"]
@@ -547,7 +552,8 @@ async def test_a_service_question_without_a_row_pauses(caplog: pytest.LogCapture
 async def test_a_loading_book_gives_way_to_a_row_that_exists() -> None:
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
     fas.pending = 1
-    snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), _row_book()), "Какой EBITDA?")
+    graph = _graph(fas, _ranker().push_answers(NAMED_YES), ScriptedModel(), _row_book())
+    snap = await _turn(graph, "Какой EBITDA?")
     assert "10" in snap.values["draft"]
 
 
@@ -558,7 +564,8 @@ async def test_a_rejected_shape_gives_way_to_a_row_that_exists() -> None:
         raise FasError(409, "unsupported_builder_shape")
 
     fas.ratios = ratios  # type: ignore[method-assign]
-    snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), _row_book()), "Какой EBITDA?")
+    graph = _graph(fas, _ranker().push_answers(NAMED_YES), ScriptedModel(), _row_book())
+    snap = await _turn(graph, "Какой EBITDA?")
     assert "10" in snap.values["draft"]
     assert "не принял" not in snap.values["draft"]
 
@@ -579,7 +586,8 @@ async def test_a_failing_service_gives_way_to_a_row_that_exists(
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
     _failing_ratios(fas)
     with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
-        snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), _row_book()), "Какой EBITDA?")
+        graph = _graph(fas, _ranker().push_answers(NAMED_YES), ScriptedModel(), _row_book())
+        snap = await _turn(graph, "Какой EBITDA?")
     assert snap.next == ()
     assert "10" in snap.values["draft"]
     assert "metric ratios unavailable status=503 code=unavailable" in [
@@ -612,7 +620,7 @@ def _lead(ids: list[str], leader: str) -> tuple[str, dict[str, float]]:
     return leader, {key: (0.90 if key == leader else 0.01) for key in ids}
 
 
-def _parted_ranker(fas: FakeFas, sizes: list[int]) -> FakeRanker:
+def _parted_ranker(fas: FakeFas, sizes: list[int], *, winner: bool = True) -> FakeRanker:
     """Ответы по частям: лидер каждой части — её первый id, а победитель — dscr."""
     ids = list(fas.metrics)
     parts: list[tuple[str, dict[str, float]]] = []
@@ -623,7 +631,8 @@ def _parted_ranker(fas: FakeFas, sizes: list[int]) -> FakeRanker:
         parts.append(_lead(chunk, leader))
         start += size
     winners = [key for key, _ in parts]
-    return FakeRanker().push("books", BOOKS).push_metric_parts(parts, _lead(winners, "dscr"))
+    second = _lead(winners, "dscr") if winner else None
+    return FakeRanker().push("books", BOOKS).push_metric_parts(parts, second)
 
 
 async def test_the_catalog_is_one_request_and_no_cards() -> None:
@@ -689,7 +698,7 @@ async def test_too_many_winners_is_an_agent_error_not_a_clm_failure(
     fas = _many_fas(651, dscr_at=1)
     ids = list(fas.metrics)
     sizes = [25] * 26 + [1]
-    ranker = _parted_ranker(fas, sizes)
+    ranker = _parted_ranker(fas, sizes, winner=False)
     model = ScriptedModel().push_text("Привет.")
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _turn(_graph(fas, ranker, model), "Привет")

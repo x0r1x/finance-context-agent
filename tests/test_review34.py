@@ -316,7 +316,7 @@ def _assert_places_menu(snap: Any) -> None:
 async def test_one_label_on_two_sheets_asks_which_place_when_sure(
     order: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    ranker = _ranker("Occupancy rate", 0.9)
+    ranker = _ranker("Occupancy rate", 0.9, values=False)
     snap = await _turn(rules_graph(_twins(order), ScriptedModel(), ranker), "загрузка отеля")
     _assert_places_menu(snap)
     assert "row meaning ambiguous places=2 outcome=sure" in _infos(caplog)
@@ -398,7 +398,7 @@ async def test_the_place_menu_keeps_the_prior_of_the_turn() -> None:
 async def test_the_option_text_does_not_depend_on_the_catalog_order() -> None:
     texts = []
     for order in ("twin_first", "twin_last"):
-        ranker = _ranker("Occupancy rate", 0.9)
+        ranker = _ranker("Occupancy rate", 0.9, values=False)
         await _turn(rules_graph(_twins(order), ScriptedModel(), ranker), "загрузка отеля")
         first = [c for c in ranker.calls if "row" in c.get("questions", {})][0]
         texts.append(first["questions"]["row"]["Occupancy rate"])
@@ -415,7 +415,7 @@ async def test_one_label_in_two_sections_of_one_sheet_asks_too() -> None:
     second["label_path"] = ["Hotel B", "Net rate"]
     parser.rows["job-1"] = [first, second, _fact("c", "Other line")]
     parser.context = _context("a", "Net rate", "5")
-    ranker = _ranker("Net rate", 0.9)
+    ranker = _ranker("Net rate", 0.9, values=False)
     snap = await _turn(rules_graph(parser, ScriptedModel(), ranker), "чистая ставка")
     assert snap.values["ask"]["kind"] == "row_place"
     labels = [item["label"] for item in snap.values["ask"]["options"]]
@@ -582,7 +582,8 @@ async def test_at_the_follow_floor_itself_the_prior_goes_by_the_rule_not_below_i
     ranker.push("books", BOOKS).push_answers(_follow(0.2))
     ranker.push_route("metric", metric="icr", metric_probabilities={"icr": 0.9})
     await router_ask(graph, "Какой ICR за 2020?")
-    assert len(_calls_with_prior(ranker)) == 1
+    # Прошлый ход видят роутер и шаг цикла «какой ещё показатель»: у обоих один текст состояния.
+    assert len(_calls_with_prior(ranker)) == 2
 
 
 async def test_below_the_follow_floor_the_row_search_by_meaning_has_no_prior() -> None:

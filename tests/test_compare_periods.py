@@ -83,14 +83,20 @@ def _fas(rows: list[dict[str, Any]] | None = None, *, drop_citations_of: str = "
     return fas
 
 
-def _graph(ranker: FakeRanker, fas: FakeFas, model: ScriptedModel | None = None):
+def _graph(
+    ranker: FakeRanker,
+    fas: FakeFas,
+    model: ScriptedModel | None = None,
+    *,
+    lock_ttl_sec: int = 900,
+):
     parser = FakeParser()
     parser.rows[JOB] = [catalog_row("traffic", "Traffic Evolution")]
     return build_graph(
         parser,
         model or ScriptedModel(),
         InMemorySaver(),
-        Settings(_env_file=None, router_enabled=True),
+        Settings(_env_file=None, router_enabled=True, lock_ttl_sec=lock_ttl_sec),
         registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
         ranker=ranker,
         fas=fas,
@@ -111,8 +117,10 @@ async def _ask(
     question: str,
     ranker: FakeRanker | None = None,
     model: ScriptedModel | None = None,
+    *,
+    lock_ttl_sec: int = 900,
 ):
-    graph = _graph(ranker or _then_compare(), fas, model)
+    graph = _graph(ranker or _then_compare(), fas, model, lock_ttl_sec=lock_ttl_sec)
     await graph.ainvoke(new_turn_input(question, JOB), run_config("t"), durability="sync")
     return await graph.aget_state(run_config("t"))
 
@@ -328,7 +336,9 @@ async def test_two_books_in_the_question_go_the_books_way(
 ) -> None:
     fas = _fas()
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
-        snap = await _ask(fas, "Сравни DSCR в a.xlsx и b.xlsx", _kind_compare(metric=METRIC))
+        snap = await _ask(
+            fas, "Сравни DSCR в a.xlsx и b.xlsx", _kind_compare(metric=METRIC), lock_ttl_sec=1000
+        )
     text = snap.values["draft"]
     # Значения открытой книги считает один ratios; других книг среди своих нет.
     assert len(fas.ratio_calls) == 1

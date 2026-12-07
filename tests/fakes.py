@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from typing import Any
 
 from finance_context_agent.clients.fas import DecisionOutcome, FasError, FasPending
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.ranker import MAX_OPTIONS, Choice, TooManyOptionsError
+from finance_context_agent.routing import MORE_NONE
 
 
 def catalog_row(
@@ -118,43 +121,15 @@ def year_axes() -> list[dict[str, Any]]:
             "periods": [
                 {
                     "period_key": "2030",
-                    "phase": "operations",
-                    "phase_year": 6,
                     "start_date": "2030-01-01",
                 },
                 {
                     "period_key": "Y1",
-                    "phase": "operations",
-                    "phase_year": 1,
                     "start_date": "2025-01-01",
                 },
                 {
                     "period_key": "R1",
-                    "phase": "repayment",
-                    "phase_year": 2,
                     "flags": {"repayment": True},
-                },
-            ],
-        }
-    ]
-
-
-def two_first_years() -> list[dict[str, Any]]:
-    return [
-        {
-            "id": "forecast",
-            "periods": [
-                {
-                    "period_key": "Y1",
-                    "phase": "operations",
-                    "phase_year": 1,
-                    "start_date": "2025-01-01",
-                },
-                {
-                    "period_key": "Y1b",
-                    "phase": "operations",
-                    "phase_year": 1,
-                    "start_date": "2025-06-01",
                 },
             ],
         }
@@ -167,6 +142,9 @@ class FakeParser:
         self.list_calls: list[dict[str, Any]] = []
         self.summary: dict[str, Any] = {"marker": "passport", "coverage": {"mapped": 1}}
         self.axes: list[dict[str, Any]] = []
+        # Сбой чтения осей (только они) и число чтений: проверка «оси читаются раз за ход».
+        self.axes_error: Exception | None = None
+        self.axes_calls = 0
         self.book_etag = "etag-1"
         self.summary_etag = "sum-1"
         self.pages: dict[tuple[str, str], dict[str, Any]] = {}
@@ -243,6 +221,9 @@ class FakeParser:
 
     async def get_axes(self, job_id: str) -> tuple[dict[str, Any], str]:
         self._raise()
+        self.axes_calls += 1
+        if self.axes_error is not None:
+            raise self.axes_error
         return {
             "schema_version": "catalog-1",
             "page_marker": "CATALOG_PAGE",
@@ -374,10 +355,44 @@ def _scripted_for_rows(queue: list[Any], questions: dict[str, Any]) -> bool:
     return isinstance(head, dict) and set(questions) <= set(head)
 
 
+class _More:
+    """Запланированный шаг цикла «какой ещё показатель» в очереди ``FakeRanker``."""
+
+    def __init__(self, key: str, probabilities: dict[str, float], *, fail: bool = False) -> None:
+        self.key = key
+        self.probabilities = probabilities
+        self.fail = fail
+
+
 class FakeRanker:
+    # Все ``FakeRanker`` текущего теста: ``conftest`` проверяет в конце, что цикл «какой ещё»
+    # спросил ровно столько, сколько тест запланировал.
+    instances: list[FakeRanker] = []
+
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
         self._queue: list[Any] = []
+        # «Больше нет» после шагов ``push_route``: цикл мог его не спросить, очередь он не занимает.
+        self._auto_none = 0
+        self._where: dict[int, str] = {}
+        FakeRanker.instances.append(self)
+
+    def _put(self, item: Any) -> None:
+        """В очередь; откуда запланировано (файл:строка теста) — для сообщения об остатке."""
+        frame = sys._getframe(1)
+        while frame.f_code.co_filename == __file__:
+            frame = frame.f_back
+        name = os.path.basename(frame.f_code.co_filename)
+        self._where[id(item)] = f"{name}:{frame.f_lineno}"
+        self._queue.append(item)
+
+    def unused(self) -> list[str]:
+        """Запланированные ответы, которых код не спросил: ключи вопросов или тип записи."""
+        return [
+            f"{self._where.get(id(item), '?')} "
+            + (",".join(sorted(item)) if isinstance(item, dict) else type(item).__name__)
+            for item in self._queue
+        ]
 
     def push(
         self,
@@ -386,11 +401,11 @@ class FakeRanker:
         sheets: float = 0.0,
         hold: float = 0.0,
     ) -> FakeRanker:
-        self._queue.append((key, probabilities, sheets, hold))
+        self._put((key, probabilities, sheets, hold))
         return self
 
     def fail(self) -> FakeRanker:
-        self._queue.append("boom")
+        self._put("boom")
         return self
 
     def push_metric(
@@ -405,15 +420,13 @@ class FakeRanker:
         kind_probabilities = kind_probabilities or (
             {"metric": 0.90, "other": 0.05} if kind == "metric" else {"metric": 0.05, "other": 0.90}
         )
-        self._queue.append(
-            {"kind": (kind, kind_probabilities), "metric": (metric, probabilities)}
-        )
+        self._put({"kind": (kind, kind_probabilities), "metric": (metric, probabilities)})
         return self
 
     def push_metric_parts(
         self,
         parts: list[tuple[str, dict[str, float]]],
-        winner: tuple[str, dict[str, float]],
+        winner: tuple[str, dict[str, float]] | None,
         *,
         kind: str = "metric",
     ) -> FakeRanker:
@@ -421,13 +434,15 @@ class FakeRanker:
         first: dict[str, Any] = {"kind": (kind, {"metric": 0.90, "other": 0.05})}
         for number, part in enumerate(parts, start=1):
             first[f"metric_{number}"] = part
-        self._queue.append(first)
-        self._queue.append({"metric": winner})
+        self._put(first)
+        if winner is not None:
+            # ``None``: второй вопрос не уместится в протокол и не будет задан.
+            self._put({"metric": winner})
         return self
 
     def push_answers(self, answers: dict[str, tuple[str, dict[str, float]]]) -> FakeRanker:
         """Сырой ответ на один запрос ``choose_many``: ``{имя вопроса: (выбор, вероятности)}``."""
-        self._queue.append(answers)
+        self._put(answers)
         return self
 
     def push_route(
@@ -441,11 +456,20 @@ class FakeRanker:
         metric_probabilities: dict[str, float] | None = None,
         metric2: str | None = None,
         metric2_probabilities: dict[str, float] | None = None,
+        more: list[str] | None = None,
+        loop: bool | None = None,
     ) -> FakeRanker:
-        """Ответ роутера (один запрос ``kind`` + ``then`` + ``metric`` + ``metric2``).
+        """Ответ роутера (один запрос ``kind`` + ``then`` + ``metric``) и цикла «какой ещё».
+
+        ``loop``: может ли быть цикл. По умолчанию — когда вид показательный, меню видов или
+        заданы шаги. После шагов ставится «больше нет» (``auto``): цикл, который спросил больше,
+        роняет тест (пустая очередь — ошибка, не молчаливое «больше нет»); заданный шаг, которого
+        код не спросил, — ошибка в конце теста. Цикла точно нет — ``loop=False``.
 
         Вероятности ``kind`` и ``then``: лидер получает ``kind_top``, остаток делится поровну.
-        ``metric``/``metric2`` не заданы: этих вопросов в ответе нет (нет сервиса анализа).
+        ``metric`` не задан: этого вопроса в ответе нет (нет сервиса анализа).
+        ``metric2`` и ``more``: что ответит цикл «какой ещё показатель» по шагам (``push_more``),
+        после них — «больше нет». ``metric2_probabilities`` — вероятности первого шага цикла.
         """
         kinds = ["metric", "why", "compare", "row", "overview", "books", "other"]
         thens = ["none", "metric", "why", "compare"]
@@ -455,10 +479,58 @@ class FakeRanker:
         }
         if metric is not None:
             answers["metric"] = (metric, metric_probabilities or {metric: 0.90})
-        if metric2 is not None:
-            answers["metric2"] = (metric2, metric2_probabilities or {metric2: 0.90})
-        self._queue.append(answers)
+        self._put(answers)
+        steps = [metric2] if metric2 else []
+        steps += list(more or [])
+        if loop is None:
+            loop = (
+                bool(steps)
+                or kind in ("metric", "why", "compare")
+                or kind_probabilities is not None
+            )
+        if loop:
+            for number, key in enumerate(steps):
+                self.push_more(key, metric2_probabilities if number == 0 and metric2 else None)
+            self._auto_none += 1
         return self
+
+    def push_more(
+        self, key: str | None = None, probabilities: dict[str, float] | None = None
+    ) -> FakeRanker:
+        """Следующий шаг цикла «какой ещё»: показатель ``key``; без ``key`` — «больше нет»."""
+        if key is None:
+            self._put(_More(MORE_NONE, {MORE_NONE: 0.90}))
+        else:
+            self._put(_More(key, probabilities or {key: 0.90}))
+        return self
+
+    def fail_more(self) -> FakeRanker:
+        """Следующий шаг цикла «какой ещё» — сбой CLM."""
+        self._put(_More("", {}, fail=True))
+        return self
+
+    def _answer_more(self, questions: dict[str, tuple[str, dict[str, str]]]) -> dict[str, Choice]:
+        """Ответ на шаг цикла: показатель из начала очереди или «больше нет»."""
+        if self._queue and isinstance(self._queue[0], _More):
+            item = self._queue.pop(0)
+        else:
+            assert self._auto_none > 0, (
+                "цикл «какой ещё показатель» спросил, а ответ в очереди не задан "
+                "(``push_more()`` — «больше нет»)"
+            )
+            self._auto_none -= 1
+            item = _More(MORE_NONE, {MORE_NONE: 0.90})
+        if item.fail:
+            raise ModelError("boom")
+        key, probabilities = item.key, item.probabilities
+        answers: dict[str, Choice] = {}
+        for name, (_text, criteria) in questions.items():
+            # Часть списка без этого показателя отвечает «больше нет» (как лидер своей части).
+            if key in criteria:
+                answers[name] = Choice(key, dict(probabilities))
+            else:
+                answers[name] = Choice(MORE_NONE, {MORE_NONE: 0.90})
+        return answers
 
     async def choose_many(
         self, state: str, questions: dict[str, tuple[str, dict[str, str]]]
@@ -472,6 +544,15 @@ class FakeRanker:
             # Не задал — CLM «недоступна», и ход идёт прежним путём перевода. Очередь не тронута:
             # в ней ответы на другие вопросы хода; в ``calls`` такой запрос не попадает.
             raise ModelError("row meaning not scripted")
+        if questions and all(name.split("_")[0] == "more" for name in questions):
+            self.calls.append(
+                {
+                    "state": state,
+                    "questions": {name: dict(item[1]) for name, item in questions.items()},
+                    "criteria": {},
+                }
+            )
+            return self._answer_more(questions)
         self.calls.append(
             {
                 "state": state,
@@ -556,6 +637,10 @@ class FakeFas:
         self.metric_ids_calls: list[str] = []
         self.metric_calls: list[str] = []
         self.catalog_calls: list[str] = []
+        # Сбой только каталога определений (``GET /v1/metrics``), остальные вызовы живы.
+        self.catalog_error: Exception | None = None
+        # Сколько первых вызовов каталога проходят до сбоя ``catalog_error``.
+        self.catalog_ok_calls = 0
         self.ratio_calls: list[dict[str, Any]] = []
         self.question_calls: list[dict[str, Any]] = []
         self.decisions: list[dict[str, Any]] = []
@@ -599,6 +684,8 @@ class FakeFas:
     async def metric_catalog(self, user: str) -> dict[str, str]:
         """Определения активных метрик одним вызовом, как ``GET /v1/metrics``."""
         self.catalog_calls.append(user)
+        if self.catalog_error is not None and len(self.catalog_calls) > self.catalog_ok_calls:
+            raise self.catalog_error
         if self.error is not None:
             raise self.error
         return {
@@ -624,6 +711,26 @@ class FakeFas:
             raise self.job_errors[job_id]
         if self._decided and self.ratio_error_after_decision is not None:
             raise self.ratio_error_after_decision
+        if len(metrics) > 1:
+            # Список: как сервис, один ответ со строками всех показателей, ``needs_input`` общий.
+            parts = [
+                self.job_analyses.get((job_id, name)) or self.analyses.get(name) for name in metrics
+            ]
+            merged: dict[str, Any] = {
+                "analysis_id": "a-list",
+                "result_data": {"ratios": []},
+                "citations": [],
+                "needs_input": [],
+                "warnings": [],
+            }
+            for part in parts:
+                if part is None:
+                    continue
+                merged["result_data"]["ratios"] += list(part["result_data"]["ratios"])
+                merged["citations"] += list(part.get("citations") or [])
+                merged["needs_input"] += list(part.get("needs_input") or [])
+                merged["warnings"] += list(part.get("warnings") or [])
+            return merged
         analysis = self.job_analyses.get((job_id, metrics[0])) if metrics else None
         if analysis is None:
             analysis = self.analyses.get(metrics[0]) if metrics else None

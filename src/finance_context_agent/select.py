@@ -37,6 +37,15 @@ def is_summary(question: str) -> bool:
     return any(word in folded for word in _SUMMARY_WORDS)
 
 
+def book_key(name: str) -> str:
+    """Имя книги для сравнения: регистр и пробелы одинаковы, ``_`` — граница слов, как пробел.
+
+    Единственная нормализация имени: ею приводят обе стороны сравнения (имя из вопроса и имя из
+    списка книг).
+    """
+    return " ".join(name.replace("_", " ").casefold().split())
+
+
 def xlsx_names(question: str) -> list[str]:
     """Все имена файлов Excel в вопросе: порядок как в тексте, без повторов (без учёта регистра)."""
     names: dict[str, str] = {}
@@ -131,6 +140,32 @@ def labels_named(
     if sections:
         picked.extend(_section_rows(rows, sections, sheets))
     return _unique(rows, picked)
+
+
+_STEM = 5
+
+
+def _stems(text: str) -> set[str]:
+    """Основы слов (первые пять знаков): «порога» и «порог» — одна основа."""
+    return {word[:_STEM] for word in re.findall(r"[^\W_]+", text.casefold()) if len(word) >= 3}
+
+
+def rows_for_phrase(phrase: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Строки, чья подпись целиком названа фразой с любыми падежами («ниже порога полного
+    покрытия» — строка «Порог полного покрытия»). Подпись из двух основ и больше (одно слово
+    называет что угодно); из совпавших берутся самые длинные подписи."""
+    wanted = _stems(phrase)
+    found: list[tuple[int, dict[str, Any]]] = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("hidden") is True or not _value_row(row):
+            continue
+        own = _stems(str(row.get("label") or ""))
+        if len(own) >= 2 and own <= wanted:
+            found.append((len(own), row))
+    if not found:
+        return []
+    top = max(size for size, _row in found)
+    return _unique(rows, [row for size, row in found if size == top])
 
 
 def rows_labeled(rows: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:

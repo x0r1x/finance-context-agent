@@ -8,11 +8,18 @@ import time
 from decimal import Decimal
 from typing import Any
 
+from finance_context_agent.anchors import (
+    AnchorChooser,
+    anchor_keys,
+    build_anchors,
+    has_period_words,
+)
 from finance_context_agent.calculate import calculate
 from finance_context_agent.catalog import compact_row
 from finance_context_agent.citations import direct_precedents
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.periods import periods_from_question, resolve_periods
+from finance_context_agent.select import book_key
 from finance_context_agent.settings import Settings
 from finance_context_agent.text_numbers import display_cached, fold_decimal
 
@@ -110,8 +117,13 @@ async def run_tool(
     job_id: str,
     evidence: list[dict[str, Any]],
     settings: Settings,
+    anchor_chooser: AnchorChooser | None = None,
 ) -> dict[str, Any]:
-    """Run one tool. A parser failure is a result, not the end of the turn."""
+    """Run one tool. A parser failure is a result, not the end of the turn.
+
+    ``anchor_chooser``: выбор CLM опорной точки для периода словами в ``read_cells``
+    (``anchors.choose_anchor``); без него фраза периода честно остаётся неразобранной.
+    """
     started = time.monotonic()
     try:
         outcome = await _dispatch(
@@ -123,6 +135,7 @@ async def run_tool(
             job_id=job_id,
             evidence=evidence,
             settings=settings,
+            anchor_chooser=anchor_chooser,
         )
         result = outcome.get("result")
         # Сбой — само наличие ключа error: пустой код (503 {"error": ""}) тоже сбой.
@@ -151,6 +164,7 @@ async def _dispatch(
     job_id: str,
     evidence: list[dict[str, Any]],
     settings: Settings,
+    anchor_chooser: AnchorChooser | None = None,
 ) -> dict[str, Any]:
     if name == "list_books":
         return {"result": {"books": await _books(parser, registry, owner)}}
@@ -174,7 +188,7 @@ async def _dispatch(
             return {"result": {"error": "книга не открыта"}}
         keys = [str(item) for item in (args.get("row_keys") or []) if str(item).strip()]
         periods = [str(item) for item in (args.get("periods") or []) if str(item).strip()]
-        found = await _read(parser, job_id, keys, periods, settings)
+        found = await _read(parser, job_id, keys, periods, settings, anchor_chooser)
         return {"result": found, "observations": list(found.get("observations") or [])}
     if name == "book_brief":
         if not job_id:
@@ -242,16 +256,19 @@ async def find_own_book(
     filename: str,
     *,
     ready: list[dict[str, Any]] | None = None,
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Свои книги по имени файла без побочных эффектов: реестр и парсер только читаются.
 
     ``hits``: готовые книги владельца с таким именем. ``building``: готовых нет, но есть
     своя книга с этим именем в работе. Одно правило поиска для ``open_book`` и сравнения книг.
     ``ready``: уже прочитанный ``own_ready_books``; без него список читается здесь.
+    ``strict``: имя названо в вопросе (книга части): совпадение по ``book_name_matches``, а не
+    подстрока.
     """
     jobs = ready if ready is not None else await own_ready_books(parser, registry, owner)
-    hits = _match_jobs(filename, jobs)
-    building = not hits and await _building_match(parser, registry, owner, filename)
+    hits = _match_jobs(filename, jobs, strict=strict)
+    building = not hits and await _building_match(parser, registry, owner, filename, strict=strict)
     return {"hits": hits, "building": building}
 
 
@@ -287,7 +304,9 @@ async def _open(parser: Any, registry: Any, owner: str, filename: str) -> dict[s
     }
 
 
-async def _building_match(parser: Any, registry: Any, owner: str, filename: str) -> bool:
+async def _building_match(
+    parser: Any, registry: Any, owner: str, filename: str, *, strict: bool = False
+) -> bool:
     """Есть ли среди джоб владельца в работе (queued, running) одна с таким именем."""
     own = set(await registry.jobs(owner))
     building = [
@@ -297,7 +316,7 @@ async def _building_match(parser: Any, registry: Any, owner: str, filename: str)
         and str(job.get("job_id")) in own
         and job.get("status") in _BUILDING
     ]
-    found = _match_jobs(filename, building)
+    found = _match_jobs(filename, building, strict=strict)
     logger.info(
         "book building match owner=%s found=%s count=%d",
         owner,
@@ -307,7 +326,22 @@ async def _building_match(parser: Any, registry: Any, owner: str, filename: str)
     return bool(found)
 
 
-def _match_jobs(filename: str, jobs: list[dict[str, Any]]) -> list[dict[str, str]]:
+def book_name_matches(value: str, name: str) -> bool:
+    """Значение из вопроса называет книгу: полное имя, имя без ``.xlsx`` или начало имени по словам.
+
+    Подстрока в середине имени не называет («Plan.xlsx» — не «Solar Plan.xlsx»). Одно правило для
+    открытой книги и книг частей вопроса.
+    """
+    value, name = book_key(value), book_key(name)
+    if not value or not name:
+        return False
+    stem = name.removesuffix(".xlsx")
+    return value in (name, stem) or (not value.endswith(".xlsx") and stem.startswith(value + " "))
+
+
+def _match_jobs(
+    filename: str, jobs: list[dict[str, Any]], *, strict: bool = False
+) -> list[dict[str, str]]:
     needle = filename.strip().casefold()
     hits: list[dict[str, str]] = []
     for job in jobs:
@@ -317,7 +351,10 @@ def _match_jobs(filename: str, jobs: list[dict[str, Any]]) -> list[dict[str, str
         folded = name.casefold()
         if not needle or not folded:
             continue
-        if needle == folded or needle in folded or folded in needle:
+        if strict:
+            if book_name_matches(filename, name):
+                hits.append({"job_id": str(job.get("job_id") or ""), "source_filename": name})
+        elif needle == folded or needle in folded or folded in needle:
             hits.append({"job_id": str(job.get("job_id") or ""), "source_filename": name})
     return hits
 
@@ -333,8 +370,6 @@ def _periods(axes: list[dict[str, Any]]) -> list[dict[str, Any]]:
             found.append(
                 {
                     "period_key": period.get("period_key") or "",
-                    "phase": period.get("phase") or "",
-                    "phase_year": period.get("phase_year"),
                     "start_date": period.get("start_date") or "",
                 }
             )
@@ -429,12 +464,17 @@ def _narrow(rows: list[dict[str, Any]], sheet: str, section: str) -> list[dict[s
     return kept
 
 
+# Фраз периода на один вызов ``read_cells``: время худшего случая — ``Settings.read_phrases_worst``.
+READ_PHRASES_LIMIT = 2
+
+
 async def _read(
     parser: Any,
     job_id: str,
     row_keys: list[str],
     periods: list[str],
     settings: Settings,
+    anchor_chooser: AnchorChooser | None = None,
 ) -> dict[str, Any]:
     # An empty id list must not call the parser: omitting period_id returns every year.
     period_ids: list[str] = []
@@ -443,6 +483,19 @@ async def _read(
         catalog, _etag = await parser.get_axes(job_id)
         axes = list(catalog.get("axes") or [])
         period_ids, unresolved = _period_ids(periods, axes)
+        for position, phrase in enumerate(list(unresolved)):
+            if position >= READ_PHRASES_LIMIT:
+                # Выбор CLM на каждую фразу — время хода: сверх потолка фраза остаётся неразобранной
+                # и попадает в ``unresolved_periods`` (модель увидит и скажет).
+                logger.warning(
+                    "tool period phrase skipped reason=ceiling count=%d limit=%d",
+                    len(unresolved), READ_PHRASES_LIMIT,
+                )
+                break
+            keys = await _phrase_keys(phrase, axes, anchor_chooser)
+            if keys:
+                unresolved.remove(phrase)
+                period_ids.extend(keys)
     if not period_ids:
         missed: dict[str, Any] = {"observations": []}
         if unresolved:
@@ -478,6 +531,22 @@ async def _read(
     return body
 
 
+async def _phrase_keys(
+    phrase: str, axes: list[dict[str, Any]], chooser: AnchorChooser | None
+) -> list[str]:
+    """Периоды фразы («первый операционный год») по выбору CLM из точек книги; пусто — нет."""
+    if chooser is None or not has_period_words(phrase):
+        reason = "no_chooser" if chooser is None else "no_words"
+        logger.info("tool period phrase skipped reason=%s", reason)
+        return []
+    anchors = build_anchors(axes)
+    choice = await chooser(phrase, anchors)
+    if choice.anchor is None:
+        logger.info("tool period phrase unresolved status=%s", choice.status)
+        return []
+    return anchor_keys(choice.anchor, axes)
+
+
 def _period_ids(periods: list[str], axes: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
     if not periods:
         return [], []
@@ -503,7 +572,7 @@ def _period_ids(periods: list[str], axes: list[dict[str, Any]]) -> tuple[list[st
             chosen.extend(resolved)
             continue
         # A named token is that period id. An unresolved phrase is not every year.
-        if requested and any(char.isspace() for char in text):
+        if any(char.isspace() for char in text):
             missed.append(text)
             continue
         chosen.append(text)

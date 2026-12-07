@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from finance_context_agent.clients.ranker import Choice, Margins, decide_margin
+from finance_context_agent.periods import period_spans
+from finance_context_agent.select import book_key
+
+logger = logging.getLogger(__name__)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +53,8 @@ PATH_LABELS = {
     "other": "разговор или другое",
 }
 ROUTE_PICK = "route_pick"
+# Пути, которые идут в путь показателя (``_metric_path``): показатель роутера нужен только им.
+METRIC_KINDS = ("metric", "why", "compare")
 
 # Вопрос «почему» про строку (фаза 6б): направление трассы графа решает CLM, не слова. Ход «из чего
 # считается строка» (``precedents``) и ход «на что она влияет» (``dependents``) — разные ответы.
@@ -187,6 +194,13 @@ FOLLOW_CRITERIA = {
     "yes": "Да: вопрос продолжает прошлый, без прошлого вопроса непонятно, о чём он.",
     "no": "Нет: вопрос понятен сам по себе, он о другом.",
 }
+# Показатель назван в вопросе (фаза 6в; docs/architecture.md §8, «Показатель только названный»):
+# роутер берёт показатель и без имени в вопросе, поэтому названность проверяется отдельно. Имя целым
+# словом решает код (``metric_named_in``), иначе один вопрос CLM на показатель. Тексты и пороги
+# ``metric_named_floor`` / ``metric_ask_floor`` выбраны замером — .tmp/grounding; менять — только с
+# новым прогоном.
+METRIC_NAMED_INSTRUCTIONS = "Назван ли в вопросе этот показатель — по имени, сокращению или смыслу?"
+METRIC_NAMED_NO = "Нет: этот показатель в вопросе не назван и по смыслу не спрошен."
 # Вид прошлого хода словами: только для вопроса «продолжает ли». В текст роутера вид не идёт:
 # CLM копирует его в выбор пути («ответ был о показателе» → снова показатель).
 KIND_WORDS = {
@@ -205,8 +219,126 @@ PICK_NONE = "0"
 PICK_NONE_TEXT = "ничего из этого: ни один пункт меню не подходит"
 PICK_NEW = "new"
 PICK_NEW_TEXT = "это не ответ на меню, а новый вопрос"
+# Цикл «какой ещё показатель» (фаза 6в, шаг 2; docs/architecture.md §8, «Сколько угодно
+# показателей»): после первого показателя CLM спрашивают про ещё один, пока ответ не «больше нет».
+# Тексты не замерены отдельным прогоном: менять — только с новым прогоном tune6v.
+MORE_INSTRUCTIONS = "Какой ещё показатель спрошен в вопросе, кроме уже найденных?"
+MORE_NONE = "none_left"
+MORE_NONE_TEXT = "больше показателей в вопросе нет: все спрошенные уже найдены"
+# Почему цикл встал: нет ещё показателей / упёрлись в потолок шагов / сбой CLM.
+STOP_NONE_LEFT = "none_left"
+STOP_CEILING = "ceiling"
+STOP_CLM_FAILED = "clm_failed"
+STOP_UNSURE = "unsure"
 # Длина названия показателя в списке для роутера.
 _METRIC_LIST_WIDTH = 80
+
+
+@dataclass
+class MetricRest:
+    """Части вопроса после первого показателя: список, который доживает до ответа и до паузы.
+
+    ``more`` — названные показатели, которые ещё предстоит посчитать; ``unshown`` — названные,
+    но не поместившиеся в потолок шагов (их ответ называет и даёт gap); ``stop`` — почему цикл
+    встал, если не от «больше нет» (``STOP_CEILING`` / ``STOP_CLM_FAILED`` / ``STOP_UNSURE``).
+    ``rows`` — подписи строк книги, названные в том же вопросе (фаза 6в, шаг 6); ``rows_unshown`` —
+    строки сверх потолка. ``slots`` — слоты частей (``bind_slot``): предмет → имя слота → значения.
+    ``ambiguous`` — слот → (предметы без значения, все значения): человека нужно спросить, ход
+    не считает ничего (живёт только в ответе роутера, в паузу не пишется).
+    Единственное место формата: пауза (``ask``) и выбор человека (``state.route``) читают и пишут
+    его только здесь.
+    """
+
+    more: list[str] = field(default_factory=list)
+    unshown: list[str] = field(default_factory=list)
+    stop: str = ""
+    rows: list[str] = field(default_factory=list)
+    rows_unshown: list[str] = field(default_factory=list)
+    slots: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+    ambiguous: dict[str, tuple[list[str], list[str]]] = field(default_factory=dict)
+    # Подписи строк, которые CLM считает самим первым показателем («Net debt / EBITDA» при
+    # ``net_debt_ebitda``): не части вопроса, а меню «показатель или строка». Живёт только в ответе
+    # роутера, в паузу не пишется.
+    same_rows: list[str] = field(default_factory=list)
+
+    def __bool__(self) -> bool:
+        return bool(
+            self.more or self.unshown or self.stop or self.rows or self.rows_unshown or self.slots
+        )
+
+    def without(self, metric: str) -> MetricRest:
+        """Список без показателя, выбранного первым (в меню человек взял один из названных)."""
+        return replace(
+            self,
+            more=[key for key in self.more if key != metric],
+            unshown=[key for key in self.unshown if key != metric],
+        )
+
+    def to_ask(self) -> dict[str, Any]:
+        """Поля для ``ask`` и ``state.route``; пустое не пишется."""
+        fields: dict[str, Any] = {}
+        if self.more:
+            fields["metrics"] = list(self.more)
+        if self.unshown:
+            fields["metrics_unshown"] = list(self.unshown)
+        if self.stop:
+            fields["metrics_stop"] = self.stop
+        if self.rows:
+            fields["metric_rows"] = list(self.rows)
+        if self.rows_unshown:
+            fields["metric_rows_unshown"] = list(self.rows_unshown)
+        if self.slots:
+            fields["metric_slots"] = {key: dict(value) for key, value in self.slots.items()}
+        return fields
+
+    @classmethod
+    def from_ask(cls, ask: dict[str, Any]) -> MetricRest:
+        """Читает ``to_ask``; пауза старого формата (``metric2``) — один элемент списка.
+
+        Старый формат вызывающий отличает через ``legacy_metric2`` и пишет в лог.
+        """
+        more = [str(item) for item in ask.get("metrics") or [] if item]
+        if not more and ask.get("metric2"):
+            more = [str(ask["metric2"])]
+        raw_slots = ask.get("metric_slots")
+        slots: dict[str, dict[str, list[str]]] = {}
+        if raw_slots is not None and not isinstance(raw_slots, dict):
+            logger.warning("router part slots malformed type=%s", type(raw_slots).__name__)
+        for subject, named in (raw_slots.items() if isinstance(raw_slots, dict) else []):
+            if not isinstance(named, dict):
+                logger.warning("router part slots malformed subject=%s", subject)
+                continue
+            slots[str(subject)] = {}
+            for name, values in named.items():
+                if isinstance(values, list):
+                    slots[str(subject)][str(name)] = [str(item) for item in values]
+                else:
+                    # Строка не разбивается по символам: значение слота — список.
+                    logger.warning("router part slots malformed subject=%s slot=%s", subject, name)
+                    slots[str(subject)][str(name)] = []
+        return cls(
+            more=more,
+            unshown=[str(item) for item in ask.get("metrics_unshown") or [] if item],
+            stop=str(ask.get("metrics_stop") or ""),
+            rows=[str(item) for item in ask.get("metric_rows") or [] if item],
+            rows_unshown=[str(item) for item in ask.get("metric_rows_unshown") or [] if item],
+            slots=slots,
+        )
+
+
+def legacy_metric2(ask: dict[str, Any]) -> bool:
+    """Пауза старого формата: один показатель лежит в ``metric2``, а не в списке ``metrics``."""
+    return bool(ask.get("metric2")) and not ask.get("metrics")
+
+
+def metric_then(then: str, rest: MetricRest) -> str:
+    """Вторая часть вопроса с учётом списка: показатели в списке — это ``then=metric``.
+
+    Роутер мог ответить на вопрос «есть ли вторая просьба» «нет», а цикл «какой ещё показатель»
+    нашёл названный: список сильнее. Режимы ``why`` / ``compare`` список не отменяет.
+    """
+    then = second_part(then)
+    return "metric" if not then and rest.more else then
 
 
 def metric_name(criteria: dict[str, str], metric: str) -> str:
@@ -237,10 +369,13 @@ def prior_texts(
     return "\n".join(prior_text(prior, criteria, with_kind=with_kind) for prior in priors)
 
 
-def router_state(question: str, criteria: dict[str, str], prior: str = "") -> str:
+def router_state(
+    question: str, criteria: dict[str, str], prior: str = "", found: list[str] | None = None
+) -> str:
     """Текст состояния для CLM: список показателей, прошлый ход (без вида) и вопрос.
 
-    Ни списка, ни прошлого хода нет — состояние равно вопросу.
+    Ни списка, ни прошлого хода нет — состояние равно вопросу. ``found`` — показатели, которые
+    цикл «какой ещё» уже нашёл (``MORE_INSTRUCTIONS``): они называются перед вопросом.
     """
     lines = []
     if criteria:
@@ -250,6 +385,9 @@ def router_state(question: str, criteria: dict[str, str], prior: str = "") -> st
         lines.append(f"Показатели, которые считает сервис анализа: {names}.")
     if prior:
         lines.append(prior)
+    if found:
+        names = "; ".join(metric_name(criteria, key) for key in found)
+        lines.append(f"Уже найдены показатели: {names}.")
     if not lines:
         return question
     return "\n".join([*lines, f"Вопрос: {question}"])
@@ -267,10 +405,20 @@ class RouteChoice:
     metric: str
     metric_decision: dict[str, Any]
     metric_top: float
-    metric2: str
     definitions: dict[str, str] = field(default_factory=dict)
     # Почему вопросов про показатели нет: no_fas / no_book / catalog_unavailable / empty_catalog.
     metrics_skipped: str = ""
+    # Второй по вероятности показатель каталога после ``metric``: пара для меню, если ``metric``
+    # не назван в вопросе (``metric_named``). Пусто: второго нет.
+    metric_runner_up: str = ""
+    # ``metric`` не назван, его место занял следующий названный: потеря первого говорит об этом.
+    metric_promoted: bool = False
+    # Показатели вопроса после ``metric`` (цикл «какой ещё», ``check_metrics_named``).
+    rest: MetricRest = field(default_factory=MetricRest)
+    # Список готовых книг владельца, уже прочитанный в этом ходе (``None`` — не читался или не
+    # получен: ``ready_failed``). Книги частей берут его отсюда, а не читают ещё раз.
+    ready_books: list[dict[str, Any]] | None = None
+    ready_failed: str = ""
 
 
 def _top_two(choice: Choice) -> tuple[float, float]:
@@ -297,20 +445,17 @@ def build_route(
     metric_decision: dict[str, Any] = {"act": "miss"}
     metric_key = ""
     metric_top = 0.0
+    runner_up = ""
     if metric_answer is not None:
         metric_decision = decide_margin(
             metric_answer.probabilities, set(definitions), menu_open=False, margins=margins
         )
         metric_key = metric_answer.key
         metric_top = _top_two(metric_answer)[0]
-    metric2 = ""
-    second_answer = answers.get("metric2")
-    if second_answer is not None:
-        taken = decide_margin(
-            second_answer.probabilities, set(definitions), menu_open=False, margins=margins
+        ranked = sorted(metric_answer.probabilities.items(), key=lambda item: -item[1])
+        runner_up = next(
+            (key for key, _p in ranked if key != metric_key and key in definitions), ""
         )
-        if taken.get("act") == "take":
-            metric2 = str(taken.get("key") or "")
     return RouteChoice(
         kind=kind.key,
         kind_decision=decide_margin(
@@ -322,9 +467,9 @@ def build_route(
         metric=metric_key,
         metric_decision=metric_decision,
         metric_top=metric_top,
-        metric2=metric2,
         definitions=definitions,
         metrics_skipped=metrics_skipped,
+        metric_runner_up=runner_up,
     )
 
 
@@ -356,21 +501,15 @@ def second_part(then: str) -> str:
     return "" if then == "none" else then
 
 
-def second_metric(then: str, metric2: str) -> str:
-    """Второй показатель — часть вопроса, только если ``then=metric``; иначе пусто.
-
-    Роутер заполняет ``metric2`` почти всегда (64 из 74 вопросов tune3 без второго показателя):
-    без ``then=metric`` это не вторая часть. Единственное место правила для меню и пауз.
-    """
-    return metric2 if then == "metric" else ""
-
-
-def path_menu_ask(keys: list[str], *, then: str = "", metric2: str = "") -> dict[str, Any]:
+def path_menu_ask(
+    keys: list[str], *, then: str = "", rest: MetricRest | None = None
+) -> dict[str, Any]:
     """Вопрос человеку, когда CLM не выбрал путь: ``keys`` — варианты не ниже порога меню.
 
-    ``then`` и ``metric2`` — что роутер понял в вопросе («и ICR»): пауза хранит это, чтобы
-    выбранный путь «показатель» посчитал и вторую метрику.
+    ``then`` и ``rest`` — что роутер понял в вопросе («и ICR»): пауза хранит это, чтобы
+    выбранный путь «показатель» посчитал и остальные показатели.
     """
+    rest = rest or MetricRest()
     ask: dict[str, Any] = {
         "kind": ROUTE_PICK,
         "source": "clm",
@@ -382,8 +521,7 @@ def path_menu_ask(keys: list[str], *, then: str = "", metric2: str = "") -> dict
     }
     if second_part(then):
         ask["then"] = then
-    if second_metric(then, metric2):
-        ask["metric2"] = metric2
+    ask.update(rest.to_ask())
     return ask
 
 
@@ -396,30 +534,37 @@ def path_menu_text(ask: dict[str, Any]) -> str:
     return _menu_text("Не уверен, о чём вопрос.", ask)
 
 
-def bounded_label(haystack: str, needle: str) -> bool:
-    """``needle`` входит в ``haystack`` целым словом: до и после нет буквы или цифры.
+def bounded_spans(haystack: str, needle: str) -> list[tuple[int, int]]:
+    """Все вхождения ``needle`` в ``haystack`` целым словом: до и после нет буквы или цифры.
 
     Единственное место правила «имя — слово, а не кусок слова»: «EV» не в «Revenue», «DSCR» есть
     в «DSCR-P50», «DSCR_min» и «(DSCR)». Обе строки приводит к одному регистру вызывающий.
+    Возвращает ``(начало, конец)`` каждого вхождения.
     """
+    spans: list[tuple[int, int]] = []
     if not needle:
-        return False
+        return spans
     start = 0
     while True:
         found = haystack.find(needle, start)
         if found < 0:
-            return False
+            return spans
         end = found + len(needle)
         before = found == 0 or not haystack[found - 1].isalnum()
         after = end == len(haystack) or not haystack[end].isalnum()
         if before and after:
-            return True
+            spans.append((found, end))
         start = found + 1
+
+
+def bounded_label(haystack: str, needle: str) -> bool:
+    """``needle`` входит в ``haystack`` целым словом (``bounded_spans``)."""
+    return bool(bounded_spans(haystack, needle))
 
 
 def _words(text: str) -> str:
     """Регистр и пробелы приведены к одному виду; ``_`` — граница слов, как пробел."""
-    return " ".join(text.replace("_", " ").casefold().split())
+    return book_key(text)
 
 
 def metric_names(criteria: dict[str, str], metric: str, known: Iterable[str] = ()) -> list[str]:
@@ -435,6 +580,297 @@ def metric_names(criteria: dict[str, str], metric: str, known: Iterable[str] = (
     if first != name and _words(first) in {_words(key) for key in known}:
         parts.append(first)
     return list(dict.fromkeys(_words(part) for part in parts if part))
+
+
+def verbatim_hits(criteria: dict[str, str], question: str) -> list[tuple[int, int, str]]:
+    """Вхождения id показателей в вопрос целым словом: ``(начало, конец, id)`` по порядку текста.
+
+    Координаты — в ``_words(question)``. Имя внутри более длинного совпадения («DSCR» в
+    «DSCR min») отдельным не считается. Единственное место этого правила: от него берут и список
+    показателей (``verbatim_metrics``), и отрезки частей вопроса (``bind_slot``).
+    """
+    haystack = _words(question)
+    hits: list[tuple[int, int, str]] = []
+    for key in criteria:
+        name = _words(metric_name(criteria, key))
+        hits.extend((start, end, key) for start, end in bounded_spans(haystack, name))
+    kept = [
+        hit
+        for hit in hits
+        if not any(
+            other[1] - other[0] > hit[1] - hit[0] and other[0] <= hit[0] and hit[1] <= other[1]
+            for other in hits
+        )
+    ]
+    return sorted(kept)
+
+
+def verbatim_metrics(criteria: dict[str, str], question: str) -> list[str]:
+    """Показатели, чей id стоит в вопросе целым словом, в порядке появления.
+
+    Правило то же, что в ``judge_named`` (``bounded_label``), но только полное имя: у
+    ``DSCR_MIN`` короткое «DSCR» его не называет (``verbatim_hits``). Только вопрос, без прошлого
+    хода: «а за 2028?» не должно возвращать в список всё, о чём спрашивали раньше.
+    """
+    first_seen: dict[str, int] = {}
+    for start, _end, key in verbatim_hits(criteria, question):
+        first_seen.setdefault(key, start)
+    return sorted(first_seen, key=first_seen.__getitem__)
+
+
+def label_spans(question: str, label: str) -> list[tuple[int, int]]:
+    """Где подпись строки стоит в вопросе целым словом: полная подпись, иначе без скобок.
+
+    Координаты — в ``_words(question)``, как у ``verbatim_hits``. Короче трёх знаков подпись не
+    ищется (те же пороги, что у поиска строки ``select._needle``).
+    """
+    haystack = _words(question)
+    full = _words(label)
+    if len(full) >= 3:
+        spans = bounded_spans(haystack, full)
+        if spans:
+            return spans
+    core = _words(re.sub(r"\([^()]*\)", " ", label))
+    return bounded_spans(haystack, core) if len(core) >= 3 else []
+
+
+# --- Часть вопроса = предмет + слоты (фаза 6в, шаг 6; docs/architecture.md §8) -----------------
+SLOT_PERIOD = "period"
+SLOT_BOOK = "book"
+# Агрегат (минимум, среднее…) и условие (ниже 1.2) части: слова грамматики в ``aggregates``.
+SLOT_AGGREGATE = "aggregate"
+SLOT_CONDITION = "condition"
+# Ссылка части на периоды условной части («в эти годы»): значение одно — ``same``.
+SLOT_REFERENCE = "reference"
+# Книги части сверх потолка бюджета (``Settings.part_books_limit``): не читаются, ответ называет.
+SLOT_BOOK_OVER = "book_over"
+VIA_OWN = "own"
+VIA_SHARED = "shared"
+VIA_ASKED = "asked"
+
+
+@dataclass(frozen=True)
+class Subject:
+    """Предмет части вопроса: показатель или строка. ``start`` / ``end`` — отрезок в вопросе;
+    предмет, названный по смыслу, отрезка не имеет."""
+
+    id: str
+    kind: str
+    start: int | None = None
+    end: int | None = None
+
+
+@dataclass(frozen=True)
+class SlotValue:
+    """Значение слота, найденное в вопросе: текст и место."""
+
+    text: str
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class Slot:
+    """Слот части: имя, значения и откуда они взяты (``VIA_OWN`` / ``VIA_SHARED``)."""
+
+    name: str
+    values: tuple[str, ...]
+    via: str
+
+
+def bind_slot(
+    name: str,
+    subjects: list[Subject],
+    values: list[SlotValue],
+    *,
+    breaks: list[int] | tuple[int, ...] = (),
+    share_default: bool = True,
+) -> tuple[dict[str, Slot], list[str]]:
+    """Одно правило привязки слота к частям по положению в тексте: ``(слоты, без значения)``.
+
+    Для любого слота (период, книга; режим, агрегат и условие придут следом) одно и то же:
+    - вперёд: все значения стоят перед своими частями («За 2026 — DSCR, за 2027 — ICR»): значение
+      открывает группу частей до следующего значения. Значений два и больше, форма чистая
+      (значение, части, значение, части…); смешанная форма — как «иначе» ниже;
+    - свой: значение закрывает группу частей, названных после предыдущего значения, и стоит
+      после них («DSCR, ICR за 2027 и Revenue за 2030»: 2027 — DSCR и ICR, 2030 — Revenue).
+      ``breaks`` — позиции слов-противопоставлений («а», «но»): группа не переходит через них;
+    - значение без частей перед ним продолжает предыдущую группу («DSCR за 2026 и 2030»,
+      «DSCR и ICR за 2026 и 2030»: каждая получает оба, это произведение);
+    - общий: значение одно или все стоят до первой части («за 2030: …»): его получают части без
+      своего. ``share_default=False`` (книга): общей бывает только та, что стоит до всех частей,
+      иначе часть без своего значения остаётся без слота (читается из открытой), не спрашивается;
+    - иначе часть без значения попадает во второй результат: человека спрашивают, не угадываем.
+    Предмет без отрезка (названный по смыслу) своего значения не имеет. Значений нет — слота нет.
+    """
+    if not values:
+        return {}, []
+    ordered = sorted(values, key=lambda item: item.start)
+    placed = sorted(
+        (item for item in subjects if item.start is not None), key=lambda item: item.start or 0
+    )
+    forward = _forward(ordered, placed)
+    if forward is not None:
+        bound = {key: Slot(name, tuple(texts), VIA_OWN) for key, texts in forward.items()}
+        return bound, [item.id for item in subjects if item.id not in bound]
+    own: dict[str, list[str]] = {}
+    head: list[str] = []
+    pending: list[Subject] = []
+    group: list[Subject] = []
+    index = 0
+    last_start: int | None = None
+    for value in ordered:
+        while index < len(placed) and (placed[index].start or 0) < value.start:
+            start = placed[index].start or 0
+            if pending and last_start is not None and any(last_start < b < start for b in breaks):
+                pending = []
+            pending.append(placed[index])
+            last_start = start
+            index += 1
+        if pending:
+            group, pending = pending, []
+        elif not group:
+            head.append(value.text)
+            continue
+        for subject in group:
+            texts = own.setdefault(subject.id, [])
+            if value.text not in texts:
+                texts.append(value.text)
+    distinct = list(dict.fromkeys(item.text for item in ordered))
+    bound = {key: Slot(name, tuple(texts), VIA_OWN) for key, texts in own.items()}
+    lacking = [item.id for item in subjects if item.id not in own]
+    if head and own:
+        # Значение до первой части при чужих значениях у остальных: чьё оно, неясно.
+        return {}, [item.id for item in subjects]
+    if lacking:
+        if share_default and (len(distinct) == 1 or not own):
+            for key in lacking:
+                bound[key] = Slot(name, tuple(distinct), VIA_SHARED)
+            return bound, []
+        if not share_default:
+            if head and not own:
+                for key in lacking:
+                    bound[key] = Slot(name, tuple(head), VIA_SHARED)
+                return bound, []
+            # Названо несколько разных значений, а у части своего нет: чьё оно, неясно.
+            return (bound, lacking) if len(distinct) > 1 else (bound, [])
+        return bound, lacking
+    return bound, []
+
+
+def _forward(
+    ordered: list[SlotValue], placed: list[Subject]
+) -> dict[str, list[str]] | None:
+    """Форма «значение перед своей частью» ``(V S+)+`` (два значения и больше), иначе ``None``."""
+    if len(ordered) < 2 or not placed:
+        return None
+    tokens = sorted(
+        [(item.start, "v", item.text) for item in ordered]
+        + [(item.start or 0, "s", item.id) for item in placed]
+    )
+    if tokens[0][1] != "v" or tokens[-1][1] != "s":
+        return None
+    if any(a[1] == "v" and b[1] == "v" for a, b in zip(tokens, tokens[1:], strict=False)):
+        return None
+    own: dict[str, list[str]] = {}
+    current = ""
+    for _start, kind, text in tokens:
+        if kind == "v":
+            current = text
+        else:
+            own.setdefault(text, []).append(current)
+    return own
+
+
+def book_spans(question: str, names: list[str]) -> list[SlotValue]:
+    """Имена книг (файлы Excel) в вопросе с местом: значения слота «книга»."""
+    haystack = _words(question)
+    found: list[SlotValue] = []
+    for name in names:
+        spans = bounded_spans(haystack, _words(name))
+        found.extend(SlotValue(name, start, end) for start, end in spans)
+    return sorted(found, key=lambda item: item.start)
+
+
+def period_values(question: str) -> list[SlotValue]:
+    """Периоды вопроса (годы, кварталы, диапазоны лет) с местом: значения слота «период»."""
+    return [SlotValue(text, start, end) for text, start, end in period_spans(_words(question))]
+
+
+def rows_beside_metrics(
+    metric_spans: list[tuple[int, int]], rows: list[tuple[str, int, int]]
+) -> tuple[list[tuple[str, int, int]], list[str]]:
+    """Строки, чей отрезок не пересекает отрезков показателей: ``(оставленные, отброшенные)``.
+
+    «DSCR» в «DSCR P50» — показатель, а не строка «DSCR - P99»: пересечение отдаёт вопрос меню
+    «показатель или строка» (``metric_or_row_ask``), а не смешанному пути. Строка одна на
+    подпись: повтор подписи в вопросе берётся первым вхождением, не пересекающим показатели.
+    """
+    kept: list[tuple[str, int, int]] = []
+    dropped: list[str] = []
+    for label, start, end in rows:
+        if any(start < other_end and other_start < end for other_start, other_end in metric_spans):
+            if label not in dropped:
+                dropped.append(label)
+            continue
+        if all(item[0] != label for item in kept):
+            kept.append((label, start, end))
+    return kept, [label for label in dropped if all(item[0] != label for item in kept)]
+
+
+def without_nested_labels(
+    rows: list[tuple[str, int, int]],
+) -> tuple[list[tuple[str, int, int]], list[str]]:
+    """Вхождения подписей без тех, что лежат внутри вхождения другой, более длинной подписи.
+
+    «Net debt» внутри «Net debt / EBITDA» — слова той же подписи, а не вторая часть вопроса;
+    отдельное вхождение «Net debt» дальше по тексту остаётся. Возвращает ``(вхождения, подписи,
+    у которых не осталось ни одного)``.
+    """
+    kept = [
+        (label, start, end)
+        for label, start, end in rows
+        if not any(
+            other != label and other_start <= start and end <= other_end
+            for other, other_start, other_end in rows
+        )
+    ]
+    left = {label for label, _s, _e in kept}
+    return kept, list(dict.fromkeys(label for label, _s, _e in rows if label not in left))
+
+
+def label_may_name_metric(label: str, metric: str) -> bool:
+    """Подпись делит с ключом показателя слово (три буквы и больше): тогда CLM стоит спросить.
+
+    Не решение, а отбор: решает CLM (``check_metrics_named``). «Total Revenue» не делит слов с
+    ``net_debt_ebitda`` и CLM не тратится; «Net debt» делит и проверяется.
+    """
+    words = {word for word in re.split(r"[^\w]+", _words(label)) if len(word) >= 3}
+    parts = {part for part in _words(metric).split() if len(part) >= 3}
+    return bool(words & parts)
+
+
+def metric_named_in(
+    criteria: dict[str, str], metric: str, known: Iterable[str], *texts: str
+) -> bool:
+    """Имя показателя (``metric_names``) входит целым словом в один из ``texts``.
+
+    ``texts`` — вопрос и прошлый ход («а за прошлый год?» после «DSCR за 2028» называет DSCR
+    через прошлый ход). Каталог сервиса анализа других названий не даёт: только id и определение.
+    """
+    haystack = _words(" ".join(texts))
+    return any(bounded_label(haystack, name) for name in metric_names(criteria, metric, known))
+
+
+def metric_named_criteria(
+    criteria: dict[str, str], definitions: dict[str, str], metric: str
+) -> dict[str, str]:
+    """Варианты вопроса «назван ли показатель»: имя и первое предложение определения."""
+    first = definitions.get(metric, "").split(".", 1)[0].strip()
+    return {
+        "yes": f"Да: человек спрашивает про показатель {metric_name(criteria, metric)} ({first}).",
+        "no": METRIC_NAMED_NO,
+    }
 
 
 def metric_or_row_labels(
@@ -471,7 +907,7 @@ def metric_or_row_ask(
     *,
     cap: int,
     then: str = "",
-    metric2: str = "",
+    rest: MetricRest | None = None,
 ) -> dict[str, Any]:
     """Меню пути ``route_pick`` из показателя и названных строк (``metric_or_row_labels``).
 
@@ -499,10 +935,10 @@ def metric_or_row_ask(
     }
     if len(labels) > cap:
         ask["more"] = len(labels) - cap
+    rest = rest or MetricRest()
     if second_part(then):
         ask["then"] = then
-    if second_metric(then, metric2):
-        ask["metric2"] = metric2
+    ask.update(rest.to_ask())
     return ask
 
 

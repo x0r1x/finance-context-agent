@@ -931,7 +931,12 @@ async def test_a_why_kind_falls_back_to_dependents_when_ratios_fail(
         raise FasError(503, "dependency_unavailable", unavailable=True)
 
     fas.ratios = broken  # type: ignore[method-assign]
-    ranker = FakeRanker().push("books", BOOKS).push_route("why", metric=METRIC)
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("why", metric=METRIC)
+        .push_answers({"named": ("yes", {"yes": 0.9, "no": 0.1})})
+    )
     model = ScriptedModel().push_text("перевод")
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(fas, "Почему всё так?", ranker, model)
@@ -1206,7 +1211,7 @@ async def test_the_kind_menu_metric_with_a_metric_second_part_names_it() -> None
     snap = await _reply(graph, "1")
     # Второй показатель считает ``_after_first`` (правка #30); имя не названо — говорим об этом.
     assert "Второй показатель определить не удалось" in snap.values["draft"]
-    assert "metric2_unclear" in snap.values["gaps"]
+    assert "metrics_unclear" in snap.values["gaps"]
 
 
 async def test_the_kind_menu_metric_menu_with_a_metric_second_part_says_so(
@@ -1226,7 +1231,8 @@ async def test_the_kind_menu_metric_menu_with_a_metric_second_part_says_so(
     # Вторая часть живёт в паузе и считается после ответа человека (правка #30).
     assert paused.values["ask"]["then"] == "metric"
     infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
-    assert "router then carried_in_pause then=metric metric2=- kind=metric_pick" in infos
+    carried = "router then carried_in_pause then=metric metrics=- kind=metric_pick"
+    assert carried in infos
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert not [line for line in warnings if line.startswith("router then lost")]
 
@@ -1309,7 +1315,10 @@ async def test_the_unavailable_analysis_service_is_named_in_a_why_answer() -> No
 
 async def test_a_metric_kind_with_a_why_second_part_and_no_leader_says_so() -> None:
     ranker = FakeRanker().push("books", BOOKS).push_route("metric", then="why")
-    snap = await _ask(_fas(), NAMED, ranker, ScriptedModel().push_text("перевод"))
+    # Показатель в вопросе по имени не назван (иначе его взял бы код): лидера нет.
+    snap = await _ask(
+        _fas(), "Почему такой долг в 2027?", ranker, ScriptedModel().push_text("перевод")
+    )
     assert "Почему — не разобрал: назовите показатель." in snap.values["draft"]
     assert "then_unanswered:why" in snap.values["gaps"]
 
@@ -1460,6 +1469,30 @@ async def test_the_why_kind_and_the_metric_with_then_why_answer_the_same(questio
     assert first.values["satisfactory"] is second.values["satisfactory"] is True
     # Это именно разложение «почему», а не просто таблица значений.
     assert f"| Период | {METRIC} | Чистый долг | EBITDA |" in first.values["draft"]
+
+
+async def test_a_why_question_about_another_book_is_answered_from_the_open_one() -> None:
+    parser = FakeParser()
+    parser.rows[JOB] = [catalog_row("traffic", "Traffic Evolution")]
+    for job, name in ((JOB, "Base.xlsx"), ("job-2", "Solar Plan.xlsx")):
+        parser.jobs.append({"job_id": job, "source_filename": name, "status": "succeeded"})
+    graph = build_graph(
+        parser,
+        ScriptedModel(),
+        InMemorySaver(),
+        Settings(_env_file=None, router_enabled=True),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB, "job-2"]}),
+        ranker=_why_ranker(),
+        fas=_fas(),
+    )
+    turn = new_turn_input(f"Почему упал {METRIC} по книге Solar Plan.xlsx в 2027?", JOB)
+    turn["book_name"] = "Base.xlsx"
+    await graph.ainvoke(turn, run_config("t"), durability="sync")
+    snap = await graph.aget_state(run_config("t"))
+    text = snap.values["draft"]
+    assert "Разбор «почему» делаю по открытой книге «Base.xlsx»" in text
+    assert "part_book_unsupported_mode:solar plan.xlsx" in snap.values["gaps"]
+    assert f"| Период | {METRIC} | Чистый долг | EBITDA |" in text
 
 
 # --- Входы разложения — ячейки расчёта строки (``components``), а не ячейки общей трассы ------

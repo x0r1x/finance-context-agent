@@ -1,0 +1,682 @@
+{
+"axes": [
+{
+"id": "Outputs!r67",
+"sheet": "Outputs",
+"grain": "year",
+"periods": [
+{
+"period_key": "2015"
+},
+{
+"period_key": "2016"
+},
+{
+"period_key": "2017"
+},
+{
+"period_key": "2018"
+},
+{
+"period_key": "2019"
+},
+{
+"period_key": "2020"
+},
+{
+"period_key": "2021"
+},
+{
+"period_key": "2022"
+},
+{
+"period_key": "2023"
+},
+{
+"period_key": "2024"
+},
+{
+"period_key": "2025"
+},
+{
+"period_key": "2026"
+}
+]
+},
+{
+"id": "Inputs!r5",
+"sheet": "Inputs",
+"grain": "year",
+"periods": [
+{
+"period_key": "2015"
+},
+{
+"period_key": "2016"
+},
+{
+"period_key": "2017"
+},
+{
+"period_key": "2018"
+},
+{
+"period_key": "2019"
+},
+{
+"period_key": "2020"
+},
+{
+"period_key": "2021"
+},
+{
+"period_key": "2022"
+},
+{
+"period_key": "2023"
+},
+{
+"period_key": "2024"
+},
+{
+"period_key": "2025"
+},
+{
+"period_key": "2026"
+}
+]
+},
+{
+"id": "Debt!r4",
+"sheet": "Debt",
+"grain": "year",
+"periods": [
+{
+"period_key": "2018"
+},
+{
+"period_key": "2019"
+},
+{
+"period_key": "2020"
+},
+{
+"period_key": "2021"
+},
+{
+"period_key": "2022"
+},
+{
+"period_key": "2023"
+},
+{
+"period_key": "2024"
+},
+{
+"period_key": "2025"
+},
+{
+"period_key": "2026"
+}
+]
+},
+{
+"id": "BS_PL_DCF!r2",
+"sheet": "BS_PL_DCF",
+"grain": "year",
+"periods": [
+{
+"period_key": "2018"
+},
+{
+"period_key": "2019"
+},
+{
+"period_key": "2020"
+},
+{
+"period_key": "2021"
+},
+{
+"period_key": "2022"
+},
+{
+"period_key": "2023"
+},
+{
+"period_key": "2024"
+},
+{
+"period_key": "2025"
+},
+{
+"period_key": "2026"
+}
+]
+},
+{
+"id": "IRR!r2",
+"sheet": "IRR",
+"grain": "year",
+"periods": [
+{
+"period_key": "2018"
+},
+{
+"period_key": "2019"
+},
+{
+"period_key": "2020"
+},
+{
+"period_key": "2021"
+},
+{
+"period_key": "2022"
+},
+{
+"period_key": "2023"
+},
+{
+"period_key": "2024"
+},
+{
+"period_key": "2025"
+},
+{
+"period_key": "2026"
+}
+]
+},
+{
+"id": "Bud&SocEffect!r5",
+"sheet": "Bud&SocEffect",
+"grain": "year",
+"periods": [
+{
+"period_key": "2018"
+},
+{
+"period_key": "2019"
+},
+{
+"period_key": "2020"
+},
+{
+"period_key": "2021"
+},
+{
+"period_key": "2022"
+},
+{
+"period_key": "2023"
+},
+{
+"period_key": "2024"
+},
+{
+"period_key": "2025"
+},
+{
+"period_key": "2026"
+}
+]
+},
+{
+"id": "Profitability!r4",
+"sheet": "Profitability",
+"grain": "year",
+"periods": [
+{
+"period_key": "2015"
+},
+{
+"period_key": "2016"
+},
+{
+"period_key": "2017"
+},
+{
+"period_key": "2018"
+},
+{
+"period_key": "2019"
+},
+{
+"period_key": "2020"
+},
+{
+"period_key": "2021"
+},
+{
+"period_key": "2022"
+},
+{
+"period_key": "2023"
+},
+{
+"period_key": "2024"
+},
+{
+"period_key": "2025"
+},
+{
+"period_key": "2026"
+}
+]
+},
+{
+"id": "DSCR_Sensitivity!r5",
+"sheet": "DSCR_Sensitivity",
+"grain": "year",
+"periods": [
+{
+"period_key": "2018"
+},
+{
+"period_key": "2019"
+},
+{
+"period_key": "2020"
+},
+{
+"period_key": "2021"
+},
+{
+"period_key": "2022"
+},
+{
+"period_key": "2023"
+},
+{
+"period_key": "2024"
+},
+{
+"period_key": "2025"
+},
+{
+"period_key": "2026"
+}
+]
+},
+{
+"id": "EBITDA_Sensitivity!r4",
+"sheet": "EBITDA_Sensitivity",
+"grain": "year",
+"periods": [
+{
+"period_key": "2018"
+},
+{
+"period_key": "2019"
+},
+{
+"period_key": "2020"
+},
+{
+"period_key": "2021"
+},
+{
+"period_key": "2022"
+},
+{
+"period_key": "2023"
+},
+{
+"period_key": "2024"
+},
+{
+"period_key": "2025"
+},
+{
+"period_key": "2026"
+}
+]
+},
+{
+"id": "Debt_Sensitivity!r4",
+"sheet": "Debt_Sensitivity",
+"grain": "year",
+"periods": [
+{
+"period_key": "2018"
+},
+{
+"period_key": "2019"
+},
+{
+"period_key": "2020"
+},
+{
+"period_key": "2021"
+},
+{
+"period_key": "2022"
+},
+{
+"period_key": "2023"
+},
+{
+"period_key": "2024"
+},
+{
+"period_key": "2025"
+},
+{
+"period_key": "2026"
+}
+]
+},
+{
+"id": "Scenarios_Summary!r31",
+"sheet": "Scenarios_Summary",
+"grain": "year",
+"periods": [
+{
+"period_key": "2018"
+},
+{
+"period_key": "2019"
+},
+{
+"period_key": "2020"
+},
+{
+"period_key": "2021"
+},
+{
+"period_key": "2022"
+},
+{
+"period_key": "2023"
+},
+{
+"period_key": "2024"
+},
+{
+"period_key": "2025"
+},
+{
+"period_key": "2026"
+}
+]
+},
+{
+"id": "Формулы!r14",
+"sheet": "Формулы",
+"grain": "model_quarter",
+"periods": [
+{
+"period_key": "Q1"
+},
+{
+"period_key": "Q2"
+},
+{
+"period_key": "Q3"
+},
+{
+"period_key": "Q4"
+},
+{
+"period_key": "Q5"
+},
+{
+"period_key": "Q6"
+},
+{
+"period_key": "Q7"
+},
+{
+"period_key": "Q8"
+},
+{
+"period_key": "Q9"
+},
+{
+"period_key": "Q10"
+},
+{
+"period_key": "Q11"
+},
+{
+"period_key": "Q12"
+},
+{
+"period_key": "Q13"
+},
+{
+"period_key": "Q14"
+},
+{
+"period_key": "Q15"
+},
+{
+"period_key": "Q16"
+}
+]
+},
+{
+"id": "Формулы!r15",
+"sheet": "Формулы",
+"grain": null,
+"periods": [
+{
+"period_key": "2017-03-31"
+},
+{
+"period_key": "2017-06-30"
+},
+{
+"period_key": "2017-09-30"
+},
+{
+"period_key": "2017-12-30"
+},
+{
+"period_key": "2018-04-01"
+},
+{
+"period_key": "2018-07-01"
+},
+{
+"period_key": "2018-10-01"
+},
+{
+"period_key": "2018-12-31"
+},
+{
+"period_key": "2019-04-02"
+},
+{
+"period_key": "2019-07-02"
+},
+{
+"period_key": "2019-10-02"
+},
+{
+"period_key": "2020-01-01"
+},
+{
+"period_key": "2020-04-02"
+},
+{
+"period_key": "2020-07-02"
+},
+{
+"period_key": "2020-10-02"
+},
+{
+"period_key": "2021-01-01"
+}
+]
+},
+{
+"id": "Формулы!r24",
+"sheet": "Формулы",
+"grain": "quarter",
+"periods": [
+{
+"period_key": "2017Q1",
+"start_date": "2017-01-01",
+"end_date": "2017-03-31",
+"flags": {
+"до 30.09.2017": true,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": false
+}
+},
+{
+"period_key": "2017Q2",
+"start_date": "2017-04-01",
+"end_date": "2017-06-30",
+"flags": {
+"до 30.09.2017": true,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": false
+}
+},
+{
+"period_key": "2017Q3",
+"start_date": "2017-07-01",
+"end_date": "2017-09-30",
+"flags": {
+"до 30.09.2017": true,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": false
+}
+},
+{
+"period_key": "2017Q4",
+"start_date": "2017-10-01",
+"end_date": "2017-12-31",
+"flags": {
+"до 30.09.2017": false,
+"от 30.09.2017 до 31.12.2017": true,
+"после 31.12.2017": false
+}
+},
+{
+"period_key": "2018Q1",
+"start_date": "2018-01-01",
+"end_date": "2018-03-31",
+"flags": {
+"до 30.09.2017": false,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": true
+}
+},
+{
+"period_key": "2018Q2",
+"start_date": "2018-04-01",
+"end_date": "2018-06-30",
+"flags": {
+"до 30.09.2017": false,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": true
+}
+},
+{
+"period_key": "2018Q3",
+"start_date": "2018-07-01",
+"end_date": "2018-09-30",
+"flags": {
+"до 30.09.2017": false,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": true
+}
+},
+{
+"period_key": "2018Q4",
+"start_date": "2018-10-01",
+"end_date": "2018-12-31",
+"flags": {
+"до 30.09.2017": false,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": true
+}
+},
+{
+"period_key": "2019Q1",
+"start_date": "2019-01-01",
+"end_date": "2019-03-31",
+"flags": {
+"до 30.09.2017": false,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": true
+}
+},
+{
+"period_key": "2019Q2",
+"start_date": "2019-04-01",
+"end_date": "2019-06-30",
+"flags": {
+"до 30.09.2017": false,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": true
+}
+},
+{
+"period_key": "2019Q3",
+"start_date": "2019-07-01",
+"end_date": "2019-09-30",
+"flags": {
+"до 30.09.2017": false,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": true
+}
+},
+{
+"period_key": "2019Q4",
+"start_date": "2019-10-01",
+"end_date": "2019-12-31",
+"flags": {
+"до 30.09.2017": false,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": true
+}
+},
+{
+"period_key": "2020Q1",
+"start_date": "2020-01-01",
+"end_date": "2020-03-31",
+"flags": {
+"до 30.09.2017": false,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": true
+}
+},
+{
+"period_key": "2020Q2",
+"start_date": "2020-04-01",
+"end_date": "2020-06-30",
+"flags": {
+"до 30.09.2017": false,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": true
+}
+},
+{
+"period_key": "2020Q3",
+"start_date": "2020-07-01",
+"end_date": "2020-09-30",
+"flags": {
+"до 30.09.2017": false,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": true
+}
+},
+{
+"period_key": "2020Q4",
+"start_date": "2020-10-01",
+"end_date": "2020-12-31",
+"flags": {
+"до 30.09.2017": false,
+"от 30.09.2017 до 31.12.2017": false,
+"после 31.12.2017": true
+}
+}
+]
+}
+]
+}

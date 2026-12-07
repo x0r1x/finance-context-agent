@@ -2438,7 +2438,7 @@ async def test_influence_lists_a_direct_row_before_an_indirect_one() -> None:
     parser.observations[("job-1", "ocf")] = [observation("ocf", "Y1", "11", "D20", label="OCF")]
     parser.observations[("job-1", "dscr")] = [observation("dscr", "Y1", "22", "E30", label="DSCR")]
     model = ScriptedModel()
-    ranker = FakeRanker().push("other", {"other": 0.9, "books": 0.1})
+    ranker = FakeRanker()
     snap = await _turn(_graph(parser, model, ranker), "На что влияет EBITDA?")
     text = snap.values["draft"]
     assert text.startswith(_PREFACE)
@@ -3062,7 +3062,7 @@ async def test_a_trace_500_is_logged_without_a_step(caplog: pytest.LogCaptureFix
     assert "Книга не найдена." not in text
     assert "500" not in text
     assert "parser_boom" not in text
-    assert snap.values["gaps"] == ["trace:error"]
+    assert snap.values["gaps"] == ["trace:error:parser_boom"]
     assert snap.values["satisfactory"] is False
     assert all(step.get("name") != "trace_dependents" for step in snap.values["steps"])
     assert all(step.get("kind") in {"tool", "verdict"} for step in snap.values["steps"])
@@ -3083,7 +3083,7 @@ async def test_a_building_book_is_not_logged_as_a_trace_failure(
     with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
         snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
     assert snap.values["draft"] == "Книга ещё собирается."
-    assert snap.values["gaps"] == ["report_not_ready"]
+    assert snap.values["gaps"] == ["trace:not_ready"]
     assert all(step.get("name") != "trace_dependents" for step in snap.values["steps"])
     assert "trace dependents failed" not in caplog.text
 
@@ -3153,7 +3153,7 @@ async def test_influence_runs_before_the_ranker_for_one_value_label() -> None:
     document = _trace([_trace_node("Model!C10", "ebitda")], [], stopped="leaf")
     parser = _influence_parser([_value_row("ebitda", "EBITDA")], document)
     model = ScriptedModel()
-    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    ranker = FakeRanker()
     snap = await _turn(_graph(parser, model, ranker), "На что влияет EBITDA?")
     assert ranker.calls == []
     assert model.seen == []
@@ -3180,7 +3180,7 @@ async def test_a_section_child_does_not_take_the_influence_fast_path() -> None:
         [],
         origin="margin",
     )
-    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    ranker = FakeRanker()
     snap = await _turn(
         _graph(parser, ScriptedModel(), ranker),
         "На что влияет EBITDA?",
@@ -3361,7 +3361,7 @@ async def test_an_early_catalog_error_does_not_call_the_ranker() -> None:
     parser = FakeParser()
     parser.rows["job-1"] = [_value_row("ebitda", "EBITDA")]
     parser.error = ParserError(409, "report_not_ready")
-    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    ranker = FakeRanker()
     snap = await _turn(_graph(parser, ScriptedModel(), ranker), "На что влияет EBITDA?")
     assert ranker.calls == []
     assert parser.trace_calls == []
@@ -3376,7 +3376,7 @@ async def test_an_unknown_catalog_error_is_not_a_missing_book(
     parser = FakeParser()
     parser.rows["job-1"] = [_value_row("ebitda", "EBITDA")]
     parser.error = ParserError(500, "upstream")
-    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    ranker = FakeRanker()
     with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
         snap = await _turn(_graph(parser, ScriptedModel(), ranker), "На что влияет EBITDA?")
     assert ranker.calls == []
@@ -3404,7 +3404,7 @@ async def test_a_fact_row_without_a_mapped_disposition_traces() -> None:
         ],
         document,
     )
-    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    ranker = FakeRanker()
     snap = await _turn(
         _graph(parser, ScriptedModel(), ranker),
         "На что влияет EBITDA?",
@@ -3694,3 +3694,22 @@ def test_say_declares_a_label_once_per_place_it_is_written() -> None:
     text, declared = _say(template, metric="DSCR", period="2028")
     assert text == "DSCR за 2028. DSCR не рассчитан."
     assert sorted(declared) == ["2028", "DSCR", "DSCR"]
+
+
+@pytest.mark.asyncio
+async def test_axes_memo_does_not_survive_into_the_next_turn() -> None:
+    """Перезалили книгу под тем же job_id: второй ход читает оси заново, а не из памяти первого."""
+    parser = FakeParser()
+    parser.rows["job-1"] = [catalog_row("capex", "CAPEX")]
+    parser.axes = _forecast("Y1", "Y2")
+    parser.observations[("job-1", "capex")] = [
+        observation("capex", "Y1", "1", "C1", label="CAPEX"),
+        observation("capex", "Y2", "2", "C2", label="CAPEX"),
+    ]
+    graph = _graph(parser, ScriptedModel(), FakeRanker())
+    await _turn(graph, "Выведи мне Capex", thread="t-1")
+    first = parser.axes_calls
+    assert first > 0
+    parser.axes = _forecast("Y1", "Y2", "Y3")
+    await _turn(graph, "Выведи мне Capex", thread="t-2")
+    assert parser.axes_calls > first

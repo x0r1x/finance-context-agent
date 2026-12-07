@@ -18,6 +18,9 @@ from tests import test_ask_user as ask
 from tests import test_metric_turn as metric
 from tests.fakes import FakeFas, FakeRanker, ScriptedModel
 
+# Ответ CLM «показатель назван»: вопрос не называет его дословно (docs §8).
+NAMED_YES = {"named": ("yes", {"yes": 0.9, "no": 0.1})}
+
 JOB = metric.JOB
 SECRET = "СЕКРЕТНЫЙВОПРОС"
 
@@ -46,13 +49,13 @@ async def test_skip_reason_without_the_ranker(caplog: pytest.LogCaptureFixture) 
 
 
 async def test_skip_reason_without_a_book(caplog: pytest.LogCaptureFixture) -> None:
-    graph = metric._graph(metric._fas(), metric._ranker(), ScriptedModel().push_text("Привет."))
+    graph = metric._graph(metric._fas(), FakeRanker(), ScriptedModel().push_text("Привет."))
     await graph.ainvoke(new_turn_input("Привет", None), run_config("t"), durability="sync")
     assert "metric skip reason=no_book" in _lines(caplog)
 
 
 async def test_skip_reason_after_a_declined_menu(caplog: pytest.LogCaptureFixture) -> None:
-    graph = metric._graph(metric._fas(), metric._ranker(), ScriptedModel().push_text("Привет."))
+    graph = metric._graph(metric._fas(), FakeRanker(), ScriptedModel().push_text("Привет."))
     payload = {**new_turn_input("Привет", JOB), "metric_declined": True}
     await graph.ainvoke(payload, run_config("t"), durability="sync")
     assert "metric skip reason=declined" in _lines(caplog)
@@ -116,7 +119,9 @@ async def test_a_deferred_outcome_dropped_for_a_row_is_logged(
 ) -> None:
     fas = metric._fas(metric._analysis([metric._NOT_COMPUTED]))
     await metric._turn(
-        metric._graph(fas, metric._ranker(), ScriptedModel(), metric._row_book()),
+        metric._graph(
+            fas, metric._ranker().push_answers(NAMED_YES), ScriptedModel(), metric._row_book()
+        ),
         "Какой EBITDA?",
     )
     assert "metric reply dropped reason=row_found kind=gap" in _lines(caplog)

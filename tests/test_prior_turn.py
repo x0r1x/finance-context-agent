@@ -13,7 +13,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import ValidationError
 
 from finance_context_agent.clients.ranker import Margins
-from finance_context_agent.graph import prior_follows, route_question
+from finance_context_agent.graph import metrics_limit, prior_follows, route_question
 from finance_context_agent.routing import prior_text
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
@@ -31,6 +31,11 @@ from tests.test_router import (
 )
 
 _MARGINS = Margins.from_settings(Settings(_env_file=None))
+_FLOORS = {
+    "named_floor": Settings(_env_file=None).metric_named_floor,
+    "ask_floor": Settings(_env_file=None).metric_ask_floor,
+    "metrics_limit": metrics_limit(Settings(_env_file=None), 36),
+}
 _LIST = (
     "Показатели, которые считает сервис анализа: "
     "DSCR: Коэффициент покрытия обслуживания долга; ICR: Коэффициент покрытия процентов."
@@ -112,7 +117,9 @@ async def test_the_router_state_has_the_list_and_the_prior_turn() -> None:
     ranker = FakeRanker().push_route("metric", metric="dscr")
     prior = prior_text(DSCR_PRIOR, criteria, with_kind=False)
     definitions = {"dscr": "d", "icr": "i"}
-    await route_question(ranker, "А ICR?", criteria, definitions, _MARGINS, prior=prior)
+    await route_question(
+        ranker, "А ICR?", criteria, definitions, _MARGINS, prior=prior, **_FLOORS
+    )
     assert ranker.calls[0]["state"] == (
         "Показатели, которые считает сервис анализа: DSCR: Коэффициент; ICR: Покрытие процентов.\n"
         f"Прошлый вопрос: «{DSCR_Q}». Речь шла о: показатель DSCR.\n"
@@ -123,20 +130,22 @@ async def test_the_router_state_has_the_list_and_the_prior_turn() -> None:
 async def test_a_long_metric_text_is_cut_to_eighty_characters_in_the_list() -> None:
     criteria = {"x": "X: " + "ж" * 200}
     ranker = FakeRanker().push_route("metric", metric="x")
-    await route_question(ranker, "Q", criteria, {"x": "d"}, _MARGINS)
+    await route_question(ranker, "Q", criteria, {"x": "d"}, _MARGINS, **_FLOORS)
     line = ranker.calls[0]["state"].splitlines()[0]
     assert line == "Показатели, которые считает сервис анализа: " + ("X: " + "ж" * 200)[:80] + "."
 
 
 async def test_without_a_catalog_the_state_has_no_list_line() -> None:
     ranker = FakeRanker().push_route("row")
-    await route_question(ranker, "А повышенная?", {}, {}, _MARGINS, prior="Прошлый вопрос: «Q».")
+    await route_question(
+        ranker, "А повышенная?", {}, {}, _MARGINS, prior="Прошлый вопрос: «Q».", **_FLOORS
+    )
     assert ranker.calls[0]["state"] == "Прошлый вопрос: «Q».\nВопрос: А повышенная?"
 
 
 async def test_without_a_list_and_a_prior_the_state_is_the_question() -> None:
     ranker = FakeRanker().push_route("row")
-    await route_question(ranker, "Что в книге?", {}, {}, _MARGINS)
+    await route_question(ranker, "Что в книге?", {}, {}, _MARGINS, **_FLOORS)
     assert ranker.calls[0]["state"] == "Что в книге?"
 
 
@@ -305,7 +314,7 @@ async def test_a_failed_router_clears_the_prior_turn() -> None:
 async def test_the_prior_turn_of_another_book_is_not_read(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    ranker = _ranker("metric", metric="dscr")
+    ranker = _ranker("metric", metric="icr")
     graph = _graph(ranker, fas=_fas())
     other = {**DSCR_PRIOR, "job_id": "job-other"}
     await graph.ainvoke(
@@ -583,8 +592,6 @@ async def test_another_book_dropped_at_write_is_logged(caplog: pytest.LogCapture
 async def test_malformed_saved_entries_are_dropped_with_a_warning(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    ranker = _ranker("metric", metric="dscr")
-    ranker.calls.clear()
     bad = [{**DSCR_PRIOR, "metric": ["dscr"]}, "строка", DSCR_PRIOR]
     ranker = FakeRanker().push("books", BOOKS).push_answers(_follow(0.6))
     ranker.push_route("metric", metric="dscr")

@@ -165,9 +165,9 @@ async def test_a_named_section_with_several_rows_asks_for_a_row_not_a_section() 
 @pytest.mark.parametrize(
     ("change", "gap"),
     [
-        ({"trace_error": ParserError(500, "internal")}, "trace:error"),
-        ({"trace_error": ParserError(409, "report_not_ready")}, "report_not_ready"),
-        ({"trace_error": ParserError(404, "not_found")}, "not_found"),
+        ({"trace_error": ParserError(500, "internal")}, "trace:error:internal"),
+        ({"trace_error": ParserError(409, "report_not_ready")}, "trace:not_ready"),
+        ({"trace_error": ParserError(404, "not_found")}, "trace:not_found"),
     ],
 )
 async def test_a_failed_trace_ends_like_the_why_turn_and_forgets_the_row(

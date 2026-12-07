@@ -225,7 +225,7 @@ class _StatusRanker(FakeRanker):
 async def test_a_failed_phrase_choice_logs_the_numeric_status(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    ranker = _StatusRanker().push("books", BOOKS)
+    ranker = _StatusRanker()
     await _turn(_graph(_phrase_parser(), ScriptedModel().push_text("x"), ranker), "выведи Ratios")
     assert "row phrase choice failed cause=ValueError status=503 fallback=unresolved" in _lines(
         caplog
@@ -270,7 +270,7 @@ async def test_a_known_catalog_code_on_the_influence_path_is_info(
 ) -> None:
     parser = _project_irr_parser()
     parser.error = ParserError(409, code)
-    ranker = FakeRanker().push("other", {"other": 0.95, "books": 0.01})
+    ranker = FakeRanker()
     await _turn(_graph(parser, ScriptedModel(), ranker), "На что влияет DSCR?")
     assert f"catalog read skipped code={code}" in _infos(caplog)
 

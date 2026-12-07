@@ -190,6 +190,13 @@ class FasClient:
         if self._owns_client:
             await self._client.aclose()
 
+    @property
+    def cached_metric_count(self) -> int | None:
+        """Размер каталога, только когда capabilities и определения уже закэшированы."""
+        if self._metric_ids is None or self._catalog is None:
+            return None
+        return sum(metric in self._catalog for metric in self._metric_ids)
+
     async def metric_ids(self, user: str) -> list[str]:
         """Id метрик из ``/v1/capabilities``. Каталог не меняется за жизнь процесса."""
         if self._metric_ids is None:

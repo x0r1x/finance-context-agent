@@ -6,6 +6,7 @@ from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.settings import Settings
 from finance_context_agent.tools import find_own_book, run_tool
+from tests.axes import real_axes
 from tests.fakes import FakeParser, catalog_row, observation, page, year_axes
 
 OWNER = owner_key("local", "local")
@@ -73,12 +74,24 @@ async def test_open_book_returns_both_names() -> None:
 
 @pytest.mark.asyncio
 async def test_read_cells_resolves_the_first_operating_year() -> None:
+    from finance_context_agent.anchors import build_anchors, choose_anchor
+    from finance_context_agent.clients.ranker import Margins
+    from tests.fakes import FakeRanker
+
     parser = FakeParser()
-    parser.axes = year_axes()
+    parser.axes = real_axes("packt")
     parser.pages[("job-1", "ebitda")] = page([catalog_row("row", "EBITDA")])
     parser.observations[("job-1", "row")] = [
-        observation("row", "Y1", "0", "C1", status="zero_explicit", label="EBITDA")
+        observation("row", "Y5", "0", "C1", status="zero_explicit", label="EBITDA")
     ]
+    anchors = build_anchors(parser.axes)
+    key = f"a{[a.id for a in anchors].index('flag_first:operation') + 1}"
+    ranker = FakeRanker().push_answers({"anchor": (key, {key: 0.9, "none": 0.05})})
+    margins = Margins(pick_floor=0.55, pick_gap=0.15, menu_floor=0.25, menu_cap=8)
+
+    async def chooser(phrase, options):
+        return await choose_anchor(ranker, phrase, options, margins)
+
     found = await run_tool(
         "read_cells",
         {"row_keys": ["row"], "periods": ["первый операционный год"]},
@@ -88,9 +101,10 @@ async def test_read_cells_resolves_the_first_operating_year() -> None:
         job_id="job-1",
         evidence=[],
         settings=Settings(_env_file=None),
+        anchor_chooser=chooser,
     )
     rows = found["observations"]
-    assert rows[0]["period_id"] == "Y1"
+    assert rows[0]["period_id"] == "Y5"
     assert rows[0]["value_status"] == "zero_explicit"
 
 

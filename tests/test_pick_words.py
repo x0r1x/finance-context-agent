@@ -113,6 +113,7 @@ async def test_an_unsure_zero_by_words_is_a_new_question(caplog: pytest.LogCaptu
     await _ask(graph, ASK_ROW)
     _says(ranker, "0", 0.885, "1", "2", "new")
     ranker.push("books", BOOKS).push_route("metric", metric="icr")
+    ranker.push_answers({"named": ("yes", {"yes": 0.7, "no": 0.3})})
     snap = await _reply(graph, "показатель")
     assert snap.values["question"] == "показатель"
     assert ZERO_TEXT not in snap.values["draft"]

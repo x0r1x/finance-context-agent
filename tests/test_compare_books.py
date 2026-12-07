@@ -209,6 +209,36 @@ async def test_two_books_give_a_table_with_differences(caplog: pytest.LogCapture
     assert f"compare other job_id={B} pairs=2 delta=2 blocked=-" in infos
 
 
+@pytest.mark.parametrize("outcome", ["found", "empty", "failed"])
+async def test_compare_reuses_the_router_ready_list_even_after_a_failure(
+    monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    original = FakeParser.list_jobs
+    succeeded_reads = 0
+
+    async def count(parser: FakeParser, *args: Any, **kwargs: Any) -> Any:
+        nonlocal succeeded_reads
+        if kwargs.get("status") == "succeeded":
+            succeeded_reads += 1
+            if outcome == "failed":
+                raise ParserError(503, "parser_down")
+            if outcome == "empty":
+                return []
+        return await original(parser, *args, **kwargs)
+
+    monkeypatch.setattr(FakeParser, "list_jobs", count)
+    fas = _fas()
+    snap = await _ask(fas, ASK)
+    assert succeeded_reads == 1
+    assert [call["job_id"] for call in fas.ratio_calls] == ([A, B] if outcome == "found" else [A])
+    if outcome == "failed":
+        assert f"compare_failed:{METRIC}" in snap.values["gaps"]
+    elif outcome == "empty":
+        assert f"compare_sides:{METRIC}" in snap.values["gaps"]
+    else:
+        assert _step(snap)["others"][0]["job_id"] == B
+
+
 async def test_the_open_book_does_not_change_and_cells_of_book_b_carry_their_job() -> None:
     snap = await _ask(_fas(), ASK)
     assert snap.values["job_id"] == A
@@ -230,7 +260,11 @@ async def test_three_other_books_each_pass_the_checks_on_their_own(
         _values(METRIC, {"2026": 2.1, "2027": 2.7}, variant="ltm"), build="bk-b"
     )
     with caplog.at_level(logging.INFO):
-        snap = await _ask(fas, "Сравни DSCR с ghost.xlsx, old.xlsx и new.xlsx")
+        snap = await _ask(
+            fas,
+            "Сравни DSCR с ghost.xlsx, old.xlsx и new.xlsx",
+            settings=Settings(_env_file=None, router_enabled=True, lock_ttl_sec=1200),
+        )
     text = snap.values["draft"]
     assert "| Период | base.xlsx | ghost.xlsx | ghost.xlsx − A | % ghost.xlsx |" in text
     assert "old.xlsx − A" in text
@@ -257,10 +291,27 @@ async def test_more_books_than_the_limit_are_refused_without_calls(
     question = "Сравни DSCR с old.xlsx alt.xlsx new.xlsx extra.xlsx last.xlsx"
     with caplog.at_level(logging.INFO):
         snap = await _ask(fas, question)
-    assert "Сравниваю не больше 3 книг с открытой: назовите не больше 3." in snap.values["draft"]
+    assert "Сравниваю не больше 1 книг с открытой: назовите не больше 1." in snap.values["draft"]
     assert f"compare_sides:{METRIC}" in snap.values["gaps"]
     assert [call["job_id"] for call in fas.ratio_calls] == [A]
     assert "compare skipped reason=too_many_books count=5" in _infos(caplog)
+
+
+async def test_a_warm_large_catalog_admits_two_other_books_but_a_cold_one_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    question = "Сравни DSCR с old.xlsx и alt.xlsx"
+    fas = _fas()
+    cold = await _ask(fas, question)
+    assert "Сравниваю не больше 1" in cold.values["draft"]
+    assert [call["job_id"] for call in fas.ratio_calls] == [A]
+
+    fas = _fas()
+    # Реальный клиент экспонирует размер только если каталог был прогрет до начала хода.
+    monkeypatch.setattr(fas, "cached_metric_count", 36, raising=False)
+    warm = await _ask(fas, question)
+    assert "Сравниваю не больше" not in warm.values["draft"]
+    assert [call["job_id"] for call in fas.ratio_calls] == [A, B, C]
 
 
 async def test_the_limit_is_a_setting(caplog: pytest.LogCaptureFixture) -> None:
@@ -280,7 +331,7 @@ async def test_the_effective_limit_follows_the_timeouts() -> None:
     snap = await _ask(
         fas,
         "Сравни DSCR с old.xlsx alt.xlsx new.xlsx",
-        settings=Settings(_env_file=None, router_enabled=True, ranker_timeout_sec=200),
+        settings=Settings(_env_file=None, router_enabled=True, ranker_timeout_sec=150),
     )
     assert "Сравнение с другими книгами выключено" in snap.values["draft"]
     assert [call["job_id"] for call in fas.ratio_calls] == [A]
@@ -309,13 +360,13 @@ async def test_the_name_of_the_open_book_is_not_another_book(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     fas = _fas()
-    question = "Сравни DSCR base.xlsx с old.xlsx alt.xlsx new.xlsx"
+    question = "Сравни DSCR base.xlsx с old.xlsx"
     with caplog.at_level(logging.INFO):
         snap = await _ask(fas, question)
-    # Три других книги при лимите 3: base.xlsx в счёт не идёт.
+    # Одна другая книга при лимите 1: base.xlsx в счёт не идёт.
     assert not [line for line in _infos(caplog) if "too_many_books" in line]
-    assert [call["job_id"] for call in fas.ratio_calls] == [A, B, C, D]
-    assert len(_step(snap)["others"]) == 3
+    assert [call["job_id"] for call in fas.ratio_calls] == [A, B]
+    assert len(_step(snap)["others"]) == 1
 
 
 # --- Поиск книги B --------------------------------------------------------------------------
@@ -606,9 +657,11 @@ async def test_a_year_in_a_book_name_is_not_a_period_of_the_comparison(name: str
 @pytest.mark.parametrize("name", ["plan-2026.xlsx", "Q1-2026.xlsx"])
 async def test_a_year_in_a_book_name_is_not_a_period_of_the_metric(name: str) -> None:
     ranker = FakeRanker().push("books", BOOKS).push_route("metric", metric=METRIC)
-    snap = await _ask(_fas(), f"Покажи DSCR из {name}", ranker=ranker)
+    snap = await _ask(_fas(), f"Покажи DSCR из {name}", ranker=ranker, jobs={**NAMES, B: name})
     text = snap.values["draft"]
-    assert "| 2026 | 1.80 |" in text and "| 2027 | 2.25 |" in text
+    # Год в имени книги не период: отфильтрованной по 2026 таблицы нет, и книга названа целиком.
+    assert "period_absent:2026" not in snap.values["gaps"]
+    assert f"Книги {name} нет среди ваших" not in text
 
 
 async def test_the_period_is_named_in_the_question_not_in_the_book_name() -> None:
@@ -656,7 +709,12 @@ async def test_warnings_of_book_b_are_kept_and_marked_with_its_job() -> None:
 
 async def test_a_second_name_of_the_same_book_is_said() -> None:
     fas = _fas()
-    snap = await _ask(fas, "Сравни DSCR с old.xlsx и q1-old.xlsx", jobs={**NAMES, B: "q1-old.xlsx"})
+    snap = await _ask(
+        fas,
+        "Сравни DSCR с old.xlsx и q1-old.xlsx",
+        jobs={**NAMES, B: "q1-old.xlsx"},
+        settings=Settings(_env_file=None, router_enabled=True, lock_ttl_sec=1000),
+    )
     assert "q1-old.xlsx — та же книга, что old.xlsx." in snap.values["draft"]
     assert f"compare_sides:{METRIC}" in snap.values["gaps"]
     assert [call["job_id"] for call in fas.ratio_calls] == [A, B]
@@ -683,7 +741,8 @@ async def test_a_parser_failure_while_looking_for_book_b_is_said(
     assert "Книгу old.xlsx проверить не удалось: парсер ответил ошибкой." in snap.values["draft"]
     assert f"compare_failed:{METRIC}" in snap.values["gaps"]
     assert [call["job_id"] for call in fas.ratio_calls] == [A]
-    assert "compare other failed reason=parser status=503 code=unavailable" in _warnings(caplog)
+    assert "router part books failed status=503 code=unavailable" in _warnings(caplog)
+    assert "compare reuses ready-book lookup failure reason=error" in _infos(caplog)
 
 
 async def test_a_failed_choice_among_several_books_is_logged(
@@ -694,3 +753,9 @@ async def test_a_failed_choice_among_several_books_is_logged(
         snap = await _ask(_fas(), ASK, ranker=ranker, jobs=_several())
     assert "Назовите одну." in snap.values["draft"]
     assert "pick filename failed reason=ModelError" in _warnings(caplog)
+
+
+async def test_a_book_named_without_xlsx_is_the_other_side_of_the_comparison() -> None:
+    snap = await _ask(_fas(), "Сравни DSCR с Solar", jobs={**NAMES, B: "Solar Plan.xlsx"})
+    others = _step(snap)["others"]
+    assert len(others) == 1 and others[0]["pairs"] == 2

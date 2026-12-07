@@ -13,8 +13,8 @@ import pytest
 
 from finance_context_agent.clients.fas import FasError
 from finance_context_agent.clients.ranker import Margins
-from finance_context_agent.graph import load_metrics, route_question
-from finance_context_agent.routing import KIND_CRITERIA, THEN_CRITERIA, RouteChoice
+from finance_context_agent.graph import load_metrics, metrics_limit, route_question
+from finance_context_agent.routing import KIND_CRITERIA, THEN_CRITERIA, MetricRest, RouteChoice
 from finance_context_agent.settings import Settings
 from tests.fakes import FakeFas, FakeRanker
 from tests.test_router import _ask, _fas, _graph, _lines, _ranker
@@ -29,6 +29,13 @@ _SPEC.loader.exec_module(router_eval)
 
 SAMPLE = ROOT / "tests" / "fixtures" / "router_eval_sample.jsonl"
 _MARGINS = Margins.from_settings(Settings(_env_file=None))
+# Ответ CLM «показатель назван» для вопросов, которые его не называют дословно.
+_YES = {"named": ("yes", {"yes": 0.9, "no": 0.1})}
+_FLOORS = {
+    "named_floor": Settings(_env_file=None).metric_named_floor,
+    "ask_floor": Settings(_env_file=None).metric_ask_floor,
+    "metrics_limit": metrics_limit(Settings(_env_file=None), 36),
+}
 
 
 def _write(tmp_path: Path, *rows: dict[str, Any]) -> Path:
@@ -63,7 +70,7 @@ def _route(
         metric=metric,
         metric_decision={"act": metric_act, "key": metric},
         metric_top=0.8,
-        metric2=metric2,
+        rest=MetricRest(more=[metric2] if metric2 else []),
     )
 
 
@@ -421,8 +428,9 @@ def test_the_second_metric_is_scored_for_then_metric() -> None:
         "r3": _route("metric", metric="dscr", metric2="icr"),
     }
     total = router_eval.score(records, routes)["total"]
-    assert (total["metric2_n"], total["metric2_ok"]) == (2, 1)
-    assert "метрика 2" in router_eval.format_report(router_eval.score(records, routes), "tune")
+    assert (total["more_n"], total["more_ok"]) == (2, 1)
+    report = router_eval.format_report(router_eval.score(records, routes), "tune")
+    assert "остальные показатели" in report
 
 
 def test_the_report_has_ids_but_not_the_questions() -> None:
@@ -445,18 +453,20 @@ async def test_route_question_matches_the_route_of_the_graph(
     fas = _fas()
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         await _ask(
-            _graph(_ranker("metric", then="metric", metric="dscr", metric2="icr"), fas=fas),
+            _graph(_ranker("metric", then="metric", metric="dscr"), fas=fas),
             "Вопрос про DSCR и ICR",
         )
     logged = [line for line in _lines(caplog) if line.startswith("router choice ")]
     assert len(logged) == 1
     criteria, definitions = await load_metrics(_fas(), "eval") or ({}, {})
-    ranker = FakeRanker().push_route("metric", then="metric", metric="dscr", metric2="icr")
-    route = await route_question(ranker, "Вопрос про DSCR и ICR", criteria, definitions, _MARGINS)
+    ranker = FakeRanker().push_route("metric", then="metric", metric="dscr")
+    route = await route_question(
+        ranker, "Вопрос про DSCR и ICR", criteria, definitions, _MARGINS, **_FLOORS
+    )
     assert logged[0] == (
         f"router choice kind={route.kind} kind_top={route.kind_top:.2f} "
         f"kind_second={route.kind_second:.2f} then={route.then} metric={route.metric or '-'} "
-        f"metric_top={route.metric_top:.2f} metric2={route.metric2 or '-'} "
+        f"metric_top={route.metric_top:.2f} more={','.join(route.rest.more) or '-'} "
         f"kind_act={route.kind_decision.get('act')}"
     )
     assert route.kind_decision == {"act": "take", "key": "metric"}
@@ -466,8 +476,8 @@ async def test_route_question_matches_the_route_of_the_graph(
 
 async def test_route_question_without_metrics_asks_only_kind_and_then() -> None:
     ranker = FakeRanker().push_route("books")
-    route = await route_question(ranker, "Какие книги?", {}, {}, _MARGINS)
-    assert route.kind == "books" and route.metric == "" and route.metric2 == ""
+    route = await route_question(ranker, "Какие книги?", {}, {}, _MARGINS, **_FLOORS)
+    assert route.kind == "books" and route.metric == "" and not route.rest
     assert set(ranker.calls[0]["questions"]) == {"kind", "then"}
 
 
@@ -536,8 +546,11 @@ async def test_an_unmeetable_metric_expectation_is_not_a_router_miss(
         FakeRanker()
         .push_route("metric")
         .push_route("metric", metric="dscr")
+        .push_answers(_YES)
         .push_route("metric", metric="icr")
+        .push_answers(_YES)
         .push_route("metric", then="metric", metric="dscr", metric2="icr")
+        .push_answers({**_YES, "named_more_1": _YES["named"]})
     )
     with caplog.at_level(logging.INFO, logger="router_eval"):
         run = await router_eval.run_routes(
@@ -556,7 +569,7 @@ async def test_an_unmeetable_metric_expectation_is_not_a_router_miss(
     total = router_eval.score(records, run.answers)["total"]
     # Считаются только b и d по metric (обе верны); c, a и metric2 у d не оценены.
     assert (total["metric_n"], total["metric_ok"]) == (2, 2)
-    assert (total["metric2_n"], total["metric2_ok"]) == (0, 0)
+    assert (total["more_n"], total["more_ok"]) == (0, 0)
     assert total["metric_unscored"] == 3
 
 
@@ -751,7 +764,7 @@ async def test_a_question_with_a_prior_turn_asks_the_follow_question_before_the_
         records, ranker=ranker, fas=fas, user="u", margins=_MARGINS, follow_floor=0.2
     )
     assert run.answers["r1"].route.metric == "icr"
-    follow, route = ranker.calls
+    follow, route, _more = ranker.calls
     # Вопросу «продолжает ли» прошлый ход идёт с видом ответа, роутеру — без него: код агента.
     assert follow["state"] == (
         "Прошлый вопрос: «Какой DSCR?». Прошлый ответ: ответ был о показателе, показатель DSCR."

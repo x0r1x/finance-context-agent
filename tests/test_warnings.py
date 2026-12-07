@@ -125,9 +125,8 @@ async def test_malformed_warning_items_are_skipped_with_a_log(
     warned = _levels(caplog, logging.WARNING)
     assert "metric warnings malformed metric=dscr index=0" in warned
     assert "metric warnings malformed metric=dscr index=1" in warned
-    assert (
-        "metric warnings metric=dscr count=1 codes=input_absent without_message=1"
-        in _lines(caplog)
+    assert "metric warnings metric=dscr count=1 codes=input_absent without_message=1" in _lines(
+        caplog
     )
 
 
@@ -218,9 +217,7 @@ async def test_a_metric_taken_by_the_phase4_turn_is_an_assumption() -> None:
 
 
 async def test_the_second_metric_taken_by_the_router_is_an_assumption_too() -> None:
-    snap = await router._ask(
-        router._graph(router._both(), fas=router._fas()), "DSCR и ICR за 2016"
-    )
+    snap = await router._ask(router._graph(router._both(), fas=router._fas()), "DSCR и ICR за 2016")
     assert snap.values["assumptions"] == [
         {"kind": "metric_chosen", "metric": "dscr"},
         {"kind": "metric_chosen", "metric": "icr"},
@@ -491,4 +488,3 @@ async def test_check_clears_the_fields_when_it_replaces_the_answer(
     assert snap.values["warnings"] == []
     assert snap.values["assumptions"] == []
     assert any(line.startswith("check answer replaced") for line in _lines(caplog))
-

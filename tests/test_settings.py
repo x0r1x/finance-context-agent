@@ -178,22 +178,22 @@ def test_compare_limit_reserves_the_cold_catalog_and_split_router(
     _clear(monkeypatch)
     assert Settings(_env_file=None).compare_books_limit() == 4  # роутер выключен
     settings = Settings(_env_file=None, router_enabled=True, compare_books_max=8)
-    assert settings.compare_books_worst(4, catalog_cold=False, router_steps=1) == 870
-    assert settings.compare_books_worst(4, router_steps=1) == 930
-    assert settings.compare_books_worst(4) == 990
-    assert settings.compare_books_worst(3) == 855
-    assert settings.compare_books_limit() == 3
-    exact = Settings(_env_file=None, router_enabled=True, lock_ttl_sec=855)
-    assert exact.compare_books_limit() == 2
+    assert settings.compare_books_worst(4, catalog_cold=False, router_steps=1) == 990
+    assert settings.compare_books_worst(4, catalog_cold=False) == 1110
+    assert settings.compare_books_worst(3, catalog_cold=False) == 975
+    assert settings.compare_books_worst(2, catalog_cold=False) == 840
+    assert settings.compare_books_limit(catalog_cold=False) == 2
+    assert settings.compare_books_worst(2) == settings.lock_ttl_sec == 900
+    assert settings.compare_books_limit() == 1
 
 
 def test_a_slow_ranker_disables_comparing_even_one_other_book(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear(monkeypatch)
-    settings = Settings(_env_file=None, router_enabled=True, ranker_timeout_sec=200)
-    assert settings.compare_books_worst(1, catalog_cold=False, router_steps=1) == 1025
-    assert settings.compare_books_worst(1, router_steps=1) == 1085
+    settings = Settings(_env_file=None, router_enabled=True, ranker_timeout_sec=150)
+    assert settings.compare_books_worst(1, catalog_cold=False) == 1425
+    assert settings.compare_books_worst(1) == 1485
     assert settings.compare_books_limit() == 0
 
 
