@@ -1262,9 +1262,11 @@ def build_graph(
             }
         variant = _why_variant(shown)
         rows, dropped = _why_rows(shown, variant)
+        input_rows = [(row, _why_components(row)) for row in rows]
+        by_cell = _citations_by_cell(analysis.get("citations"))
         if dropped:
             logger.warning(
-                "why rows dropped variant=%s dropped=%d", variant or "-", dropped
+                "why rows dropped variant=%s dropped=%d", variant or "-", len(dropped)
             )
         try:
             trace = await fas.metric_trace(owner, job_id, metric, variant=variant)
@@ -1280,40 +1282,63 @@ def build_graph(
                     "пока нельзя. Спросите позже."
                 )
                 gap = f"why_trace_pending:{metric}"
+                trace_note = "Общая трасса пока недоступна: сервис анализа ещё загружает книгу."
             elif exc.status == 409 and exc.code == "unsupported_builder_shape":
                 text = f"Разложить {metric} по входам нельзя: сервис анализа не принял форму книги."
                 gap = f"why_trace_failed:{metric}"
+                trace_note = "Общая трасса недоступна: сервис анализа не принял форму книги."
             else:
                 text = (
                     f"Разложить {metric} по входам не удалось: сервис анализа ответил ошибкой."
                 )
                 gap = f"why_trace_failed:{metric}"
+                trace_note = "Общая трасса недоступна: сервис анализа ответил ошибкой."
+            built = _why_table(metric, input_rows, [], by_cell, set(unconfirmed))
+            notes, note_gaps, said = _why_notes(
+                metric, dropped, input_rows, variant, by_cell, missing_trace=bool(built["inputs"])
+            )
+            parts = [text]
+            if built["inputs"]:
+                logger.info("why inputs kept metric=%s reason=trace_failed", metric)
+                parts = [
+                    f"Разложение {metric} по входам\n\n{built['table']}",
+                    trace_note,
+                ]
             return {
-                "text": f"\n\n{text}",
-                "cited": [],
-                "calculations": [],
-                "gaps": [gap],
+                "text": "\n\n" + "\n\n".join([*parts, *notes]),
+                "cited": built["cited"],
+                "calculations": [_literals_calculation([*built["words"], *said])],
+                "gaps": [gap, *note_gaps],
                 "warnings": [],
+                "labels": said,
             }
         raw_steps = trace["steps"]
         steps = [step for step in raw_steps if isinstance(step, dict)]
         if len(steps) != len(raw_steps):
             logger.warning("why trace steps malformed dropped=%d", len(raw_steps) - len(steps))
-        by_cell = _citations_by_cell(analysis.get("citations"))
-        built = _why_table(metric, rows, steps, by_cell, set(unconfirmed))
-        gaps: list[str] = []
-        if steps:
-            parts = [f"Разложение {metric} по входам\n\n{built['table']}"]
-        else:
-            # Трасса без входов раскладывать не из чего: след неполный, таблицы нет.
+        built = _why_table(metric, input_rows, steps, by_cell, set(unconfirmed))
+        notes, note_gaps, said = _why_notes(
+            metric,
+            dropped,
+            input_rows,
+            variant,
+            by_cell,
+            missing_trace=not steps and bool(built["inputs"]),
+        )
+        gaps: list[str] = list(note_gaps)
+        parts = []
+        if built["inputs"]:
+            parts.append(f"Разложение {metric} по входам\n\n{built['table']}")
+        if not steps:
             logger.warning("why trace empty metric=%s", metric)
-            parts = ["След показателя неполный: нет входов."]
-            gaps.append(f"trace_incomplete:{metric}:*")
-        if dropped:
+            # Входы из ``components`` показаны и без шагов, но общая трасса всё равно неполна.
             parts.append(
-                f"Разложение — для варианта {variant or 'без варианта'}; "
-                "для остальных строк его нет."
+                "Общая трасса показателя неполная: в ней нет входов."
+                if built["inputs"]
+                else "След показателя неполный: нет входов."
             )
+            gaps.append(f"trace_incomplete:{metric}:*")
+        parts.extend(notes)
         for concept, code in _why_incomplete(trace, steps):
             logger.warning(
                 "why trace incomplete metric=%s concept=%s code=%s", metric, concept, code
@@ -1321,9 +1346,8 @@ def build_graph(
             what = "показателя" if concept == "*" else f"входа {concept}"
             parts.append(f"След {what} неполный: {code}.")
             gaps.append(f"trace_incomplete:{metric}:{concept}")
-        keys = {str(step["binding_key"]) for step in steps if step.get("binding_key")}
         lines, found, audit, shown_words, stale = await _why_findings(
-            owner, job_id, keys, built["cells"]
+            owner, job_id, built["keys"], built["cells"]
         )
         # Устаревшие замечания идут и в предупреждения ответа, не только строкой текста.
         warnings = (
@@ -1334,12 +1358,12 @@ def build_graph(
         parts.append("\n".join(lines))
         # Подписи цитат разрешает сверка по наблюдениям. Здесь только то, что вывел код сам:
         # имена понятий вместо подписи, периоды, названия правил, ячейки, числа «и ещё N».
-        calculations = [_literals_calculation([*built["words"], *shown_words])]
+        calculations = [_literals_calculation([*built["words"], *shown_words, *said])]
         logger.info(
             "why metric=%s periods=%d inputs=%d findings=%d audit=%s",
             metric,
             len(rows),
-            len(steps),
+            built["inputs"],
             found,
             audit,
         )
@@ -1349,6 +1373,7 @@ def build_graph(
             "calculations": calculations,
             "gaps": list(dict.fromkeys(gaps)),
             "warnings": warnings,
+            "labels": said,
         }
 
     async def _why_findings(
@@ -6306,8 +6331,8 @@ def _metric_table(
                 period_names.append(cell_period)
                 inputs.append(f"{cell_id} — цитата за {cell_period}")
                 continue
-            shown_input = item.get("normalized_value") or item.get("value")
-            if shown_input in (None, ""):
+            shown_input = _citation_value(item)
+            if shown_input is None:
                 inputs.append(cell_id)
                 continue
             # normalized_value без хвоста float («18659504.9», а не «18659504.899999999»).
@@ -6654,12 +6679,24 @@ def _citation_state(item: dict[str, Any], row: dict[str, Any]) -> str:
     return "ok" if cell_period in _row_window(row) else "foreign"
 
 
+def _citation_value(item: dict[str, Any]) -> Any:
+    """Значение цитаты: ``normalized_value``, иначе ``value``; ноль — значение, пусто — ``None``."""
+    for key in ("normalized_value", "value"):
+        if item.get(key) not in (None, ""):
+            return item[key]
+    return None
+
+
+def _why_variant_of(row: dict[str, Any]) -> str | None:
+    return str(row.get("variant") or "") or None
+
+
 def _why_many_variants(shown: list[dict[str, Any]]) -> list[str]:
     """Варианты, если хоть за один период показано больше одного варианта; иначе пусто."""
     by_period: dict[str, dict[str, None]] = {}
     for row in shown:
         by_period.setdefault(str(row.get("period_id") or ""), {})[
-            str(row.get("variant") or _COMPARE_NO_VARIANT)
+            _why_variant_of(row) or _COMPARE_NO_VARIANT
         ] = None
     if all(len(found) <= 1 for found in by_period.values()):
         return []
@@ -6667,23 +6704,177 @@ def _why_many_variants(shown: list[dict[str, Any]]) -> list[str]:
 
 
 def _why_variant(shown: list[dict[str, Any]]) -> str | None:
-    """Вариант свёртки показанных строк ``ratios``: первый заданный или ``None``."""
+    """Вариант для разложения: у кого больше показанных периодов, при равенстве — меньший ключ.
+
+    Порядок строк ``ratios`` на выбор не влияет. ``None``: строки без варианта.
+    """
+    periods: dict[str | None, set[str]] = {}
     for row in shown:
-        variant = row.get("variant")
-        if isinstance(variant, str) and variant:
-            return variant
-    return None
+        periods.setdefault(_why_variant_of(row), set()).add(str(row.get("period_id") or ""))
+    return min(periods, key=lambda name: (-len(periods[name]), name or ""), default=None)
 
 
 def _why_rows(
     shown: list[dict[str, Any]], variant: str | None
-) -> tuple[list[dict[str, Any]], int]:
-    """Показанные строки нужного варианта и число отброшенных строк другого варианта.
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Показанные строки нужного варианта и отброшенные строки других вариантов.
 
     Предыдущий период не берём: порядок строк ``ratios[]`` по времени сервис не гарантирует.
     """
-    rows = [row for row in shown if (row.get("variant") or None) == variant]
-    return rows, len(shown) - len(rows)
+    rows = [row for row in shown if _why_variant_of(row) == variant]
+    return rows, [row for row in shown if _why_variant_of(row) != variant]
+
+
+# Роли входов, у которых имя компонента не называет понятие.
+_WHY_ROLES = {"numerator": "числитель", "denominator": "знаменатель", "cells": "ячейки расчёта"}
+type _WhyInputRow = tuple[dict[str, Any], list[tuple[str, list[str], bool]] | None]
+
+
+def _why_components(row: dict[str, Any]) -> list[tuple[str, list[str], bool]] | None:
+    """Входы расчёта строки из ``components``: ``(имя, ячейки, структура битая)``.
+
+    ``None``: поле не выдаёт адресов для входов, используем трассу. Формы с адресами:
+    ``имя → [cell_id]``, список частей ``{role, cells, value, included}`` и суммы
+    по понятиям с общим списком ``cells``.
+    Имя ``*``: входы не названы вовсе.
+    """
+    raw = row.get("components")
+    if "components" not in row:
+        return None
+    groups: dict[str, list[str]] = {}
+    broken: set[str] = set()
+
+    def take(name: str, cells: Any) -> None:
+        found = groups.setdefault(name, [])
+        if not isinstance(cells, list):
+            broken.add(name)
+            return
+        for cell in cells:
+            if not isinstance(cell, str) or not cell:
+                broken.add(name)
+            elif cell not in found:
+                found.append(cell)
+
+    if isinstance(raw, list):
+        for part in raw:
+            if not isinstance(part, dict):
+                take("*", None)
+            elif part.get("included") is False or part.get("value") is None:
+                logger.info("why component skipped reason=not_used")
+            elif part.get("source") in ("inferred_zero", "confirmed_zero"):
+                logger.info("why component skipped reason=zero_without_cell")
+            else:
+                take(str(part.get("role") or "*"), part.get("cells"))
+    elif isinstance(raw, dict):
+        if isinstance(raw.get("cells"), list):
+            raw = {"cells": raw["cells"]}
+        elif raw and all(_full_value(value) is not None for value in raw.values()):
+            logger.info("why components use trace reason=totals_without_cells")
+            return None
+        for name, cells in raw.items():
+            take(str(name), cells)
+    if not groups:
+        take("*", None)
+    return [(name, cells, name in broken) for name, cells in groups.items()]
+
+
+def _why_cell_problem(
+    cell_id: str,
+    row: dict[str, Any],
+    row_cells: set[str],
+    by_cell: dict[str, dict[str, Any]],
+) -> str:
+    """Почему ячейка входа не подтверждена для строки; пусто — подтверждена."""
+    if cell_id not in row_cells:
+        return "not_in_row"
+    item = by_cell.get(cell_id)
+    if item is None:
+        return "no_citation"
+    state = _citation_state(item, row)
+    if state in ("no_period", "foreign"):
+        return state
+    return "" if _citation_value(item) is not None else "no_value"
+
+
+def _why_notes(
+    metric: str,
+    dropped: list[dict[str, Any]],
+    rows: list[_WhyInputRow],
+    variant: str | None,
+    by_cell: dict[str, dict[str, Any]],
+    *,
+    missing_trace: bool,
+) -> tuple[list[str], list[str], list[str]]:
+    """Что осталось без разложения: строки ответа, gaps и подписи в них.
+
+    Период с другим вариантом расчёта и вход из ``components``, ячейки которого не названы
+    или не все подтверждены, — каждый своей строкой и своим gap.
+    """
+    lines: list[str] = []
+    gaps: list[str] = []
+    labels: list[str] = []
+
+    def note(gap: str, template: str, **words: str) -> None:
+        if gap in gaps:
+            return
+        line, used = _say(template, **words)
+        gaps.append(gap)
+        lines.append(line)
+        labels.extend(used)
+
+    for row in dropped:
+        period = str(row.get("period_id") or "")
+        note(
+            f"why_variant_skipped:{metric}:{period}",
+            "За {period} разложения нет: там вариант расчёта {other}. "
+            "Для разложения выбран вариант {taken}.",
+            period=period,
+            other=_why_variant_of(row) or _COMPARE_NO_VARIANT,
+            taken=variant or _COMPARE_NO_VARIANT,
+        )
+    for row, groups in rows:
+        period = str(row.get("period_id") or "")
+        if groups is None and missing_trace:
+            logger.info("why period skipped metric=%s period=%s reason=no_trace", metric, period)
+            note(
+                f"why_period_without_trace:{metric}:{period}",
+                "За {period} разложения нет: в ответе расчёта не указаны ячейки по входам, "
+                "а общая трасса недоступна.",
+                period=period,
+            )
+        row_cells = {str(cell) for cell in row.get("cell_ids") or []}
+        for name, cells, broken in groups or []:
+            problems = [_why_cell_problem(cell, row, row_cells, by_cell) for cell in cells]
+            if broken:
+                problems.append("malformed")
+            elif not cells:
+                problems.append("no_cells")
+            reasons = sorted({item for item in problems if item})
+            if not reasons:
+                continue
+            logger.warning(
+                "why input unconfirmed metric=%s period=%s input=%s reason=%s",
+                metric,
+                period,
+                name,
+                ",".join(reasons),
+            )
+            gap = f"why_input_unconfirmed:{metric}:{period}:{name}"
+            if name == "*":
+                note(
+                    gap,
+                    "За {period} сервис анализа не назвал ячейки расчёта по входам.",
+                    period=period,
+                )
+            else:
+                note(
+                    gap,
+                    "Вход «{name}» за {period} не подтверждён: ячейки расчёта не названы "
+                    "или не все подтверждены цитатами.",
+                    name=_WHY_ROLES.get(name, name),
+                    period=period,
+                )
+    return lines, gaps, labels
 
 
 def _why_input_cells(
@@ -6700,56 +6891,113 @@ def _why_input_cells(
 
 def _why_table(
     metric: str,
-    rows: list[dict[str, Any]],
+    rows: list[_WhyInputRow],
     steps: list[dict[str, Any]],
     by_cell: dict[str, dict[str, Any]],
     unconfirmed: set[str],
 ) -> dict[str, Any]:
-    """Таблица ``Период | показатель | входы…``: ``table``, ``cited``, ``cells``, ``words``.
+    """Таблица ``Период | показатель | входы…``.
 
-    Нет цитаты входа за период — ``—``: это не ошибка. Цитата, не подтверждённая для строки
-    (``_citation_state``), — «не подтверждено»: в ``cited`` она не идёт. Ячеек несколько
-    (окно) — у каждого значения период цитаты. ``cells``: ячейки входов показанных строк.
-    ``words``: что вывел код сам и чего нет в наблюдениях (подписи-заглушки, периоды).
+    Возвращает ``table``, ``inputs`` (число столбцов входов), ``cited``, ``words`` и для
+    замечаний сервиса ``cells`` и ``keys``.
+
+    Входы строки с ``components`` — ровно эти ячейки; строки без поля — ячейки шагов трассы,
+    общие со строкой. Чужой для строки столбец и шаг без общей ячейки — ``—``. Ячейка, не
+    подтверждённая для строки, — «не подтверждено», в ``cited`` она не идёт. Ячеек несколько
+    (окно) — у каждого значения период цитаты. Подпись столбца — из подтверждённых цитат,
+    если она одна на все строки, иначе имя входа. ``words``: что вывел код сам и чего нет в
+    наблюдениях (имена вместо подписи, периоды).
     """
+    if not steps:
+        rows = [(row, groups) for row, groups in rows if groups is not None]
+    legacy = sum(1 for _, groups in rows if groups is None)
+    if legacy:
+        logger.info("why inputs from trace rows=%d reason=no_cell_components", legacy)
+    columns: list[tuple[str, dict[str, Any] | None]] = (
+        [(str(step.get("concept") or ""), step) for step in steps] if legacy else []
+    )
+    for _, groups in rows:
+        for name, _cells, _broken in groups or []:
+            if name != "*" and all(name != known for known, _step in columns):
+                columns.append((name, None))
+    # Для сопоставления замечаний важны все ячейки входов, а не только процитированные.
+    cells: set[str] = set()
+    keys: set[str] = set()
+    # По строке: столбец → (цитаты, ``None`` вместо неподтверждённой; нужен ли период у чисел).
+    filled: list[dict[int, tuple[list[dict[str, Any] | None], bool]]] = []
+    for row, groups in rows:
+        found: dict[int, tuple[list[dict[str, Any] | None], bool]] = {}
+        row_cells = {str(cell) for cell in row.get("cell_ids") or []}
+        if groups is None:
+            for index, (_name, step) in enumerate(columns):
+                if step is None:
+                    continue
+                inputs = row_cells.intersection(str(cell) for cell in step.get("cell_ids") or [])
+                cells.update(inputs)
+                if inputs and step.get("binding_key"):
+                    keys.add(str(step["binding_key"]))
+                items = _why_input_cells(row, step, by_cell)
+                entries: list[dict[str, Any] | None] = []
+                for item in items:
+                    if _citation_state(item, row) in ("no_period", "foreign"):
+                        entries.append(None)
+                    elif _citation_value(item) is not None:
+                        entries.append(item)
+                found[index] = (entries, len(items) > 1)
+        else:
+            for name, group, broken in groups:
+                cells.update(row_cells.intersection(group))
+                entries = [
+                    None if _why_cell_problem(cell, row, row_cells, by_cell) else by_cell[cell]
+                    for cell in group
+                ]
+                keys.update(
+                    str(item["binding_key"])
+                    for item in entries
+                    if item is not None and item.get("binding_key")
+                )
+                if name == "*":
+                    continue
+                if broken or not group:
+                    entries.append(None)
+                index = next(i for i, (known, _step) in enumerate(columns) if known == name)
+                found[index] = (entries, len(group) > 1)
+        filled.append(found)
     labels: list[str] = []
     words: list[str] = []
     taken = {"Период", metric}
-    for step in steps:
-        concept = str(step.get("concept") or "")
-        # Подпись берём только у подтверждённой цитаты со значением: она же идёт в ``cited``.
-        found = next(
-            (
-                item
-                for row in rows
-                for item in _why_input_cells(row, step, by_cell)
-                if item.get("label")
-                and (item.get("normalized_value") or item.get("value")) not in (None, "")
-                and _citation_state(item, row) not in ("no_period", "foreign")
-            ),
-            None,
+    for index, (name, _step) in enumerate(columns):
+        # Подписи только подтверждённых цитат: они же идут в ``cited``. Разные подписи у разных
+        # периодов — чужую подпись периоду не приписываем.
+        actual = list(
+            dict.fromkeys(
+                str(item["label"])
+                for found in filled
+                for item in found.get(index, ([], False))[0]
+                if item and item.get("label")
+            )
         )
-        if found is None:
-            words.append(concept)
-        label = str(found["label"]) if found else concept
+        if len(actual) == 1:
+            label = actual[0]
+        else:
+            if actual:
+                logger.info("why column named by input input=%s labels=%d", name, len(actual))
+            label = _WHY_ROLES.get(name, name)
+            words.append(label)
         if label in taken:
             # Столбцы не должны склеиваться: ни один не теряется.
-            logger.info("why column renamed concept=%s", concept)
-            label = f"{label} ({concept})"
+            logger.info("why column renamed concept=%s", name)
+            label = f"{label} ({name})"
             number = 2
             while label in taken:
                 label = f"{label.split(' #')[0]} #{number}"
+                words.append(str(number))
                 number += 1
         taken.add(label)
         labels.append(label)
     records: list[dict[str, Any]] = []
     cited: list[dict[str, Any]] = []
-    cells: set[str] = set()
-    for row in rows:
-        row_cells = {str(cell) for cell in row.get("cell_ids") or []}
-        for step in steps:
-            # Для сопоставления замечаний важны все ячейки входов, а не только процитированные.
-            cells.update(row_cells & {str(cell) for cell in step.get("cell_ids") or []})
+    for (row, _), found in zip(rows, filled, strict=True):
         period = str(row.get("period_id") or "")
         full = _full_value(row.get("value_f"))
         if f"unconfirmed:{metric}:{period}" in unconfirmed:
@@ -6757,17 +7005,15 @@ def _why_table(
         else:
             value = _rounded_value(full) if full is not None else "—"
         record: dict[str, Any] = {"Период": period, metric: value}
-        for step, label in zip(steps, labels, strict=True):
-            found_cells = _why_input_cells(row, step, by_cell)
+        for index, label in enumerate(labels):
+            entries, with_period = found.get(index, ([], False))
             shown: list[str] = []
-            for item in found_cells:
-                if _citation_state(item, row) in ("no_period", "foreign"):
+            for item in entries:
+                if item is None:
                     shown.append(_NOT_CONFIRMED)
                     continue
-                number = item.get("normalized_value") or item.get("value")
-                if number in (None, ""):
-                    continue
-                if len(found_cells) > 1:
+                number = _citation_value(item)
+                if with_period:
                     cell_period = str(item.get("period_id") or "")
                     words.append(cell_period)
                     shown.append(f"{number} ({cell_period})")
@@ -6778,8 +7024,14 @@ def _why_table(
                     cited.append(observation)
             record[label] = "; ".join(shown) or "—"
         records.append(record)
-    table = markdown_table(records, order=["Период", metric, *labels])
-    return {"table": table, "cited": cited, "cells": cells, "words": words}
+    return {
+        "table": markdown_table(records, order=["Период", metric, *labels]),
+        "inputs": len(labels),
+        "cited": cited,
+        "cells": cells,
+        "keys": keys,
+        "words": words,
+    }
 
 
 def _why_incomplete(trace: dict[str, Any], steps: list[dict[str, Any]]) -> list[tuple[str, str]]:
