@@ -209,6 +209,36 @@ async def test_two_books_give_a_table_with_differences(caplog: pytest.LogCapture
     assert f"compare other job_id={B} pairs=2 delta=2 blocked=-" in infos
 
 
+@pytest.mark.parametrize("outcome", ["found", "empty", "failed"])
+async def test_compare_reuses_the_router_ready_list_even_after_a_failure(
+    monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    original = FakeParser.list_jobs
+    succeeded_reads = 0
+
+    async def count(parser: FakeParser, *args: Any, **kwargs: Any) -> Any:
+        nonlocal succeeded_reads
+        if kwargs.get("status") == "succeeded":
+            succeeded_reads += 1
+            if outcome == "failed":
+                raise ParserError(503, "parser_down")
+            if outcome == "empty":
+                return []
+        return await original(parser, *args, **kwargs)
+
+    monkeypatch.setattr(FakeParser, "list_jobs", count)
+    fas = _fas()
+    snap = await _ask(fas, ASK)
+    assert succeeded_reads == 1
+    assert [call["job_id"] for call in fas.ratio_calls] == ([A, B] if outcome == "found" else [A])
+    if outcome == "failed":
+        assert f"compare_failed:{METRIC}" in snap.values["gaps"]
+    elif outcome == "empty":
+        assert f"compare_sides:{METRIC}" in snap.values["gaps"]
+    else:
+        assert _step(snap)["others"][0]["job_id"] == B
+
+
 async def test_the_open_book_does_not_change_and_cells_of_book_b_carry_their_job() -> None:
     snap = await _ask(_fas(), ASK)
     assert snap.values["job_id"] == A
@@ -493,6 +523,7 @@ async def test_a_different_marker_blocks_the_difference() -> None:
     assert "Сравнивается fact с forecast, разницу не считаю." in text
     assert f"compare_blocked:{METRIC}:marker" in snap.values["gaps"]
     assert "| 2026 | 1.80 | 2.10 | — | — |" in text
+    assert f"units_unchecked:{METRIC}" not in snap.values["gaps"]
 
 
 async def test_an_unconfirmed_row_of_book_b_blocks_the_difference() -> None:
@@ -538,6 +569,27 @@ async def test_money_is_compared_with_the_units_warning() -> None:
         "code": "units_unchecked",
         "message": None,
     } in snap.values["warnings"]
+
+
+async def test_shown_money_pair_warns_even_when_fact_forecast_blocks_delta() -> None:
+    fas = _money(
+        base_extra={"period_marker": "fact"}, other_extra={"period_marker": "forecast"}
+    )
+    snap = await _ask(fas, "Сравни NPV с old.xlsx", ranker=_kind_compare(metric="npv"))
+    assert "| 2026 | 1000.50 | 1200.50 | — | — |" in snap.values["draft"]
+    assert UNITS_LINE in snap.values["draft"]
+    assert "compare_blocked:npv:marker" in snap.values["gaps"]
+    assert "units_unchecked:npv" in snap.values["gaps"]
+    assert any(w["code"] == "units_unchecked" for w in snap.values["warnings"])
+
+
+async def test_money_without_a_shown_pair_does_not_warn_about_currency() -> None:
+    fas = _money()
+    fas.analyses["npv"] = _analysis(_values("npv", {"2030": 1200.5}))
+    snap = await _ask(fas, "Сравни NPV с old.xlsx", ranker=_kind_compare(metric="npv"))
+    assert "compare_blocked:npv:periods" in snap.values["gaps"]
+    assert UNITS_LINE not in snap.values["draft"]
+    assert "units_unchecked:npv" not in snap.values["gaps"]
 
 
 async def test_a_different_scale_of_the_inputs_does_not_block_the_difference() -> None:
@@ -689,7 +741,8 @@ async def test_a_parser_failure_while_looking_for_book_b_is_said(
     assert "Книгу old.xlsx проверить не удалось: парсер ответил ошибкой." in snap.values["draft"]
     assert f"compare_failed:{METRIC}" in snap.values["gaps"]
     assert [call["job_id"] for call in fas.ratio_calls] == [A]
-    assert "compare other failed reason=parser status=503 code=unavailable" in _warnings(caplog)
+    assert "router part books failed status=503 code=unavailable" in _warnings(caplog)
+    assert "compare reuses ready-book lookup failure reason=error" in _infos(caplog)
 
 
 async def test_a_failed_choice_among_several_books_is_logged(

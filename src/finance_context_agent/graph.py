@@ -716,6 +716,7 @@ def build_graph(
         compare: bool = False,
         prefetched: dict[str, Any] | None = None,
         extra_books: list[str] | None = None,
+        ready_snapshot: tuple[list[dict[str, Any]] | None, str] | None = None,
         trace_ok: bool = True,
     ) -> PathResult:
         """Значения метрики или вопрос пользователю, если сервису не хватает понятия.
@@ -1069,6 +1070,7 @@ def build_graph(
                     job_id=job_id,
                     book_name=book_name,
                     names=others,
+                    ready_snapshot=ready_snapshot,
                     analysis=analysis,
                     computed=computed,
                     shown=shown,
@@ -1334,6 +1336,7 @@ def build_graph(
         computed: list[dict[str, Any]],
         shown: list[dict[str, Any]],
         unconfirmed: list[str],
+        ready_snapshot: tuple[list[dict[str, Any]] | None, str] | None = None,
     ) -> dict[str, Any]:
         """Показатель открытой книги (A) и названных других: ``text``, ``calculations``, ``gaps``,
         ``step``, ``cited``, ``warnings``.
@@ -1389,16 +1392,21 @@ def build_graph(
             gaps.append(f"compare_sides:{metric}")
             entries.append({"col": name, "cells": {}, "diffs": {}, "pairs": 0, "done": False})
 
-        # Список готовых книг читается один раз на ход, а не на каждое имя.
-        try:
-            ready: list[dict[str, Any]] | None = await own_ready_books(parser, registry, owner)
-        except ParserError as exc:
-            logger.warning(
-                "compare other failed reason=parser status=%s code=%s",
-                exc.status,
-                exc.code or "-",
-            )
-            ready = None
+        # Роутер уже мог прочитать список. Пустой список и сбой тоже считаются результатом.
+        if ready_snapshot is None:
+            try:
+                ready = await own_ready_books(parser, registry, owner)
+            except ParserError as exc:
+                logger.warning(
+                    "compare other failed reason=parser status=%s code=%s",
+                    exc.status,
+                    exc.code or "-",
+                )
+                ready = None
+        else:
+            ready, failed = ready_snapshot
+            if failed:
+                logger.info("compare reuses ready-book lookup failure reason=%s", failed)
         named_as: dict[str, str] = {}
         warnings: list[dict[str, Any]] = []
         for asked in names:
@@ -1578,7 +1586,14 @@ def build_graph(
         done = [entry for entry in entries if entry["done"]]
         total_delta = sum(int(entry["delta"]) for entry in done)
         unit = "-"
-        if total_delta:
+        # Обе суммы остаются видны, даже если проверка пары заблокировала дельту.
+        hidden = {"—", _NOT_CONFIRMED}
+        shown_pair = any(
+            a_cells.get(period, "—") not in hidden and cell not in hidden
+            for entry in done
+            for period, cell in entry["cells"].items()
+        )
+        if shown_pair:
             unit, unchecked = await _metric_unit(owner, metric)
             if unchecked:
                 lines.append(_UNITS_LINE)
@@ -5942,6 +5957,11 @@ def build_graph(
             why=why,
             compare=compare,
             extra_books=_mode_books(route.rest, metric, book_name) if compare else None,
+            ready_snapshot=(
+                (route.ready_books, route.ready_failed)
+                if compare and (route.ready_books is not None or route.ready_failed)
+                else None
+            ),
         )
         # Показатель выбрал роутер, а не человек: допущение агента.
         first["assumptions"] = union(

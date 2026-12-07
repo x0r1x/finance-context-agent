@@ -36,7 +36,7 @@ async def test_compare_other_failed_on_a_book_search_prints_a_dash(
 ) -> None:
     with caplog.at_level(logging.INFO, logger=GRAPH_LOGGER):
         await books._ask(books._fas(), books.ASK, list_error=ParserError(503, ""))
-    assert "compare other failed reason=parser status=503 code=-" in _lines(caplog)
+    assert "router part books failed status=503 code=-" in _lines(caplog)
 
 
 async def test_compare_other_failed_on_a_ready_books_list_prints_a_dash(
@@ -49,7 +49,7 @@ async def test_compare_other_failed_on_a_ready_books_list_prints_a_dash(
             list_error=ParserError(503, ""),
             settings=books.Settings(_env_file=None, router_enabled=True, lock_ttl_sec=1200),
         )
-    assert "compare other failed reason=parser status=503 code=-" in _lines(caplog)
+    assert "router part books failed status=503 code=-" in _lines(caplog)
 
 
 async def test_compare_other_failed_on_the_ratios_of_book_b_prints_a_dash(
