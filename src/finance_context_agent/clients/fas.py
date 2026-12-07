@@ -12,7 +12,8 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
@@ -68,11 +69,16 @@ class FasOperationHeld(FasPending):
     этот класс не поднимается: срок по-прежнему кончается ``FasPending``.
     """
 
-    def __init__(self, operation_id: str, started_at: float, status: str = "running") -> None:
+    def __init__(
+        self, operation_id: str, started_at: float, status: str = "running", *,
+        book_load: bool = False, request_key: str = "",
+    ) -> None:
         super().__init__(504, "operation_running")
         self.operation_id = operation_id
         self.started_at = started_at
         self.op_status = status
+        self.book_load = book_load
+        self.request_key = request_key
 
 
 @dataclass(frozen=True)
@@ -359,6 +365,10 @@ class FasClient:
             self._metrics[metric_id] = body
         return self._metrics[metric_id]
 
+    @staticmethod
+    def ratios_after_load_key(request_key: str, operation_id: str) -> str:
+        return hashlib.sha256(f"{request_key}:after-load:{operation_id}".encode()).hexdigest()
+
     async def ratios(
         self, user: str, job_id: str, metrics: list[str], *, key: str
     ) -> dict[str, Any]:
@@ -369,28 +379,76 @@ class FasClient:
         """
         deadline = time.monotonic() + self._wait
         path = f"/v1/books/{quote(job_id, safe='')}/analyses"
-        response = await self._send(
-            "POST",
-            path,
-            user,
-            deadline,
-            json_body={"type": "ratios", "metrics": metrics},
-            key=key,
-        )
-        body = self._json(response)
-        if response.status_code != 202:
-            return body
-        operation_id = body.get("id")
-        if not isinstance(operation_id, str) or not operation_id:
-            raise FasError(502, "bad_operation")
-        analysis_id = await self._operation(user, operation_id, deadline)
-        return await self._json_call("GET", f"{path}/{quote(analysis_id, safe='')}", user, deadline)
+        payload = {"type": "ratios", "metrics": metrics}
+        request_key = key
+        completed_load: FasOperationHeld | None = None
+        for attempt in range(2):
+            try:
+                response = await self._send(
+                    "POST", path, user, deadline, json_body=payload, key=request_key,
+                )
+            except FasError as exc:
+                if completed_load is None or not (isinstance(exc, FasPending) or exc.unavailable):
+                    raise
+                logger.warning(
+                    "fas ratios start pending after book load operation=%s status=%s code=%s",
+                    completed_load.operation_id, exc.status, exc.code or "-",
+                )
+                raise completed_load from exc
+            body = self._json(response)
+            if response.status_code != 202:
+                return body
+            operation_id = self._operation_id(response)
+            if not isinstance(body, dict) or body.get("kind") != "book.load":
+                analysis_id = await self._operation(user, operation_id, deadline)
+                try:
+                    return await self.get_analysis(user, job_id, analysis_id, deadline=deadline)
+                except FasError as exc:
+                    if self._op_wait is None or not (
+                        isinstance(exc, FasPending) or exc.unavailable
+                    ):
+                        raise
+                    logger.info(
+                        "fas ready result held id=%s reason=result_unavailable", operation_id,
+                    )
+                    raise FasOperationHeld(operation_id, time.time(), "succeeded") from exc
+            logger.info("fas ratios waiting for book load operation=%s", operation_id)
+            if attempt:
+                logger.warning("fas ratios book load still pending operation=%s", operation_id)
+                raise FasOperationHeld(
+                    operation_id, time.time(), book_load=True, request_key=request_key,
+                )
+            try:
+                await self._wait_operation(user, operation_id, deadline)
+            except FasOperationHeld as exc:
+                exc.book_load = True
+                exc.request_key = request_key
+                raise
+            completed_load = FasOperationHeld(
+                operation_id, time.time(), "succeeded", book_load=True, request_key=request_key,
+            )
+            request_key = self.ratios_after_load_key(request_key, operation_id)
+        raise AssertionError("unreachable")
+
+    async def get_analysis(
+        self, user: str, job_id: str, analysis_id: str, *, deadline: float | None = None,
+    ) -> dict[str, Any]:
+        until = deadline if deadline is not None else time.monotonic() + self._wait
+        path = f"/v1/books/{quote(job_id, safe='')}/analyses/{quote(analysis_id, safe='')}"
+        try:
+            async with asyncio.timeout(max(until - time.monotonic(), 0)):
+                body = await self._json_call("GET", path, user, until)
+        except TimeoutError as exc:
+            logger.warning("fas analysis read timeout")
+            raise FasPending(504, "timeout") from exc
+        if not isinstance(body, dict):
+            raise FasError(502, "bad_analysis")
+        return body
 
     async def get_operation(self, user: str, operation_id: str) -> dict[str, Any]:
         """Один GET статуса без ожидания ``wait_ms``: ход не держит блокировку."""
-        deadline = time.monotonic() + self._wait
-        body = await self._json_call(
-            "GET", f"/v1/operations/{quote(operation_id, safe='')}", user, deadline
+        body = await self._call(
+            "GET", f"/v1/operations/{quote(operation_id, safe='')}", user, retry=False,
         )
         if not isinstance(body, dict):
             raise FasError(502, "bad_operation")
@@ -770,6 +828,46 @@ class FasClient:
             raise FasError(502, "bad_operation")
         return analysis_id
 
+    async def _operation_events(
+        self, user: str, path: str, deadline: float,
+    ) -> AsyncIterator[dict[str, Any]]:
+        from finance_context_agent.pending_op import follow_sse, is_event_stream, note_progress
+
+        async def open_stream(last_id: str) -> AsyncIterator[str]:
+            headers = {
+                "Accept": "text/event-stream", "X-User-Id": user, "X-Client-Id": CLIENT_ID,
+            }
+            if rid := current_request_id():
+                headers[REQUEST_ID_HEADER] = rid
+            if last_id:
+                headers["Last-Event-ID"] = last_id
+            url = f"{self._base}{path}/events"
+            async with self._client.stream("GET", url, headers=headers) as res:
+                if res.is_error or not is_event_stream(res.headers.get("content-type", "")):
+                    logger.info("fas events unavailable status=%s", res.status_code)
+                    return
+                async for line in res.aiter_lines():
+                    yield line
+
+        notified = False
+        async with aclosing(follow_sse(open_stream, deadline)) as stream:
+            async for _cursor, payload in stream:
+                try:
+                    body = json.loads(payload)
+                except json.JSONDecodeError:
+                    logger.warning("fas event malformed")
+                    continue
+                if not isinstance(body, dict):
+                    logger.warning("fas event shape invalid")
+                    continue
+                running = (
+                    body.get("status") in {"queued", "running"} or body.get("type") == "progress"
+                )
+                if running and not notified:
+                    note_progress("Сервис анализа считает.")
+                    notified = True
+                yield body
+
     async def _wait_operation(
         self, user: str, operation_id: str, deadline: float, reserve: float = 0.0
     ) -> dict[str, Any]:
@@ -783,7 +881,18 @@ class FasClient:
         started_at = time.time()
         op_deadline = deadline
         if self._op_wait is not None:
-            op_deadline = time.monotonic() + self._op_wait
+            op_deadline = min(deadline, time.monotonic() + self._op_wait)
+            updates = self._operation_events(user, path, op_deadline - reserve)
+            async with aclosing(updates) as events:
+                async for event in events:
+                    status = event.get("status")
+                    if status == "succeeded":
+                        return event
+                    if status in _DONE:
+                        # История содержит и исход предыдущей попытки после повторной постановки.
+                        break
+                    if isinstance(status, str) and status:
+                        last = status
         while True:
             remaining = op_deadline - reserve - time.monotonic()
             if remaining <= 0:
@@ -793,14 +902,29 @@ class FasClient:
                 raise FasPending(504, last)
             wait_ms = min(_OPERATION_WAIT_MS, int(remaining * 1000))
             call_deadline = op_deadline if self._op_wait is not None else deadline
-            body = await self._json_call(
-                "GET",
-                path,
-                user,
-                call_deadline,
-                params={"wait_ms": str(wait_ms)},
-                reserve=reserve,
-            )
+            try:
+                if self._op_wait is None:
+                    body = await self._json_call(
+                        "GET", path, user, call_deadline, params={"wait_ms": str(wait_ms)},
+                        reserve=reserve,
+                    )
+                else:
+                    async with asyncio.timeout(remaining):
+                        body = await self._json_call(
+                            "GET", path, user, call_deadline, params={"wait_ms": str(wait_ms)},
+                            reserve=reserve,
+                        )
+            except (TimeoutError, FasError) as exc:
+                temporary = (
+                    isinstance(exc, (TimeoutError, FasPending))
+                    or isinstance(exc, FasError) and exc.unavailable
+                )
+                if self._op_wait is None or not temporary:
+                    raise
+                logger.info(
+                    "fas accepted operation held id=%s reason=poll_unavailable", operation_id,
+                )
+                raise FasOperationHeld(operation_id, started_at, last) from exc
             status = body.get("status")
             if isinstance(status, str) and status:
                 last = status

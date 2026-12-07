@@ -38,8 +38,8 @@ NEW_JOB = "job-new"
 
 
 def _settings(**extra) -> Settings:
-    """Ожидание без пауз: опрос каждую миллисекунду, не дольше 30 мс."""
-    extra.setdefault("intake_wait_sec", 0.03)
+    """Короткое окно с запасом на разрешение системного таймера Windows."""
+    extra.setdefault("intake_wait_sec", 0.12)
     extra.setdefault("intake_poll_sec", 0.001)
     extra.setdefault("op_wait_sec", extra["intake_wait_sec"])
     return _auth_settings(**extra)

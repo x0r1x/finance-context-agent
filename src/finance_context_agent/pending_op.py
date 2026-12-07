@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
@@ -40,6 +41,7 @@ PENDING_TEXT = "вопрос про незаконченную операцию:
 PENDING_LABEL = "незаконченная операция"
 # Подтверждение отмены — пауза рядом с route_pick, не поле route и не вид роутера.
 PENDING_CANCEL = "pending_cancel"
+_STATUS_READ_SEC = 5.0
 
 _progress: ContextVar[asyncio.Queue | None] = ContextVar("fca_pending_progress", default=None)
 _END = object()
@@ -157,6 +159,47 @@ def make_op(
     }
 
 
+def _pending_items(op: dict[str, Any]) -> list[dict[str, Any]]:
+    if not op:
+        return []
+    head = {key: value for key, value in op.items() if key != "queue"}
+    return [head, *(item for item in op.get("queue") or [] if isinstance(item, dict))]
+
+
+def _pending_head(items: list[dict[str, Any]]) -> dict[str, Any]:
+    if not items:
+        return {}
+    return {**items[0], **({"queue": items[1:]} if len(items) > 1 else {})}
+
+
+def merge_pending(primary: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
+    """Сохраняет обе операции, оставляя новую первой для следующего запроса."""
+    unique = {}
+    for item in [*_pending_items(primary), *_pending_items(previous)]:
+        key = (item.get("kind"), item.get("job_id"), item.get("op_id"))
+        unique.setdefault(key, item)
+    return _pending_head(list(unique.values()))
+
+
+def advance_pending(op: dict[str, Any]) -> dict[str, Any]:
+    return _pending_head(_pending_items(op)[1:])
+
+
+def remove_book_build(op: dict[str, Any], job_id: str) -> dict[str, Any]:
+    return _pending_head([
+        item for item in _pending_items(op)
+        if not (item.get("kind") == "book_build" and item.get("job_id") == job_id)
+    ])
+
+
+def saved_book_build(op: dict[str, Any], job_id: str) -> dict[str, Any] | None:
+    return next(
+        (item for item in _pending_items(op)
+         if item.get("kind") == "book_build" and item.get("job_id") == job_id),
+        None,
+    )
+
+
 def parser_warning(status: str, body: dict[str, Any] | None) -> dict[str, Any] | None:
     """Предупреждение парсера. ``metric`` не выдумываем; ``message`` — только если он уже в теле."""
     if status not in {"degraded", "needs_input"}:
@@ -169,12 +212,12 @@ def parser_warning(status: str, body: dict[str, Any] | None) -> dict[str, Any] |
 
 
 def book_label(op: dict[str, Any], view: dict[str, Any], book_name: str, job_id: str) -> str:
-    """Имя для текста: открытая книга или ``source_filename``, без поля в ``pending_op``."""
+    """Имя для текста берётся только из данных книги операции."""
     if book_name and job_id and job_id == str(op.get("job_id") or ""):
         return book_name
     body = view.get("body") if isinstance(view.get("body"), dict) else {}
     filename = str(body.get("source_filename") or "").strip()
-    return filename or book_name or "книга"
+    return filename or str(op.get("book_name") or "") or "книга"
 
 
 def wants_cancel(text: str) -> bool:
@@ -200,6 +243,7 @@ class PendingDecision:
     clear: bool = False
     cancel: str = ""  # ask | unsupported | ""
     warnings: list[dict[str, Any]] = field(default_factory=list)
+    deliver_analysis: bool = False
     log_verb: str = ""
     log_extra: dict[str, object] = field(default_factory=dict)
 
@@ -251,6 +295,13 @@ def decide_pending(
             log_verb="closed",
             log_extra={"status": status},
         )
+    if status == "unavailable":
+        return PendingDecision(
+            stop=not asked or router_kind == PENDING_KIND,
+            line="Не удалось проверить статус операции. Она сохранена, спросите позже.",
+            log_verb="checked",
+            log_extra={"status": status},
+        )
     if router_kind is None:
         # Роутер ещё впереди. Пустое сообщение — «вопроса нет».
         if not asked and ready:
@@ -260,7 +311,7 @@ def decide_pending(
         if asked and not router_on and ready:
             # Вид pending не распознаётся: вопрос идёт как вопрос, операцию не отдаём.
             return PendingDecision(
-                line=f"Книга {name} готова, спросите о ней.",
+                line=_ready_line(kind, name),
                 log_verb="checked",
                 log_extra={"reason": "router_off", "status": status},
             )
@@ -289,7 +340,7 @@ def decide_pending(
             return _still(kind, op, view, stop=True)
     if ready:
         return PendingDecision(
-            line=f"Книга {name} готова, спросите о ней.",
+            line=_ready_line(kind, name),
             log_verb="checked",
             log_extra={"status": status},
         )
@@ -304,6 +355,12 @@ def _ready(kind: str, status: str) -> bool:
     return status == "succeeded"
 
 
+def _ready_line(kind: str, name: str) -> str:
+    if kind == "analysis":
+        return "Расчёт готов. Можно запросить его результат."
+    return f"Книга {name} готова, спросите о ней."
+
+
 def _failed_line(kind: str, view: dict[str, Any]) -> str:
     body = view.get("body") if isinstance(view.get("body"), dict) else {}
     message = str(body.get("message") or "").strip()
@@ -312,6 +369,8 @@ def _failed_line(kind: str, view: dict[str, Any]) -> str:
 
 
 def _deliver(kind: str, name: str, view: dict[str, Any], status: str) -> PendingDecision:
+    if kind in {"analysis", "fas_load"}:
+        return PendingDecision(stop=True, deliver_analysis=True)
     warnings: list[dict[str, Any]] = []
     if kind == "book_build":
         line = f"Книга {name} готова."
@@ -321,7 +380,7 @@ def _deliver(kind: str, name: str, view: dict[str, Any], status: str) -> Pending
             warnings.append(warning)
             line = f"{line} Предупреждение парсера: {warning.get('message') or warning['code']}."
     else:
-        line = "Расчёт готов."
+        line = "Операция завершилась."
     return PendingDecision(
         stop=True,
         line=line,
@@ -362,69 +421,88 @@ async def load_pending_view(
     """Один GET без ожидания. Истёкший срок сервис не спрашивает."""
     if expired(op, ttl_sec, now):
         return {"status": "expired"}
+    from finance_context_agent.clients.fas import FasError
+    from finance_context_agent.clients.parser import ParserError
+
     kind = str(op.get("kind") or "")
     try:
-        if kind == "book_build":
-            body = await parser.get_job(str(op.get("job_id") or ""))
-            if not isinstance(body, dict):
+        async with asyncio.timeout(_STATUS_READ_SEC):
+            if kind == "book_build":
+                body = await parser.get_job(str(op.get("job_id") or ""))
+            elif fas is None or not op.get("op_id"):
                 return {"status": "unknown"}
-            status = str(body.get("status") or "")
-            return {"status": status, "stage": str(body.get("stage") or status), "body": body}
-        if fas is None or not op.get("op_id"):
-            return {"status": "unknown"}
-        body = await fas.get_operation(user, str(op["op_id"]))
+            else:
+                body = await fas.get_operation(user, str(op["op_id"]))
         if not isinstance(body, dict):
             return {"status": "unknown"}
         status = str(body.get("status") or "")
-        return {"status": status, "stage": status, "body": body}
-    except Exception as exc:
+        return {"status": status, "stage": str(body.get("stage") or status), "body": body}
+    except (FasError, ParserError, httpx.HTTPError, TimeoutError) as exc:
         status = getattr(exc, "status", None)
         if status == 404:
             return {"status": "not_found"}
-        raise
+        logger.warning("pending status unavailable kind=%s error=%s", kind, type(exc).__name__)
+        return {"status": "unavailable"}
 
 
-def same_running_analysis(op: dict[str, Any], view: dict[str, Any], question: str) -> bool:
+def same_running_analysis(
+    op: dict[str, Any], view: dict[str, Any], question: str, job_id: str,
+) -> bool:
     """Тот же вопрос, пока анализ ещё идёт: новый POST не нужен."""
     return (
-        str(op.get("kind") or "") == "analysis"
-        and str(op.get("for_question") or "") == question
+        op.get("kind") in {"analysis", "fas_load"}
+        and bool(op.get("idempotency_key"))
+        and op.get("job_id") == job_id
+        and str(op.get("for_question") or "").strip() == question.strip()
         and str(view.get("status") or "") in _RUNNING
     )
 
 
-async def follow_sse(open_stream: Any, deadline: float) -> Any:
+async def follow_sse(open_stream: Any, deadline: float, last_id: str = "") -> Any:
     """Читает SSE до ``deadline`` и после обрыва повторяет с последним id.
 
     ``open_stream(last_id)`` — асинхронный итератор строк. Три обрыва подряд без
     новой строки заканчивают чтение: иначе оборванный сокет крутился бы до срока.
     """
-    last_id = ""
     failures = 0
     while time.monotonic() < deadline:
-        agen = open_stream(last_id).__aiter__()
+        cursor = last_id
+        event = ""
+        seen_data = False
         try:
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return
-                try:
-                    line = await asyncio.wait_for(agen.__anext__(), remaining)
-                except StopAsyncIteration:
-                    return
-                failures = 0
-                text = str(line)
-                if text.startswith("id:"):
-                    last_id = text.split(":", 1)[1].strip()
-                elif text.startswith("data:"):
-                    yield last_id, text.split(":", 1)[1].strip()
+            async with aclosing(open_stream(last_id)) as agen:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return
+                    try:
+                        line = await asyncio.wait_for(anext(agen), remaining)
+                    except StopAsyncIteration:
+                        if not seen_data and not last_id:
+                            return  # Ручка не отдала событий, дальше обычный опрос.
+                        break
+                    text = str(line)
+                    if text.startswith("id:"):
+                        cursor = text.split(":", 1)[1].strip()
+                    elif text.startswith("event:"):
+                        event = text.split(":", 1)[1].strip()
+                    elif text.startswith("data:"):
+                        seen_data = True
+                        if cursor != last_id:
+                            last_id, failures = cursor, 0
+                        yield last_id, text.split(":", 1)[1].strip()
+                        if event == "done":
+                            return
+                        event = ""
         except TimeoutError:
             return
         except (httpx.TransportError, ConnectionError):
-            failures += 1
-            if failures >= 3 or time.monotonic() >= deadline:
-                return
-            await asyncio.sleep(0)
+            logger.info("pending event stream disconnected")
+        failures += 1
+        if failures >= 3:
+            return
+        logger.info("pending event stream reconnect attempt=%d", failures)
+        await asyncio.sleep(0)
 
 
 def is_event_stream(content_type: str) -> bool:

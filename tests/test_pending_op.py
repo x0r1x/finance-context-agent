@@ -269,6 +269,7 @@ async def test_sse_resumes_with_last_event_id_and_stops_at_the_deadline() -> Non
             yield 'data: {"stage": "parse"}'
             raise httpx.ReadError("drop")
         yield "id: 8"
+        yield "event: done"
         yield 'data: {"stage": "done"}'
 
     found = []

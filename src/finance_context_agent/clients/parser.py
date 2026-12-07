@@ -10,6 +10,7 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 from urllib.parse import urlencode
 
@@ -146,8 +147,9 @@ class ParserClient:
                 async for line in response.aiter_lines():
                     yield line
 
-        async for item in follow_sse(open_stream, deadline):
-            yield item
+        async with aclosing(follow_sse(open_stream, deadline, last_event_id)) as events:
+            async for item in events:
+                yield item
 
     async def get_summary(self, job_id: str) -> tuple[dict[str, Any], str]:
         body, etag = await self._get(f"/v1/context-jobs/{job_id}/summary", [])
