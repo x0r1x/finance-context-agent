@@ -442,18 +442,15 @@ async def test_a_row_clarification_below_the_floor_asks_by_the_question_alone() 
 
 
 def test_the_follow_request_is_counted_in_the_worst_case_of_a_turn() -> None:
-    settings = Settings(_env_file=None)
-    books = 2
-    expected = (
-        (books + 1) * settings.fas_wait_sec
-        + settings.parser_timeout_sec
-        + books * (settings.parser_timeout_sec + settings.ranker_timeout_sec)
-        + settings.fas_wait_sec
-        + settings.ranker_timeout_sec
-        + settings.ranker_timeout_sec  # разбор ответа на меню словами (``pick_by_words``)
-        + settings.parser_timeout_sec  # страница каталога строк для меню «показатель или строка»
+    settings = Settings(_env_file=None, router_enabled=True, prior_turns=1)
+    without = Settings(_env_file=None, router_enabled=True, prior_turns=0)
+    assert settings.compare_books_worst(2) - without.compare_books_worst(2) == (
+        settings.ranker_timeout_sec
     )
-    assert settings.compare_books_worst(books) == expected
+    assert settings.compare_books_worst(2, menu_reply=True) == without.compare_books_worst(
+        2, menu_reply=True
+    )
+
 
 
 # --- глубина памяти: PRIOR_TURNS ---------------------------------------------------------------

@@ -237,25 +237,37 @@ class Settings(BaseSettings):
             return cls.model_fields[info.field_name].default
         return value
 
-    def compare_books_worst(self, books: int) -> float:
-        """Худший случай сравнения с ``books`` другими книгами, секунды.
-
-        Слагаемые: ``ratios`` по открытой и каждой другой книге (FAS_WAIT_SEC), список готовых
-        книг парсера один раз (PARSER_TIMEOUT_SEC), на каждую другую книгу поиск «в сборке»
-        (PARSER_TIMEOUT_SEC) и выбор CLM (RANKER_TIMEOUT_SEC), карточка метрики один раз
-        (``FasClient._call`` ждёт до FAS_WAIT_SEC), вопрос «продолжает ли вопрос прошлый» перед
-        роутером один раз (RANKER_TIMEOUT_SEC), разбор ответа на меню словами один раз
-        (RANKER_TIMEOUT_SEC: ход после паузы начинается с него, а дальше идёт как обычный),
-        одна страница каталога строк для меню «показатель или строка» (PARSER_TIMEOUT_SEC; книга
-        больше 1000 строк — ещё страницы, они не учтены).
-        """
+    def _compare_books_io(self, books: int) -> float:
+        """Ratios, карточка, список книг, поиск и одна страница строк для меню."""
         return (
-            (books + 1) * self.fas_wait_sec
-            + self.parser_timeout_sec
+            (books + 2) * self.fas_wait_sec
+            + 2 * self.parser_timeout_sec
             + books * (self.parser_timeout_sec + self.ranker_timeout_sec)
-            + self.fas_wait_sec
-            + 2 * self.ranker_timeout_sec
-            + self.parser_timeout_sec
+        )
+
+    def compare_books_worst(
+        self,
+        books: int,
+        *,
+        catalog_cold: bool = True,
+        router_steps: int = 2,
+        menu_reply: bool = False,
+    ) -> float:
+        """Оценка одного хода, а не суммы хода и следующего ответа на меню.
+
+        В обычном ходе есть проверка темы. Роутер добавляет проверку прошлого хода,
+        выбор пути (до двух запросов при большом каталоге) и холодный каталог FAS.
+        Ответ на меню получает отдельную блокировку: там только разбор ответа словами,
+        без проверки темы и нового выбора пути. При старте считаем холодный большой каталог.
+        """
+        base = self._compare_books_io(books)
+        if menu_reply or not self.router_enabled:
+            return base + self.ranker_timeout_sec
+        calls = 1 + int(bool(self.prior_turns)) + router_steps
+        return (
+            base
+            + calls * self.ranker_timeout_sec
+            + (self.fas_wait_sec if catalog_cold else 0)
         )
 
     def compare_books_limit(self) -> int:

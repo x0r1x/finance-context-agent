@@ -257,7 +257,7 @@ async def test_more_books_than_the_limit_are_refused_without_calls(
     question = "Сравни DSCR с old.xlsx alt.xlsx new.xlsx extra.xlsx last.xlsx"
     with caplog.at_level(logging.INFO):
         snap = await _ask(fas, question)
-    assert "Сравниваю не больше 4 книг с открытой: назовите не больше 4." in snap.values["draft"]
+    assert "Сравниваю не больше 3 книг с открытой: назовите не больше 3." in snap.values["draft"]
     assert f"compare_sides:{METRIC}" in snap.values["gaps"]
     assert [call["job_id"] for call in fas.ratio_calls] == [A]
     assert "compare skipped reason=too_many_books count=5" in _infos(caplog)
@@ -282,7 +282,7 @@ async def test_the_effective_limit_follows_the_timeouts() -> None:
         "Сравни DSCR с old.xlsx alt.xlsx new.xlsx",
         settings=Settings(_env_file=None, router_enabled=True, ranker_timeout_sec=200),
     )
-    assert "Сравниваю не больше 1 книг с открытой: назовите не больше 1." in snap.values["draft"]
+    assert "Сравнение с другими книгами выключено" in snap.values["draft"]
     assert [call["job_id"] for call in fas.ratio_calls] == [A]
 
 
@@ -309,13 +309,13 @@ async def test_the_name_of_the_open_book_is_not_another_book(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     fas = _fas()
-    question = "Сравни DSCR base.xlsx с old.xlsx alt.xlsx new.xlsx extra.xlsx"
+    question = "Сравни DSCR base.xlsx с old.xlsx alt.xlsx new.xlsx"
     with caplog.at_level(logging.INFO):
         snap = await _ask(fas, question)
-    # Четыре других книги при лимите 4: base.xlsx в счёт не идёт.
+    # Три других книги при лимите 3: base.xlsx в счёт не идёт.
     assert not [line for line in _infos(caplog) if "too_many_books" in line]
-    assert [call["job_id"] for call in fas.ratio_calls] == [A, B, C, D, E]
-    assert len(_step(snap)["others"]) == 4
+    assert [call["job_id"] for call in fas.ratio_calls] == [A, B, C, D]
+    assert len(_step(snap)["others"]) == 3
 
 
 # --- Поиск книги B --------------------------------------------------------------------------
