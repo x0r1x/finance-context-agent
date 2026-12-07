@@ -7,7 +7,7 @@ from redis.exceptions import ConnectionError
 from finance_context_agent.settings import Settings
 from tests.fakes import FakeParser, ScriptedModel
 from tests.test_api import MODEL_QUESTION, _app, _payload, _ready
-from tests.test_review34 import _pick, _ranker, _resume, _turn, _twins, _verify, rules_graph
+from tests.test_review34 import _ranker, _resume, _turn, _twins, rules_graph
 from tests.test_router import _ask
 from tests.test_why_direction import SWEEP, _direction, _graph, _parser, _why
 
@@ -64,10 +64,12 @@ async def test_selected_location_must_remain_the_selected_location(removed):
     assert paused.values["ask"]["options"][0]["label"] == "лист Annex"
     if removed:
         parser.rows["job-1"][:] = [row for row in parser.rows["job-1"] if row["sheet"] != "Annex"]
-        ranker._queue[0:0] = [_pick("Occupancy rate"), _verify(0.9)]
+        # Место пропало: ни повторного поиска, ни чтения другого места.
+        ranker._queue.clear()
     snap = await _resume(graph, "1")
     if removed:
         assert "100" not in snap.values["draft"]
+        assert "row_place_missing" in snap.values["gaps"]
         assert snap.values["satisfactory"] is False
     else:
         assert "999" in snap.values["draft"]

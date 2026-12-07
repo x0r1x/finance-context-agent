@@ -1018,4 +1018,3 @@ def test_unscored_metric_of_a_continuation_changes_the_exit_code_only_if_it_was_
     monkeypatch.setattr(router_eval, "run_routes", fake_run)
     monkeypatch.setenv("OUT_DIR", str(tmp_path))
     assert router_eval.main([str(SAMPLE)]) == code
-
