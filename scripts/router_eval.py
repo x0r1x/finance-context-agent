@@ -1,0 +1,793 @@
+#!/usr/bin/env python3
+"""Оценка роутера на наборе вопросов: ``route_question`` из графа, без чата и без графа.
+
+Вход: JSONL (по умолчанию ``tests/router_eval/questions.jsonl``), строка — один вопрос с
+ожидаемым ответом. Часть ``tune`` — для настройки, ``control`` — только явным ``--part control``
+и один раз перед мержем (docs/roadmap.md, фаза 5, шаг 6). Неверная строка набора — код выхода 2,
+в сообщении номер строки и поле, но не текст вопроса.
+
+Переменные окружения: RANKER_BASE_URL, RANKER_API_KEY, RANKER_MODEL (как в Settings),
+FAS_BASE_URL (пусто — без метрик), EVAL_USER_ID (по умолчанию ``router-eval``, уходит в сервис
+анализа как ``X-User-Id``), OUT_DIR (по умолчанию ``out`` в корне репозитория).
+
+Выход: markdown в stdout (только id, без текстов вопросов) и
+``OUT_DIR/router-eval-<часть>-<время>.json`` с ответами роутера по id.
+Исход вопроса: ``routed`` (роутер ответил), ``clm_error`` (``ModelError``) или ``crash`` (любое
+другое исключение вокруг одного вопроса). Доли качества роутера считаются только по ``routed``;
+ожидание метрики, которое выполнить нельзя (нет книги, метрики не загружены, id нет в каталоге),
+в знаменатели метрик не входит и считается отдельно: «метрика не оценена».
+
+Разметка набора (одно правило для всех строк):
+* ``kind`` определяет предмет вопроса: показатель каталога — ``metric``, строка или допущение
+  модели без показателя — ``row``. Один предмет в разных формулировках — один ``kind``.
+* ``clarify: true`` — только когда без уточнения человека верного ответа нет: либо в каталоге
+  не меньше двух равно подходящих показателей и вопрос не выбирает между ними («долг к EBITDA»:
+  общий и чистый), либо не ясно, о чём просят (группа ``clarify``). Слово-уточнение («общий»,
+  «чистый», «с учётом внебаланса», «минимальный») или точное имя показателя выбирает один.
+  «Долг» без уточнения — ``total_debt``: у остальных сумм долга в каталоге своё слово.
+* ``needs_prior: true`` — ожидаемые ``kind`` и ключ (показатель) нельзя определить по одной
+  текущей реплике: роутер получает только её. У каждой строки с непустым ``prior`` обязателен
+  либо ``needs_prior: true``, либо ``prior_needed: false`` (загрузчик иначе отклоняет набор).
+  ``prior_needed: false`` — текущая реплика сама называет предмет: «А NPV?», «А как насчёт NPV?»
+  (показатель назван), «ну и аренда за кв. фут в первый год?» и «А что с Exit value?» (строка
+  названа). Продолжения не входят в доли и пары устойчивости (пары — отдельной строкой отчёта),
+  их ``metric_unscored`` не меняет код выхода; ошибка CLM или сбой на продолжении — как у любого
+  вопроса (1 и 3). Вернуть их, когда роутер начнёт получать прошлый ход (PR #34).
+
+Код выхода: 0 — всё прогнано и оценено; 1 — были ``clm_error``, неоценённые метрики или метрики
+не загружены при вопросах с книгой; 2 — набор или аргументы неверны; 3 — был ``crash`` или не
+записался JSON (отчёт при этом уже напечатан). Нет исхода вопроса — тоже 3: неполный прогон
+никогда не даёт 0.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import sys
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from finance_context_agent.clients.fas import FasClient
+from finance_context_agent.clients.llm import ModelError
+from finance_context_agent.clients.ranker import RankerClient
+from finance_context_agent.graph import load_metrics, route_question
+from finance_context_agent.routing import KIND_CRITERIA, THEN_CRITERIA, RouteChoice, effective_act
+from finance_context_agent.settings import field_default
+
+logger = logging.getLogger("router_eval")
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_QUESTIONS = ROOT / "tests" / "router_eval" / "questions.jsonl"
+
+PARTS = ("tune", "control")
+GROUPS = (
+    "kind",
+    "ambiguous",
+    "two_intents",
+    "followup",
+    "off_topic",
+    "no_data",
+    "clarify",
+    "paraphrase",
+)
+_TEXT_FIELDS = ("id", "part", "question", "book", "kind", "then", "metric", "metric2")
+_TEXT_FIELDS += ("paraphrase_of", "period", "prior", "group")
+_KNOWN = set(_TEXT_FIELDS) | {"clarify", "needs_prior", "prior_needed"}
+_REQUIRED = ("id", "part", "question", "kind", "group")
+# Разница точности ``kind`` на перефразировках и исходных, после которой пишем предупреждение.
+ROBUST_GAP_POINTS = 10
+_CONTROL_WARNING = (
+    "Контроль прогоняется один раз перед мержем (docs/roadmap.md, фаза 5, шаг 6): "
+    "не подбирайте роутер под него."
+)
+
+
+class EvalInputError(ValueError):
+    """Набор вопросов неверен. В тексте номер строки и поле, но не текст вопроса."""
+
+
+def load_questions(path: Path) -> list[dict[str, Any]]:
+    """Читает набор, проверяет каждую строку. Любая ошибка — ``EvalInputError`` с номером строки."""
+    records: list[dict[str, Any]] = []
+    lines: dict[str, int] = {}
+    with path.open(encoding="utf-8") as handle:
+        for number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            record = _parse_line(number, line)
+            if record["id"] in lines:
+                raise EvalInputError(f"line {number}: duplicate id {record['id']}")
+            lines[record["id"]] = number
+            records.append(record)
+    for record in records:
+        # Исходный вопрос может лежать в другой части, но во всём файле он должен быть.
+        if record["paraphrase_of"] and record["paraphrase_of"] not in lines:
+            raise EvalInputError(
+                f"line {lines[record['id']]}: paraphrase_of {record['paraphrase_of']!r} "
+                "is not an id in the file"
+            )
+    return records
+
+
+def _parse_line(number: int, line: str) -> dict[str, Any]:
+    try:
+        raw = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise EvalInputError(f"line {number}: invalid JSON ({exc.msg})") from exc
+    if not isinstance(raw, dict):
+        raise EvalInputError(f"line {number}: the line is not an object")
+    unknown = sorted(set(raw) - _KNOWN)
+    if unknown:
+        raise EvalInputError(f"line {number}: unknown key {', '.join(unknown)}")
+    record: dict[str, Any] = {}
+    for key in _TEXT_FIELDS:
+        value = raw.get(key)
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            raise EvalInputError(f"line {number}: {key} must be a string")
+        record[key] = value
+    clarify = raw.get("clarify", False)
+    if not isinstance(clarify, bool):
+        raise EvalInputError(f"line {number}: clarify must be true or false")
+    record["clarify"] = clarify
+    needs_prior = raw.get("needs_prior", False)
+    if not isinstance(needs_prior, bool):
+        raise EvalInputError(f"line {number}: needs_prior must be true or false")
+    record["needs_prior"] = needs_prior
+    # Явное «прошлый ход не нужен»: только false, с причиной в правиле разметки (docstring).
+    prior_needed = raw.get("prior_needed")
+    if prior_needed is not None and prior_needed is not False:
+        raise EvalInputError(f"line {number}: prior_needed may only be false")
+    if prior_needed is False and needs_prior:
+        raise EvalInputError(f"line {number}: needs_prior and prior_needed=false together")
+    record["prior_checked"] = prior_needed is False
+    record["then"] = record["then"] or "none"
+    for key in _REQUIRED:
+        if not record[key].strip():
+            raise EvalInputError(f"line {number}: {key} is required")
+    if needs_prior and not record["prior"].strip():
+        raise EvalInputError(f"line {number}: needs_prior requires prior")
+    if record["prior"].strip() and not needs_prior and not record["prior_checked"]:
+        raise EvalInputError(f"line {number}: prior needs needs_prior or prior_needed=false")
+    _check_choice(number, record, "part", PARTS)
+    _check_choice(number, record, "kind", tuple(KIND_CRITERIA))
+    _check_choice(number, record, "then", tuple(THEN_CRITERIA))
+    _check_choice(number, record, "group", GROUPS)
+    return record
+
+
+def _check_choice(number: int, record: dict[str, Any], key: str, allowed: tuple[str, ...]) -> None:
+    if record[key] not in allowed:
+        raise EvalInputError(f"line {number}: unknown {key} {record[key]!r}")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Оценка роутера на наборе вопросов.")
+    parser.add_argument("questions", nargs="?", type=Path, default=DEFAULT_QUESTIONS)
+    parser.add_argument(
+        "--part",
+        choices=PARTS,
+        default="tune",
+        help="tune по умолчанию; control — один раз перед мержем",
+    )
+    return parser.parse_args(argv)
+
+
+def select_part(records: list[dict[str, Any]], part: str) -> list[dict[str, Any]]:
+    return [item for item in records if item["part"] == part]
+
+
+ROUTED = "routed"
+CLM_ERROR = "clm_error"
+CRASH = "crash"
+# Причины, по которым метрики не загружены (``Run.metrics_failed``).
+_METRICS_FAILED = ("no_fas", "catalog_unavailable", "catalog_error", "empty_catalog")
+
+
+@dataclass(frozen=True)
+class Answer:
+    """Исход одного вопроса: ``route`` есть только при ``routed``.
+
+    ``unscored`` — ожидания метрики, которые выполнить нельзя: ``metric``/``metric2`` → причина.
+    """
+
+    route: RouteChoice | None
+    status: str = ROUTED
+    unscored: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class Run:
+    """Итог прогона: исходы по id и причина, по которой метрики не загружены (или пусто)."""
+
+    answers: dict[str, Answer]
+    metrics_failed: str = ""
+
+
+def _as_answer(value: Answer | RouteChoice | None) -> Answer:
+    """Ответ или голый ``RouteChoice`` (``None`` — ошибка CLM): так удобно строить тесты."""
+    if isinstance(value, Answer):
+        if value.status == ROUTED and value.route is None:
+            # «Ответил» без ответа — сбой самой оценки, не ответ роутера.
+            logger.warning("router_eval routed without route")
+            return Answer(None, CRASH, value.unscored)
+        return value
+    return Answer(value, ROUTED if value is not None else CLM_ERROR)
+
+
+def _outcome(route: RouteChoice, rid: str | None = None) -> str:
+    """``take`` (лидер принят, в том числе единственный пункт меню), ``menu`` или ``miss``.
+
+    С ``rid`` неизвестное значение ``act`` пишется в лог (один раз на вопрос — в ``score``).
+    """
+    # Меню из одного пункта агент принимает без вопроса: это ``take`` (``effective_act``).
+    act, _key = effective_act(route.kind_decision)
+    if act in ("take", "menu", "miss"):
+        return act
+    if rid is not None:
+        logger.warning("router_eval unknown act=%s id=%s", act, rid)
+    return "miss"
+
+
+@dataclass(frozen=True)
+class _View:
+    """Вопрос глазами оценки: исход, принятый ``kind`` и ответ."""
+
+    answer: Answer
+    outcome: str = ""
+    taken: str = ""
+
+    @property
+    def routed(self) -> bool:
+        return self.answer.status == ROUTED and self.answer.route is not None
+
+
+def _views(
+    records: list[dict[str, Any]], answers: dict[str, Any]
+) -> dict[str, _View]:
+    views: dict[str, _View] = {}
+    for record in records:
+        rid = record["id"]
+        found = answers.get(rid)
+        if found is None and rid not in answers:
+            # Вопрос без исхода — сбой самой оценки, а не ответ роутера.
+            logger.warning("router_eval no answer id=%s", rid)
+            found = Answer(None, CRASH)
+        answer = _as_answer(found)
+        if answer.status == ROUTED and answer.route is not None:
+            outcome = _outcome(answer.route, rid)
+            taken = effective_act(answer.route.kind_decision)[1] if outcome == "take" else ""
+            views[rid] = _View(answer, outcome, taken)
+        else:
+            views[rid] = _View(answer)
+    return views
+
+
+def _metric_taken(route: RouteChoice, expected: str) -> bool:
+    return (
+        route.metric_decision.get("act") == "take"
+        and str(route.metric_decision.get("key") or "") == expected
+    )
+
+
+def _count(records: list[dict[str, Any]], views: dict[str, _View]) -> dict[str, int]:
+    """Счётчики. Доли качества — только по ``routed``; ошибки и сбои считаются отдельно."""
+    row = dict.fromkeys(
+        (
+            "n",
+            "routed",
+            "clm_errors",
+            "crashes",
+            "kind_ok",
+            "wrong",
+            "menu",
+            "miss",
+            "clarify_false",
+            "menu_extra",
+            "clarify_true",
+            "menu_right",
+            "metric_n",
+            "metric_ok",
+            "metric2_n",
+            "metric2_ok",
+            "metric_unscored",
+            "then_ok",
+            "continuations",
+        ),
+        0,
+    )
+    for record in records:
+        view = views[record["id"]]
+        answer = view.answer
+        row["n"] += 1
+        row["clm_errors"] += answer.status == CLM_ERROR
+        row["crashes"] += answer.status == CRASH
+        row["metric_unscored"] += bool(answer.unscored) and not record["needs_prior"]
+        route = answer.route
+        row["continuations"] += record["needs_prior"]
+        if not view.routed or route is None:
+            continue
+        if record["needs_prior"]:
+            # Роутер не получает прошлый ход: ответ зависит от него, в доли не входит.
+            continue
+        row["routed"] += 1
+        row["menu"] += view.outcome == "menu"
+        row["miss"] += view.outcome == "miss"
+        row["kind_ok"] += bool(view.taken) and view.taken == record["kind"]
+        row["wrong"] += bool(view.taken) and view.taken != record["kind"]
+        if record["clarify"]:
+            row["clarify_true"] += 1
+            row["menu_right"] += view.outcome == "menu"
+        else:
+            row["clarify_false"] += 1
+            row["menu_extra"] += view.outcome == "menu"
+        if record["kind"] == "metric" and record["metric"] and "metric" not in answer.unscored:
+            row["metric_n"] += 1
+            row["metric_ok"] += _metric_taken(route, record["metric"])
+        if record["then"] == "metric" and record["metric2"] and "metric2" not in answer.unscored:
+            # build_route кладёт metric2 только при act=take: непустое значение — явное принятие.
+            row["metric2_n"] += 1
+            row["metric2_ok"] += route.metric2 == record["metric2"]
+        row["then_ok"] += route.then == record["then"]
+    return row
+
+
+def extra_originals(
+    everything: list[dict[str, Any]], chosen: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Исходные вопросы других частей, на которые ссылаются перефразировки выбранной части."""
+    have = {item["id"] for item in chosen}
+    by_id = {item["id"]: item for item in everything}
+    wanted = dict.fromkeys(item["paraphrase_of"] for item in chosen if item["paraphrase_of"])
+    return [by_id[key] for key in wanted if key not in have and key in by_id]
+
+
+def score(
+    records: list[dict[str, Any]],
+    answers: dict[str, Any],
+    extra: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Метрики по ``records``; ``answers`` — id → ``Answer`` (или ``RouteChoice``). Без сети.
+
+    ``extra`` — исходные вопросы из других частей: их ответы идут только в устойчивость.
+    """
+    views = _views([*records, *(extra or [])], answers)
+    by_kind = {
+        kind: _count([item for item in records if item["kind"] == kind], views)
+        for kind in KIND_CRITERIA
+        if any(item["kind"] == kind for item in records)
+    }
+    by_group = {
+        group: _count([item for item in records if item["group"] == group], views)
+        for group in GROUPS
+        if any(item["group"] == group for item in records)
+    }
+    return {
+        "total": _count(records, views),
+        "by_kind": by_kind,
+        "by_group": by_group,
+        "robustness": _robustness(records, views, extra or []),
+    }
+
+
+def _robustness(
+    records: list[dict[str, Any]],
+    views: dict[str, _View],
+    extra: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Точность ``kind`` на парах «перефразировка и исходный»; упавшая пара не в счёте."""
+    by_id = {item["id"]: item for item in [*records, *extra]}
+    in_file = [
+        item for item in records if item["paraphrase_of"] and item["paraphrase_of"] in by_id
+    ]
+    # Пара с продолжением выпадает не молча: её id попадает в отчёт.
+    continuation_pairs = [
+        item["id"]
+        for item in in_file
+        if item["needs_prior"] or by_id[item["paraphrase_of"]]["needs_prior"]
+    ]
+    linked = [item for item in in_file if item["id"] not in continuation_pairs]
+    unpaired = sum(
+        1 for item in records if item["paraphrase_of"] and item["paraphrase_of"] not in by_id
+    )
+    paraphrases = [
+        item
+        for item in linked
+        if views[item["id"]].routed and views[item["paraphrase_of"]].routed
+    ]
+    originals = [by_id[key] for key in dict.fromkeys(item["paraphrase_of"] for item in paraphrases)]
+    para_ok = _count(paraphrases, views)["kind_ok"]
+    orig_ok = _count(originals, views)["kind_ok"]
+    result: dict[str, Any] = {
+        "pairs": len(paraphrases),
+        "failed_pairs": len(linked) - len(paraphrases),
+        "unpaired": unpaired,
+        "continuation_pairs": continuation_pairs,
+        "extra_originals": len(extra),
+        "extra_failed": sum(1 for item in extra if not views[item["id"]].routed),
+        "paraphrase_ok": para_ok,
+        "original_ok": orig_ok,
+        "originals": len(originals),
+        "paraphrase_acc": None,
+        "original_acc": None,
+        "gap_points": 0.0,
+        "warning": False,
+    }
+    if paraphrases:
+        para_acc = para_ok / len(paraphrases)
+        orig_acc = orig_ok / len(originals)
+        gap = round(abs(orig_acc - para_acc) * 100, 1)
+        result.update(
+            paraphrase_acc=para_acc,
+            original_acc=orig_acc,
+            gap_points=gap,
+            warning=gap > ROBUST_GAP_POINTS,
+        )
+    return result
+
+
+def answers_by_id(
+    records: list[dict[str, Any]], answers: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """Исходы по id для JSON: статус, причины неоценённых метрик и, если роутер ответил,
+    выбор, вероятности лидера и второго, действие. Без текстов вопросов."""
+    saved: dict[str, dict[str, Any]] = {}
+    for record in records:
+        found = answers.get(record["id"])
+        answer = Answer(None, CRASH) if found is None and record["id"] not in answers else (
+            _as_answer(found)
+        )
+        route = answer.route
+        if answer.status != ROUTED or route is None:
+            saved[record["id"]] = {"status": answer.status, "unscored": dict(answer.unscored)}
+            continue
+        saved[record["id"]] = {
+            "status": answer.status,
+            "unscored": dict(answer.unscored),
+            "kind": route.kind,
+            "act": _outcome(route),
+            "menu": list(route.kind_decision.get("keys") or []),
+            "kind_top": route.kind_top,
+            "kind_second": route.kind_second,
+            "then": route.then,
+            "metric": route.metric,
+            "metric_act": route.metric_decision.get("act"),
+            "metric_top": route.metric_top,
+            "metric2": route.metric2,
+        }
+    return saved
+
+
+def _ratio(done: int, total: int) -> str:
+    return f"{done}/{total} ({done / total:.0%})" if total else "-"
+
+
+_COLUMNS = (
+    "N",
+    "kind верен",
+    "ошибочный маршрут",
+    "лишнее меню",
+    "верное меню",
+    "нет лидера",
+    "метрика",
+    "метрика 2",
+    "метрика не оценена",
+    "then",
+    "ошибки CLM",
+    "сбои",
+)
+
+
+def _table(title: str, rows: dict[str, dict[str, int]], total: dict[str, int]) -> list[str]:
+    lines = [
+        f"| {title} | " + " | ".join(_COLUMNS) + " |",
+        "|---|" + "---|" * len(_COLUMNS),
+    ]
+    for name, row in [*rows.items(), ("всего", total)]:
+        cells = (
+            str(row["n"]),
+            _ratio(row["kind_ok"], row["routed"]),
+            _ratio(row["wrong"], row["routed"]),
+            _ratio(row["menu_extra"], row["clarify_false"]),
+            _ratio(row["menu_right"], row["clarify_true"]),
+            str(row["miss"]),
+            _ratio(row["metric_ok"], row["metric_n"]),
+            _ratio(row["metric2_ok"], row["metric2_n"]),
+            str(row["metric_unscored"]),
+            _ratio(row["then_ok"], row["routed"]),
+            str(row["clm_errors"]),
+            str(row["crashes"]),
+        )
+        lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    return lines
+
+
+def format_report(
+    result: dict[str, Any],
+    part: str,
+    answers: dict[str, dict[str, Any]] | None = None,
+    records: list[dict[str, Any]] | None = None,
+    metrics_failed: str = "",
+) -> str:
+    """Markdown: таблицы по ``kind`` и по ``group``, устойчивость, при ``answers`` — по id."""
+    total = result["total"]
+    lines = [
+        f"# Оценка роутера, часть {part}",
+        "",
+        f"Вопросов: {total['n']}, оценено и ответил роутер: {total['routed']}. "
+        "Доли считаются по ответившим; ошибки CLM и сбои — отдельные столбцы.",
+        f"Вопросы-продолжения — {total['continuations']}, не оцениваются, пока роутер не "
+        "получает прошлый ход.",
+        "Знаменатели: «kind верен», «ошибочный маршрут» и «then» — ответившие; «лишнее меню» — "
+        "ответившие без уточнения; «верное меню» — ответившие с уточнением; «метрика» — "
+        "ответившие с ожидаемой метрикой (без неоценённых).",
+        "",
+    ]
+    if metrics_failed:
+        lines += [f"ВНИМАНИЕ: метрики не загружены: {metrics_failed}.", ""]
+    lines += _table("kind", result["by_kind"], total)
+    lines += ["", *_table("group", result["by_group"], total), ""]
+    robust = result["robustness"]
+    if robust["pairs"]:
+        lines.append(
+            f"Устойчивость: исходных {robust['originals']}, перефразировок {robust['pairs']}; "
+            f"kind верен на исходных {_ratio(robust['original_ok'], robust['originals'])}, "
+            f"на перефразировках {_ratio(robust['paraphrase_ok'], robust['pairs'])}."
+        )
+    else:
+        lines.append("Устойчивость: пар «перефразировка и исходный» нет.")
+    if robust["failed_pairs"]:
+        lines.append(f"Пар без ответа CLM (не считаются): {robust['failed_pairs']}.")
+    if robust["extra_originals"]:
+        lines.append(
+            f"Дополнительно прогнано исходных: {robust['extra_originals']}, "
+            f"с ошибками: {robust['extra_failed']} "
+            "(только для устойчивости, в таблицах их нет)."
+        )
+    if robust["continuation_pairs"]:
+        lines.append(
+            f"Устойчивость: пар с продолжением: {len(robust['continuation_pairs'])} "
+            f"({', '.join(robust['continuation_pairs'])}), не считаются."
+        )
+    if robust["unpaired"]:
+        lines.append(f"Перефразировок без исходного в этой части: {robust['unpaired']}.")
+    if robust["warning"]:
+        lines.append(
+            f"ВНИМАНИЕ: Разница точности kind {robust['gap_points']} пунктов, "
+            f"больше {ROBUST_GAP_POINTS}."
+        )
+    if answers is not None and records is not None:
+        lines += [
+            "",
+            "| id | группа | ждали | получили | действие | метрика |",
+            "|---|---|---|---|---|---|",
+        ]
+        for record in records:
+            found = answers[record["id"]]
+            head = f"| {record['id']} | {record['group']} | {record['kind']} |"
+            if found["status"] != ROUTED:
+                lines.append(f"{head} - | {found['status']} | - |")
+                continue
+            lines.append(f"{head} {found['kind']} | {found['act']} | {found['metric'] or '-'} |")
+    return "\n".join(lines) + "\n"
+
+
+async def run_routes(
+    records: list[dict[str, Any]],
+    *,
+    ranker: Any,
+    fas: Any,
+    user: str,
+    extra: list[dict[str, Any]] | None = None,
+) -> Run:
+    """Роутер по каждому вопросу из ``records`` и ``extra`` (исходные для устойчивости).
+
+    Исход вопроса — ``routed`` / ``clm_error`` / ``crash``; прогон идёт дальше при любом.
+    Неисполнимые ожидания метрик (``Answer.unscored``) считаются только по ``records``.
+    """
+    everything = [*records, *(extra or [])]
+    criteria: dict[str, str] = {}
+    definitions: dict[str, str] = {}
+    state = ""
+    if any(item["book"] for item in everything):
+        state, criteria, definitions = await _load_catalog(fas, user)
+    unscored = {item["id"]: _unscored(item, state, definitions) for item in records}
+    reasons = Counter(
+        reason for found in unscored.values() for reason in set(found.values())
+    )
+    for reason, questions in reasons.items():
+        logger.warning("router_eval metric unscored reason=%s questions=%d", reason, questions)
+    answers: dict[str, Answer] = {}
+    for record in everything:
+        # Как у агента: без книги вопросов про метрики нет.
+        with_metrics = bool(record["book"])
+        found = unscored.get(record["id"], {})
+        try:
+            route = await route_question(
+                ranker,
+                record["question"],
+                criteria if with_metrics else {},
+                definitions if with_metrics else {},
+            )
+            answers[record["id"]] = Answer(route, ROUTED, found)
+        except ModelError as exc:
+            # Текст ошибки может нести тело ответа CLM, но не вопрос.
+            logger.warning(
+                "router_eval clm failed id=%s error=%s:%s",
+                record["id"],
+                type(exc).__name__,
+                str(exc)[:120],
+            )
+            answers[record["id"]] = Answer(None, CLM_ERROR, found)
+        except Exception as exc:  # noqa: BLE001 - один вопрос не должен ронять весь прогон
+            logger.warning("router_eval crashed id=%s error=%s", record["id"], type(exc).__name__)
+            answers[record["id"]] = Answer(None, CRASH, found)
+    failed = state if state in _METRICS_FAILED else ""
+    return Run(answers, failed)
+
+
+async def _load_catalog(fas: Any, user: str) -> tuple[str, dict[str, str], dict[str, str]]:
+    """``(причина, варианты, определения)``; причина пуста, если метрики загружены."""
+    if fas is None:
+        logger.warning("router_eval metrics not loaded reason=no_fas")
+        return "no_fas", {}, {}
+    try:
+        loaded = await load_metrics(fas, user)
+    except Exception as exc:  # noqa: BLE001 - сбой каталога не должен ронять прогон
+        logger.warning(
+            "router_eval metrics not loaded reason=catalog_error error=%s", type(exc).__name__
+        )
+        return "catalog_error", {}, {}
+    if loaded is None:
+        logger.warning("router_eval metrics not loaded reason=catalog_unavailable")
+        return "catalog_unavailable", {}, {}
+    criteria, definitions = loaded
+    if not criteria:
+        logger.warning("router_eval metrics not loaded reason=empty_catalog")
+        return "empty_catalog", {}, {}
+    return "", criteria, definitions
+
+
+def _unscored(record: dict[str, Any], state: str, definitions: dict[str, str]) -> dict[str, str]:
+    """Ожидания метрики, которые выполнить нельзя: ``metric``/``metric2`` → причина."""
+    wanted: dict[str, str] = {}
+    if record["kind"] == "metric" and record["metric"]:
+        wanted["metric"] = record["metric"]
+    if record["then"] == "metric" and record["metric2"]:
+        wanted["metric2"] = record["metric2"]
+    found: dict[str, str] = {}
+    for key, metric in wanted.items():
+        if not record["book"]:
+            found[key] = "no_book"
+        elif state:
+            found[key] = state
+        elif metric not in definitions:
+            found[key] = "not_in_catalog"
+    return found
+
+
+async def evaluate(
+    records: list[dict[str, Any]], extra: list[dict[str, Any]] | None = None
+) -> Run:
+    """Клиенты из окружения, прогон, закрытие клиентов."""
+    ranker = RankerClient(
+        os.environ.get("RANKER_BASE_URL") or field_default("ranker_base_url"),
+        os.environ.get("RANKER_API_KEY", ""),
+        os.environ.get("RANKER_MODEL") or field_default("ranker_model"),
+        timeout=field_default("ranker_timeout_sec"),
+    )
+    fas_url = os.environ.get("FAS_BASE_URL", "").strip()
+    fas = FasClient(fas_url) if fas_url else None
+    try:
+        return await run_routes(
+            records,
+            ranker=ranker,
+            fas=fas,
+            user=os.environ.get("EVAL_USER_ID") or "router-eval",
+            extra=extra,
+        )
+    finally:
+        await ranker.aclose()
+        if fas is not None:
+            await fas.aclose()
+
+
+def write_json(
+    out_dir: Path,
+    part: str,
+    answers: dict[str, dict[str, Any]],
+    result: dict[str, Any],
+    extra_answers: dict[str, dict[str, Any]] | None = None,
+    metrics_failed: str = "",
+) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = out_dir / f"router-eval-{part}-{stamp}.json"
+    document = {
+        "part": part,
+        "metrics_failed": metrics_failed,
+        "score": result,
+        "answers": answers,
+        # Исходные вопросы других частей: прогнаны только для устойчивости.
+        "extra_originals": extra_answers or {},
+    }
+    path.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(levelname)s %(message)s")
+    args = parse_args(argv)
+    try:
+        records = load_questions(args.questions)
+    except (EvalInputError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    chosen = select_part(records, args.part)
+    if not chosen:
+        print(f"error: no questions in part {args.part}", file=sys.stderr)
+        return 2
+    if args.part == "control":
+        print(_CONTROL_WARNING, file=sys.stderr)
+    extra = extra_originals(records, chosen)
+    if extra:
+        logger.info("router_eval extra originals count=%d part=%s", len(extra), args.part)
+    run = asyncio.run(evaluate(chosen, extra))
+    result = score(chosen, run.answers, extra)
+    answers = answers_by_id(chosen, run.answers)
+    print(format_report(result, args.part, answers, chosen, run.metrics_failed))
+    out_dir = Path(os.environ["OUT_DIR"]) if os.environ.get("OUT_DIR") else ROOT / "out"
+    saved = True
+    try:
+        path = write_json(
+            out_dir,
+            args.part,
+            answers,
+            result,
+            answers_by_id(extra, run.answers),
+            run.metrics_failed,
+        )
+        print(str(path), file=sys.stderr)
+    except OSError as exc:
+        # Отчёт уже напечатан; без файла прогон нельзя считать полным.
+        logger.error("router_eval json write failed error=%s", type(exc).__name__)
+        saved = False
+    return _exit_code(run, [*chosen, *extra], saved)
+
+
+def _exit_code(run: Run, records: list[dict[str, Any]], saved: bool) -> int:
+    """3 — сбой или не записан JSON; 1 — ошибки CLM, неоценённые метрики, метрики не загружены."""
+    given = [run.answers.get(item["id"]) for item in records]
+    # Нет исхода вопроса или «ответил» без ответа — прогон неполный, как сбой.
+    broken = any(
+        answer is None
+        or answer.status == CRASH
+        or (answer.status == ROUTED and answer.route is None)
+        for answer in given
+    )
+    statuses = [answer.status for answer in given if answer is not None]
+    if broken or not saved:
+        return 3
+    # Неоценённые метрики продолжения (оно не оценивается) на код выхода не влияют.
+    unscored = any(
+        answer is not None and answer.unscored and not item["needs_prior"]
+        for item, answer in zip(records, given, strict=True)
+    )
+    if CLM_ERROR in statuses or unscored or run.metrics_failed:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    # Отчёт на русском: без этого в консоли и в канале Windows он уходит в локальной кодировке.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+    sys.exit(main())

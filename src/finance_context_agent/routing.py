@@ -2,28 +2,36 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 
 from finance_context_agent.clients.ranker import Choice, decide_margin
 
-KIND_INSTRUCTIONS = "О чём вопрос?"
+logger = logging.getLogger(__name__)
+
+# Тексты выбраны прогоном scripts/router_eval.py на настроечной части набора
+# (docs/roadmap.md, фаза 5, шаг 6); менять — только с новым прогоном.
+KIND_INSTRUCTIONS = "Что именно спрашивает пользователь о финансовой модели?"
 # Ключ — путь вопроса, текст — то, что видит CLM.
 KIND_CRITERIA = {
-    "metric": "значение финансового показателя (коэффициента) книги",
-    "why": "почему значение такое, что на него влияет",
-    "compare": "сравнение двух книг, периодов или показателей",
-    "row": "значение строки, ячейки или статьи книги",
-    "overview": "что в книге, кратко о книге, обзор",
-    "books": "какие у меня книги, список файлов",
-    "other": "приветствие, разговор, всё остальное",
+    "metric": "значение финансового показателя-коэффициента из списка показателей",
+    "why": "объяснить, почему значение такое, от чего оно зависит или что на него влияет",
+    "compare": "сравнить значения между собой: два периода, два сценария или две книги",
+    "row": (
+        "значение строки, ячейки, допущения или статьи модели (выручка, ставка, цена, площадь), "
+        "которых нет в списке показателей"
+    ),
+    "overview": "что вообще в книге: краткий обзор модели, её листы и структура",
+    "books": "мои книги и файлы: какие загружены, открыть или загрузить другую",
+    "other": "не про книгу: приветствие, благодарность, общие вопросы, просьбы не по теме",
 }
-THEN_INSTRUCTIONS = "Что ещё спрашивают в этом же вопросе?"
+THEN_INSTRUCTIONS = "Есть ли в вопросе вторая просьба, и какая?"
 THEN_CRITERIA = {
-    "none": "больше ничего не спрашивают",
-    "metric": "ещё один показатель",
-    "why": "и почему",
-    "compare": "и сравнить",
+    "none": "в вопросе одна просьба, второй части нет",
+    "metric": "вторая часть просит ещё один показатель",
+    "why": "вторая часть спрашивает, почему значение такое",
+    "compare": "вторая часть просит сравнить с другим периодом или значением",
 }
 # Подписи путей в меню, когда CLM не уверен (ответ человека разбирает код).
 PATH_LABELS = {
@@ -100,6 +108,29 @@ def build_route(
         definitions=definitions,
         metrics_skipped=metrics_skipped,
     )
+
+
+def effective_act(decision: dict[str, Any]) -> tuple[str, str]:
+    """Во что превращается решение роутера по ``kind``: ``(действие, ключ)``.
+
+    Меню из одного пункта — выбирать нечего, это ``take`` этого пункта. Одно место для агента
+    и для скрипта оценки, чтобы они не расходились. Остальное — как в решении, ключ пуст.
+    """
+    act = str(decision.get("act") or "")
+    if not act:
+        logger.warning("router decision without act")
+        return "miss", ""
+    if act == "take":
+        key = str(decision.get("key") or "")
+        if not key:
+            logger.warning("router take without key")
+            return "miss", ""
+        return "take", key
+    if act == "menu":
+        keys = [key for key in decision.get("keys") or [] if key in PATH_LABELS]
+        if len(keys) == 1:
+            return "take", keys[0]
+    return act, ""
 
 
 def second_part(then: str) -> str:
