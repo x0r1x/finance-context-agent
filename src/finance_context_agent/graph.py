@@ -2780,7 +2780,19 @@ def build_graph(
                     catalog=catalog,
                     state=state,
                 )
-            # Строка из меню пропала из книги (книгу пересобрали): ищем по словам, как без меню.
+            if row_place is not None:
+                logger.warning("row chosen from menu missing reason=selected_place_gone")
+                return _spoken(
+                    messages,
+                    "Строки больше нет в выбранном месте. Задайте вопрос заново, "
+                    "чтобы выбрать место в обновлённой книге.",
+                    steps=steps,
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=evidence,
+                    gaps=["row_place_missing"],
+                )
+            # Для подтверждения подписи, а не места, допустимо повторить поиск по словам.
             logger.warning("row chosen from menu missing fallback=search")
         asked = dual_clarification(question, catalog) if catalog else ""
         if asked:
@@ -3266,7 +3278,7 @@ def build_graph(
         ``mark_row``: путь строки просит явный признак ``row_label`` для прошлого хода; он есть
         только у обхода, дошедшего до списка строк (не у сбоя, пустой или нечитаемой трассы).
         """
-        del question
+        scoped = bool(calendar_years_in_question(question))
         depth = settings.dependent_depth
         steps = list(state.get("steps") or [])
         evidence = list(state.get("evidence") or [])
@@ -3346,7 +3358,7 @@ def build_graph(
         blocks: dict[str, str] = {}
         failures: dict[str, str] = {}
         shown = walked["rows"][: settings.max_dependent_rows]
-        for row in shown:
+        for row in ([] if scoped else shown):
             key = str(row["row_key"])
             try:
                 observed = await parser.get_observations(
@@ -3390,6 +3402,13 @@ def build_graph(
             direction=direction,
             origin_label=_catalog_label(catalog, origin) or origin,
         )
+        if scoped:
+            logger.info("trace period skipped reason=row_level_trace direction=%s", direction)
+            text = (
+                "Граф показывает зависимости всей строки, а не выбранного периода. "
+                "За указанный период подтвердить их нельзя.\n\n" + text
+            )
+            gaps = [*gaps, "trace:period_unverified"]
         answer = finish(
             text,
             gaps,
