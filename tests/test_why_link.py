@@ -19,7 +19,7 @@ from finance_context_agent.trace_words import (
 )
 from finance_context_agent.turn import new_turn_input, run_config
 from tests.fakes import FakeRanker, ScriptedModel
-from tests.test_router import _ask
+from tests.test_router import _ask, _reply
 from tests.test_trace_chain import DEEP, _deep
 from tests.test_why_direction import JOB, ORIGIN, _direction, _graph, _parser, _why
 
@@ -180,6 +180,71 @@ async def test_a_link_with_no_resolved_target_still_names_the_unresolved_one() -
     assert "Строку «Фантомная строка» в книге не нашёл, связь не проверена." in text
     assert "link_unresolved:Фантомная строка" in snap.values["gaps"]
     assert "Прямые входы" in text or "Входы через" in text
+
+
+@pytest.mark.parametrize(("reply", "direction"), [("1", "precedents"), ("2", "dependents")])
+async def test_unresolved_link_target_stays_visible_through_direction_menu(
+    reply: str, direction: str
+) -> None:
+    ranker = _why().push_answers(_direction("precedents", 0.3))
+    parser = _parser(precedents=_deep())
+    graph = _graph(ranker, parser)
+    question = "На что влияет Cash available for sweep и как он связан с Фантомная строка?"
+    note = "Строку «Фантомная строка» в книге не нашёл, связь не проверена."
+    gap = "link_unresolved:Фантомная строка"
+    paused = await _ask(graph, question)
+    assert paused.values["ask"]["kind"] == "why_direction"
+    assert parser.trace_calls == []
+
+    resumed = await _reply(graph, reply)
+    assert parser.trace_calls[-1]["direction"] == direction
+    assert resumed.values["draft"].count(note) == 1
+    assert resumed.values["gaps"].count(gap) == 1
+    assert paused.values["user_question"].count(note) == 1
+
+
+async def test_multiple_unresolved_link_targets_survive_direction_menu() -> None:
+    ranker = _why().push_answers(_direction("precedents", 0.3))
+    graph = _graph(ranker, _parser())
+    names = ("Фантомная строка", "Другая строка")
+    question = f"На что влияет Cash available for sweep и как он связан с {' и '.join(names)}?"
+    paused = await _ask(graph, question)
+    assert paused.values["ask"]["kind"] == "why_direction"
+
+    resumed = await _reply(graph, "2")
+    for name in names:
+        note = f"Строку «{name}» в книге не нашёл, связь не проверена."
+        assert paused.values["user_question"].count(note) == 1
+        assert resumed.values["draft"].count(note) == 1
+        assert resumed.values["gaps"].count(f"link_unresolved:{name}") == 1
+
+
+async def test_direction_menu_does_not_warn_for_a_known_link_target() -> None:
+    ranker = _why().push_answers(_direction("precedents", 0.3))
+    graph = _graph(ranker, _parser())
+    question = "На что влияет Cash available for sweep и как он связан с Repayment?"
+    paused = await _ask(graph, question)
+    assert paused.values["ask"]["kind"] == "why_direction"
+    assert "в книге не нашёл" not in paused.values["user_question"]
+
+    resumed = await _reply(graph, "1")
+    assert "в книге не нашёл" not in resumed.values["draft"]
+    assert not any(gap.startswith("link_unresolved:") for gap in resumed.values.get("gaps", []))
+
+
+@pytest.mark.parametrize("reply", ["Что в книге вообще?", "7"])
+async def test_a_new_question_does_not_inherit_the_link_warning_from_direction_menu(
+    reply: str,
+) -> None:
+    ranker = _why().push_answers(_direction("precedents", 0.3))
+    parser = _parser()
+    graph = _graph(ranker, parser, model=ScriptedModel().push_text("Ответ модели."))
+    await _ask(graph, "На что влияет Cash available for sweep и как он связан с Фантомная строка?")
+
+    resumed = await _reply(graph, reply)
+    assert "Фантомная строка" not in resumed.values["draft"]
+    assert not any(gap.startswith("link_unresolved:") for gap in resumed.values.get("gaps", []))
+    assert parser.trace_calls == []
 
 
 async def test_a_link_target_that_is_a_metric_is_not_checked_against_the_trace() -> None:

@@ -2090,6 +2090,13 @@ def build_graph(
             chosen.get("via", "-"),
         )
         _resume_prior(state, WHY_DIRECTION_ASK, used=False)
+        link_note = ask.get("link_note")
+        saved_gaps = ask.get("link_gaps")
+        link_gaps = (
+            [gap for gap in saved_gaps if isinstance(gap, str) and gap]
+            if isinstance(link_note, str) and link_note and isinstance(saved_gaps, list)
+            else []
+        )
         messages.append({"role": "user", "content": text})
         job_id = str(state.get("job_id") or "")
         book_name = str(state.get("book_name") or "")
@@ -2109,7 +2116,11 @@ def build_graph(
                 catalog=catalog,
                 direction=direction,
                 mark_row=bool(ask.get("row_path")),
+                report_unresolved_link=not link_gaps,
             )
+        if link_note and link_gaps:
+            payload = first_with_note(payload, messages, link_note, link_gaps[0])
+            payload["gaps"].extend(link_gaps[1:])
         # Признак ``row_label`` (его ставит ``_influence_turn``) пишется в прошлые ходы так же,
         # как у пути строки без меню (``model_node``): одна запись, ``_prior_turn``.
         row_label = str(payload.pop("row_label", "") or "")
@@ -4135,6 +4146,7 @@ def build_graph(
         direction: str,
         mark_row: bool = False,
         link: list[tuple[str, str]] | None = None,
+        report_unresolved_link: bool = True,
     ) -> dict[str, Any]:
         """Ход по трассе: ``precedents`` — входы строки, ``dependents`` — строки, что её читают.
 
@@ -4275,7 +4287,7 @@ def build_graph(
             )
             text = f"{text}\n\n{link_text}"
             gaps = [*gaps, *link_gaps]
-        if direction == "precedents" and wants_link(question, op_labels):
+        if report_unresolved_link and direction == "precedents" and wants_link(question, op_labels):
             # Вторая сторона связи, которой нет среди строк книги, не пропадает молча.
             lost_text, lost_gaps = _link_unresolved(state, question)
             if lost_gaps:
@@ -4386,6 +4398,12 @@ def build_graph(
         direction = await _trace_direction(question, label, _op_labels(state))
         if not direction:
             ask = _ask_with_mode(why_direction_ask(origin, label), "why", then)
+            menu_text = why_direction_text(ask)
+            if wants_link(question, _op_labels(state)):
+                link_note, link_gaps = _link_unresolved(state, question)
+                if link_gaps:
+                    ask.update(link_note=link_note, link_gaps=link_gaps)
+                    menu_text = f"{link_note}\n\n{menu_text}"
             if mark_row:
                 # Меню пришло из пути строки: после ответа строка идёт в прошлые ходы.
                 ask["row_path"] = True
@@ -4394,7 +4412,7 @@ def build_graph(
                     state,
                     messages,
                     ask,
-                    why_direction_text(ask),
+                    menu_text,
                     job_id=job_id,
                     book_name=book_name,
                 ),
