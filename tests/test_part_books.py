@@ -151,9 +151,9 @@ async def test_the_book_budget_is_in_the_formula() -> None:
     one = settings.books_worst(1)
     # Список книг один раз читает основа: один показатель без книг уже включает его.
     assert settings.metric_list_worst(1) == (
-        settings.compare_books_worst(0)
-        + settings.parser_timeout_sec  # список книг
-        + 2 * settings.ranker_timeout_sec  # роутер и шаг «больше нет»
+        2 * settings.fas_wait_sec
+        + 3 * settings.parser_timeout_sec
+        + 5 * settings.ranker_timeout_sec  # тема, прошлый ход, имя, роутер, «больше нет»
     )
     assert one == (
         settings.parser_timeout_sec

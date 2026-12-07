@@ -256,33 +256,49 @@ class Settings(BaseSettings):
             return cls.model_fields[info.field_name].default
         return value
 
-    def compare_books_worst(self, books: int) -> float:
-        """Худший случай сравнения с ``books`` другими книгами, секунды.
-
-        Слагаемые: ``ratios`` по открытой и каждой другой книге (FAS_WAIT_SEC), список готовых
-        книг парсера один раз (PARSER_TIMEOUT_SEC), на каждую другую книгу поиск «в сборке»
-        (PARSER_TIMEOUT_SEC) и выбор CLM (RANKER_TIMEOUT_SEC), карточка метрики один раз
-        (``FasClient._call`` ждёт до FAS_WAIT_SEC), вопрос «продолжает ли вопрос прошлый» перед
-        роутером один раз (RANKER_TIMEOUT_SEC), разбор ответа на меню словами один раз
-        (RANKER_TIMEOUT_SEC: ход после паузы начинается с него, а дальше идёт как обычный),
-        одна страница каталога строк для меню «показатель или строка» (PARSER_TIMEOUT_SEC; книга
-        больше 1000 строк — ещё страницы, они не учтены).
-        """
+    def _compare_books_io(self, books: int) -> float:
+        """Ratios, карточка, список книг, поиск и одна страница строк для меню."""
         return (
-            (books + 1) * self.fas_wait_sec
-            + self.parser_timeout_sec
+            (books + 2) * self.fas_wait_sec
+            + 2 * self.parser_timeout_sec
             + books * (self.parser_timeout_sec + self.ranker_timeout_sec)
-            + self.fas_wait_sec
-            + 3 * self.ranker_timeout_sec
-            + self.parser_timeout_sec
         )
 
-    def compare_books_limit(self) -> int:
+    def compare_books_worst(
+        self,
+        books: int,
+        *,
+        catalog_cold: bool = True,
+        router_steps: int = 2,
+        menu_reply: bool = False,
+    ) -> float:
+        """Оценка одного хода, а не суммы хода и следующего ответа на меню.
+
+        В обычном ходе есть проверка темы. Роутер добавляет проверку прошлого хода,
+        выбор пути, один шаг «какой ещё показатель», пакет «назван ли» и холодный каталог FAS.
+        Выбор пути и шаг поиска могут стоить по два запроса CLM.
+        Ответ на меню получает отдельную блокировку: там только разбор ответа словами,
+        без проверки темы и нового выбора пути. При старте считаем холодный большой каталог.
+        """
+        base = self._compare_books_io(books)
+        if menu_reply or not self.router_enabled:
+            return base + self.ranker_timeout_sec
+        calls = 2 + int(bool(self.prior_turns)) + 2 * router_steps
+        return (
+            base
+            + calls * self.ranker_timeout_sec
+            + (self.fas_wait_sec if catalog_cold else 0)
+        )
+
+    def compare_books_limit(self, *, catalog_cold: bool = True, router_steps: int = 2) -> int:
         """Действующий лимит других книг: наибольшее n до ``compare_books_max``, при котором
         худший случай короче блокировки чата. 0 — сравнение книг выключено."""
         limit = 0
         for books in range(1, self.compare_books_max + 1):
-            if self.compare_books_worst(books) >= self.lock_ttl_sec:
+            estimate = self.compare_books_worst(
+                books, catalog_cold=catalog_cold, router_steps=router_steps
+            )
+            if estimate >= self.lock_ttl_sec:
                 break
             limit = books
         return limit
@@ -387,8 +403,8 @@ class Settings(BaseSettings):
     ) -> float:
         """Худший случай хода с ``metrics`` показателями в вопросе, секунды.
 
-        Основа — ход с одним показателем (``compare_books_worst(0)``: его ``ratios``, прошлый ход,
-        пакет проверки «назван ли», меню словами, карточка метрики, страница строк). Сверх неё:
+        Основа — I/O одного показателя и три запроса CLM (тема, прошлый ход, «назван ли»).
+        Бюджет сравнения книг сюда не входит: роутер и цикл учтены ниже. Сверх основы:
         - ``ratios`` остальных: один вызов на список и, если сервис спрашивает понятие (его
           ``needs_input`` не привязан к показателю), ещё по вызову на каждый из них —
           ``metrics`` вызовов (FAS_WAIT_SEC);
@@ -410,7 +426,8 @@ class Settings(BaseSettings):
         # Список готовых книг (PARSER_TIMEOUT_SEC) читается один раз: признак книги в вопросе
         # (``parts.has_book_sign``) срабатывает почти на любое «с / в / по + слово».
         return (
-            self.compare_books_worst(0)
+            self._compare_books_io(0)
+            + 3 * self.ranker_timeout_sec
             + self.parser_timeout_sec
             + calls * self.fas_wait_sec
             + (loops * steps + steps) * self.ranker_timeout_sec

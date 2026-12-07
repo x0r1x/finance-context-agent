@@ -1342,7 +1342,12 @@ def build_graph(
         одной не отменяет остальные. Разницу «другая − A» считает ``calculate`` (``_pair_delta``).
         Книги B ищутся только среди своих; открытая книга чата не меняется.
         """
-        limit = settings.compare_books_limit()
+        # Снимок до первого обращения к FAS: каталог, загруженный самим ходом, не тёплый.
+        catalog_size = (config.get("configurable") or {}).get("compare_catalog_size")
+        limit = settings.compare_books_limit(
+            catalog_cold=catalog_size is None,
+            router_steps=2 if catalog_size is None else _clm_steps(catalog_size),
+        )
         if limit == 0:
             return _compare_skipped(
                 metric,
@@ -1754,6 +1759,7 @@ def build_graph(
             variant,
             by_cell,
             missing_trace=not steps and bool(built["inputs"]),
+            steps=steps,
         )
         gaps: list[str] = list(note_gaps)
         parts = []
@@ -6500,6 +6506,15 @@ def build_graph(
 
     async def model_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
         _AXES_MEMO.set({})  # память осей живёт один узел хода
+        if not state.get("turn_messages"):
+            catalog_size = getattr(fas, "cached_metric_count", None)
+            config = {
+                **config,
+                "configurable": {
+                    **(config.get("configurable") or {}),
+                    "compare_catalog_size": catalog_size,
+                },
+            }
         was_open = bool(state.get("what_if_open"))
         if state.get("operator_labels") is None and not state.get("turn_messages"):
             found_labels, found_metrics = await _turn_labels(state, _owner(config))
@@ -9531,7 +9546,7 @@ def _why_components(row: dict[str, Any]) -> list[tuple[str, list[str], bool]] | 
 
     def take(name: str, cells: Any) -> None:
         found = groups.setdefault(name, [])
-        if not isinstance(cells, list):
+        if not isinstance(cells, list) or not cells:
             broken.add(name)
             return
         for cell in cells:
@@ -9589,11 +9604,12 @@ def _why_notes(
     by_cell: dict[str, dict[str, Any]],
     *,
     missing_trace: bool,
+    steps: list[dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Что осталось без разложения: строки ответа, gaps и подписи в них.
 
-    Период с другим вариантом расчёта и вход из ``components``, ячейки которого не названы
-    или не все подтверждены, — каждый своей строкой и своим gap.
+    Период с другим вариантом расчёта, вход из ``components`` и обязательный вход
+    из запасной трассы с неподтверждёнными ячейками — каждый своей строкой и своим gap.
     """
     lines: list[str] = []
     gaps: list[str] = []
@@ -9628,8 +9644,20 @@ def _why_notes(
                 period=period,
             )
         row_cells = {str(cell) for cell in row.get("cell_ids") or []}
-        for name, cells, broken in groups or []:
+        if groups is None:
+            roles = _why_required_trace_roles(steps or [])
+            required = (
+                (str(step.get("concept") or "*"), *_why_trace_cells(row, step, by_cell))
+                for step in steps or []
+                if step.get("role") in roles
+            )
+            inputs = ((name, cells, False, missing) for name, cells, missing in required)
+        else:
+            inputs = ((name, cells, broken, []) for name, cells, broken in groups)
+        for name, cells, broken, missing in inputs:
             problems = [_why_cell_problem(cell, row, row_cells, by_cell) for cell in cells]
+            if missing:
+                problems.append("missing_trace_cells")
             if broken:
                 problems.append("malformed")
             elif not cells:
@@ -9662,16 +9690,40 @@ def _why_notes(
     return lines, gaps, labels
 
 
-def _why_input_cells(
-    row: dict[str, Any], step: dict[str, Any], by_cell: dict[str, dict[str, Any]]
-) -> list[dict[str, Any]]:
-    """Цитаты входа за период строки: ячейки шага трассы, которые есть и в строке ``ratios``."""
+def _why_required_trace_roles(steps: list[dict[str, Any]]) -> tuple[str, ...]:
+    """Единственный шаг one_of — уже выбранный сервисом вход, а не список альтернатив."""
+    if sum(step.get("role") == "one_of" for step in steps) == 1:
+        return ("all_of", "one_of")
+    return ("all_of",)
+
+
+def _why_trace_cells(
+    row: dict[str, Any],
+    step: dict[str, Any],
+    by_cell: dict[str, dict[str, Any]],
+    *,
+    required: bool = True,
+) -> tuple[list[str], list[str]]:
+    """Ячейки шага в строке и ячейки обязательного входа, пропущенные общей трассой."""
     step_cells = {str(cell) for cell in step.get("cell_ids") or []}
-    return [
-        by_cell[cell_id]
-        for cell_id in (str(cell) for cell in row.get("cell_ids") or [])
-        if cell_id in step_cells and cell_id in by_cell
-    ]
+    binding_key, row_key = step.get("binding_key"), step.get("row_key")
+    traced: list[str] = []
+    missing: list[str] = []
+    for cell in row.get("cell_ids") or []:
+        cell_id = str(cell)
+        if cell_id in step_cells:
+            traced.append(cell_id)
+        elif required and (citation := by_cell.get(cell_id)):
+            # Привязка точнее физической строки; по строке сверяем, только когда ключа нет.
+            citation_key = citation.get("binding_key")
+            same_input = (
+                binding_key == citation_key
+                if binding_key and citation_key
+                else row_key and row_key == citation.get("row_key")
+            )
+            if same_input:
+                missing.append(cell_id)
+    return traced, missing
 
 
 def _why_table(
@@ -9709,6 +9761,7 @@ def _why_table(
     cells: set[str] = set()
     keys: set[str] = set()
     # По строке: столбец → (цитаты, ``None`` вместо неподтверждённой; нужен ли период у чисел).
+    required_roles = _why_required_trace_roles(steps)
     filled: list[dict[int, tuple[list[dict[str, Any] | None], bool]]] = []
     for row, groups in rows:
         found: dict[int, tuple[list[dict[str, Any] | None], bool]] = {}
@@ -9717,18 +9770,21 @@ def _why_table(
             for index, (_name, step) in enumerate(columns):
                 if step is None:
                     continue
-                inputs = row_cells.intersection(str(cell) for cell in step.get("cell_ids") or [])
+                inputs, missing = _why_trace_cells(
+                    row, step, by_cell, required=step.get("role") in required_roles
+                )
                 cells.update(inputs)
                 if inputs and step.get("binding_key"):
                     keys.add(str(step["binding_key"]))
-                items = _why_input_cells(row, step, by_cell)
+                items = [by_cell[cell_id] for cell_id in inputs if cell_id in by_cell]
                 entries: list[dict[str, Any] | None] = []
                 for item in items:
                     if _citation_state(item, row) in ("no_period", "foreign"):
                         entries.append(None)
                     elif _citation_value(item) is not None:
                         entries.append(item)
-                found[index] = (entries, len(items) > 1)
+                entries.extend(None for _ in missing)
+                found[index] = (entries, len(items) + len(missing) > 1)
         else:
             for name, group, broken in groups:
                 cells.update(row_cells.intersection(group))

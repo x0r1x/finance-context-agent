@@ -230,7 +230,11 @@ async def test_three_other_books_each_pass_the_checks_on_their_own(
         _values(METRIC, {"2026": 2.1, "2027": 2.7}, variant="ltm"), build="bk-b"
     )
     with caplog.at_level(logging.INFO):
-        snap = await _ask(fas, "Сравни DSCR с ghost.xlsx, old.xlsx и new.xlsx")
+        snap = await _ask(
+            fas,
+            "Сравни DSCR с ghost.xlsx, old.xlsx и new.xlsx",
+            settings=Settings(_env_file=None, router_enabled=True, lock_ttl_sec=1200),
+        )
     text = snap.values["draft"]
     assert "| Период | base.xlsx | ghost.xlsx | ghost.xlsx − A | % ghost.xlsx |" in text
     assert "old.xlsx − A" in text
@@ -257,10 +261,27 @@ async def test_more_books_than_the_limit_are_refused_without_calls(
     question = "Сравни DSCR с old.xlsx alt.xlsx new.xlsx extra.xlsx last.xlsx"
     with caplog.at_level(logging.INFO):
         snap = await _ask(fas, question)
-    assert "Сравниваю не больше 4 книг с открытой: назовите не больше 4." in snap.values["draft"]
+    assert "Сравниваю не больше 1 книг с открытой: назовите не больше 1." in snap.values["draft"]
     assert f"compare_sides:{METRIC}" in snap.values["gaps"]
     assert [call["job_id"] for call in fas.ratio_calls] == [A]
     assert "compare skipped reason=too_many_books count=5" in _infos(caplog)
+
+
+async def test_a_warm_large_catalog_admits_two_other_books_but_a_cold_one_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    question = "Сравни DSCR с old.xlsx и alt.xlsx"
+    fas = _fas()
+    cold = await _ask(fas, question)
+    assert "Сравниваю не больше 1" in cold.values["draft"]
+    assert [call["job_id"] for call in fas.ratio_calls] == [A]
+
+    fas = _fas()
+    # Реальный клиент экспонирует размер только если каталог был прогрет до начала хода.
+    monkeypatch.setattr(fas, "cached_metric_count", 36, raising=False)
+    warm = await _ask(fas, question)
+    assert "Сравниваю не больше" not in warm.values["draft"]
+    assert [call["job_id"] for call in fas.ratio_calls] == [A, B, C]
 
 
 async def test_the_limit_is_a_setting(caplog: pytest.LogCaptureFixture) -> None:
@@ -282,7 +303,7 @@ async def test_the_effective_limit_follows_the_timeouts() -> None:
         "Сравни DSCR с old.xlsx alt.xlsx new.xlsx",
         settings=Settings(_env_file=None, router_enabled=True, ranker_timeout_sec=150),
     )
-    assert "Сравниваю не больше 1 книг с открытой: назовите не больше 1." in snap.values["draft"]
+    assert "Сравнение с другими книгами выключено" in snap.values["draft"]
     assert [call["job_id"] for call in fas.ratio_calls] == [A]
 
 
@@ -309,13 +330,13 @@ async def test_the_name_of_the_open_book_is_not_another_book(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     fas = _fas()
-    question = "Сравни DSCR base.xlsx с old.xlsx alt.xlsx new.xlsx extra.xlsx"
+    question = "Сравни DSCR base.xlsx с old.xlsx"
     with caplog.at_level(logging.INFO):
         snap = await _ask(fas, question)
-    # Четыре других книги при лимите 4: base.xlsx в счёт не идёт.
+    # Одна другая книга при лимите 1: base.xlsx в счёт не идёт.
     assert not [line for line in _infos(caplog) if "too_many_books" in line]
-    assert [call["job_id"] for call in fas.ratio_calls] == [A, B, C, D, E]
-    assert len(_step(snap)["others"]) == 4
+    assert [call["job_id"] for call in fas.ratio_calls] == [A, B]
+    assert len(_step(snap)["others"]) == 1
 
 
 # --- Поиск книги B --------------------------------------------------------------------------
@@ -636,7 +657,12 @@ async def test_warnings_of_book_b_are_kept_and_marked_with_its_job() -> None:
 
 async def test_a_second_name_of_the_same_book_is_said() -> None:
     fas = _fas()
-    snap = await _ask(fas, "Сравни DSCR с old.xlsx и q1-old.xlsx", jobs={**NAMES, B: "q1-old.xlsx"})
+    snap = await _ask(
+        fas,
+        "Сравни DSCR с old.xlsx и q1-old.xlsx",
+        jobs={**NAMES, B: "q1-old.xlsx"},
+        settings=Settings(_env_file=None, router_enabled=True, lock_ttl_sec=1000),
+    )
     assert "q1-old.xlsx — та же книга, что old.xlsx." in snap.values["draft"]
     assert f"compare_sides:{METRIC}" in snap.values["gaps"]
     assert [call["job_id"] for call in fas.ratio_calls] == [A, B]

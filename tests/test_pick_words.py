@@ -338,18 +338,12 @@ async def test_the_confirmation_of_a_metric_is_not_read_by_words() -> None:
 
 
 def test_the_words_question_is_counted_in_the_worst_case_of_a_turn() -> None:
-    settings = Settings(_env_file=None)
-    without = (
-        2 * settings.fas_wait_sec
-        + settings.parser_timeout_sec
-        + (settings.parser_timeout_sec + settings.ranker_timeout_sec)
-        + settings.fas_wait_sec
-        + settings.ranker_timeout_sec
-        + settings.ranker_timeout_sec  # «назван ли показатель» после роутера
+    settings = Settings(_env_file=None, router_enabled=True)
+    without = 3 * settings.fas_wait_sec + 3 * settings.parser_timeout_sec
+    # Под отдельной блокировкой: один CLM на поиск книги и один на ответ словами.
+    assert settings.compare_books_worst(1, menu_reply=True) == (
+        without + 2 * settings.ranker_timeout_sec
     )
-    # Разбор ответа словами (CLM) и страница каталога строк для меню «показатель или строка».
-    extra = settings.ranker_timeout_sec + settings.parser_timeout_sec
-    assert settings.compare_books_worst(1) - without == extra
 
 
 def test_the_floor_is_a_setting_with_a_default(monkeypatch: pytest.MonkeyPatch) -> None:

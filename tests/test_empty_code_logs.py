@@ -47,6 +47,7 @@ async def test_compare_other_failed_on_a_ready_books_list_prints_a_dash(
             books._fas(),
             "Сравни DSCR с ghost.xlsx, old.xlsx и new.xlsx",
             list_error=ParserError(503, ""),
+            settings=books.Settings(_env_file=None, router_enabled=True, lock_ttl_sec=1200),
         )
     assert "compare other failed reason=parser status=503 code=-" in _lines(caplog)
 
