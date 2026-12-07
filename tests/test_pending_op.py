@@ -123,6 +123,8 @@ async def test_degraded_and_needs_input_bind_the_book() -> None:
         values = await _state(graph, "librechat", "alice")
         assert values.get("job_id") == "job-ready"
         assert "Парсер не смог разобрать" not in _reply(response)
+        codes = [item.get("code") for item in response.json()["warnings"]]
+        assert final in codes
 
 
 @pytest.mark.asyncio
@@ -163,8 +165,8 @@ async def test_stream_emits_stage_chunks_then_done() -> None:
 
     parser = FakeParser()
     parser.upload_ids = {"book.xlsx": "job-slow"}
-    parser.upload_status = "queued"
-    parser.status_script = ["running"]
+    parser.upload_status = "running"
+    parser.status_script = ["layout", "running"]
     parser.gate = asyncio.Event()
     app, _graph = _app(parser, ScriptedModel().push_text("Хорошо."), _settings(op_wait_sec=2))
     body_json = json.dumps(
@@ -242,6 +244,10 @@ async def test_stream_emits_stage_chunks_then_done() -> None:
         if frame["choices"][0]["delta"].get("content")
     ]
     assert len(contents) >= 2
+    joined = "".join(contents)
+    # Итоговый кадр не начинает заново фразу, которая уже ушла как прогресс.
+    assert not any(contents[-1].startswith(earlier) for earlier in contents[:-1] if earlier)
+    assert "разбираю листы" in joined
     assert body.rstrip().endswith("data: [DONE]")
     assert frames[-1]["choices"][0]["finish_reason"] == "stop"
     assert "через минуту" not in body
@@ -287,6 +293,91 @@ async def test_sse_resumes_with_last_event_id_and_stops_at_the_deadline() -> Non
     async for _item in follow_sse(stuck, started + 0.05):
         pass
     assert time.monotonic() - started < 1
+
+
+def test_a_finished_load_is_not_reported_as_a_finished_calculation() -> None:
+    decision = decide_pending(
+        make_op("fas_load", job_id="job-1", op_id="op-1", started_at=1.0),
+        {"status": "succeeded"},
+        "",
+        book_name="Книга",
+        job_id="job-1",
+        router_kind=None,
+        router_on=False,
+    )
+    assert decision.clear is False
+    assert "Расчёт готов" not in decision.line
+
+
+@pytest.mark.asyncio
+async def test_router_pending_fetches_a_ready_analysis_with_the_stored_key() -> None:
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
+    from finance_context_agent.graph import build_graph
+    from finance_context_agent.settings import Settings
+    from finance_context_agent.turn import run_config
+    from tests.fakes import FakeRanker, ScriptedModel
+
+    fas = _fas(_analysis([_ratio("2015", 1.5)]))
+    fas.op_status = "succeeded"
+    ranker = FakeRanker().push("books", {"books": 0.95, "other": 0.01}).push_route(
+        "pending",
+        kind_probabilities={"pending": 0.9, "other": 0.05, "metric": 0.05},
+        metric="dscr",
+        loop=False,
+    ).push_metric("dscr", {"dscr": 0.9, "icr": 0.05})
+    parser = FakeParser()
+    registry = MemoryBookRegistry({owner_key("local", "local"): [JOB]})
+    graph = build_graph(
+        parser,
+        ScriptedModel(),
+        InMemorySaver(),
+        Settings(_env_file=None, router_enabled=True),
+        registry=registry,
+        ranker=ranker,
+        fas=fas,
+    )
+    stored = make_op(
+        "analysis",
+        job_id=JOB,
+        op_id="op-1",
+        started_at=time.time(),
+        idempotency_key="stored-key",
+        for_question=QUESTION,
+    )
+    config = run_config("t")
+    await graph.aupdate_state(
+        config,
+        {"pending_op": stored, "job_id": JOB, "book_name": "book"},
+        as_node="check",
+    )
+    await graph.ainvoke(new_turn_input("ну что, посчитал?", JOB), config, durability="sync")
+    state = await graph.aget_state(config)
+    assert fas.ratio_calls
+    assert fas.ratio_calls[-1]["key"] == "stored-key"
+    draft = str(state.values.get("draft") or "")
+    assert "1,5" in draft or "1.5" in draft
+    assert state.values.get("pending_op") in ({}, None)
+
+
+@pytest.mark.asyncio
+async def test_a_ready_book_keeps_its_full_name() -> None:
+    from finance_context_agent.turn import run_config
+
+    title = "Модель готова v2.xlsx"
+    parser = FakeParser()
+    graph = _graph(None, None, parser=parser)
+    config = run_config("t")
+    stored = make_op("book_build", job_id=JOB, started_at=time.time())
+    await graph.aupdate_state(
+        config,
+        {"pending_op": stored, "job_id": JOB, "book_name": title},
+        as_node="check",
+    )
+    await graph.ainvoke(new_turn_input("", JOB), config, durability="sync")
+    state = await graph.aget_state(config)
+    assert state.values.get("book_name") == title
 
 
 def test_router_off_does_not_deliver_a_ready_book_for_a_question() -> None:

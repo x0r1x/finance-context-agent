@@ -5274,6 +5274,41 @@ def build_graph(
                 return {**result, "turn_prior": prior}
             return result
 
+        async def _ready_analysis(op: dict[str, Any], decision: Any) -> dict[str, Any] | None:
+            """Готовый расчёт по виду pending: тот же ключ, не фраза «расчёт готов»."""
+            view = dict(state.get("pending_view") or {})
+            if not (
+                decision.clear
+                and decision.stop
+                and decision.cancel != "ask"
+                and op.get("kind") == "analysis"
+                and str(view.get("status") or "") == "succeeded"
+                and op.get("idempotency_key")
+            ):
+                return None
+            replay_q = str(op.get("for_question") or question)
+            state["_replay_analysis_key"] = str(op["idempotency_key"])
+            state["question"] = replay_q
+            followed = await _rules_turn(
+                state,
+                messages,
+                question=replay_q,
+                job_id=job_id or str(op.get("job_id") or ""),
+                book_name=book_name,
+                prior_user=prior_user,
+                prior_answer=prior_answer,
+                owner=owner,
+                config=config,
+                catalog=None,
+            )
+            if followed is None:
+                return None
+            if "pending_op" not in followed and not followed.get("ask"):
+                followed["pending_op"] = {}
+                log_pending("closed", op, status="succeeded")
+            followed["_pending_done"] = True
+            return followed
+
         logger.info(
             "router choice kind=%s kind_top=%.2f kind_second=%.2f then=%s "
             "metric=%s metric_top=%.2f more=%s kind_act=%s",
@@ -5297,6 +5332,9 @@ def build_graph(
                 router_kind=PENDING_KIND,
                 router_on=True,
             )
+            ready_calc = await _ready_analysis(dict(state.get("pending_op") or {}), decision)
+            if ready_calc is not None:
+                return carried(ready_calc)
             if decision.log_verb:
                 log_pending(decision.log_verb, dict(state["pending_op"]), **decision.log_extra)
             answered_pending = _apply_pending_decision(state, decision, question=question)
@@ -6852,9 +6890,8 @@ def build_graph(
             op_job = str(op.get("job_id") or "")
             if op.get("kind") == "book_build" and op_job:
                 payload["job_id"] = op_job
-                label = decision.line.split(" готова", 1)[0].removeprefix("Книга ").strip()
-                if label:
-                    payload["book_name"] = label
+                if decision.book_name:
+                    payload["book_name"] = decision.book_name
         return payload
 
     def _attach_pending_line(payload: dict[str, Any], decision: Any) -> dict[str, Any]:

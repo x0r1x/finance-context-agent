@@ -265,20 +265,27 @@ async def _relay(
     token: str,
 ) -> AsyncIterator[str]:
     """Прогресс, пока ход ещё идёт, затем итоговые кадры. Блокировка живёт до ``[DONE]``."""
+    sent = [first]
     try:
         yield _progress_frame(first)
         while True:
             item = await queue.get()
             if item is end_marker():
                 break
+            sent.append(str(item))
             yield _progress_frame(str(item))
         result = await task
         completion = result if isinstance(result, dict) else None
         if completion is None:
             return
         message = completion["choices"][0]["message"]["content"]
+        for earlier in reversed(sent):
+            if earlier and message.startswith(earlier):
+                message = message[len(earlier):]
+                break
         base = _chunk_base(completion)
-        yield _frame(base, {"role": "assistant", "content": message}, None)
+        if message:
+            yield _frame(base, {"role": "assistant", "content": message}, None)
         yield _frame(base, {}, "stop")
         yield "data: [DONE]\n\n"
     finally:
@@ -381,6 +388,7 @@ async def _run_locked(
     graph = request.app.state.graph
     completion: dict[str, Any] | None = None
     existing_op: dict[str, Any] = {}
+    taken: _Taken | None = None
     if attachments or text.strip() == "":
         peeked = await graph.aget_state(config)
         existing_op = dict((getattr(peeked, "values", None) or {}).get("pending_op") or {})
@@ -441,6 +449,11 @@ async def _run_locked(
                 )
                 logger.info("turn abandoned: new question replaces the unfinished one")
             payload = decide_input(snapshot, text, job_id, history)
+            if taken is not None and taken.warnings and isinstance(payload, dict):
+                payload["warnings"] = [
+                    *list(payload.get("warnings") or []),
+                    *taken.warnings,
+                ]
             op = dict((getattr(snapshot, "values", None) or {}).get("pending_op") or {})
             if op:
                 payload["pending_view"] = await _pending_view(request, identity, op)
@@ -782,6 +795,7 @@ async def _wait_for_job(
     deadline = started + settings.op_wait_sec
     stage = str(status or "")
     polls = 0
+    shown = stage
     if status not in _FINAL_STATUSES:
         note_progress(still_working_text(stage or "queued", started_at, kind="book_build"))
     status, stage = await _read_job_events(
@@ -798,6 +812,9 @@ async def _wait_for_job(
         body = await parser.get_job(job_id)
         status = body.get("status") if isinstance(body, dict) else status
         stage = str((body.get("stage") if isinstance(body, dict) else "") or status or "")
+        if stage != shown and status not in _FINAL_STATUSES:
+            note_progress(still_working_text(stage or "queued", started_at, kind="book_build"))
+            shown = stage
         polls += 1
         if once:
             break

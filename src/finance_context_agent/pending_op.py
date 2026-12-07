@@ -37,7 +37,6 @@ _RUNNING = frozenset({"queued", "running"})
 # Вид роутера: текст для CLM записан в §8, в прогоне router_eval его не было.
 PENDING_KIND = "pending"
 PENDING_TEXT = "вопрос про незаконченную операцию: статус, результат или отмена"
-PENDING_LABEL = "незаконченная операция"
 # Подтверждение отмены — пауза рядом с route_pick, не поле route и не вид роутера.
 PENDING_CANCEL = "pending_cancel"
 
@@ -199,6 +198,8 @@ class PendingDecision:
     line: str = ""
     clear: bool = False
     cancel: str = ""  # ask | unsupported | ""
+    # Имя книги для привязки. Не вырезаем его из фразы: в названии файла бывает «готова».
+    book_name: str = ""
     warnings: list[dict[str, Any]] = field(default_factory=list)
     log_verb: str = ""
     log_extra: dict[str, object] = field(default_factory=dict)
@@ -313,6 +314,14 @@ def _failed_line(kind: str, view: dict[str, Any]) -> str:
 
 def _deliver(kind: str, name: str, view: dict[str, Any], status: str) -> PendingDecision:
     warnings: list[dict[str, Any]] = []
+    if kind == "fas_load":
+        # Загрузка кончилась, решение ещё не отправлено. Стирать операцию рано.
+        return PendingDecision(
+            stop=True,
+            line="Книга загружена, выбор ещё не записан.",
+            log_verb="checked",
+            log_extra={"status": status},
+        )
     if kind == "book_build":
         line = f"Книга {name} готова."
         body = view.get("body") if isinstance(view.get("body"), dict) else None
@@ -320,8 +329,16 @@ def _deliver(kind: str, name: str, view: dict[str, Any], status: str) -> Pending
         if warning is not None:
             warnings.append(warning)
             line = f"{line} Предупреждение парсера: {warning.get('message') or warning['code']}."
-    else:
-        line = "Расчёт готов."
+        return PendingDecision(
+            stop=True,
+            line=line,
+            clear=True,
+            book_name=name,
+            warnings=warnings,
+            log_verb="closed",
+            log_extra={"status": status},
+        )
+    line = "Расчёт готов."
     return PendingDecision(
         stop=True,
         line=line,
