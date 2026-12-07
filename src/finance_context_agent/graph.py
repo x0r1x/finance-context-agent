@@ -28,6 +28,7 @@ from finance_context_agent.anchors import (
     axis_keys,
     choose_anchor,
     month_named,
+    period_phrases,
     strip_month_phrase,
 )
 from finance_context_agent.calculate import calculate
@@ -101,6 +102,7 @@ from finance_context_agent.period_ask import (
     answer_ask,
     axes_failure,
     book_threshold_reply,
+    period_question,
     period_scope,
     plan_ask,
 )
@@ -972,8 +974,10 @@ def build_graph(
                     "period_ask", spoken(reply, NUMBER.findall(reply), gaps=reply_gaps)
                 )
         # Месяц с годом («в октябре 2027») — один период, а не «весь 2027» плюс месяц.
+        period_text = period_question(question, subjects)
         targets = _periods_in_question(
-            strip_month_phrase(question) if scope.keys and month_named(question) else question,
+            strip_month_phrase(period_text) if scope.keys and month_named(period_text)
+            else period_text,
             rows,
         )
         if scope.keys:
@@ -1049,7 +1053,7 @@ def build_graph(
                 *outcome.calculations,
                 literals_calculation(outcome.literals),
             ]
-            ask_gaps = outcome.gaps
+            ask_gaps.extend(outcome.gaps)
         why_gaps: list[str] = []
         if compare:
             # Имя открытой книги среди названных — не «другая» книга.
@@ -3090,7 +3094,8 @@ def build_graph(
                     # Текст про период целиком написал код: его числа — из вопроса и потолка.
                     labels=NUMBER.findall(reply),
                 )
-        asks_period = await _asks_period(question, job_id) or bool(scope.keys)
+        period_text = period_question(question, subjects)
+        asks_period = await _asks_period(period_text, job_id) or bool(scope.keys)
         series_by_row: dict[str, list[tuple[str, str | None]]] = {}
         raw: list[dict[str, Any]] = []
         kept: list[dict[str, Any]] = []
@@ -3109,7 +3114,7 @@ def build_graph(
                 dropped.append(row_label)
                 continue
             if _own_axis(row):
-                keys, missed = await _period_keys(question, [row], job_id, scope.keys)
+                keys, missed = await _period_keys(period_text, [row], job_id, scope.keys)
                 if missed or not keys:
                     logger.info(
                         "row read period_miss keys=%d missed=%s",
@@ -3604,7 +3609,19 @@ def build_graph(
                     catalog=catalog,
                     state=state,
                 )
-            # Строка из меню пропала из книги (книгу пересобрали): ищем по словам, как без меню.
+            if row_place is not None:
+                logger.warning("row chosen from menu missing reason=selected_place_gone")
+                return _spoken(
+                    messages,
+                    "Строки больше нет в выбранном месте. Задайте вопрос заново, "
+                    "чтобы выбрать место в обновлённой книге.",
+                    steps=steps,
+                    job_id=job_id,
+                    book_name=book_name,
+                    evidence=evidence,
+                    gaps=["row_place_missing"],
+                )
+            # Для подтверждения подписи, а не места, допустимо повторить поиск по словам.
             logger.warning("row chosen from menu missing fallback=search")
         asked = dual_clarification(question, catalog) if catalog else ""
         if asked:
@@ -4170,7 +4187,13 @@ def build_graph(
         ответе до ``trace_chain_rows``, значения читаются не у большего числа строк, чем
         ``max_dependent_rows``: время хода то же, что без цепочки.
         """
-        op_labels = _op_labels(state)
+        op_labels = [*_op_labels(state), _catalog_label(catalog, origin) or ""]
+        scoped_question = period_question(question, op_labels)
+        scoped = bool(
+            PERIOD_TOKEN.search(scoped_question)
+            or period_phrases(scoped_question)
+            or month_named(scoped_question)
+        )
         deep = direction == "precedents" and (
             wants_source_chain(question, op_labels)
             or bool(link)
@@ -4237,7 +4260,7 @@ def build_graph(
         # Значения читаются у первых строк, которым хватает бюджета; остальные строки цепочки
         # названы без чисел (их число ответ называет).
         readable = shown[: settings.max_dependent_rows]
-        for row in readable:
+        for row in ([] if scoped else readable):
             key = str(row["row_key"])
             try:
                 observed = await parser.get_observations(
@@ -4282,7 +4305,7 @@ def build_graph(
             origin_label=_catalog_label(catalog, origin) or origin,
             deep_depth=depth if deep else 0,
         )
-        if deep and len(shown) > len(readable):
+        if not scoped and deep and len(shown) > len(readable):
             logger.info("trace chain values skipped rows=%d", len(shown) - len(readable))
             text = (
                 f"{text}\n\nЗначения прочитаны у {len(readable)} из {len(shown)} строк цепочки, "
@@ -4306,6 +4329,13 @@ def build_graph(
             logger.info("why ranking unsupported direction=%s", direction)
             text = f"{text}\n\n{RANKING_NOTE}"
             gaps = [*gaps, RANKING_GAP]
+        if scoped:
+            logger.info("trace period skipped reason=row_level_trace direction=%s", direction)
+            text = (
+                "Граф показывает зависимости всей строки, а не выбранного периода. "
+                "За указанный период подтвердить их нельзя.\n\n" + text
+            )
+            gaps = [*gaps, "trace:period_unverified"]
         answer = finish(
             text,
             gaps,
@@ -4444,20 +4474,47 @@ def build_graph(
         rows: list[dict[str, Any]],
         sign: int,
         catalog: list[dict[str, Any]],
+        question: str,
     ) -> dict[str, Any]:
         """«Почему A меньше (больше) B» про две строки: значения, разница, входы обеих (шаг 9).
 
         Причин ответ не выдумывает: он показывает значения по общим периодам, разницу
         (``calculate``, ``_pair_delta``), проверяет посылку («меньше») по значениям и по данным
         трасс входов называет общие входы и входы только одной строки. Вызовов парсера: значения
-        и трасса на каждую из двух строк (4, ``PARSER_TIMEOUT_SEC`` каждый), один ход строки.
+        и трасса на каждую из двух строк (до 4, ``PARSER_TIMEOUT_SEC`` каждый), плюс разбор
+        периода словами, только если он спрошен.
         """
         evidence = list(state.get("evidence") or [])
         names = [" ".join(str(row.get("label") or "").split()) for row in rows]
         keys = [str(row.get("row_key") or "") for row in rows]
-        gaps: list[str] = []
-        lines: list[str] = []
-        calculations: list[dict[str, Any]] = []
+        scope = await period_scope(
+            question,
+            parser=parser,
+            job_id=job_id,
+            chooser=_anchor_chooser,
+            axis_ids=[str(axis) for row in rows for axis in (row.get("axis_ids") or [])],
+            labels=names,
+            axes_reader=_book_axes,
+        )
+        if scope.reply:
+            return _spoken(
+                messages,
+                scope.reply,
+                steps=list(state.get("steps") or []),
+                job_id=job_id,
+                book_name=book_name,
+                evidence=evidence,
+                gaps=scope.gaps,
+                calculations=[literals_calculation([scope.reply])],
+            )
+        period_text = period_question(question, names)
+        if scope.keys and month_named(period_text):
+            period_text = strip_month_phrase(period_text)
+        gaps: list[str] = list(scope.gaps)
+        lines: list[str] = [scope.note] if scope.note else []
+        calculations: list[dict[str, Any]] = (
+            [literals_calculation([scope.note])] if scope.note else []
+        )
         values: list[dict[str, dict[str, Any]]] = []
         for row, name, key in zip(rows, names, keys, strict=True):
             by_period: dict[str, dict[str, Any]] = {}
@@ -4476,13 +4533,28 @@ def build_graph(
                 continue
             for item in _observation_items(observed):
                 stamped = _stamp(item, row)
-                evidence.append(stamped)
                 period = str(stamped.get("period_id") or "")
                 if period and _full_value(_shown_value(stamped)) is not None:
                     by_period.setdefault(period, stamped)
             values.append(by_period)
-        text_parts: list[str] = []
+        targets = _periods_in_question(
+            period_text, [item for side in values for item in side.values()]
+        )
         common = [period for period in values[0] if period in values[1]]
+        scoped = bool(targets or scope.keys)
+        if scoped:
+            wanted = set(scope.keys).union(pid for _label, ids in targets for pid in ids)
+            common = [period for period in common if period in wanted]
+            confirmed = set(common)
+            missing = [label for label, ids in targets if not confirmed.intersection(ids)]
+            missing.extend(key for key in scope.keys if key not in confirmed and key not in missing)
+            if missing:
+                note = f"Нет значений обеих строк за: {', '.join(missing)}."
+                lines.append(note)
+                calculations.append(literals_calculation([note]))
+                gaps.extend(f"period_absent:{label}" for label in missing)
+        evidence.extend(side[period] for period in common for side in values)
+        text_parts: list[str] = []
         for name, by_period in zip(names, values, strict=True):
             if not by_period and "compare_rows:read_failed" not in gaps:
                 lines.append(f"У строки «{name}» значений нет: сравнивать нечего.")
@@ -4491,7 +4563,10 @@ def build_graph(
             pass
         elif not common:
             logger.info("compare rows skipped reason=no_common_period")
-            lines.append("Общих периодов у этих строк нет: сравнить значения нельзя.")
+            lines.append(
+                "За запрошенный период сравнить значения нельзя." if scoped
+                else "Общих периодов у этих строк нет: сравнить значения нельзя."
+            )
             gaps.append("compare_rows:no_common_period")
         else:
             word = "меньше" if sign < 0 else "больше"
@@ -4524,7 +4599,14 @@ def build_graph(
             text_parts.extend(["\n".join(table), "\n".join(verdicts)])
         # Входы обеих строк по данным трассы: что общее, что только у одной.
         reached: list[dict[str, str]] = []
-        for key, name in zip(keys, names, strict=True):
+        if scoped and common:
+            lines.append(
+                "Входы ниже относятся ко всей строке, а не к выбранному периоду. "
+                "За этот период граф их не подтверждает."
+            )
+            gaps.append("trace:period_unverified")
+        trace_rows = list(zip(keys, names, strict=True)) if not scoped or common else []
+        for key, name in trace_rows:
             document, walked, failed = await _fetch_trace(
                 job_id, key, "precedents", settings.dependent_depth
             )
@@ -4544,7 +4626,7 @@ def build_graph(
             if walked["unexpanded"] or walked["stopped"] not in ("input", "leaf"):
                 lines.append(f"Обход входов «{name}» неполный: названо то, до чего он дошёл.")
                 gaps.append("compare_rows:trace_partial")
-        if reached[0] and reached[1]:
+        if len(reached) == 2 and all(reached):
             shared = [label for key, label in reached[0].items() if key in reached[1]]
             lines.append(
                 f"Общие входы: {', '.join(shared)}." if shared else "Общих входов в трассах нет."
@@ -4602,6 +4684,7 @@ def build_graph(
                     rows=ordered_rows,
                     sign=sign,
                     catalog=catalog,
+                    question=question,
                 )
                 return answer, catalog
             logger.info("compare rows skipped reason=rows_named count=%d", len(ordered_rows))

@@ -204,12 +204,14 @@ THRESHOLD_WORDS = re.compile(
     r"допущен\w*|assumption\w*|target|floor|минимальн\w*\s+\w+\s+из)(?!\w)",
     re.IGNORECASE,
 )
+# Разделители тысяч — пробелы, в том числе неразрывные.
+_THRESHOLD_VALUE = r"[-−]?(?:\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?:[.,]\d+)?"
 _NUMBER_AFTER = re.compile(
-    r"^\s*(?:чем\s+|порога\s+|значения\s+|than\s+)?(-?\d+(?:[.,]\d+)?)\s*(%|x|х|раз)?(?!\w)",
+    rf"^\s*(?:чем\s+|порога\s+|значения\s+|than\s+)?({_THRESHOLD_VALUE})\s*(%|x|х|раз)?(?!\w)",
     re.IGNORECASE,
 )
 _THRESHOLD_NUMBER = re.compile(
-    r"(?<!\w)(?:порог\w*|threshold|limit\w*|лимит\w*)\s*(?:=|:|—|-)?\s*(-?\d+(?:[.,]\d+)?)\s*"
+    rf"(?<!\w)(?:порог\w*|threshold|limit\w*|лимит\w*)\s*(?:=|:|—|-)?\s*({_THRESHOLD_VALUE})\s*"
     r"(%|x|х|раз)?(?!\w)",
     re.IGNORECASE,
 )
@@ -235,10 +237,11 @@ class Condition:
     percent: bool = False
     start: int = 0
     end: int = 0
+    number_span: tuple[int, int] | None = None
 
 
 def _clean(number: str) -> str | None:
-    return fold_decimal(number.replace("−", "-"))
+    return fold_decimal(number.replace("−", "-").replace("\u202f", ""))
 
 
 def _condition_at(question: str, op: str, match: re.Match[str]) -> Condition:
@@ -253,12 +256,13 @@ def _condition_at(question: str, op: str, match: re.Match[str]) -> Condition:
         return Condition(
             op, _clean(number.group(1)), SOURCE_QUESTION, percent=number.group(2) == "%",
             start=match.start(), end=match.end() + number.end(),
+            number_span=(match.end() + number.start(1), match.end() + number.end(1)),
         )
     anywhere = _THRESHOLD_NUMBER.search(question)
     if anywhere is not None:
         return Condition(
             op, _clean(anywhere.group(1)), SOURCE_QUESTION, percent=anywhere.group(2) == "%",
-            start=match.start(), end=match.end(),
+            start=match.start(), end=match.end(), number_span=anywhere.span(1),
         )
     if THRESHOLD_WORDS.search(question):
         phrase = re.split(r"[?.!;]", rest, maxsplit=1)[0].strip()
@@ -298,13 +302,18 @@ def detect_conditions(question: str) -> list[Condition]:
     if bare is not None:
         return [Condition(
             "", _clean(bare.group(1)), SOURCE_QUESTION, percent=bare.group(2) == "%",
-            start=bare.start(), end=bare.end(),
+            start=bare.start(), end=bare.end(), number_span=bare.span(1),
         )]
     if THRESHOLD_WORDS.search(question) and re.search(
         r"нарушает|нарушен|violat|breach", question, re.IGNORECASE
     ):
         return [Condition("", None, SOURCE_NONE)]
     return []
+
+
+def threshold_spans(question: str) -> list[tuple[int, int]]:
+    """Числовые пороги нельзя читать как годы. Позиции относятся к переданному тексту."""
+    return [span for condition in detect_conditions(question) if (span := condition.number_span)]
 
 
 def detect_condition(question: str) -> Condition | None:

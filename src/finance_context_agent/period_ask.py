@@ -26,6 +26,7 @@ from finance_context_agent.aggregates import (
     detect_aggregates,
     detect_conditions,
     periods_word,
+    threshold_spans,
     which_without_extremum,
 )
 from finance_context_agent.anchors import (
@@ -43,7 +44,7 @@ from finance_context_agent.anchors import (
     period_phrases,
 )
 from finance_context_agent.clients.parser import ParserError
-from finance_context_agent.parts import operator_text
+from finance_context_agent.parts import blank_spans, operator_text
 from finance_context_agent.periods import RANGE_YEARS_CAP, year_ranges
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,12 @@ def axes_for_periods(axes: list[dict[str, Any]], period_ids: list[str]) -> list[
             str(p.get("period_key")) for p in axis.get("periods") or [] if isinstance(p, dict)
         )
     ]
+
+
+def period_question(question: str, labels: Iterable[str] = ()) -> str:
+    """Для разбора периода исключаем имена файлов, подписи и числовые пороги условий."""
+    text = operator_text(question, labels)
+    return blank_spans(text, threshold_spans(text))
 
 
 def range_reply(question: str) -> Scope | None:
@@ -139,11 +146,10 @@ async def period_scope(
     парсера и каждая неудача выбора — своя причина в ответе, в gap и в логе. ``axes_reader`` —
     общее на ход чтение осей (``graph``: кэш хода); без него ось читает ``parser.get_axes``.
     """
+    question = period_question(question, labels)
     bad = range_reply(question)
     if bad is not None:
         return bad
-    # Слова периода и месяц ищутся вне подписей предметов и имён файлов («Начало строительства»).
-    question = operator_text(question, labels)
     if not _wants_scope(question, aggregates):
         return Scope()
     try:

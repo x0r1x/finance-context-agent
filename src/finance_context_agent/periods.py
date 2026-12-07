@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from finance_context_agent.aggregates import threshold_spans
 from finance_context_agent.select import _EXCEL_NAME, without_file_names
 
 _REPAYMENT = ("repayment", "погашен")
@@ -31,6 +32,8 @@ def period_spans(folded: str) -> list[tuple[str, int, int]]:
     text = folded
     for match in _EXCEL_NAME.finditer(folded):
         text = _blanked(text, match.start(), match.end())
+    for start, end in threshold_spans(text):
+        text = _blanked(text, start, end)
     found: list[tuple[str, int, int]] = []
     for pattern in (YEAR_RANGE, YEAR_RANGE_WORDS):
         for match in pattern.finditer(text):
@@ -41,12 +44,6 @@ def period_spans(folded: str) -> list[tuple[str, int, int]]:
     return sorted(found, key=lambda item: item[1])
 
 
-def _strip_periods(text: str) -> str:
-    for pattern in (YEAR_RANGE, YEAR_RANGE_WORDS, PERIOD_TOKEN):
-        text = pattern.sub(" ", text)
-    return text
-
-
 def question_with_periods(question: str, values: list[str]) -> str:
     """Вопрос, в котором периоды заменены на ``values``: период одной части вопроса.
 
@@ -54,15 +51,11 @@ def question_with_periods(question: str, values: list[str]) -> str:
     дописываются в конец («… за 2026, 2030»). Разбор периодов дальше идёт тем же кодом, что у
     обычного вопроса.
     """
-    # Имена файлов Excel («Plan 2026.xlsx») не трогаем: год в них не период.
-    pieces: list[str] = []
-    cursor = 0
-    for match in _EXCEL_NAME.finditer(question):
-        pieces.append(_strip_periods(question[cursor : match.start()]))
-        pieces.append(match.group(0))
-        cursor = match.end()
-    pieces.append(_strip_periods(question[cursor:]))
-    text = " ".join(" ".join(pieces).split())
+    # Имена файлов и числа порогов не трогаем: год в них не период.
+    text = question
+    for _value, start, end in period_spans(question):
+        text = _blanked(text, start, end)
+    text = " ".join(text.split())
     return f"{text} за {', '.join(values)}" if values else text
 
 

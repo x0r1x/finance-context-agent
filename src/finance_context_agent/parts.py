@@ -21,6 +21,7 @@ from finance_context_agent.aggregates import (
     condition_value,
     detect_conditions,
     strip_aggregate_words,
+    threshold_spans,
     with_aggregate,
     with_conditions,
 )
@@ -268,9 +269,12 @@ def slot_values(
                     books.append(SlotValue(name, start, end))
     books.sort(key=lambda item: item.start)
     held = [*taken, *[(item.start, item.end) for item in books]]
+    # Число порога не должно попасть в слот периода ни одной части.
+    threshold_text = blank_spans(haystack, [*held, *file_spans(question)])
+    periods_text = blank_spans(haystack, threshold_spans(threshold_text))
     periods = [
         SlotValue(text, start, end)
-        for text, start, end in period_spans(haystack)
+        for text, start, end in period_spans(periods_text)
         if not _overlaps(start, end, held)
     ]
     claimed_words = {

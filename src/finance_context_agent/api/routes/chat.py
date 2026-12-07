@@ -144,86 +144,34 @@ async def _run(
     thread_key = dialog_key(identity.client, identity.user_id, chat_id)
     settings = request.app.state.settings
     loop = asyncio.get_running_loop()
-    # Reserve time for cancellation cleanup and releasing the lease.
+    # Запас на снятие блокировки оставляем внутри общего срока, включая захват.
     grace = min(_TURN_LOCK_GRACE_SEC, settings.lock_ttl_sec / 10)
-    deadline = loop.time() + settings.lock_ttl_sec - grace
+    lease_deadline = loop.time() + settings.lock_ttl_sec
+    deadline = lease_deadline - grace
     lock = request.app.state.lock
-    token = await lock.acquire(thread_key)
-    if token is None:
-        return error(409, "thread_busy")
     budget = asyncio.timeout_at(deadline)
+    cleanup = asyncio.timeout_at(lease_deadline)
+    token: str | None = None
     try:
-        async with budget:
-            if loop.time() >= deadline:
-                return _turn_timeout()
-            config = run_config(
-                thread_key,
-                settings,
-                client=identity.client,
-                user_id=identity.user_id,
-            )
-            graph = request.app.state.graph
-            completion: dict[str, Any] | None = None
-            if attachments:
-                taken = await _take_files(request, identity, attachments)
-                if taken.ready and taken.job_id:
-                    await _bind_book(graph, config, taken.job_id, taken.book_name)
-                    job_id = taken.job_id
-                if taken.reply is None and not text.strip():
-                    # Вопроса нет: граф не запускаем, спрашиваем, что узнать о книге.
-                    taken.reply = f"Книга {taken.book_name} загружена. Что хотите узнать?"
-                    taken.kind = "loaded"
-                if taken.reply is not None:
-                    if text.strip():
-                        # Граф не запускался: вопрос остался без ответа на любом исходе приёма.
-                        taken.gaps = [*taken.gaps, INTAKE_QUESTION_PENDING]
-                    logger.info(
-                        "intake reply without graph kind=%s job_id=%s gaps=%d gap_kinds=%s",
-                        taken.kind,
-                        taken.job_id,
-                        len(taken.gaps),
-                        gap_kinds(taken.gaps),
-                    )
-                    completion = message_completion(
-                        taken.reply, thread_id=chat_id, gaps=taken.gaps
-                    )
-                    return _event_stream(completion) if stream else JSONResponse(completion)
-            if job_id:
-                # Книга пользователя попадает в реестр, как только он прислал её job_id.
-                await request.app.state.registry.add(
-                    owner_key(identity.client, identity.user_id), job_id
+        try:
+            async with budget:
+                token = await lock.acquire(thread_key)
+                if token is None:
+                    return error(409, "thread_busy")
+                if loop.time() >= deadline:
+                    return _turn_timeout()
+                return await _run_locked(
+                    request, identity=identity, chat_id=chat_id, thread_key=thread_key,
+                    job_id=job_id, text=text, derived=derived, follow_up=follow_up,
+                    stream=stream, history=history, attachments=attachments,
                 )
-            snapshot = await graph.aget_state(config)
-            stored_question = str((getattr(snapshot, "values", None) or {}).get("question") or "")
-            repeat_pause = (
-                derived
-                and not follow_up
-                and bool(interrupts_of(snapshot))
-                and text.strip() == stored_question.strip()
-            )
-            try:
-                if repeat_pause:
-                    ensure_same_job(snapshot, job_id)
-                else:
-                    if abandoned_turn(snapshot, text):
-                        # Оборванный ход закрываем, как при привязке книги.
-                        # У check одно ребро в END.
-                        await graph.aupdate_state(
-                            config, {"ask": {}, "user_question": ""}, as_node="check"
-                        )
-                        logger.info("turn abandoned: new question replaces the unfinished one")
-                    payload = decide_input(snapshot, text, job_id, history)
-                    logger.info("turn input kind=%s", input_kind(payload))
-                    try:
-                        await graph.ainvoke(payload, config, durability="sync")
-                    except GraphInterrupt:
-                        pass
-                    snapshot = await graph.aget_state(config)
-            except JobMismatchError:
-                return error(409, "job_mismatch")
-            completion = render_completion(snapshot, thread_id=chat_id)
+        finally:
+            # Если SET успел на сервере, но клиент не получил токен, ключ снимется по TTL.
+            if token is not None:
+                async with cleanup:
+                    await lock.release(thread_key, token)
     except TimeoutError:
-        if not budget.expired():
+        if not (budget.expired() or cleanup.expired()):
             raise
         return _turn_timeout()
     except (
@@ -237,9 +185,89 @@ async def _run(
     ) as exc:
         logger.warning("upstream failed", exc_info=exc)
         return error(503, "upstream_unavailable")
-    finally:
-        await lock.release(thread_key, token)
-    assert completion is not None
+
+
+async def _run_locked(
+    request: Request,
+    *,
+    identity: Identity,
+    chat_id: str,
+    thread_key: str,
+    job_id: str | None,
+    text: str,
+    derived: bool,
+    follow_up: bool,
+    stream: bool,
+    history: list[dict[str, str]] | None,
+    attachments: list[Attachment] | None,
+) -> JSONResponse | StreamingResponse:
+    settings = request.app.state.settings
+    config = run_config(
+        thread_key,
+        settings,
+        client=identity.client,
+        user_id=identity.user_id,
+    )
+    graph = request.app.state.graph
+    completion: dict[str, Any] | None = None
+    if attachments:
+        taken = await _take_files(request, identity, attachments)
+        if taken.ready and taken.job_id:
+            await _bind_book(graph, config, taken.job_id, taken.book_name)
+            job_id = taken.job_id
+        if taken.reply is None and not text.strip():
+            # Вопроса нет: граф не запускаем, спрашиваем, что узнать о книге.
+            taken.reply = f"Книга {taken.book_name} загружена. Что хотите узнать?"
+            taken.kind = "loaded"
+        if taken.reply is not None:
+            if text.strip():
+                # Граф не запускался: вопрос остался без ответа на любом исходе приёма.
+                taken.gaps = [*taken.gaps, INTAKE_QUESTION_PENDING]
+            logger.info(
+                "intake reply without graph kind=%s job_id=%s gaps=%d gap_kinds=%s",
+                taken.kind,
+                taken.job_id,
+                len(taken.gaps),
+                gap_kinds(taken.gaps),
+            )
+            completion = message_completion(
+                taken.reply, thread_id=chat_id, gaps=taken.gaps
+            )
+            return _event_stream(completion) if stream else JSONResponse(completion)
+    if job_id:
+        # Книга пользователя попадает в реестр, как только он прислал её job_id.
+        await request.app.state.registry.add(
+            owner_key(identity.client, identity.user_id), job_id
+        )
+    snapshot = await graph.aget_state(config)
+    stored_question = str((getattr(snapshot, "values", None) or {}).get("question") or "")
+    repeat_pause = (
+        derived
+        and not follow_up
+        and bool(interrupts_of(snapshot))
+        and text.strip() == stored_question.strip()
+    )
+    try:
+        if repeat_pause:
+            ensure_same_job(snapshot, job_id)
+        else:
+            if abandoned_turn(snapshot, text):
+                # Оборванный ход закрываем, как при привязке книги.
+                # У check одно ребро в END.
+                await graph.aupdate_state(
+                    config, {"ask": {}, "user_question": ""}, as_node="check"
+                )
+                logger.info("turn abandoned: new question replaces the unfinished one")
+            payload = decide_input(snapshot, text, job_id, history)
+            logger.info("turn input kind=%s", input_kind(payload))
+            try:
+                await graph.ainvoke(payload, config, durability="sync")
+            except GraphInterrupt:
+                pass
+            snapshot = await graph.aget_state(config)
+    except JobMismatchError:
+        return error(409, "job_mismatch")
+    completion = render_completion(snapshot, thread_id=chat_id)
     if stream:
         return _event_stream(completion)
     return JSONResponse(completion)
