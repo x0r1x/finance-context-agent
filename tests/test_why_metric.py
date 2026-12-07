@@ -267,6 +267,20 @@ async def test_why_quick_ratio_checks_required_trace_inputs_at_chat_api(complete
     fas = FakeFas().add_metric(metric, "Быстрая ликвидность")
     fas.analyses[metric] = analysis
     fas.traces[metric] = {"steps": steps}
+    body = await _ask_why_api(fas, metric, period)
+    text = body["choices"][0]["message"]["content"]
+    assert [call["metric"] for call in fas.trace_calls] == [metric]
+    assert body["satisfactory"] is complete
+    if complete:
+        assert body["gaps"] == []
+        assert f"| {period} | 2.00 | 124 | 24 | 50 |" in text
+    else:
+        assert f"why_input_unconfirmed:{metric}:{period}:current_liabilities_total" in body["gaps"]
+        assert f"Вход «current_liabilities_total» за {period} не подтверждён" in text
+        assert f"| {period} | 2.00 | 124 | 24 | — |" in text
+
+
+async def _ask_why_api(fas: FakeFas, metric: str, period: str) -> dict[str, Any]:
     ranker = FakeRanker().push("books", BOOKS).push_route("metric", metric=metric, then="why")
     settings = Settings(_env_file=None, auth_disabled=True, router_enabled=True)
     parser = FakeParser()
@@ -291,22 +305,70 @@ async def test_why_quick_ratio_checks_required_trace_inputs_at_chat_api(complete
                 "messages": [
                     {"role": "user", "content": f"Какой {metric} в {period} и почему такой?"}
                 ],
-                "thread_id": "quick-ratio",
+                "thread_id": "why-inputs",
                 "job_id": JOB,
             },
         )
     assert response.status_code == 200
-    body = response.json()
-    text = body["choices"][0]["message"]["content"]
-    assert [call["metric"] for call in fas.trace_calls] == [metric]
-    assert body["satisfactory"] is complete
-    if complete:
-        assert body["gaps"] == []
-        assert f"| {period} | 2.00 | 124 | 24 | 50 |" in text
+    return response.json()
+
+
+@pytest.mark.parametrize(
+    ("case", "confirmed"),
+    [
+        ("full", True),
+        ("partial-binding", False),
+        ("partial-row", False),
+        ("other-row", True),
+        ("one-of", True),
+    ],
+)
+async def test_why_checks_remaining_cells_of_a_partially_traced_input_at_chat_api(
+    case: str, confirmed: bool
+) -> None:
+    debt = _citation("net_debt", "2027", "100", "debt-row")
+    ebitda = _citation("ebitda", "2027", "35", "ebitda-row")
+    extra = {**ebitda, "cell_id": "Model!D7", "cell": "D7", "value": "15", "normalized_value": "15"}
+    step = {
+        "concept": "ebitda",
+        "role": "all_of",
+        "binding_key": "bk-ebitda",
+        "row_key": "ebitda-row",
+        "cell_ids": ["Model!D6", "Model!C6"],
+    }
+    if case == "full":
+        step["cell_ids"].append("Model!D7")
+    elif case == "partial-binding":
+        extra["row_key"] = "other-physical-row"
+    elif case == "partial-row":
+        step.pop("binding_key")
+    elif case == "other-row":
+        extra.update(binding_key="bk-other", row_key="other-row")
     else:
-        assert f"why_input_unconfirmed:{metric}:{period}:current_liabilities_total" in body["gaps"]
-        assert f"Вход «current_liabilities_total» за {period} не подтверждён" in text
-        assert f"| {period} | 2.00 | 124 | 24 | — |" in text
+        step["role"] = "one_of"
+    analysis = {
+        "analysis_id": "a1",
+        "result_data": {
+            "ratios": [_ratio("2027", value_f=2.0, cell_ids=["Model!D54", "Model!D7", "Model!D6"])]
+        },
+        "citations": [debt, ebitda, extra, _citation("ebitda", "2026", "99", "ebitda-row")],
+        "needs_input": [],
+    }
+    trace = {"steps": [{"concept": "net_debt", "role": "all_of", "cell_ids": ["Model!D54"]}, step]}
+    body = await _ask_why_api(_fas(analysis=analysis, trace=trace), METRIC, "2027")
+    assert body["satisfactory"] is confirmed
+    text = body["choices"][0]["message"]["content"]
+    assert "| 2027 | 2.00 |" in text
+    breakdown = text.split(f"Разложение {METRIC} по входам", 1)[1]
+    table_row = next(line for line in breakdown.splitlines() if line.startswith("| 2027 | 2.00 |"))
+    assert "99" not in table_row
+    if confirmed:
+        assert body["gaps"] == []
+        assert ("15" in table_row) is (case == "full")
+    else:
+        assert body["gaps"] == [f"why_input_unconfirmed:{METRIC}:2027:ebitda"]
+        assert NOT_CONFIRMED in table_row
+        assert "35" in table_row and "15" not in table_row
 
 
 @pytest.mark.parametrize("period", ["", "2026"])

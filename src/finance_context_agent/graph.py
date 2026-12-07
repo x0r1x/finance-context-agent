@@ -5508,15 +5508,19 @@ def _why_notes(
             )
         row_cells = {str(cell) for cell in row.get("cell_ids") or []}
         if groups is None:
-            # Трасса относится ко всей книге; проверяем обязательные шаги только в строке периода.
             # Отсутствие отдельной альтернативы one_of не доказывает пропуск входа.
-            groups = [
-                (str(step.get("concept") or "*"), _why_trace_cells(row, step), False)
+            required = (
+                (str(step.get("concept") or "*"), *_why_trace_cells(row, step, by_cell))
                 for step in steps or []
                 if step.get("role") == "all_of"
-            ]
-        for name, cells, broken in groups:
+            )
+            inputs = ((name, cells, False, missing) for name, cells, missing in required)
+        else:
+            inputs = ((name, cells, broken, []) for name, cells, broken in groups)
+        for name, cells, broken, missing in inputs:
             problems = [_why_cell_problem(cell, row, row_cells, by_cell) for cell in cells]
+            if missing:
+                problems.append("missing_trace_cells")
             if broken:
                 problems.append("malformed")
             elif not cells:
@@ -5549,14 +5553,31 @@ def _why_notes(
     return lines, gaps, labels
 
 
-def _why_trace_cells(row: dict[str, Any], step: dict[str, Any]) -> list[str]:
-    """Ячейки шага трассы, которые есть в строке ``ratios``, в порядке строки."""
+def _why_trace_cells(
+    row: dict[str, Any],
+    step: dict[str, Any],
+    by_cell: dict[str, dict[str, Any]],
+) -> tuple[list[str], list[str]]:
+    """Ячейки шага в строке и ячейки обязательного входа, пропущенные общей трассой."""
     step_cells = {str(cell) for cell in step.get("cell_ids") or []}
-    return [
-        cell_id
-        for cell_id in (str(cell) for cell in row.get("cell_ids") or [])
-        if cell_id in step_cells
-    ]
+    binding_key, row_key = step.get("binding_key"), step.get("row_key")
+    traced: list[str] = []
+    missing: list[str] = []
+    for cell in row.get("cell_ids") or []:
+        cell_id = str(cell)
+        if cell_id in step_cells:
+            traced.append(cell_id)
+        elif step.get("role") == "all_of" and (citation := by_cell.get(cell_id)):
+            # Привязка точнее физической строки; по строке сверяем, только когда ключа нет.
+            citation_key = citation.get("binding_key")
+            same_input = (
+                binding_key == citation_key
+                if binding_key and citation_key
+                else row_key and row_key == citation.get("row_key")
+            )
+            if same_input:
+                missing.append(cell_id)
+    return traced, missing
 
 
 def _why_table(
@@ -5602,7 +5623,7 @@ def _why_table(
             for index, (_name, step) in enumerate(columns):
                 if step is None:
                     continue
-                inputs = _why_trace_cells(row, step)
+                inputs, missing = _why_trace_cells(row, step, by_cell)
                 cells.update(inputs)
                 if inputs and step.get("binding_key"):
                     keys.add(str(step["binding_key"]))
@@ -5613,7 +5634,8 @@ def _why_table(
                         entries.append(None)
                     elif _citation_value(item) is not None:
                         entries.append(item)
-                found[index] = (entries, len(items) > 1)
+                entries.extend(None for _ in missing)
+                found[index] = (entries, len(items) + len(missing) > 1)
         else:
             for name, group, broken in groups:
                 cells.update(row_cells.intersection(group))
