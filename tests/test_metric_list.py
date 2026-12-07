@@ -309,7 +309,7 @@ def test_the_ceiling_comes_from_the_budget_against_the_chat_lock() -> None:
     assert metrics_limit(settings, 26)(1) == settings.metric_list_limit(2, 1)
     assert metrics_limit(settings, 36)(6) == settings.metric_list_limit(2, 6)
     # Блокировка короче одного показателя: первый всё равно считается.
-    assert Settings(_env_file=None, lock_ttl_sec=1).metric_list_limit() == 1
+    assert Settings(_env_file=None, lock_ttl_sec=1, op_wait_sec=0.2).metric_list_limit() == 1
     # Длиннее ожидание — меньше показателей; числа в настройках не задаётся.
     assert Settings(_env_file=None, fas_wait_sec=120).metric_list_limit() < (
         settings.metric_list_limit()

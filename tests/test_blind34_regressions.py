@@ -18,7 +18,7 @@ def build():
     return _app(
         parser,
         ScriptedModel().push_text("Ready."),
-        Settings(_env_file=None, auth_disabled=True, lock_ttl_sec=1),
+        Settings(_env_file=None, auth_disabled=True, lock_ttl_sec=1, op_wait_sec=0.2),
     )
 
 

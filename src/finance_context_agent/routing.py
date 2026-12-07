@@ -51,6 +51,7 @@ PATH_LABELS = {
     "overview": "что в книге",
     "books": "список книг",
     "other": "разговор или другое",
+    "pending": "незаконченная операция",
 }
 ROUTE_PICK = "route_pick"
 # Пути, которые идут в путь показателя (``_metric_path``): показатель роутера нужен только им.
@@ -431,6 +432,7 @@ def build_route(
     definitions: dict[str, str],
     margins: Margins,
     metrics_skipped: str = "",
+    kind_keys: set[str] | None = None,
 ) -> RouteChoice:
     """Собирает ``RouteChoice`` из ответов CLM; вопросов про метрики может не быть.
 
@@ -459,7 +461,10 @@ def build_route(
     return RouteChoice(
         kind=kind.key,
         kind_decision=decide_margin(
-            kind.probabilities, set(KIND_CRITERIA), menu_open=False, margins=margins
+            kind.probabilities,
+            set(KIND_CRITERIA) if kind_keys is None else set(kind_keys),
+            menu_open=False,
+            margins=margins,
         ),
         kind_top=kind_top,
         kind_second=kind_second,

@@ -61,6 +61,20 @@ class FasPending(FasError):
     """Срок вызова вышел, а сервис ещё грузит книгу или считает."""
 
 
+class FasOperationHeld(FasPending):
+    """Операция принята (202), но за ``OP_WAIT_SEC`` не дошла до конца.
+
+    ``op_id`` нужен, чтобы ход записал ``pending_op``. Пока ``op_wait`` у клиента не задан,
+    этот класс не поднимается: срок по-прежнему кончается ``FasPending``.
+    """
+
+    def __init__(self, operation_id: str, started_at: float, status: str = "running") -> None:
+        super().__init__(504, "operation_running")
+        self.operation_id = operation_id
+        self.started_at = started_at
+        self.op_status = status
+
+
 @dataclass(frozen=True)
 class DecisionOutcome:
     """Чем кончилась отправка решения (architecture.md §7, §9).
@@ -74,6 +88,9 @@ class DecisionOutcome:
     status: str
     code: str | None = None
     results: tuple[dict[str, Any], ...] = ()
+    # Загрузка не дождалась OP_WAIT: ход помнит операцию, не выдумывая полей pending_op.
+    operation_id: str = ""
+    started_at: float = 0.0
 
 
 def _first_error_code(item: dict[str, Any]) -> str:
@@ -174,12 +191,15 @@ class FasClient:
         timeout: float | None = None,
         wait: float | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        op_wait: float | None = None,
     ) -> None:
         self._base = base_url.rstrip("/")
         seconds = field_default("fas_timeout_sec") if timeout is None else timeout
         self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(float(seconds)))
         self._owns_client = client is None
         self._wait = float(field_default("fas_wait_sec") if wait is None else wait)
+        # None: ждать операцию до дедлайна POST, как раньше. Число: часы OP_WAIT с момента 202.
+        self._op_wait = None if op_wait is None else float(op_wait)
         self._sleep = sleep
         self._metric_ids: list[str] | None = None
         self._catalog: dict[str, str] | None = None
@@ -365,6 +385,29 @@ class FasClient:
             raise FasError(502, "bad_operation")
         analysis_id = await self._operation(user, operation_id, deadline)
         return await self._json_call("GET", f"{path}/{quote(analysis_id, safe='')}", user, deadline)
+
+    async def get_operation(self, user: str, operation_id: str) -> dict[str, Any]:
+        """Один GET статуса без ожидания ``wait_ms``: ход не держит блокировку."""
+        deadline = time.monotonic() + self._wait
+        body = await self._json_call(
+            "GET", f"/v1/operations/{quote(operation_id, safe='')}", user, deadline
+        )
+        if not isinstance(body, dict):
+            raise FasError(502, "bad_operation")
+        return body
+
+    async def cancel_operation(self, user: str, operation_id: str) -> dict[str, Any]:
+        """``POST /v1/operations/{op_id}:cancel``. Ключ идемпотентности не выдумываем."""
+        deadline = time.monotonic() + self._wait
+        response = await self._send(
+            "POST",
+            f"/v1/operations/{quote(operation_id, safe='')}:cancel",
+            user,
+            deadline,
+            json_body={},
+        )
+        body = self._json(response)
+        return body if isinstance(body, dict) else {}
 
     async def questions(self, user: str, job_id: str) -> list[dict[str, Any]]:
         body = await self._call("GET", f"/v1/books/{quote(job_id, safe='')}/questions", user)
@@ -598,6 +641,13 @@ class FasClient:
         try:
             operation_id = self._operation_id(response)
             await self._wait_operation(user, operation_id, deadline, reserve)
+        except FasOperationHeld as exc:
+            return DecisionOutcome(
+                status="not_loaded",
+                code=exc.code,
+                operation_id=exc.operation_id,
+                started_at=exc.started_at,
+            )
         except FasError as exc:
             # Загрузка не кончилась, упала или не читается: решение точно не записано.
             return self._outcome(job_id, "not_loaded", exc.code)
@@ -729,16 +779,31 @@ class FasClient:
         """
         path = f"/v1/operations/{quote(operation_id, safe='')}"
         last = "operation_running"
+        # Часы уже принятой операции стартуют здесь, а не от начала POST.
+        started_at = time.time()
+        op_deadline = deadline
+        if self._op_wait is not None:
+            op_deadline = time.monotonic() + self._op_wait
         while True:
-            remaining = deadline - reserve - time.monotonic()
+            remaining = op_deadline - reserve - time.monotonic()
             if remaining <= 0:
-                self._log_pending("GET", path, deadline, f"504:{last}")
+                self._log_pending("GET", path, op_deadline, f"504:{last}")
+                if self._op_wait is not None:
+                    raise FasOperationHeld(operation_id, started_at, last)
                 raise FasPending(504, last)
             wait_ms = min(_OPERATION_WAIT_MS, int(remaining * 1000))
+            call_deadline = op_deadline if self._op_wait is not None else deadline
             body = await self._json_call(
-                "GET", path, user, deadline, params={"wait_ms": str(wait_ms)}, reserve=reserve
+                "GET",
+                path,
+                user,
+                call_deadline,
+                params={"wait_ms": str(wait_ms)},
+                reserve=reserve,
             )
             status = body.get("status")
+            if isinstance(status, str) and status:
+                last = status
             if status == "succeeded":
                 return body
             if status in _DONE:

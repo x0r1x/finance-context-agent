@@ -41,6 +41,7 @@ def _settings(**extra) -> Settings:
     """Ожидание без пауз: опрос каждую миллисекунду, не дольше 30 мс."""
     extra.setdefault("intake_wait_sec", 0.03)
     extra.setdefault("intake_poll_sec", 0.001)
+    extra.setdefault("op_wait_sec", extra["intake_wait_sec"])
     return _auth_settings(**extra)
 
 
@@ -147,7 +148,7 @@ async def test_a_book_that_is_not_ready_in_time_is_reported_and_is_not_bound_to_
         )
     assert response.status_code == 200
     assert _reply(response) == (
-        "Книга book.xlsx собирается. Большие книги собираются до 40 минут — спросите о ней позже."
+        "ещё считаю: читаю файл, только что. Книга book.xlsx."
     )
     assert response.json()["thread_id"] == THREAD
     assert model.seen == []
@@ -178,7 +179,7 @@ async def test_a_ready_book_can_be_named_after_a_file_that_did_not_finish() -> N
         first = await _send(client, _with_file(MODEL_QUESTION, _part("new.xlsx")), _bearer(KEY_LC))
         second = await _send(client, "Какой DSCR в old.xlsx", _bearer(KEY_LC))
     assert _reply(first) == (
-        "Книга new.xlsx собирается. Большие книги собираются до 40 минут — спросите о ней позже."
+        "ещё считаю: читаю файл, только что. Книга new.xlsx."
     )
     assert _reply(second) != "Книга ещё собирается."
     values = await _state(graph, "librechat", "alice")
@@ -194,7 +195,8 @@ async def test_a_book_that_is_still_building_is_reported_when_it_is_named_later(
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
         await _send(client, _with_file(MODEL_QUESTION, _part("new.xlsx")), _bearer(KEY_LC))
         second = await _send(client, "Какой DSCR в new.xlsx", _bearer(KEY_LC))
-    assert _reply(second) == "Книга ещё собирается."
+    assert "Книга ещё собирается." in _reply(second)
+    assert "ещё считаю" in _reply(second)
     assert model.seen == []
     assert not (await _state(graph, "librechat", "alice")).get("job_id")
 
@@ -254,7 +256,7 @@ async def test_a_file_only_first_message_does_not_change_the_derived_chat_id() -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("final", ["failed", "degraded"])
+@pytest.mark.parametrize("final", ["failed"])
 async def test_a_book_the_parser_could_not_build_is_reported(final: str) -> None:
     parser = _parser(**{"book.xlsx": NEW_JOB})
     parser.upload_status = "queued"
@@ -309,7 +311,7 @@ async def test_several_files_with_a_mixed_outcome_get_a_line_per_file() -> None:
         response = await _send(client, content, _bearer(KEY_LC))
     assert _reply(response).split("\n") == [
         "Загрузил книгу a.xlsx. Чтобы открыть её, напишите её имя.",
-        "Книга b.xlsx собирается. Большие книги собираются до 40 минут — спросите о ней позже.",
+        "ещё считаю: читаю файл, только что. Книга b.xlsx.",
         "Парсер не смог разобрать c.xlsx.",
     ]
 
@@ -327,8 +329,8 @@ async def test_several_files_are_awaited_in_parallel() -> None:
         response = await _send(client, content, _bearer(KEY_LC))
         elapsed = time.monotonic() - started
     assert _reply(response).split("\n") == [
-        "Книга a.xlsx собирается. Большие книги собираются до 40 минут — спросите о ней позже.",
-        "Книга b.xlsx собирается. Большие книги собираются до 40 минут — спросите о ней позже.",
+        "ещё считаю: читаю файл, только что. Книга a.xlsx.",
+        "ещё считаю: читаю файл, только что. Книга b.xlsx.",
     ]
     assert elapsed < 0.35
 
