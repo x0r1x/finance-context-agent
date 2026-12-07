@@ -9,10 +9,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
+from finance_context_agent.app import create_app
 from finance_context_agent.clients.fas import FasError, FasPending
+from finance_context_agent.clients.lock import MemoryThreadLock
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
 from finance_context_agent.settings import Settings
@@ -217,7 +220,193 @@ async def test_an_input_without_a_cell_in_the_row_is_a_dash() -> None:
     analysis = _analysis([_ratio("2026"), _ratio("2027", cell_ids=["Model!D54"])])
     snap = await _ask(_fas(analysis=analysis), NAMED)
     assert "| 2027 | 2.50 | 1350 | — |" in snap.values["draft"]
-    assert not _gaps_with_colon(snap)
+    assert f"why_input_unconfirmed:{METRIC}:2027:ebitda" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+
+
+@pytest.mark.parametrize("complete", [True, False], ids=["full-trace", "missing-input"])
+async def test_why_quick_ratio_checks_required_trace_inputs_at_chat_api(complete: bool) -> None:
+    metric = "quick_ratio"
+    period = "2016Q4"
+    inputs = [
+        ("current_assets_total", "D14", "124"),
+        ("inventory", "D18", "24"),
+        ("current_liabilities_total", "D43", "50"),
+    ]
+    row = {
+        "metric": metric,
+        "axis_id": "Model!r1",
+        "period_id": period,
+        "value_f": 2.0,
+        "status": "computed",
+        "cell_ids": [f"Model!{cell}" for _, cell, _ in inputs],
+    }
+    analysis = {
+        "analysis_id": "a1",
+        "result_data": {"ratios": [row]},
+        "citations": [
+            {
+                **_citation("ebitda", "2027", value, f"Model|{cell[1:]}|Model!r1"),
+                "cell_id": f"Model!{cell}",
+                "cell": cell,
+                "period_id": period,
+                "label": concept,
+                "binding_key": f"bk-{concept}",
+            }
+            for concept, cell, value in inputs
+        ],
+        "needs_input": [],
+    }
+    steps = [
+        {"concept": concept, "role": "all_of", "cell_ids": [f"Model!{cell}"]}
+        for concept, cell, _ in inputs
+    ]
+    if not complete:
+        # Keep the step and the calculation citation; only the trace loses this period.
+        steps[-1]["cell_ids"] = ["Model!C43"]
+    fas = FakeFas().add_metric(metric, "Быстрая ликвидность")
+    fas.analyses[metric] = analysis
+    fas.traces[metric] = {"steps": steps}
+    body = await _ask_why_api(fas, metric, period)
+    text = body["choices"][0]["message"]["content"]
+    assert [call["metric"] for call in fas.trace_calls] == [metric]
+    assert body["satisfactory"] is complete
+    if complete:
+        assert body["gaps"] == []
+        assert f"| {period} | 2.00 | 124 | 24 | 50 |" in text
+    else:
+        assert f"why_input_unconfirmed:{metric}:{period}:current_liabilities_total" in body["gaps"]
+        assert f"Вход «current_liabilities_total» за {period} не подтверждён" in text
+        assert f"| {period} | 2.00 | 124 | 24 | — |" in text
+
+
+async def _ask_why_api(fas: FakeFas, metric: str, period: str) -> dict[str, Any]:
+    ranker = FakeRanker().push("books", BOOKS).push_route("metric", metric=metric, then="why")
+    settings = Settings(_env_file=None, auth_disabled=True, router_enabled=True)
+    parser = FakeParser()
+    registry = MemoryBookRegistry({owner_key("local", "local"): [JOB]})
+    graph = build_graph(
+        parser,
+        ScriptedModel(),
+        InMemorySaver(),
+        settings,
+        registry=registry,
+        ranker=ranker,
+        fas=fas,
+    )
+    app = create_app(
+        settings, graph=graph, lock=MemoryThreadLock(), registry=registry, parser=parser, redis=None
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "finance-context-agent",
+                "messages": [
+                    {"role": "user", "content": f"Какой {metric} в {period} и почему такой?"}
+                ],
+                "thread_id": "why-inputs",
+                "job_id": JOB,
+            },
+        )
+    assert response.status_code == 200
+    return response.json()
+
+
+@pytest.mark.parametrize(
+    ("case", "confirmed"),
+    [
+        ("full", True),
+        ("partial-binding", False),
+        ("partial-row", False),
+        ("other-row", True),
+        ("one-of", True),
+        ("one-of-partial", False),
+        ("one-of-missing", False),
+    ],
+)
+async def test_why_checks_remaining_cells_of_a_partially_traced_input_at_chat_api(
+    case: str, confirmed: bool
+) -> None:
+    debt = _citation("net_debt", "2027", "100", "debt-row")
+    ebitda = _citation("ebitda", "2027", "35", "ebitda-row")
+    extra = {**ebitda, "cell_id": "Model!D7", "cell": "D7", "value": "15", "normalized_value": "15"}
+    step = {
+        "concept": "ebitda",
+        "role": "all_of",
+        "binding_key": "bk-ebitda",
+        "row_key": "ebitda-row",
+        "cell_ids": ["Model!D6", "Model!C6"],
+    }
+    if case == "full":
+        step["cell_ids"].append("Model!D7")
+    elif case == "partial-binding":
+        extra["row_key"] = "other-physical-row"
+    elif case == "partial-row":
+        step.pop("binding_key")
+    elif case == "other-row":
+        extra.update(binding_key="bk-other", row_key="other-row")
+    else:
+        step["role"] = "one_of"
+        if case == "one-of-missing":
+            step["cell_ids"] = ["Model!C6"]
+    row_cells = ["Model!D54", "Model!D6"]
+    if case != "one-of":
+        row_cells.insert(1, "Model!D7")
+    analysis = {
+        "analysis_id": "a1",
+        "result_data": {
+            "ratios": [_ratio("2027", value_f=2.0, cell_ids=row_cells)]
+        },
+        "citations": [debt, ebitda, extra, _citation("ebitda", "2026", "99", "ebitda-row")],
+        "needs_input": [],
+    }
+    trace = {"steps": [{"concept": "net_debt", "role": "all_of", "cell_ids": ["Model!D54"]}, step]}
+    body = await _ask_why_api(_fas(analysis=analysis, trace=trace), METRIC, "2027")
+    assert body["satisfactory"] is confirmed
+    text = body["choices"][0]["message"]["content"]
+    assert "| 2027 | 2.00 |" in text
+    breakdown = text.split(f"Разложение {METRIC} по входам", 1)[1]
+    table_row = next(line for line in breakdown.splitlines() if line.startswith("| 2027 | 2.00 |"))
+    assert "99" not in table_row
+    if confirmed:
+        assert body["gaps"] == []
+        assert ("15" in table_row) is (case == "full")
+    else:
+        assert body["gaps"] == [f"why_input_unconfirmed:{METRIC}:2027:ebitda"]
+        assert NOT_CONFIRMED in table_row
+        assert ("35" in table_row) is (case != "one-of-missing")
+        assert "15" not in table_row
+
+
+@pytest.mark.parametrize(
+    ("metadata", "confirmed"),
+    [
+        ({}, False),
+        ({"included": False}, True),
+        ({"value": "0", "source": "confirmed_zero"}, True),
+        ({"value": "0", "source": "inferred_zero"}, True),
+    ],
+    ids=["included-without-cells", "excluded", "confirmed-zero", "inferred-zero"],
+)
+async def test_an_empty_component_cannot_hide_behind_another_component_of_its_role(
+    metadata: dict[str, Any], confirmed: bool
+) -> None:
+    parts = [
+        {"role": "numerator", "cells": ["Model!D54"], "value": "100"},
+        {"role": "denominator", "cells": ["Model!D6"], "value": "35"},
+        {"role": "denominator", "cells": [], "value": "15", **metadata},
+    ]
+    row = _ratio("2027", components=parts, value_f=2.0 if not confirmed else 100 / 35)
+    analysis = _analysis([row])
+    for cell_id, value in [("Model!D54", "100"), ("Model!D6", "35")]:
+        _cit(analysis, cell_id).update(value=value, normalized_value=value)
+    body = await _ask_why_api(_fas(analysis=analysis), METRIC, "2027")
+    assert body["satisfactory"] is confirmed
+    expected = [] if confirmed else [f"why_input_unconfirmed:{METRIC}:2027:denominator"]
+    assert body["gaps"] == expected
+    text = body["choices"][0]["message"]["content"].split(f"Разложение {METRIC} по входам", 1)[1]
+    assert (NOT_CONFIRMED in text) is not confirmed
 
 
 @pytest.mark.parametrize("period", ["", "2026"])
