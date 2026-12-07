@@ -257,7 +257,7 @@ async def test_more_books_than_the_limit_are_refused_without_calls(
     question = "Сравни DSCR с old.xlsx alt.xlsx new.xlsx extra.xlsx last.xlsx"
     with caplog.at_level(logging.INFO):
         snap = await _ask(fas, question)
-    assert "Сравниваю не больше 4 книг с открытой: назовите не больше 4." in snap.values["draft"]
+    assert "Сравниваю не больше 3 книг с открытой: назовите не больше 3." in snap.values["draft"]
     assert f"compare_sides:{METRIC}" in snap.values["gaps"]
     assert [call["job_id"] for call in fas.ratio_calls] == [A]
     assert "compare skipped reason=too_many_books count=5" in _infos(caplog)
@@ -280,9 +280,9 @@ async def test_the_effective_limit_follows_the_timeouts() -> None:
     snap = await _ask(
         fas,
         "Сравни DSCR с old.xlsx alt.xlsx new.xlsx",
-        settings=Settings(_env_file=None, router_enabled=True, ranker_timeout_sec=300),
+        settings=Settings(_env_file=None, router_enabled=True, ranker_timeout_sec=200),
     )
-    assert "Сравниваю не больше 2 книг с открытой: назовите не больше 2." in snap.values["draft"]
+    assert "Сравнение с другими книгами выключено" in snap.values["draft"]
     assert [call["job_id"] for call in fas.ratio_calls] == [A]
 
 
@@ -309,13 +309,13 @@ async def test_the_name_of_the_open_book_is_not_another_book(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     fas = _fas()
-    question = "Сравни DSCR base.xlsx с old.xlsx alt.xlsx new.xlsx extra.xlsx"
+    question = "Сравни DSCR base.xlsx с old.xlsx alt.xlsx new.xlsx"
     with caplog.at_level(logging.INFO):
         snap = await _ask(fas, question)
-    # Четыре других книги при лимите 4: base.xlsx в счёт не идёт.
+    # Три других книги при лимите 3: base.xlsx в счёт не идёт.
     assert not [line for line in _infos(caplog) if "too_many_books" in line]
-    assert [call["job_id"] for call in fas.ratio_calls] == [A, B, C, D, E]
-    assert len(_step(snap)["others"]) == 4
+    assert [call["job_id"] for call in fas.ratio_calls] == [A, B, C, D]
+    assert len(_step(snap)["others"]) == 3
 
 
 # --- Поиск книги B --------------------------------------------------------------------------
@@ -472,6 +472,7 @@ async def test_a_different_marker_blocks_the_difference() -> None:
     assert "Сравнивается fact с forecast, разницу не считаю." in text
     assert f"compare_blocked:{METRIC}:marker" in snap.values["gaps"]
     assert "| 2026 | 1.80 | 2.10 | — | — |" in text
+    assert f"units_unchecked:{METRIC}" not in snap.values["gaps"]
 
 
 async def test_an_unconfirmed_row_of_book_b_blocks_the_difference() -> None:
@@ -517,6 +518,27 @@ async def test_money_is_compared_with_the_units_warning() -> None:
         "code": "units_unchecked",
         "message": None,
     } in snap.values["warnings"]
+
+
+async def test_shown_money_pair_warns_even_when_fact_forecast_blocks_delta() -> None:
+    fas = _money(
+        base_extra={"period_marker": "fact"}, other_extra={"period_marker": "forecast"}
+    )
+    snap = await _ask(fas, "Сравни NPV с old.xlsx", ranker=_kind_compare(metric="npv"))
+    assert "| 2026 | 1000.50 | 1200.50 | — | — |" in snap.values["draft"]
+    assert UNITS_LINE in snap.values["draft"]
+    assert "compare_blocked:npv:marker" in snap.values["gaps"]
+    assert "units_unchecked:npv" in snap.values["gaps"]
+    assert any(w["code"] == "units_unchecked" for w in snap.values["warnings"])
+
+
+async def test_money_without_a_shown_pair_does_not_warn_about_currency() -> None:
+    fas = _money()
+    fas.analyses["npv"] = _analysis(_values("npv", {"2030": 1200.5}))
+    snap = await _ask(fas, "Сравни NPV с old.xlsx", ranker=_kind_compare(metric="npv"))
+    assert "compare_blocked:npv:periods" in snap.values["gaps"]
+    assert UNITS_LINE not in snap.values["draft"]
+    assert "units_unchecked:npv" not in snap.values["gaps"]
 
 
 async def test_a_different_scale_of_the_inputs_does_not_block_the_difference() -> None:

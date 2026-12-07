@@ -11,6 +11,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from finance_context_agent.clients.fas import FasClient, FasError
+from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.ranker import Choice
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
@@ -271,14 +272,43 @@ def _influence_parser() -> FakeParser:
     return parser
 
 
-async def test_the_why_kind_walks_the_dependents_without_the_trigger_words() -> None:
-    ranker = _ranker("why")
+def _direction_answer(key: str) -> dict[str, tuple[str, dict[str, float]]]:
+    """Ответ CLM на вопрос направления «почему» про строку (tests/test_why_direction.py)."""
+    other = "dependents" if key == "precedents" else "precedents"
+    return {"direction": (key, {key: 0.9, other: 0.1})}
+
+
+async def test_the_why_kind_walks_the_dependents_when_the_model_says_so() -> None:
+    # Раньше «почему» без показателя всегда шло по зависимым строкам; направление решает CLM.
+    ranker = _ranker("why").push_answers(_direction_answer("dependents"))
     model = ScriptedModel()
     snap = await _ask(
         _graph(ranker, model=model, parser=_influence_parser()), "Почему EBITDA такая?"
     )
     assert "Прямые зависимости" in snap.values["draft"]
     assert any(step.get("name") == "trace_dependents" for step in snap.values["steps"])
+    assert model.seen == []
+
+
+async def test_the_why_kind_walks_the_inputs_when_the_model_says_so() -> None:
+    parser = _influence_parser()
+    parser.direction_traces[(JOB, "ebitda", "precedents")] = {
+        "origin": "ebitda",
+        "direction": "precedents",
+        "depth": 2,
+        "nodes": [
+            {"node_id": "EBITDA!C10", "depth": 0, "row_key": "ebitda"},
+            {"node_id": "OCF!D20", "depth": 1, "row_key": "ocf"},
+        ],
+        "edges": [{"source": "EBITDA!C10", "target": "OCF!D20", "kind": "ref"}],
+        "stopped": "complete",
+    }
+    ranker = _ranker("why").push_answers(_direction_answer("precedents"))
+    model = ScriptedModel()
+    snap = await _ask(_graph(ranker, model=model, parser=parser), "Почему EBITDA такая?")
+    assert "Прямые входы" in snap.values["draft"]
+    assert "Прямые зависимости" not in snap.values["draft"]
+    assert any(step.get("name") == "trace_precedents" for step in snap.values["steps"])
     assert model.seen == []
 
 
@@ -445,13 +475,16 @@ async def test_the_metric_number_from_the_path_menu_runs_the_metric_path() -> No
     assert snap.values["draft"].startswith("dscr\n\n| Период | Значение |")
 
 
-async def test_zero_from_the_path_menu_goes_to_the_model() -> None:
+async def test_zero_from_the_path_menu_closes_it_without_the_model() -> None:
     ranker = _ranker("metric", kind_probabilities=_UNSURE)
-    model = ScriptedModel().push_text("Расскажу своими словами.")
+    model = ScriptedModel()
     graph = _graph(ranker, model=model)
     await _ask(graph, "Странный вопрос")
     snap = await _reply(graph, "0")
-    assert snap.values["draft"] == "Расскажу своими словами."
+    assert snap.values["draft"].startswith("Понял: ни один вариант не подходит.")
+    assert snap.values["satisfactory"] is False
+    assert "declined:route_pick" in snap.values["gaps"]
+    assert model.seen == []
     assert len(_router_calls(ranker)) == 1
 
 
@@ -1198,6 +1231,8 @@ class _RulesRanker(FakeRanker):
         return Choice("books", dict(BOOKS))
 
     async def choose_many(self, state, questions):
+        if "row" in questions:
+            raise ModelError("row meaning not scripted")
         shown = {name: dict(item[1]) for name, item in questions.items()}
         self.calls.append({"state": state, "questions": shown})
         return {
@@ -1229,7 +1264,7 @@ async def test_a_zero_from_the_path_menu_after_the_switch_off_runs_the_rules() -
     saver = InMemorySaver()
     ranker = _ranker("metric", kind_probabilities=_UNSURE)
     await _ask(_graph(ranker, saver=saver, parser=_traffic_parser()), "Покажи Traffic Evolution")
-    # «0» дал бы путь other (цикл модели); правила по словам читают строку.
+    # «0» закрывает меню и при выключенном роутере: путь не запускается, правила не читают строку.
     off = _graph(
         _RulesRanker(),
         saver=saver,
@@ -1237,7 +1272,8 @@ async def test_a_zero_from_the_path_menu_after_the_switch_off_runs_the_rules() -
         router=False,
     )
     snap = await _reply(off, "0")
-    assert "1000" in snap.values["draft"]
+    assert snap.values["draft"].startswith("Понял: ни один вариант не подходит.")
+    assert "1000" not in snap.values["draft"]
 
 
 async def test_a_route_kept_in_the_state_is_not_run_when_the_router_is_off(

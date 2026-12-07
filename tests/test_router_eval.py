@@ -97,6 +97,44 @@ def test_the_sample_loads() -> None:
     assert first["then"] == "none" and first["clarify"] is False and first["metric2"] == ""
 
 
+def test_a_row_question_with_its_expected_row_and_prior_turn_loads(tmp_path: Path) -> None:
+    # Фаза 6б: ожидаемая строка, «строки нет» и разметка прошлого хода — поля набора.
+    path = _write(
+        tmp_path,
+        _row(id="a", kind="row", group="row_meaning", row="Drawn rate"),
+        _row(id="b", kind="row", group="row_absent", absent=True),
+        _row(
+            id="c",
+            kind="why",
+            group="followup",
+            prior="Какой DSCR?",
+            needs_prior=True,
+            prior_kind="metric",
+            prior_metric="dscr",
+            prior_row="",
+        ),
+        _row(id="d", kind="row", group="metric_vs_row", row="DSCR capacity"),
+    )
+    first, absent, followup, mixed = router_eval.load_questions(path)
+    assert first["row"] == "Drawn rate" and first["absent"] is False
+    assert absent["absent"] is True and absent["row"] == ""
+    assert followup["prior_kind"] == "metric" and followup["prior_metric"] == "dscr"
+    assert mixed["group"] == "metric_vs_row"
+
+
+@pytest.mark.parametrize("group", ["unrelated_prior", "row_near_miss"])
+def test_the_groups_of_the_trap_set_load(tmp_path: Path, group: str) -> None:
+    # Набор-ловушка tune4: его группы не должны быть «неизвестным значением» набора.
+    records = router_eval.load_questions(_write(tmp_path, _row(id="a", kind="row", group=group)))
+    assert records[0]["group"] == group
+
+
+def test_absent_must_be_true_or_false(tmp_path: Path) -> None:
+    path = _write(tmp_path, _row(id="a", absent="yes"))
+    with pytest.raises(router_eval.EvalInputError, match="line 1: absent must be true or false"):
+        router_eval.load_questions(path)
+
+
 def test_an_unknown_kind_names_the_line_and_hides_the_question(tmp_path: Path) -> None:
     path = _write(tmp_path, _row(id="a"), _row(id="b", kind="weather", question="СЕКРЕТ"))
     with pytest.raises(router_eval.EvalInputError) as caught:
@@ -276,6 +314,99 @@ def test_a_paraphrase_of_an_unknown_id_is_an_input_error_with_the_line(tmp_path:
     path = _write(tmp_path, _row(id="a"), _row(id="b", paraphrase_of="nowhere"))
     with pytest.raises(router_eval.EvalInputError, match="line 2"):
         router_eval.load_questions(path)
+
+
+# --- Равнозначные маршруты: why / compare и metric + then (tests/test_why_metric.py,
+# tests/test_compare_periods.py доказывают, что ответ у них один) ---------------------------------
+
+
+@pytest.mark.parametrize("mode", ["why", "compare"])
+def test_a_metric_with_then_and_the_mode_kind_are_the_same_route_both_ways(mode: str) -> None:
+    records = [
+        _record("r1", "metric", then=mode, metric="dscr"),
+        _record("r2", mode, metric="dscr"),
+    ]
+    routes = {
+        "r1": _route(mode, metric="dscr"),
+        "r2": _route("metric", metric="dscr", then=mode),
+    }
+    total = router_eval.score(records, routes)["total"]
+    # Вид и ``then`` верны в обе стороны: «показатель + then=режим» и вид-режим — один маршрут.
+    assert (total["kind_ok"], total["wrong"], total["then_ok"]) == (2, 0, 2)
+
+
+@pytest.mark.parametrize("mode", ["why", "compare"])
+def test_the_mode_in_then_next_to_the_mode_kind_counts_as_none(mode: str) -> None:
+    records = [_record("r1", mode, metric="dscr"), _record("r2", mode, metric="dscr", then=mode)]
+    routes = {
+        "r1": _route(mode, metric="dscr", then=mode),
+        "r2": _route(mode, metric="dscr"),
+    }
+    assert router_eval.score(records, routes)["total"]["then_ok"] == 2
+
+
+def test_the_mode_kind_for_a_metric_with_then_needs_no_other_second_part() -> None:
+    # Ждали «показатель + then=why», получили why: then верен, если остатка нет или он тот же.
+    records = [_record("r1", "metric", then="why", metric="dscr")]
+    for then, ok in (("none", 1), ("why", 1), ("compare", 0), ("metric", 0)):
+        routes = {"r1": _route("why", metric="dscr", then=then)}
+        total = router_eval.score(records, routes)["total"]
+        assert total["kind_ok"] == 1, then
+        assert total["then_ok"] == ok, then
+
+
+def test_the_expected_mode_kind_matches_the_metric_with_the_same_then() -> None:
+    # Ждали why (then=none), получили metric + then=why того же показателя: then верен.
+    for then in ("none", "why"):
+        records = [_record("r1", "why", metric="dscr", then=then)]
+        routes = {"r1": _route("metric", metric="dscr", then="why")}
+        assert router_eval.score(records, routes)["total"]["then_ok"] == 1, then
+
+
+def test_the_expected_mode_kind_with_another_second_part_is_not_then_ok() -> None:
+    # Ждали why с остатком compare; metric + then=why остаток теряет.
+    records = [_record("r1", "why", metric="dscr", then="compare")]
+    routes = {"r1": _route("metric", metric="dscr", then="why")}
+    total = router_eval.score(records, routes)["total"]
+    assert (total["kind_ok"], total["then_ok"]) == (1, 0)
+
+
+def test_the_equivalence_needs_the_same_metric() -> None:
+    # Ловушка: «почему» про другой показатель — это другой ответ, а не тот же маршрут.
+    records = [_record("r1", "metric", then="why", metric="dscr")]
+    routes = {"r1": _route("why", metric="icr")}
+    total = router_eval.score(records, routes)["total"]
+    assert (total["kind_ok"], total["wrong"], total["then_ok"]) == (0, 1, 0)
+
+
+def test_the_equivalence_needs_a_taken_metric() -> None:
+    # Ловушка: «почему» без показателя идёт ходом зависимостей, это не путь показателя.
+    records = [_record("r1", "metric", then="why", metric="dscr")]
+    routes = {"r1": _route("why", metric="dscr", metric_act="menu")}
+    total = router_eval.score(records, routes)["total"]
+    assert (total["kind_ok"], total["wrong"]) == (0, 1)
+    records = [_record("r2", "why")]
+    routes = {"r2": _route("metric", metric="dscr", then="why")}
+    total = router_eval.score(records, routes)["total"]
+    assert (total["kind_ok"], total["wrong"]) == (0, 1)
+
+
+def test_the_other_mode_in_then_is_not_hidden() -> None:
+    # Ловушка: why с then=compare — вторая просьба осталась, она не сводится к none.
+    records = [_record("r1", "why", metric="dscr")]
+    routes = {"r1": _route("why", metric="dscr", then="compare")}
+    assert router_eval.score(records, routes)["total"]["then_ok"] == 0
+    # И не равнозначно compare: режимы не смешиваются.
+    records = [_record("r2", "metric", then="compare", metric="dscr")]
+    routes = {"r2": _route("why", metric="dscr")}
+    total = router_eval.score(records, routes)["total"]
+    assert (total["kind_ok"], total["wrong"]) == (0, 1)
+
+
+def test_other_then_values_are_still_compared_as_they_are() -> None:
+    records = [_record("r1", "metric", metric="dscr", then="metric", metric2="icr")]
+    routes = {"r1": _route("metric", metric="dscr", then="why")}
+    assert router_eval.score(records, routes)["total"]["then_ok"] == 0
 
 
 def test_the_second_metric_is_scored_for_then_metric() -> None:
@@ -601,6 +732,86 @@ def test_the_json_names_status_and_reason_per_id() -> None:
     assert crashed["r1"] == {"status": "crash", "unscored": {}}
 
 
+async def test_a_question_with_a_prior_turn_asks_the_follow_question_before_the_router() -> None:
+    ranker = FakeRanker().push_answers({"follow": ("yes", {"yes": 0.6, "no": 0.4})})
+    ranker.push_route("metric", metric="icr", metric_probabilities={"icr": 0.9})
+    fas = _fas()
+    records = [
+        _record(
+            "r1",
+            "metric",
+            question="А ICR?",
+            prior="Какой DSCR?",
+            prior_kind="metric",
+            prior_metric="dscr",
+            prior_row="",
+        )
+    ]
+    run = await router_eval.run_routes(
+        records, ranker=ranker, fas=fas, user="u", margins=_MARGINS, follow_floor=0.2
+    )
+    assert run.answers["r1"].route.metric == "icr"
+    follow, route = ranker.calls
+    # Вопросу «продолжает ли» прошлый ход идёт с видом ответа, роутеру — без него: код агента.
+    assert follow["state"] == (
+        "Прошлый вопрос: «Какой DSCR?». Прошлый ответ: ответ был о показателе, показатель DSCR."
+        "\nВопрос: А ICR?"
+    )
+    assert set(follow["questions"]) == {"follow"}
+    assert route["state"].endswith(
+        "\nПрошлый вопрос: «Какой DSCR?». Речь шла о: показатель DSCR.\nВопрос: А ICR?"
+    )
+    assert route["state"].startswith("Показатели, которые считает сервис анализа: ")
+
+
+async def test_a_question_below_the_follow_floor_goes_to_the_router_alone() -> None:
+    ranker = FakeRanker().push_answers({"follow": ("no", {"no": 0.9})}).push_route("other")
+    records = [_record("r1", "other", question="Привет", book="", prior="Какой DSCR?")]
+    await router_eval.run_routes(
+        records, ranker=ranker, fas=None, user="u", margins=_MARGINS, follow_floor=0.2
+    )
+    assert [call["state"] for call in ranker.calls][1] == "Привет"
+
+
+async def test_a_question_without_a_prior_turn_has_no_follow_request() -> None:
+    ranker = FakeRanker().push_route("other")
+    records = [_record("r1", "other", question="Привет", book="")]
+    await router_eval.run_routes(
+        records, ranker=ranker, fas=None, user="u", margins=_MARGINS, follow_floor=0.2
+    )
+    assert len(ranker.calls) == 1
+
+
+def test_the_result_file_names_the_follow_floor(tmp_path: Path) -> None:
+    path = router_eval.write_json(tmp_path, "tune", {}, {}, margins=_MARGINS, follow_floor=0.3)
+    assert json.loads(path.read_text(encoding="utf-8"))["follow_floor"] == 0.3
+
+
+async def test_the_follow_outcome_is_saved_counted_and_a_failure_is_an_exit_code() -> None:
+    records = [
+        _record("p", "other", book="", prior="Q"),
+        _record("a", "other", book="", prior="Q"),
+        _record("f", "other", book="", prior="Q"),
+        _record("n", "other", book=""),
+    ]
+    ranker = FakeRanker()
+    ranker.push_answers({"follow": ("yes", {"yes": 0.6, "no": 0.4})}).push_route("other")
+    ranker.push_answers({"follow": ("no", {"no": 0.9})}).push_route("other")
+    ranker.fail().push_route("other")
+    ranker.push_route("other")
+    run = await router_eval.run_routes(
+        records, ranker=ranker, fas=None, user="u", margins=_MARGINS, follow_floor=0.2
+    )
+    assert [run.answers[r["id"]].follow for r in records] == ["prior", "alone", "failed", ""]
+    saved = router_eval.answers_by_id(records, run.answers)
+    assert saved["p"]["follow"] == "prior" and "follow" not in saved["n"]
+    report = router_eval.format_report(
+        router_eval.score(records, run.answers), "tune", saved, records
+    )
+    assert "продолжает ли: prior 1, alone 1, failed 1" in report
+    assert router_eval._exit_code(run, records, True) == 1
+
+
 # --- Меню из одного пункта: для оценки это принятие, как у агента ---------------------------
 
 
@@ -749,3 +960,61 @@ def test_a_clm_error_on_a_continuation_is_still_exit_one(
 def test_the_report_names_the_denominator_of_every_share() -> None:
     result = router_eval.score([_record("r1", "row")], {"r1": _route("row")})
     assert "Знаменатели" in router_eval.format_report(result, "tune")
+
+
+# --- Продолжение оценивается, только если прошлый ход ушёл роутеру (PR #34) ---------------------
+
+
+def _continuation_answers(follow: str) -> dict[str, router_eval.Answer]:
+    return {"r2": router_eval.Answer(_route("metric"), "routed", follow=follow)}
+
+
+def test_a_continuation_whose_prior_reached_the_router_is_in_the_shares() -> None:
+    records = [_prior_record("r2", needs_prior=True, clarify=False)]
+    total = router_eval.score(records, _continuation_answers("prior"))["total"]
+    assert (total["continuations"], total["routed"], total["kind_ok"]) == (0, 1, 1)
+
+
+@pytest.mark.parametrize("follow", ["alone", "failed", ""])
+def test_a_continuation_whose_prior_did_not_reach_the_router_stays_outside(follow: str) -> None:
+    # Правило, не список исходов: прошлый ход не ушёл (ниже порога, сбой, нет вопроса) — вне долей.
+    records = [_prior_record("r2", needs_prior=True, clarify=False)]
+    total = router_eval.score(records, _continuation_answers(follow))["total"]
+    assert (total["continuations"], total["routed"], total["kind_ok"]) == (1, 0, 0)
+
+
+def test_a_question_that_needs_no_prior_is_scored_whatever_the_follow_outcome() -> None:
+    records = [_prior_record("r2", needs_prior=False, prior_checked=True)]
+    total = router_eval.score(records, _continuation_answers("alone"))["total"]
+    assert (total["continuations"], total["routed"]) == (0, 1)
+
+
+def test_a_pair_with_a_continuation_is_counted_when_both_priors_reached_the_router() -> None:
+    original = _prior_record("o1", needs_prior=True)
+    paraphrase = _prior_record("p1", needs_prior=True, paraphrase_of="o1", group="paraphrase")
+    both = {
+        key: router_eval.Answer(_route("metric"), "routed", follow="prior") for key in ("o1", "p1")
+    }
+    robust = router_eval.score([original, paraphrase], both)["robustness"]
+    assert (robust["pairs"], robust["continuation_pairs"]) == (1, [])
+    one_alone = {**both, "p1": router_eval.Answer(_route("metric"), "routed", follow="alone")}
+    robust = router_eval.score([original, paraphrase], one_alone)["robustness"]
+    assert (robust["pairs"], robust["continuation_pairs"]) == (0, ["p1"])
+
+
+@pytest.mark.parametrize(("follow", "code"), [("prior", 1), ("alone", 0)])
+def test_unscored_metric_of_a_continuation_changes_the_exit_code_only_if_it_was_scored(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, follow: str, code: int
+) -> None:
+    async def fake_run(records, **_kwargs):
+        answers = {}
+        for item in records:
+            unscored = {"metric": "no_book"} if item["needs_prior"] else {}
+            answers[item["id"]] = router_eval.Answer(
+                _route(item["kind"]), "routed", unscored, follow if item["needs_prior"] else ""
+            )
+        return router_eval.Run(answers)
+
+    monkeypatch.setattr(router_eval, "run_routes", fake_run)
+    monkeypatch.setenv("OUT_DIR", str(tmp_path))
+    assert router_eval.main([str(SAMPLE)]) == code

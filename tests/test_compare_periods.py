@@ -793,3 +793,25 @@ async def test_a_compare_answered_by_the_compare_way_has_no_note() -> None:
     snap = await _ask(_fas(), "Сравни DSCR 2026 и 2027", _kind_compare(metric=METRIC))
     assert NOT_COMPARED not in snap.values["draft"]
     assert "then_unanswered:compare" not in snap.values["gaps"]
+
+
+# --- Равнозначные маршруты (фаза 6б, шаг 6) --------------------------------------------------
+
+
+@pytest.mark.parametrize("question", ["Сравни DSCR 2026 и 2027", "DSCR в 2027 и как изменился"])
+async def test_the_compare_kind_and_the_metric_with_then_compare_answer_the_same(
+    question: str,
+) -> None:
+    """``kind=compare`` с показателем и ``kind=metric, then=compare`` идут в один ``_metric_path``.
+
+    Оценка роутера (``scripts/router_eval.py``, ``equivalent_route``) засчитывает их друг за друга.
+    """
+    by_kind = _kind_compare(metric=METRIC)
+    by_then = _then_compare()
+    first = await _ask(_fas(), question, by_kind)
+    second = await _ask(_fas(), question, by_then)
+    assert first.values["draft"] == second.values["draft"]
+    assert first.values["steps"] == second.values["steps"]
+    assert first.values["gaps"] == second.values["gaps"]
+    assert first.values["assumptions"] == second.values["assumptions"]
+    assert first.values["satisfactory"] is second.values["satisfactory"]

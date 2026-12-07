@@ -1937,26 +1937,6 @@ async def test_a_formula_question_does_not_print_the_series() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_inputs_question_lists_labels_without_values() -> None:
-    ranker = _ranker(
-        ("structure", {"structure": 0.90, "values": 0.05, "reading": 0.02}),
-        ("inputs", {"inputs": 0.90, "formula": 0.05, "adjustments": 0.02}),
-    )
-    snap = await _turn(
-        _graph(_investment_parser(), ScriptedModel(), ranker),
-        "Какие атрибуты участвуют в расчете Total Investment?",
-        thread="inputs",
-    )
-    draft = snap.values["draft"]
-    assert "Revenue" in draft
-    assert "CAPEX" in draft
-    assert "F12" in draft
-    assert "F13" in draft
-    assert "-82610" not in draft
-    assert "15" not in draft
-
-
-@pytest.mark.asyncio
 async def test_adjustments_are_the_broken_periods_only() -> None:
     ranker = _ranker(
         ("structure", {"structure": 0.90, "values": 0.05, "reading": 0.02}),
@@ -2480,7 +2460,9 @@ async def test_influence_lists_a_direct_row_before_an_indirect_one() -> None:
     assert ranker.calls == []
     assert snap.values["draft"] != SCOPE_REPLY
     assert snap.values["satisfactory"] is True
-    assert parser.trace_calls == [{"job_id": "job-1", "origin": "ebitda", "depth": 2}]
+    assert parser.trace_calls == [
+        {"job_id": "job-1", "origin": "ebitda", "direction": "dependents", "depth": 2}
+    ]
     assert parser.list_row_calls == ["job-1"]
 
 
@@ -3476,7 +3458,9 @@ async def test_a_shorter_label_inside_a_longer_one_does_not_block_the_trace() ->
         _graph(parser, ScriptedModel()),
         "На что влияет Total Costs (k£)?",
     )
-    assert parser.trace_calls == [{"job_id": "job-1", "origin": "total", "depth": 2}]
+    assert parser.trace_calls == [
+        {"job_id": "job-1", "origin": "total", "direction": "dependents", "depth": 2}
+    ]
     assert "подтверждённые зависимости" in snap.values["draft"]
 
 
@@ -3500,7 +3484,9 @@ async def test_a_parenthetical_label_traces_the_long_row() -> None:
         _graph(parser, ScriptedModel()),
         "На что влияет Operating Income or Loss (EBITDA)?",
     )
-    assert parser.trace_calls == [{"job_id": "job-1", "origin": "long", "depth": 2}]
+    assert parser.trace_calls == [
+        {"job_id": "job-1", "origin": "long", "direction": "dependents", "depth": 2}
+    ]
     assert "подтверждённые зависимости" in snap.values["draft"]
 
 

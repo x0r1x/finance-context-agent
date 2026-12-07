@@ -1,0 +1,199 @@
+{
+ "origin": "Model!D27",
+ "direction": "precedents",
+ "depth": 2,
+ "stopped": "input",
+ "nodes": [
+  {
+   "node_id": "Model!D27",
+   "sheet": "Model",
+   "addr": "D27",
+   "row_key": "Model|27|Model!r1",
+   "period_id": "value-d",
+   "node_type": "calculated",
+   "formula": "MAX(D26-D49,0)*Assumptions!$C$11",
+   "formula_template": "=MAX(R[-1]C[0]-R[22]C[0],0)*Assumptions!R11C3",
+   "cached_value": "29.8073660714286",
+   "depth": 0
+  },
+  {
+   "node_id": "Model!D26",
+   "sheet": "Model",
+   "addr": "D26",
+   "row_key": "Model|26|Model!r1",
+   "period_id": "value-d",
+   "node_type": "calculated",
+   "formula": "C29+D24-Assumptions!$C$10-D25",
+   "formula_template": "=R[3]C[-1]+R[-2]C[0]-Assumptions!R10C3-R[-1]C[0]",
+   "cached_value": "29.8073660714286",
+   "depth": 1
+  },
+  {
+   "node_id": "Model!D49",
+   "sheet": "Model",
+   "addr": "D49",
+   "row_key": "Model|49|Model!r1",
+   "period_id": "value-d",
+   "node_type": "calculated",
+   "formula": "MIN(D47,MAX(D26,0))",
+   "formula_template": "=MIN(R[-2]C[0],MAX(R[-23]C[0],0))",
+   "cached_value": "0",
+   "depth": 1
+  },
+  {
+   "node_id": "Assumptions!C11",
+   "sheet": "Assumptions",
+   "addr": "C11",
+   "row_key": "Assumptions|11|Assumptions!r1",
+   "period_id": "value",
+   "node_type": "input",
+   "formula": null,
+   "formula_template": null,
+   "cached_value": "1",
+   "depth": 1
+  },
+  {
+   "node_id": "Model!C29",
+   "sheet": "Model",
+   "addr": "C29",
+   "row_key": "Model|29|Model!r1",
+   "period_id": "value",
+   "node_type": "calculated",
+   "formula": "'Sources & Uses'!$C$7",
+   "formula_template": "=Sources & Uses!R7C3",
+   "cached_value": "20",
+   "depth": 2
+  },
+  {
+   "node_id": "Model!D24",
+   "sheet": "Model",
+   "addr": "D24",
+   "row_key": "Model|24|Model!r1",
+   "period_id": "value-d",
+   "node_type": "calculated",
+   "formula": "D23-D10",
+   "formula_template": "=R[-1]C[0]-R[-14]C[0]",
+   "cached_value": "33.5573660714286",
+   "depth": 2
+  },
+  {
+   "node_id": "Assumptions!C10",
+   "sheet": "Assumptions",
+   "addr": "C10",
+   "row_key": "Assumptions|10|Assumptions!r1",
+   "period_id": "value",
+   "node_type": "input",
+   "formula": null,
+   "formula_template": null,
+   "cached_value": "20",
+   "depth": 2
+  },
+  {
+   "node_id": "Model!D25",
+   "sheet": "Model",
+   "addr": "D25",
+   "row_key": "Model|25|Model!r1",
+   "period_id": "value-d",
+   "node_type": "calculated",
+   "formula": "D36+D43",
+   "formula_template": "=R[11]C[0]+R[18]C[0]",
+   "cached_value": "3.75",
+   "depth": 2
+  },
+  {
+   "node_id": "Model!D47",
+   "sheet": "Model",
+   "addr": "D47",
+   "row_key": "Model|47|Model!r1",
+   "period_id": "value-d",
+   "node_type": "calculated",
+   "formula": "C50",
+   "formula_template": "=R[3]C[-1]",
+   "cached_value": "0",
+   "depth": 2
+  }
+ ],
+ "edges": [
+  {
+   "source": "Model!D27",
+   "target": "Model!D26",
+   "kind": "ref",
+   "period_lag": "unaligned",
+   "col_offset": 0,
+   "members_total": null,
+   "members_shown": null
+  },
+  {
+   "source": "Model!D27",
+   "target": "Model!D49",
+   "kind": "ref",
+   "period_lag": "unaligned",
+   "col_offset": 0,
+   "members_total": null,
+   "members_shown": null
+  },
+  {
+   "source": "Model!D27",
+   "target": "Assumptions!C11",
+   "kind": "cross_sheet",
+   "period_lag": "unaligned",
+   "col_offset": -1,
+   "members_total": null,
+   "members_shown": null
+  },
+  {
+   "source": "Model!D26",
+   "target": "Model!C29",
+   "kind": "ref",
+   "period_lag": "unaligned",
+   "col_offset": -1,
+   "members_total": null,
+   "members_shown": null
+  },
+  {
+   "source": "Model!D26",
+   "target": "Model!D24",
+   "kind": "ref",
+   "period_lag": "unaligned",
+   "col_offset": 0,
+   "members_total": null,
+   "members_shown": null
+  },
+  {
+   "source": "Model!D26",
+   "target": "Assumptions!C10",
+   "kind": "cross_sheet",
+   "period_lag": "unaligned",
+   "col_offset": -1,
+   "members_total": null,
+   "members_shown": null
+  },
+  {
+   "source": "Model!D26",
+   "target": "Model!D25",
+   "kind": "ref",
+   "period_lag": "unaligned",
+   "col_offset": 0,
+   "members_total": null,
+   "members_shown": null
+  },
+  {
+   "source": "Model!D49",
+   "target": "Model!D47",
+   "kind": "ref",
+   "period_lag": "unaligned",
+   "col_offset": 0,
+   "members_total": null,
+   "members_shown": null
+  },
+  {
+   "source": "Model!D49",
+   "target": "Model!D26",
+   "kind": "ref",
+   "period_lag": "unaligned",
+   "col_offset": 0,
+   "members_total": null,
+   "members_shown": null
+  }
+ ]
+}

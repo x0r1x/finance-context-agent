@@ -165,34 +165,36 @@ def test_comparing_books_must_fit_into_the_chat_lock(monkeypatch: pytest.MonkeyP
     _clear(monkeypatch)
     monkeypatch.setenv("FAS_WAIT_SEC", "200")
     monkeypatch.setenv("LOCK_TTL_SEC", "900")
-    # Агент стартует, но лимит урезан: worst(n) = (n+1)*200 + 15 + n*(15+60) + 200 < 900.
-    # n=1: 400 + 15 + 75 + 200 = 690; n=2: 600 + 15 + 150 + 200 = 965. Действует 1.
+    # Агент стартует, но лимит урезан: worst(n) = (n+1)*200 + 15 + n*(15+60) + 200 + 60 < 900.
+    # n=1: 400 + 15 + 75 + 200 + 60 = 750; n=2: 600 + 15 + 150 + 200 + 60 = 1025. Действует 1.
     settings = Settings(_env_file=None)
     assert settings.compare_books_max == 4
     assert settings.compare_books_limit() == 1
 
 
-def test_the_default_compare_limit_fits_the_lock_and_eight_books_are_cut(
+def test_compare_limit_reserves_the_cold_catalog_and_split_router(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear(monkeypatch)
-    # Худший случай: (n + 1) * FAS_WAIT_SEC + список джоб (PARSER_TIMEOUT_SEC) один раз
-    # + n * (поиск «в сборке» PARSER_TIMEOUT_SEC + выбор CLM RANKER_TIMEOUT_SEC)
-    # + карточка метрики FAS_WAIT_SEC. Дефолты, n=4: 300 + 15 + 4 * 75 + 60 = 675 < 900.
-    assert Settings(_env_file=None).compare_books_limit() == 4
-    # n=5: 360 + 15 + 5 * 75 + 60 = 810; n=6: 420 + 15 + 450 + 60 = 945 >= 900. Действует 5.
-    monkeypatch.setenv("COMPARE_BOOKS_MAX", "8")
-    assert Settings(_env_file=None).compare_books_limit() == 5
+    assert Settings(_env_file=None).compare_books_limit() == 4  # роутер выключен
+    settings = Settings(_env_file=None, router_enabled=True, compare_books_max=8)
+    assert settings.compare_books_worst(4, catalog_cold=False, router_steps=1) == 870
+    assert settings.compare_books_worst(4, router_steps=1) == 930
+    assert settings.compare_books_worst(4) == 990
+    assert settings.compare_books_worst(3) == 855
+    assert settings.compare_books_limit() == 3
+    exact = Settings(_env_file=None, router_enabled=True, lock_ttl_sec=855)
+    assert exact.compare_books_limit() == 2
 
 
-def test_a_slow_ranker_cuts_the_compare_limit_to_two(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_slow_ranker_disables_comparing_even_one_other_book(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _clear(monkeypatch)
-    monkeypatch.setenv("RANKER_TIMEOUT_SEC", "300")
-    # n=2: 3 * 60 + 15 + 2 * (15 + 300) + 60 = 885 < 900; n=3: 240 + 15 + 945 + 60 = 1260.
-    settings = Settings(_env_file=None)
-    assert settings.compare_books_max == 4
-    assert settings.compare_books_limit() == 2
-    assert settings.compare_books_worst(2) == 885
+    settings = Settings(_env_file=None, router_enabled=True, ranker_timeout_sec=200)
+    assert settings.compare_books_worst(1, catalog_cold=False, router_steps=1) == 1025
+    assert settings.compare_books_worst(1, router_steps=1) == 1085
+    assert settings.compare_books_limit() == 0
 
 
 def test_the_compare_limit_can_drop_to_zero(monkeypatch: pytest.MonkeyPatch) -> None:

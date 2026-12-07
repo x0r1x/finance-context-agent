@@ -172,6 +172,7 @@ class FakeParser:
         self.pages: dict[tuple[str, str], dict[str, Any]] = {}
         self.observations: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.traces: dict[tuple[str, str], dict[str, Any]] = {}
+        self.direction_traces: dict[tuple[str, str, str], dict[str, Any]] = {}
         self.observation_calls: list[dict[str, Any]] = []
         self.observation_errors: dict[tuple[str, str], ParserError] = {}
         self.trace_calls: list[dict[str, Any]] = []
@@ -325,8 +326,12 @@ class FakeParser:
         truncated = self.force_truncated or len(rows) > limit
         return {"observations": rows[:limit], "truncated": truncated}
 
-    async def trace_dependents(self, job_id: str, origin: str, *, depth: int = 2) -> dict[str, Any]:
-        self.trace_calls.append({"job_id": job_id, "origin": origin, "depth": depth})
+    async def trace(
+        self, job_id: str, origin: str, *, direction: str, depth: int = 2
+    ) -> dict[str, Any]:
+        self.trace_calls.append(
+            {"job_id": job_id, "origin": origin, "direction": direction, "depth": depth}
+        )
         error = self.trace_error
         if isinstance(error, dict):
             found = error.get((job_id, origin))
@@ -335,6 +340,10 @@ class FakeParser:
         elif error is not None:
             raise error
         self._raise()
+        # Трассы по направлениям: ключ с третьим элементом; без него — трасса зависимых (как было).
+        found = self.direction_traces.get((job_id, origin, direction))
+        if found is not None:
+            return found
         return self.traces.get((job_id, origin), {"nodes": []})
 
     async def ready(self) -> bool:
@@ -351,6 +360,18 @@ def _spread(leader: str, keys: list[str], top: float) -> dict[str, float]:
     """Вероятности: у лидера ``top``, остаток поровну между остальными."""
     rest = (1.0 - top) / max(len(keys) - 1, 1)
     return {key: (top if key == leader else rest) for key in keys}
+
+
+def _is_row_meaning(questions: dict[str, tuple[str, dict[str, str]]]) -> bool:
+    # ``words`` — ответ на меню словами (``pick_by_words``): тот же порядок, что у строки по смыслу.
+    return bool(questions) and all(
+        name in ("row", "verify", "words") or name.startswith("row_") for name in questions
+    )
+
+
+def _scripted_for_rows(queue: list[Any], questions: dict[str, Any]) -> bool:
+    head = queue[0] if queue else None
+    return isinstance(head, dict) and set(questions) <= set(head)
 
 
 class FakeRanker:
@@ -446,6 +467,11 @@ class FakeRanker:
             if len(criteria) > MAX_OPTIONS:
                 # Как настоящий клиент: больше вариантов в вопросе протокол не принимает.
                 raise TooManyOptionsError("too_many_options")
+        if _is_row_meaning(questions) and not _scripted_for_rows(self._queue, questions):
+            # Строка по смыслу (фаза 6б): ответ на неё тест задаёт явно (``push_answers``).
+            # Не задал — CLM «недоступна», и ход идёт прежним путём перевода. Очередь не тронута:
+            # в ней ответы на другие вопросы хода; в ``calls`` такой запрос не попадает.
+            raise ModelError("row meaning not scripted")
         self.calls.append(
             {
                 "state": state,
@@ -566,6 +592,9 @@ class FakeFas:
         if self.error is not None:
             raise self.error
         return list(self.metrics)
+
+    async def metric_registry(self, user: str) -> tuple[list[str], dict[str, str]]:
+        return await self.metric_ids(user), await self.metric_catalog(user)
 
     async def metric_catalog(self, user: str) -> dict[str, str]:
         """Определения активных метрик одним вызовом, как ``GET /v1/metrics``."""

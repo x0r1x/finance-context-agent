@@ -27,6 +27,7 @@ _BLANK_INTS = (
     "compare_books_max",
     "ranker_menu_cap",
     "why_findings_shown",
+    "prior_turns",
 )
 _BLANK_FLOATS = (
     "parser_timeout_sec",
@@ -38,6 +39,12 @@ _BLANK_FLOATS = (
     "ranker_pick_floor",
     "ranker_pick_gap",
     "ranker_menu_floor",
+    "row_verify_floor",
+    "row_verify_sure",
+    "follow_floor",
+    "why_direction_floor",
+    "pick_words_floor",
+    "pick_zero_floor",
     "intake_wait_sec",
     "intake_poll_sec",
 )
@@ -166,6 +173,36 @@ class Settings(BaseSettings):
     ranker_menu_floor: float = Field(default=0.25, ge=0, le=1)
     # Верхний предел — MAX_OPTIONS (клиент CLM), он проверяется в ``check_ranker_margins``.
     ranker_menu_cap: int = Field(default=8, ge=1)
+    # Строка по смыслу (фаза 6б): строку, выбранную CLM, принимаем, если ответ «да» на вопрос
+    # «есть ли такая строка» не ниже этого числа. Замер на настроечной части: у всех 23 верных
+    # выборов p(yes) не ниже 0,257, у 3 из 6 отсутствующих строк ниже 0,25 (docs/roadmap.md).
+    row_verify_floor: float = Field(default=0.25, ge=0, le=1)
+    # Верхняя граница проверки строки по смыслу: от этого числа «да» — ответ без переспроса, между
+    # ``row_verify_floor`` и этим числом человека спрашивают («Вы про «X»?»), ниже нижней — «строки
+    # нет». Замер — .tmp/eval-out/rowsel-ctx-verify-tune3.jsonl (tune3, 30 вопросов без совпадения
+    # по словам): при 0,6 ответом идут 5 верных из 16 и 0 неверных из 14, при 0,5 проходит один
+    # неверный.
+    row_verify_sure: float = Field(default=0.6, ge=0, le=1)
+    # Прошлый ход (фаза 6б, шаги 3–4): идёт в текст роутера и поиска строки, если вероятность
+    # ответа «да» на вопрос «продолжает ли вопрос прошлый» не ниже этого числа. Замер на tune3
+    # (76 вопросов, d1-3B): при 0,2 верный вид 51, неверно принятых 11 (docs/roadmap.md).
+    follow_floor: float = Field(default=0.2, ge=0, le=1)
+    # Вопрос «почему» про строку: направление трассы (из чего считается или на что влияет)
+    # принимается, если вероятность выбранного CLM варианта не ниже этого числа, иначе человеку
+    # показывается меню из двух пунктов. Начальное значение, замер — .tmp/whydir.
+    why_direction_floor: float = Field(default=0.8, ge=0, le=1)
+    # Ответ на меню словами («строку», «первое»): CLM выбирает пункт меню, пункт принимается, если
+    # его вероятность не ниже этого числа. Не замерено. 0,5: выбранный пункт весит больше всех
+    # остальных вместе (в том числе «это новый вопрос»), поэтому двусмысленное «показатель» при
+    # двух показателях в меню не станет выбором. Неверный выбор хуже лишнего переспроса.
+    pick_words_floor: float = Field(default=0.5, ge=0, le=1)
+    # «0» («ничего из этого») словами принимается строже остальных пунктов: CLM сваливает в него
+    # неуверенные ответы. Замер на d1-3B (12 настоящих «ни один»): при 0,9 принято 7 из 12 и 0
+    # ложных; при 0,85 — 10 из 12, но один ложный («показатель», p 0,885). Ниже — новый вопрос.
+    pick_zero_floor: float = Field(default=0.9, ge=0, le=1)
+    # Сколько последних ходов книги помнит роутер (``AgentState.prior_turns``). 1 замерено на
+    # настроечной части, больше 1 не замерено. 0: прошлый ход не используется вовсе.
+    prior_turns: int = Field(default=1, ge=0)
     # Сколько замечаний сервиса анализа показано в ответе «почему»; остальные считаются.
     why_findings_shown: int = Field(default=5, ge=1)
     # Путь вопроса выбирает CLM (docs/architecture.md §8). Выключен: работают правила по словам.
@@ -200,19 +237,37 @@ class Settings(BaseSettings):
             return cls.model_fields[info.field_name].default
         return value
 
-    def compare_books_worst(self, books: int) -> float:
-        """Худший случай сравнения с ``books`` другими книгами, секунды.
-
-        Слагаемые: ``ratios`` по открытой и каждой другой книге (FAS_WAIT_SEC), список готовых
-        книг парсера один раз (PARSER_TIMEOUT_SEC), на каждую другую книгу поиск «в сборке»
-        (PARSER_TIMEOUT_SEC) и выбор CLM (RANKER_TIMEOUT_SEC), карточка метрики один раз
-        (``FasClient._call`` ждёт до FAS_WAIT_SEC).
-        """
+    def _compare_books_io(self, books: int) -> float:
+        """Ratios, карточка, список книг, поиск и одна страница строк для меню."""
         return (
-            (books + 1) * self.fas_wait_sec
-            + self.parser_timeout_sec
+            (books + 2) * self.fas_wait_sec
+            + 2 * self.parser_timeout_sec
             + books * (self.parser_timeout_sec + self.ranker_timeout_sec)
-            + self.fas_wait_sec
+        )
+
+    def compare_books_worst(
+        self,
+        books: int,
+        *,
+        catalog_cold: bool = True,
+        router_steps: int = 2,
+        menu_reply: bool = False,
+    ) -> float:
+        """Оценка одного хода, а не суммы хода и следующего ответа на меню.
+
+        В обычном ходе есть проверка темы. Роутер добавляет проверку прошлого хода,
+        выбор пути (до двух запросов при большом каталоге) и холодный каталог FAS.
+        Ответ на меню получает отдельную блокировку: там только разбор ответа словами,
+        без проверки темы и нового выбора пути. При старте считаем холодный большой каталог.
+        """
+        base = self._compare_books_io(books)
+        if menu_reply or not self.router_enabled:
+            return base + self.ranker_timeout_sec
+        calls = 1 + int(bool(self.prior_turns)) + router_steps
+        return (
+            base
+            + calls * self.ranker_timeout_sec
+            + (self.fas_wait_sec if catalog_cold else 0)
         )
 
     def compare_books_limit(self) -> int:
@@ -236,10 +291,18 @@ class Settings(BaseSettings):
                 "ranker_menu_floor must not exceed ranker_pick_floor: "
                 f"{self.ranker_menu_floor} > {self.ranker_pick_floor}"
             )
-        if self.ranker_menu_cap > MAX_OPTIONS:
+        if self.row_verify_floor > self.row_verify_sure:
             raise ValueError(
-                f"ranker_menu_cap must not exceed {MAX_OPTIONS} (the CLM protocol limit): "
-                f"{self.ranker_menu_cap}"
+                "row_verify_floor must not exceed row_verify_sure: "
+                f"{self.row_verify_floor} > {self.row_verify_sure}"
+            )
+        # В вопросе «ответ на меню словами» к строкам меню добавляются показатель («показатель или
+        # строка»), «0» и «новый вопрос»: три варианта сверх ``ranker_menu_cap``.
+        limit = MAX_OPTIONS - 3
+        if self.ranker_menu_cap > limit:
+            raise ValueError(
+                f"ranker_menu_cap must not exceed {limit} (the CLM protocol limit {MAX_OPTIONS} "
+                f"minus 3 extra options of the menu-by-words question): {self.ranker_menu_cap}"
             )
         return self
 

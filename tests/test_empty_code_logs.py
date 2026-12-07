@@ -240,3 +240,45 @@ async def test_a_failed_second_metric_prints_a_dash(caplog: pytest.LogCaptureFix
     with caplog.at_level(logging.INFO, logger=GRAPH_LOGGER):
         await router._ask(router._graph(router._both(), fas=fas), "DSCR и ICR за 2016")
     assert "router then_metric failed status=500 code=-" in _lines(caplog)
+
+
+async def test_a_failed_trace_prints_a_dash(caplog: pytest.LogCaptureFixture) -> None:
+    from tests import test_graph as graph_tests
+
+    parser = graph_tests._influence_parser(
+        [graph_tests._value_row("ebitda", "EBITDA")], graph_tests._trace([], [])
+    )
+    parser.trace_error = ParserError(500, "")
+    with caplog.at_level(logging.WARNING, logger=GRAPH_LOGGER):
+        await graph_tests._turn(
+            graph_tests._graph(parser, ScriptedModel()), "На что влияет EBITDA?"
+        )
+    assert any(
+        line.startswith("trace ") and " failed job_id=job-1" in line and line.endswith("code=-")
+        for line in _lines(caplog)
+    )
+
+
+async def test_a_rows_catalog_failure_with_an_empty_code_prints_a_dash(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from tests import test_metric_or_row as mor
+
+    parser = mor._book(mor.DSCR_ROW)
+
+    async def broken(job_id: str) -> list[dict[str, Any]]:
+        raise ParserError(500, "")
+
+    parser.list_rows = broken  # type: ignore[method-assign]
+    await mor._ask(mor._graph(mor._router(), fas=mor._fas(), parser=parser), mor.ASK_ROW)
+    assert (
+        "router metric_or_row skipped reason=rows_unavailable status=500 code=- "
+        "catalog=0 named=0"
+    ) in _lines(caplog)
+
+
+def test_the_metric_or_row_menu_drops_then_none() -> None:
+    from finance_context_agent.routing import metric_or_row_ask
+
+    ask = metric_or_row_ask({"dscr": "DSCR"}, "dscr", ["Строка"], cap=8, then="none")
+    assert "then" not in ask

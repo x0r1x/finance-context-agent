@@ -1475,3 +1475,27 @@ async def test_capabilities_without_rules_are_bad_capabilities(body: Any) -> Non
     with pytest.raises(FasError) as info:
         await fas.rule_titles("u")
     assert (info.value.status, info.value.code) == (502, "bad_capabilities")
+
+
+async def test_metric_registry_shares_one_deadline_with_capabilities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        called.append(request.url.path)
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"metrics": ["dscr"]})
+        raise AssertionError("unexpected request")
+
+    async def blocked_catalog(user: str) -> dict[str, str]:
+        called.append("/v1/metrics")
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        fas = FasClient("http://fas", client=client, wait=0.1)
+        monkeypatch.setattr(fas, "metric_catalog", blocked_catalog)
+        with pytest.raises(FasPending, match="504 timeout"):
+            await asyncio.wait_for(fas.metric_registry("u"), 0.5)
+    assert called == ["/v1/capabilities", "/v1/metrics"]

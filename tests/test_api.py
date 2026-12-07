@@ -859,3 +859,35 @@ async def test_a_failing_registry_is_upstream_unavailable() -> None:
         response = await _chat(client, _bearer(KEY_OWUI, user="alice"))
     assert response.status_code == 503
     assert response.json() == {"error": "upstream_unavailable"}
+
+
+@pytest.mark.asyncio
+async def test_turn_deadline_cancels_the_graph_and_releases_the_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parser = FakeParser()
+    _ready(parser)
+    settings = Settings(_env_file=None, auth_disabled=True, lock_ttl_sec=1)
+    app, graph = _app(parser, ScriptedModel().push_text("Ready."), settings)
+    original = graph.ainvoke
+    cancelled = asyncio.Event()
+
+    async def stalled(*args, **kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(graph, "ainvoke", stalled)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await asyncio.wait_for(
+            client.post("/v1/chat/completions", json=_payload(MODEL_QUESTION)), 3
+        )
+        assert response.status_code == 503
+        assert response.json()["error"] == "turn_timeout"
+        assert response.headers["Retry-After"] == "1"
+        assert cancelled.is_set()
+
+        monkeypatch.setattr(graph, "ainvoke", original)
+        retried = await client.post("/v1/chat/completions", json=_payload(MODEL_QUESTION))
+        assert retried.status_code == 200

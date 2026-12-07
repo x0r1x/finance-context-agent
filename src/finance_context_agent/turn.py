@@ -37,6 +37,8 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
         "metric_declined": False,
         # Выбор пути из меню роутера действует один ход (ask_user ставит его после этого вызова).
         "route": {},
+        # Прошлый ход, одобренный в этом ходе (``AgentState.turn_prior``): новый ход без него.
+        "turn_prior": "",
     }
     if job_id:
         payload["job_id"] = job_id

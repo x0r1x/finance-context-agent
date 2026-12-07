@@ -1,3 +1,5 @@
+import asyncio
+
 import httpx
 import pytest
 
@@ -93,19 +95,31 @@ async def test_observations_use_one_selector_and_repeat_periods() -> None:
 
 
 @pytest.mark.asyncio
-async def test_trace_query_uses_from() -> None:
+@pytest.mark.parametrize("direction", ["dependents", "precedents"])
+async def test_trace_query_uses_from_and_the_asked_direction(direction: str) -> None:
     script = _Script()
     parser = _client(script)
-    await parser.trace_dependents("job-1", "rk", depth=2)
+    await parser.trace("job-1", "rk", direction=direction, depth=2)
     url = str(script.calls[-1].url)
     assert "from=rk" in url
-    assert "direction=dependents" in url
+    assert f"direction={direction}" in url
     assert "depth=2" in url
     await parser.aclose()
 
 
 @pytest.mark.asyncio
-async def test_trace_dependents_returns_the_trace_body() -> None:
+async def test_trace_refuses_an_unknown_direction_before_the_request() -> None:
+    # Парсер молча заменил бы неизвестное направление на precedents.
+    script = _Script()
+    parser = _client(script)
+    with pytest.raises(ValueError, match="direction"):
+        await parser.trace("job-1", "rk", direction="both", depth=2)
+    assert script.calls == []
+    await parser.aclose()
+
+
+@pytest.mark.asyncio
+async def test_trace_returns_the_trace_body() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = {
             "stopped": "leaf",
@@ -117,7 +131,7 @@ async def test_trace_dependents_returns_the_trace_body() -> None:
     parser = ParserClient(
         "http://parser", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
-    body = await parser.trace_dependents("job-1", "ebitda", depth=2)
+    body = await parser.trace("job-1", "ebitda", direction="dependents", depth=2)
     assert body["stopped"] == "leaf"
     assert body["nodes"] == [{"node_id": "Model!C10"}]
     assert body["edges"][0]["source"] == "OCF!D20"
@@ -129,7 +143,7 @@ async def test_trace_dependents_returns_the_trace_body() -> None:
     ("status", "code"),
     [(409, "report_not_ready"), (404, "not_found")],
 )
-async def test_trace_dependents_raises_the_parser_code(status: int, code: str) -> None:
+async def test_trace_raises_the_parser_code(status: int, code: str) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(status, json={"error": code})
 
@@ -137,21 +151,21 @@ async def test_trace_dependents_raises_the_parser_code(status: int, code: str) -
         "http://parser", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
     with pytest.raises(ParserError) as caught:
-        await parser.trace_dependents("job-1", "ebitda", depth=2)
+        await parser.trace("job-1", "ebitda", direction="dependents", depth=2)
     assert caught.value.status == status
     assert caught.value.code == code
     await parser.aclose()
 
 
 @pytest.mark.asyncio
-async def test_trace_dependents_returns_a_json_array() -> None:
+async def test_trace_returns_a_json_array() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=["not-a-document"])
 
     parser = ParserClient(
         "http://parser", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
-    body = await parser.trace_dependents("job-1", "ebitda", depth=2)
+    body = await parser.trace("job-1", "ebitda", direction="dependents", depth=2)
     assert body == ["not-a-document"]
     await parser.aclose()
 
@@ -312,3 +326,45 @@ async def test_create_job_logs_the_name_size_status_and_job_id_but_no_bytes(
     assert ok in lines
     assert "parser create_job name='book.xlsx' size=12 status=413 code=file_too_large" in lines
     assert "SECRET-BYTES" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_list_rows_uses_one_deadline_for_all_pages() -> None:
+    offsets = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        offsets.append(offset)
+        if offset:
+            await asyncio.Event().wait()
+        return httpx.Response(200, json={
+            "total": 1001,
+            "rows": [{"row_key": str(i), "label": "row"} for i in range(1000)],
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        parser = ParserClient("http://parser", client=client, timeout=0.1)
+        with pytest.raises(ParserError, match="504 catalog_timeout"):
+            await asyncio.wait_for(parser.list_rows("job"), 0.5)
+    assert offsets == [0, 1000]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_tail", [True, False])
+async def test_list_rows_never_returns_partial_catalog_with_known_total(has_tail: bool) -> None:
+    offsets = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        offsets.append(offset)
+        page = [{"row_key": str(offset), "label": "row"}] if not offset or has_tail else []
+        return httpx.Response(200, json={"total": 2, "rows": page})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        parser = ParserClient("http://parser", client=client)
+        if has_tail:
+            assert [row["row_key"] for row in await parser.list_rows("job")] == ["0", "1"]
+        else:
+            with pytest.raises(ParserError, match="502 bad_catalog"):
+                await parser.list_rows("job")
+    assert offsets == [0, 1]

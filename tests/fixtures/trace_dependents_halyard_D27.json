@@ -1,0 +1,145 @@
+{
+ "origin": "Model!D27",
+ "direction": "dependents",
+ "depth": 2,
+ "stopped": "cycle",
+ "nodes": [
+  {
+   "node_id": "Model!D27",
+   "sheet": "Model",
+   "addr": "D27",
+   "row_key": "Model|27|Model!r1",
+   "period_id": "value-d",
+   "node_type": "calculated",
+   "formula": "MAX(D26-D49,0)*Assumptions!$C$11",
+   "formula_template": "=MAX(R[-1]C[0]-R[22]C[0],0)*Assumptions!R11C3",
+   "cached_value": "29.8073660714286",
+   "depth": 0
+  },
+  {
+   "node_id": "Model!D37",
+   "sheet": "Model",
+   "addr": "D37",
+   "row_key": "Model|37|Model!r1",
+   "period_id": "value-d",
+   "node_type": "calculated",
+   "formula": "IF(Assumptions!$G$27=1,MIN((D33+D35-D36),MAX(D27,0)),0)",
+   "formula_template": "=IF(Assumptions!R27C7=1,MIN(R[-4]C[0]+R[-2]C[0]-R[-1]C[0],MAX(R[-10]C[0],0)),0)",
+   "cached_value": "29.8073660714286",
+   "depth": 1
+  },
+  {
+   "node_id": "Model!D44",
+   "sheet": "Model",
+   "addr": "D44",
+   "row_key": "Model|44|Model!r1",
+   "period_id": "value-d",
+   "node_type": "calculated",
+   "formula": "IF(Assumptions!$G$28=1,MIN((D40+D42-D43),MAX(D27-D37,0)),0)",
+   "formula_template": "=IF(Assumptions!R28C7=1,MIN(R[-4]C[0]+R[-2]C[0]-R[-1]C[0],MAX(R[-17]C[0]-R[-7]C[0],0)),0)",
+   "cached_value": "0",
+   "depth": 1
+  },
+  {
+   "node_id": "Model!D28",
+   "sheet": "Model",
+   "addr": "D28",
+   "row_key": "Model|28|Model!r1",
+   "period_id": "value-d",
+   "node_type": "calculated",
+   "formula": "D37+D44",
+   "formula_template": "=R[9]C[0]+R[16]C[0]",
+   "cached_value": "29.8073660714286",
+   "depth": 2
+  },
+  {
+   "node_id": "Model!D38",
+   "sheet": "Model",
+   "addr": "D38",
+   "row_key": "Model|38|Model!r1",
+   "period_id": "value-d",
+   "node_type": "calculated",
+   "formula": "D33+D35-D36-D37",
+   "formula_template": "=R[-5]C[0]+R[-3]C[0]-R[-2]C[0]-R[-1]C[0]",
+   "cached_value": "341.442633928571",
+   "depth": 2
+  },
+  {
+   "node_id": "Model!D45",
+   "sheet": "Model",
+   "addr": "D45",
+   "row_key": "Model|45|Model!r1",
+   "period_id": "value-d",
+   "node_type": "calculated",
+   "formula": "D40+D42-D43-D44",
+   "formula_template": "=R[-5]C[0]+R[-3]C[0]-R[-2]C[0]-R[-1]C[0]",
+   "cached_value": "125",
+   "depth": 2
+  }
+ ],
+ "edges": [
+  {
+   "source": "Model!D37",
+   "target": "Model!D27",
+   "kind": "ref",
+   "period_lag": "unaligned",
+   "col_offset": 0,
+   "members_total": null,
+   "members_shown": null
+  },
+  {
+   "source": "Model!D44",
+   "target": "Model!D27",
+   "kind": "ref",
+   "period_lag": "unaligned",
+   "col_offset": 0,
+   "members_total": null,
+   "members_shown": null
+  },
+  {
+   "source": "Model!D28",
+   "target": "Model!D37",
+   "kind": "ref",
+   "period_lag": "unaligned",
+   "col_offset": 0,
+   "members_total": null,
+   "members_shown": null
+  },
+  {
+   "source": "Model!D38",
+   "target": "Model!D37",
+   "kind": "ref",
+   "period_lag": "unaligned",
+   "col_offset": 0,
+   "members_total": null,
+   "members_shown": null
+  },
+  {
+   "source": "Model!D44",
+   "target": "Model!D37",
+   "kind": "ref",
+   "period_lag": "unaligned",
+   "col_offset": 0,
+   "members_total": null,
+   "members_shown": null
+  },
+  {
+   "source": "Model!D28",
+   "target": "Model!D44",
+   "kind": "ref",
+   "period_lag": "unaligned",
+   "col_offset": 0,
+   "members_total": null,
+   "members_shown": null
+  },
+  {
+   "source": "Model!D45",
+   "target": "Model!D44",
+   "kind": "ref",
+   "period_lag": "unaligned",
+   "col_offset": 0,
+   "members_total": null,
+   "members_shown": null
+  }
+ ]
+}
