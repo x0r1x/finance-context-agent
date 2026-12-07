@@ -254,18 +254,69 @@ async def test_the_variant_of_the_row_goes_to_the_trace() -> None:
     assert fas.trace_calls[0]["variant"] == "ratio_of_sums"
 
 
-async def test_rows_of_another_period_variant_are_dropped_with_a_line(
-    caplog: pytest.LogCaptureFixture,
+def _decomposition(snap: Any) -> str:
+    """Часть ответа от разложения до конца: таблица значений показателя сюда не входит."""
+    text = snap.values["draft"]
+    assert "Разложение" in text
+    return text[text.index("Разложение") :]
+
+
+def _prose(snap: Any) -> list[str]:
+    """Строки разложения вне таблиц, без имени показателя (в нём есть имена входов)."""
+    return [
+        line.replace(METRIC, "")
+        for line in _decomposition(snap).splitlines()
+        if not line.startswith("|")
+    ]
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize(
+    "variants",
+    [
+        ("mean_of_ratios", "ratio_of_sums"),
+        (None, "ratio_of_sums"),
+        ("mean_of_ratios", "ratio_of_sums", "cash_covenant"),
+    ],
+)
+async def test_every_period_left_without_decomposition_is_named_and_is_a_gap(
+    variants: tuple[str | None, ...], order: int, caplog: pytest.LogCaptureFixture
 ) -> None:
-    rows = [_ratio("2026", variant="mean_of_ratios"), _ratio("2027", variant="ratio_of_sums")]
-    fas = _fas(analysis=_analysis(rows))
+    by_period = dict(zip(COLUMNS, variants, strict=False))
+    rows = [
+        _ratio(period, **({"variant": name} if name else {})) for period, name in by_period.items()
+    ]
+    fas = _fas(analysis=_analysis(rows[::order]))
+    question = f"Какой {METRIC} в {' и '.join(by_period)} и почему такой?"
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        snap = await _ask(fas, question)
+    assert len(fas.trace_calls) == 1
+    chosen = fas.trace_calls[0]["variant"]
+    skipped = [period for period, name in by_period.items() if name != chosen]
+    assert len(skipped) == len(by_period) - 1
+    # Значения всех периодов остаются в ответе.
+    for period in by_period:
+        assert f"| {period} | {VALUE[period]:.2f} |" in snap.values["draft"]
+    for period in skipped:
+        assert any(period in line for line in _prose(snap)), period
+        others = [other for other in skipped if other != period]
+        assert [
+            gap
+            for gap in snap.values["gaps"]
+            if period in gap and not any(other in gap for other in others)
+        ], period
+    assert snap.values["satisfactory"] is False
+    assert any(line.startswith("why rows dropped") for line in _warnings(caplog))
+
+
+async def test_the_decomposed_variant_does_not_depend_on_the_row_order() -> None:
+    rows = [_ratio("2026", variant="mean_of_ratios"), _ratio("2027", variant="ratio_of_sums")]
+    seen = []
+    for ordered in (rows, rows[::-1]):
+        fas = _fas(analysis=_analysis(ordered))
         snap = await _ask(fas, f"Какой {METRIC} в 2026 и 2027 и почему такой?")
-    assert "Разложение — для варианта mean_of_ratios; для остальных строк его нет." in (
-        snap.values["draft"]
-    )
-    assert fas.trace_calls[0]["variant"] == "mean_of_ratios"
-    assert "why rows dropped variant=mean_of_ratios dropped=1" in _warnings(caplog)
+        seen.append(([call["variant"] for call in fas.trace_calls], sorted(snap.values["gaps"])))
+    assert seen[0] == seen[1]
 
 
 @pytest.mark.parametrize("order", [("alpha", "beta"), ("beta", "alpha")])
@@ -1197,3 +1248,287 @@ async def test_the_path_menu_why_with_an_unsure_metric_keeps_the_mode(
         snap = await _reply(graph, "1")
     assert DECOMPOSED in snap.values["draft"]
     assert "ask resumed mode=why then=-" in _infos(caplog)
+
+
+# --- Входы разложения — ячейки расчёта строки (``components``), а не ячейки общей трассы ------
+# Формы ``components`` — контракт сервиса анализа (origin/main 36611b5): имена понятий
+# (``domain/covenant.py``) или ``numerator``/``denominator`` (``test_gross_margin_series.py``).
+
+# Ячейка расчёта EBITDA 2027 на другом листе: общая трасса называет Model!D6 (540).
+PLAN_CELL = "Plan!E23"
+
+
+def _plan_citation(
+    cell_id: str, value: str, period: str = "2027", label: str = "EBITDA"
+) -> dict[str, Any]:
+    sheet, address = cell_id.split("!")
+    return {
+        **_citation("ebitda", "2027", value, f"{sheet}|23|{sheet}!r1"),
+        "cell_id": cell_id,
+        "sheet": sheet,
+        "cell": address,
+        "period_id": period,
+        "label": label,
+    }
+
+
+def _components_analysis(
+    components: dict[str, list[str]],
+    *citations: dict[str, Any],
+    extra_cells: tuple[str, ...] = (),
+    **row: Any,
+) -> dict[str, Any]:
+    """Строка 2027, посчитанная из ячеек ``components``; ``extra_cells`` — ещё ячейки строки."""
+    cells = [cell for found in components.values() for cell in found]
+    ratio = _ratio(
+        "2027", cell_ids=list(dict.fromkeys([*cells, *extra_cells])), components=components, **row
+    )
+    analysis = _analysis([ratio])
+    analysis["citations"] += list(citations)
+    return analysis
+
+
+@pytest.mark.parametrize("kind", ["metric", "why"])
+@pytest.mark.parametrize("extra_cells", [(), ("Model!D6",)])
+async def test_the_inputs_are_the_cells_of_the_calculation(
+    extra_cells: tuple[str, ...], kind: str
+) -> None:
+    analysis = _components_analysis(
+        {"net_debt": ["Model!D54"], "ebitda": [PLAN_CELL]},
+        _plan_citation(PLAN_CELL, "450"),
+        extra_cells=extra_cells,
+    )
+    # Оба входа в путь «почему»: ``then: why`` и ``kind: why``.
+    ranker = (
+        _why_ranker()
+        if kind == "metric"
+        else FakeRanker().push("books", BOOKS).push_route("why", metric=METRIC)
+    )
+    snap = await _ask(_fas(analysis=analysis), NAMED, ranker)
+    section = _decomposition(snap)
+    assert "1350" in section
+    assert "450" in section
+    assert "540" not in section
+    assert "E23" in {item.get("cell") for item in snap.values["evidence"]}
+
+
+async def test_every_cell_of_a_component_is_shown() -> None:
+    analysis = _components_analysis(
+        {"net_debt": ["Model!D54"], "ebitda": ["Plan!D23", PLAN_CELL]},
+        _plan_citation("Plan!D23", "410", period="2026"),
+        _plan_citation(PLAN_CELL, "450"),
+        window=["2026", "2027"],
+    )
+    snap = await _ask(_fas(analysis=analysis), NAMED)
+    section = _decomposition(snap)
+    assert "410" in section
+    assert "450" in section
+
+
+async def test_a_neighbor_period_cell_outside_the_component_is_not_an_input() -> None:
+    # Окно строки: долг берётся на конец окна, EBITDA — за всё окно. Долг 2026 — не вход.
+    analysis = _components_analysis(
+        {"net_debt": ["Model!D54"], "ebitda": ["Model!C6", "Model!D6"]},
+        extra_cells=("Model!C54",),
+        window=["2026", "2027"],
+    )
+    snap = await _ask(_fas(analysis=analysis), NAMED)
+    section = _decomposition(snap)
+    assert "1350" in section
+    assert "1500" not in section
+
+
+async def test_rows_with_and_without_components_are_decomposed_together() -> None:
+    new = _ratio(
+        "2027",
+        cell_ids=["Model!D54", PLAN_CELL],
+        components={"net_debt": ["Model!D54"], "ebitda": [PLAN_CELL]},
+    )
+    analysis = _analysis([_ratio("2026"), new])
+    analysis["citations"].append(_plan_citation(PLAN_CELL, "450"))
+    snap = await _ask(_fas(analysis=analysis), UNNAMED)
+    section = _decomposition(snap)
+    # Строка старого ответа без ``components`` сохраняет подтверждённые входы по трассе.
+    assert "| 2026 | 3.00 | 1500 | 500 |" in section
+    assert "450" in section
+
+
+@pytest.mark.parametrize(
+    ("cells", "citations"),
+    [
+        pytest.param([PLAN_CELL], [], id="no_citation"),
+        pytest.param([PLAN_CELL], [_plan_citation(PLAN_CELL, "450", period="")], id="no_period"),
+        pytest.param(
+            [PLAN_CELL], [_plan_citation(PLAN_CELL, "450", period="2026")], id="foreign_period"
+        ),
+        pytest.param([PLAN_CELL], [_plan_citation(PLAN_CELL, "")], id="empty_value"),
+        pytest.param([], [], id="no_cells"),
+        pytest.param(["Model!D6", PLAN_CELL], [], id="partly_confirmed"),
+    ],
+)
+async def test_an_unconfirmed_component_is_named_with_its_period(
+    cells: list[str], citations: list[dict[str, Any]]
+) -> None:
+    analysis = _components_analysis({"net_debt": ["Model!D54"], "ebitda": cells}, *citations)
+    snap = await _ask(_fas(analysis=analysis), NAMED)
+    assert "450" not in _decomposition(snap)
+    assert any("2027" in line and "ebitda" in line.casefold() for line in _prose(snap))
+    assert any("2027" in gap for gap in snap.values["gaps"])
+    assert snap.values["satisfactory"] is False
+
+
+async def test_a_finding_in_a_component_cell_matches() -> None:
+    analysis = _components_analysis(
+        {"net_debt": ["Model!D54"], "ebitda": [PLAN_CELL]}, _plan_citation(PLAN_CELL, "450")
+    )
+    fas = _fas(trace=_trace(matched=False), analysis=analysis)
+    template = copy.deepcopy(fas.findings_body["items"][1])
+    template["binding_key"] = None
+    template["locations"] = [{"cell_id": PLAN_CELL}]
+    fas.findings_body = {**fas.findings_body, "items": [template]}
+    snap = await _ask(fas, NAMED)
+    assert f"Числовой литерал в формуле — low, ячейка {PLAN_CELL}" in snap.values["draft"]
+
+
+async def test_component_totals_without_cell_addresses_keep_trace_inputs() -> None:
+    # debt_incl_off_balance.py отдаёт суммы по понятиям без адресов в components.
+    row = _ratio("2027", components={"net_debt": "1350", "ebitda": "540"})
+    snap = await _ask(_fas(analysis=_analysis([row])), NAMED)
+    assert "| 2027 | 2.50 | 1350 | 540 |" in _decomposition(snap)
+    assert snap.values["satisfactory"] is True
+
+
+async def test_a_finding_from_outside_the_calculation_is_not_shown() -> None:
+    analysis = _components_analysis(
+        {"net_debt": ["Model!D54"], "ebitda": [PLAN_CELL]}, _plan_citation(PLAN_CELL, "450")
+    )
+    ratio = analysis["result_data"]["ratios"][0]
+    ratio["components"]["ebitda"].append("Model!D6")
+    fas = _fas(trace=_trace(matched=False), analysis=analysis)
+    finding = copy.deepcopy(fas.findings_body["items"][1])
+    finding["binding_key"] = _cit(analysis, "Model!D6")["binding_key"]
+    finding["locations"] = [{"cell_id": "Model!D6"}]
+    # Та же строка привязки у обеих цитат была бы настоящим совпадением.
+    _cit(analysis, PLAN_CELL)["binding_key"] = "bk-plan"
+    fas.findings_body = {**fas.findings_body, "items": [finding]}
+    snap = await _ask(fas, NAMED)
+    assert "Числовой литерал в формуле" not in snap.values["draft"]
+    assert snap.values["satisfactory"] is False
+
+
+async def test_a_failed_trace_does_not_claim_to_have_explained_a_variant() -> None:
+    rows = [_ratio("2026", variant="alpha"), _ratio("2027", variant="beta")]
+    fas = _fas(analysis=_analysis(rows))
+    fas.trace_error = FasError(503, "dependency_unavailable", unavailable=True)
+    snap = await _ask(fas, f"Какой {METRIC} в 2026 и 2027 и почему такой?")
+    assert "разложен вариант" not in snap.values["draft"]
+    assert f"why_trace_failed:{METRIC}" in snap.values["gaps"]
+    assert any("2027" in gap for gap in snap.values["gaps"])
+
+
+async def test_a_failed_trace_keeps_confirmed_components_and_names_the_legacy_period() -> None:
+    analysis = _components_analysis(
+        {"net_debt": ["Model!D54"], "ebitda": [PLAN_CELL]}, _plan_citation(PLAN_CELL, "450")
+    )
+    analysis["result_data"]["ratios"].insert(0, _ratio("2026"))
+    fas = _fas(analysis=analysis)
+    fas.trace_error = FasError(503, "dependency_unavailable", unavailable=True)
+    snap = await _ask(fas, UNNAMED)
+    assert "| 2027 | 2.50 | 1350 | 450 |" in _decomposition(snap)
+    assert any("2026" in line for line in _prose(snap))
+    assert f"why_trace_failed:{METRIC}" in snap.values["gaps"]
+    assert any("2026" in gap for gap in snap.values["gaps"])
+    assert fas.findings_calls == []
+
+
+async def test_unused_trace_binding_does_not_add_a_finding_to_mixed_inputs() -> None:
+    analysis = _components_analysis(
+        {"net_debt": ["Model!D54"], "ebitda": [PLAN_CELL]}, _plan_citation(PLAN_CELL, "450")
+    )
+    analysis["result_data"]["ratios"].insert(0, _ratio("2026", cell_ids=["Model!C54"]))
+    trace = _trace(matched=False)
+    trace["steps"][1].update(cell_ids=["Model!D6"], binding_key="bk-old")
+    fas = _fas(trace=trace, analysis=analysis)
+    finding = copy.deepcopy(fas.findings_body["items"][1])
+    finding.update(binding_key="bk-old", locations=[{"cell_id": "Model!D6"}])
+    fas.findings_body = {**fas.findings_body, "items": [finding]}
+    snap = await _ask(fas, UNNAMED)
+    assert "Числовой литерал в формуле" not in snap.values["draft"]
+
+
+async def test_the_normalized_zero_is_kept_in_the_decomposition_and_evidence() -> None:
+    zero = _plan_citation(PLAN_CELL, "450")
+    zero["normalized_value"] = 0
+    analysis = _components_analysis({"net_debt": ["Model!D54"], "ebitda": [PLAN_CELL]}, zero)
+    snap = await _ask(_fas(analysis=analysis), NAMED)
+    assert "| 2027 | 2.50 | 1350 | 0 |" in _decomposition(snap)
+    assert any(
+        item["cell"] == "E23" and item["normalized_value"] == 0
+        for item in snap.values["evidence"]
+    )
+    assert snap.values["satisfactory"] is True
+
+
+# Маржа с составным рядом: общая трасса знает строки History, 2015Q4 посчитан по листу Plan.
+MARGIN = "gross_margin"
+MARGIN_QUESTION = f"Какой {MARGIN} в 2015Q4 и почему такой?"
+
+
+def _margin_fas(plan: list[tuple[str, str, str]]) -> FakeFas:
+    """``plan``: цитаты ячеек Plan ``(cell_id, значение, подпись)``."""
+    row = {
+        "metric": MARGIN,
+        "axis_id": "Model!r1",
+        "period_id": "2015Q4",
+        "value_f": 0.25,
+        "status": "computed",
+        "cell_ids": ["Plan!E23", "Plan!E21"],
+        "components": {"numerator": ["Plan!E23"], "denominator": ["Plan!E21"]},
+    }
+    history = [("History!E17", "777", "Валовая прибыль"), ("History!E14", "888", "Выручка")]
+    citations = [
+        _plan_citation(cell_id, value, period="2015Q4", label=label)
+        for cell_id, value, label in [*plan, *history]
+    ]
+    trace = _trace(matched=False)
+    trace["steps"] = [
+        {"concept": concept, "binding_key": f"bk-{concept}", "cell_ids": cells}
+        for concept, cells in (
+            ("gross_profit", ["History!D17", "History!E17"]),
+            ("revenue", ["History!D14", "History!E14"]),
+        )
+    ]
+    fas = _fas().add_metric(MARGIN, "Валовая маржа")
+    fas.analyses[MARGIN] = {
+        "analysis_id": "m1",
+        "result_data": {"ratios": [row]},
+        "citations": citations,
+        "needs_input": [],
+    }
+    fas.traces[MARGIN] = trace
+    return fas
+
+
+async def _ask_margin(fas: FakeFas) -> Any:
+    ranker = FakeRanker().push("books", BOOKS).push_route("metric", metric=MARGIN, then="why")
+    return await _ask(fas, MARGIN_QUESTION, ranker)
+
+
+async def test_numerator_and_denominator_components_are_the_inputs() -> None:
+    fas = _margin_fas([("Plan!E23", "50", "Валовая прибыль"), ("Plan!E21", "200", "Выручка")])
+    snap = await _ask_margin(fas)
+    section = _decomposition(snap)
+    assert "| 50 |" in section
+    assert "| 200 |" in section
+    assert snap.values["satisfactory"] is True
+
+
+async def test_an_unconfirmed_denominator_is_named_with_its_period() -> None:
+    snap = await _ask_margin(_margin_fas([("Plan!E23", "50", "Валовая прибыль")]))
+    names = ("denominator", "знаменател", "revenue", "выручк")
+    assert any(
+        "2015Q4" in line and any(name in line.casefold() for name in names)
+        for line in _prose(snap)
+    )
+    assert any("2015Q4" in gap for gap in snap.values["gaps"])
+    assert snap.values["satisfactory"] is False
