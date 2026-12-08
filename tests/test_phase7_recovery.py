@@ -6,11 +6,14 @@ from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.memory import InMemorySaver
 
 from finance_context_agent.clients.fas import FasClient, FasError, FasOperationHeld, FasPending
+from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
+from finance_context_agent.pending_op import make_op, merge_pending
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
-from tests.fakes import FakeParser, ScriptedModel
+from tests.fakes import FakeParser, FakeRanker, ScriptedModel
+from tests.test_anchors import PROJECT
 from tests.test_api import _app
 from tests.test_ask_user import _ask, _config, _missing, _reply
 from tests.test_ask_user import _fas as _decision_fas
@@ -18,6 +21,8 @@ from tests.test_ask_user import _graph as _decision_graph
 from tests.test_ask_user import _ranker as _decision_ranker
 from tests.test_file_intake import KEY_LC, _bearer, _part, _send, _settings, _state, _with_file
 from tests.test_metric_turn import JOB, QUESTION, _analysis, _fas, _ranker, _ratio
+from tests.test_period_ask import _fas as _period_fas
+from tests.test_period_ask import _pick
 
 
 async def test_ready_analysis_is_consumed_when_its_question_reaches_the_checkpoint(monkeypatch):
@@ -45,6 +50,90 @@ async def test_ready_analysis_is_consumed_when_its_question_reaches_the_checkpoi
     assert not answered.next
     assert answered.values["pending_op"] == {}
     assert looked_up == [(JOB, "a0")]
+
+
+@pytest.mark.parametrize("reason", ["failed", "unavailable", "timeout", "none"])
+async def test_ready_analysis_is_retryable_only_after_a_period_selection_failure(
+    monkeypatch, reason
+):
+    parser = FakeParser()
+    parser.axes = PROJECT
+    fas = _period_fas({"Y5": 1.5})
+    fas.op_status = "succeeded"
+    fas.op_body = {"analysis_id": "analysis-fixture"}
+    saved_results = []
+    actual_get = fas.get_analysis
+
+    async def get_saved_result(user, job_id, analysis_id):
+        saved_results.append((job_id, analysis_id))
+        return await actual_get(user, job_id, analysis_id)
+
+    monkeypatch.setattr(fas, "get_analysis", get_saved_result)
+    ranker = FakeRanker()
+    real_choose = ranker.choose_many
+
+    async def fail_once(state, questions):
+        if "anchor" in questions:
+            raise ModelError("temporary ranker failure")
+        return await real_choose(state, questions)
+
+    if reason == "timeout":
+        real_axes = parser.get_axes
+        timed_out = False
+
+        async def axes_once(*args, **kwargs):
+            nonlocal timed_out
+            if not timed_out:
+                timed_out = True
+                raise httpx.ReadTimeout("axes temporarily unavailable")
+            return await real_axes(*args, **kwargs)
+
+        monkeypatch.setattr(parser, "get_axes", axes_once)
+    elif reason == "failed":
+        monkeypatch.setattr(ranker, "choose_many", fail_once)
+    elif reason == "none":
+        ranker.push_answers({"anchor": ("none", {"none": 0.9, "a1": 0.05})})
+    saver = InMemorySaver()
+    settings = Settings(_env_file=None)
+    registry = MemoryBookRegistry({owner_key("local", "local"): [JOB]})
+    config = run_config("reopen-period")
+
+    def graph(chooser):
+        return build_graph(
+            parser, ScriptedModel(), saver, settings, registry=registry, ranker=chooser, fas=fas,
+        )
+
+    ready = make_op(
+        "analysis", job_id=JOB, op_id="test-analysis-op", started_at=time.time(),
+        idempotency_key="test-key", for_question="Какой DSCR в год начала погашения?",
+    )
+    ready["metric"] = "dscr"
+    other = make_op("book_build", job_id="job-other", started_at=time.time())
+    ready = merge_pending(ready, other)
+    before = graph(None if reason == "unavailable" else ranker)
+    await before.aupdate_state(config, {"job_id": JOB, "pending_op": ready}, as_node="check")
+    await before.ainvoke(new_turn_input("", JOB), config, durability="sync")
+    first = (await before.aget_state(config)).values
+    expected_gap = (
+        "period_axes_unavailable:timeout" if reason == "timeout" else f"period_anchor_{reason}:"
+    )
+    assert any(gap.startswith(expected_gap) for gap in first["gaps"])
+    assert first["satisfactory"] is False
+    if reason == "none":
+        assert first["pending_op"]["job_id"] == "job-other"
+        assert not fas.ratio_calls
+        return
+
+    assert first["pending_op"] == ready
+    assert "Расчёт сохранён." in first["unmet_note"]
+    retry = graph(FakeRanker().push_answers(_pick(PROJECT, "flag_first:repayment start date")))
+    await retry.ainvoke(new_turn_input("", JOB), config, durability="sync")
+    final = (await retry.aget_state(config)).values
+    assert "| Y5 | 1.50 |" in final["draft"]
+    assert final["satisfactory"] is True
+    assert final["pending_op"]["job_id"] == "job-other"
+    assert saved_results == [(JOB, "analysis-fixture")] * 2
+    assert not fas.ratio_calls
 
 
 async def test_two_graph_instances_reuse_a_pending_analysis_checkpoint():

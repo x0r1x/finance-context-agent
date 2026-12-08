@@ -5344,7 +5344,7 @@ def build_graph(
             )
             if followed is None:
                 return None
-            if "pending_op" not in followed:
+            if "pending_op" not in followed and not _keep_ready_for_period_retry(followed, op):
                 followed["pending_op"] = advance_pending(op)
                 log_pending("closed", op, status="succeeded", ask=bool(followed.get("ask")))
             followed["_pending_done"] = True
@@ -6904,6 +6904,22 @@ def build_graph(
         )
         return {**state, "pending_view": view}
 
+    def _keep_ready_for_period_retry(answer: dict[str, Any], op: dict[str, Any]) -> bool:
+        # После сбоя выбора периода число не было выдано. Не снимаем готовую операцию с очереди.
+        for gap in answer.get("gaps") or []:
+            kind, _, reason = gap.partition(":")
+            if kind not in {"period_anchor_failed", "period_anchor_unavailable"} and not (
+                kind == "period_axes_unavailable" and reason in {"timeout", "down"}
+            ):
+                continue
+            answer["pending_op"] = op
+            old = answer.get("unmet_note")
+            note = "Расчёт сохранён. Повторите исходный вопрос, чтобы получить его без пересчёта."
+            answer["unmet_note"] = f"{old}\n{note}" if old else note
+            log_pending("checked", op, reason="period_retry", cause=kind)
+            return True
+        return False
+
     async def _resume_ready_analysis(
         state: dict[str, Any], config: RunnableConfig, question: str,
     ) -> dict[str, Any]:
@@ -6964,7 +6980,7 @@ def build_graph(
             line = f"Расчёт по книге {name}." if name else "Расчёт по ранее открытой книге."
             answer["unmet_note"] = "\n".join(piece for piece in (old, line) if piece)
         # Уточнение по этой книге сохраняется в чекпоинте тем же переходом, что снимает операцию.
-        if "pending_op" not in answer:
+        if "pending_op" not in answer and not _keep_ready_for_period_retry(answer, op):
             if op.get("other_parts"):
                 old = str(answer.get("unmet_note") or "")
                 line = "Показан результат ожидавшего расчёта. Остальные части спросите отдельно."
@@ -7206,6 +7222,7 @@ def build_graph(
             state.get("_replay_analysis_key")
             and "pending_op" not in payload
             and not payload.get("ask")
+            and not _keep_ready_for_period_retry(payload, op)
         ):
             payload["pending_op"] = advance_pending(op)
             log_pending("closed", op, status="succeeded")
