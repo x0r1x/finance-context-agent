@@ -569,9 +569,19 @@ class FasClient:
         *,
         recorded: bool,
     ) -> DecisionOutcome:
+        def observe(operation: dict[str, Any]) -> None:
+            nonlocal recorded
+            # Once acknowledged, a later poll without payload cannot undo the record.
+            recorded = recorded or self._decision_was_recorded(operation, len(decisions))
+
         try:
             operation = await self._wait_operation(
-                user, self._operation_id(response), deadline, reserve, return_terminal=True
+                user,
+                self._operation_id(response),
+                deadline,
+                reserve,
+                return_terminal=True,
+                observe=observe,
             )
             if operation["status"] == "succeeded":
                 return self._parse_results(job_id, decisions, operation.get("result"))
@@ -587,7 +597,7 @@ class FasClient:
         error = operation.get("error")
         code = error.get("code") if isinstance(error, dict) else None
         reason = code if isinstance(code, str) and code else f"operation_{operation['status']}"
-        if recorded or self._decision_was_recorded(operation, len(decisions)):
+        if recorded:
             return self._outcome(job_id, "apply_failed", reason)
         if isinstance(error, dict) and error.get("status") in (409, 412):
             raise FasError(error["status"], reason)
@@ -716,10 +726,11 @@ class FasClient:
         reserve: float = 0.0,
         *,
         return_terminal: bool = False,
+        observe: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Ждёт, пока операция станет ``succeeded``, и отдаёт её тело как есть.
 
-        ``reserve`` — запас срока, которого ожидание не трогает (он нужен для чтения журнала).
+        ``reserve`` — запас срока для журнала; ``observe`` получает каждый успешный опрос.
         """
         path = f"/v1/operations/{quote(operation_id, safe='')}"
         last = "operation_running"
@@ -732,6 +743,10 @@ class FasClient:
             body = await self._json_call(
                 "GET", path, user, deadline, params={"wait_ms": str(wait_ms)}, reserve=reserve
             )
+            if not isinstance(body, dict):
+                raise FasError(502, "bad_operation")
+            if observe is not None:
+                observe(body)
             status = body.get("status")
             if status == "succeeded":
                 return body
