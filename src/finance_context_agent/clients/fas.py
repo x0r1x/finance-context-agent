@@ -61,6 +61,14 @@ class FasPending(FasError):
     """Срок вызова вышел, а сервис ещё грузит книгу или считает."""
 
 
+class _UnpublishedRecordedDecision(FasError):
+    """Типизированный ответ POST: запись подтверждена, публикация не удалась или неизвестна."""
+
+    def __init__(self, *, apply_failed: bool) -> None:
+        super().__init__(503, "decision_apply_failed", unavailable=True)
+        self.apply_failed = apply_failed
+
+
 @dataclass(frozen=True)
 class DecisionOutcome:
     """Чем кончилась отправка решения (architecture.md §7, §9).
@@ -163,6 +171,27 @@ def _problem_code(response: httpx.Response) -> tuple[str, bool, float | None]:
         if isinstance(retry_after, int | float) and not isinstance(retry_after, bool)
         else fallback,
     )
+
+
+def _recorded_decision_problem(response: httpx.Response) -> _UnpublishedRecordedDecision | None:
+    media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type != "application/problem+json":
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if (
+        not isinstance(body, dict)
+        or body.get("type") != "urn:fas:problem:decision_apply_failed"
+        or body.get("status") != 503
+        or body.get("retryable") is not False
+    ):
+        return None
+    seq = body.get("recorded_state_seq")
+    if type(seq) is not int or seq <= 0:
+        return None
+    return _UnpublishedRecordedDecision(apply_failed=body.get("publication_status") == "failed")
 
 
 class FasClient:
@@ -563,6 +592,19 @@ class FasClient:
                 return self._outcome(job_id, "not_written", exc.code)
             return await self._check_journal(user, job_id, decisions, deadline, snapshot, exc.code)
         except FasError as exc:
+            if isinstance(exc, _UnpublishedRecordedDecision):
+                status = "apply_failed" if exc.apply_failed else "recorded_pending"
+                if len(decisions) != 1:
+                    # The final seq proves at least one write, not the entire batch.
+                    checked = await self._check_journal(
+                        user, job_id, decisions, deadline, snapshot, exc.code
+                    )
+                    if checked.status != "accepted":
+                        reason = (
+                            "recorded_partial" if checked.status == "not_written" else checked.code
+                        )
+                        return self._outcome(job_id, "unknown", reason)
+                return self._outcome(job_id, status, exc.code)
             if exc.unavailable:
                 # 5xx и обрыв после отправки: исход знает только журнал.
                 return await self._check_journal(
@@ -981,6 +1023,15 @@ class FasClient:
                 response.status_code,
                 code,
             )
+            if (
+                method == "POST"
+                and path.endswith("/decisions")
+                and response.status_code == 503
+                and code == "decision_apply_failed"
+            ):
+                problem = _recorded_decision_problem(response)
+                if problem is not None:
+                    raise problem
             raise FasError(response.status_code, code, unavailable=unavailable)
 
     def _log_pending(self, method: str, path: str, deadline: float, last: str) -> None:

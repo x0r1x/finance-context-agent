@@ -603,6 +603,123 @@ async def test_a_failed_application_reports_that_the_decision_was_recorded() -> 
     assert len(_posts(script)) == 1
 
 
+@pytest.mark.parametrize("snapshot", [None, 0])
+@pytest.mark.parametrize(
+    ("publication_status", "expected"),
+    [("failed", "apply_failed"), ("unconfirmed", "recorded_pending"), (None, "recorded_pending")],
+)
+async def test_an_untracked_decision_problem_is_direct_proof_for_a_single_choice(
+    snapshot: int | None, publication_status: str | None, expected: str
+) -> None:
+    body = {
+        "type": "urn:fas:problem:decision_apply_failed",
+        "code": "decision_apply_failed",
+        "status": 503,
+        "retryable": False,
+        "recorded_state_seq": 1,
+    }
+    if publication_status is not None:
+        body["publication_status"] = publication_status
+    script = (
+        _Script()
+        .push(
+            "GET",
+            _DECISIONS,
+            _problem(500, "journal_down") if snapshot is None else _journal(),
+            _problem(500, "journal_down"),
+        )
+        .push(
+            "POST",
+            _DECISIONS,
+            httpx.Response(503, json=body, headers={"content-type": "application/problem+json"}),
+        )
+    )
+    fas, sleeps = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == (expected, "decision_apply_failed")
+    assert [(call.method, call.url.path) for call in script.calls] == [
+        ("GET", _DECISIONS),
+        ("POST", _DECISIONS),
+    ]
+    assert not sleeps
+
+
+@pytest.mark.parametrize(
+    ("status", "patch", "count"),
+    [
+        (503, {"recorded_state_seq": True}, 1),
+        (503, {"recorded_state_seq": "1"}, 1),
+        (503, {"recorded_state_seq": 0}, 1),
+        (503, {"recorded_state_seq": None}, 1),
+        (503, {"code": "dependency_unavailable"}, 1),
+        (503, {"type": "about:blank"}, 1),
+        (503, {"status": 504}, 1),
+        (503, {}, 2),
+        (500, {}, 1),
+    ],
+)
+async def test_an_untracked_decision_without_singleton_proof_still_checks_the_journal(
+    status: int, patch: dict[str, Any], count: int
+) -> None:
+    body = {
+        "type": "urn:fas:problem:decision_apply_failed",
+        "code": "decision_apply_failed",
+        "status": 503,
+        "retryable": False,
+        "recorded_state_seq": 1,
+        "publication_status": "failed",
+        **patch,
+    }
+    script = (
+        _Script()
+        .push("GET", _DECISIONS, _journal(), _problem(500, "journal_down"))
+        .push(
+            "POST",
+            _DECISIONS,
+            httpx.Response(status, json=body, headers={"content-type": "application/problem+json"}),
+        )
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION] * count, key="k-1")
+    assert (outcome.status, outcome.code) == ("unknown", "journal_down")
+    assert [call.method for call in script.calls] == ["GET", "POST", "GET"]
+
+
+@pytest.mark.parametrize("all_recorded", [True, False])
+async def test_untracked_batch_only_reports_failed_application_after_proving_every_record(
+    all_recorded: bool,
+) -> None:
+    second = {**_DECISION, "target": "other"}
+    events = [_EVENT]
+    if all_recorded:
+        events.append({**_EVENT, "target": "other", "seq": 4})
+    script = (
+        _Script()
+        .push("GET", _DECISIONS, _journal(), _journal(*events))
+        .push(
+            "POST",
+            _DECISIONS,
+            httpx.Response(
+                503,
+                json={
+                    "type": "urn:fas:problem:decision_apply_failed",
+                    "code": "decision_apply_failed",
+                    "status": 503,
+                    "retryable": False,
+                    "recorded_state_seq": events[-1]["seq"],
+                    "publication_status": "failed",
+                },
+                headers={"content-type": "application/problem+json"},
+            ),
+        )
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION, second], key="k-1")
+    assert outcome.status == ("apply_failed" if all_recorded else "unknown")
+    assert outcome.code == ("decision_apply_failed" if all_recorded else "recorded_partial")
+    assert len(_posts(script)) == 1
+
+
 @pytest.mark.parametrize("recorded", [False, True])
 async def test_an_interrupted_decision_poll_checks_the_journal(recorded: bool) -> None:
     script = (
