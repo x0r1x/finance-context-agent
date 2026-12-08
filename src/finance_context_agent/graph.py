@@ -2840,6 +2840,18 @@ def build_graph(
             )
         if outcome.status == "not_written":
             return kept_open("Выбор не записан. Ответьте ещё раз.", outcome.status, outcome.code)
+        if outcome.status == "apply_failed":
+            return closed(
+                "Выбор записан, но пересчёт книги завершился ошибкой.",
+                gaps=[f"recompute_failed:{metric}"],
+                reason="apply_failed",
+            )
+        if outcome.status == "recorded_pending":
+            return closed(
+                "Выбор записан. Завершение пересчёта пока не подтверждено.",
+                gaps=[f"recompute_pending:{metric}"],
+                reason="apply_pending",
+            )
         if outcome.status == "unknown":
             return kept_open(
                 "Не удалось проверить, записан ли выбор. "

@@ -81,12 +81,20 @@ class FasOperationHeld(FasPending):
         self.request_key = request_key
 
 
+class _UnpublishedRecordedDecision(FasError):
+    """Типизированный ответ POST: запись подтверждена, публикация не удалась или неизвестна."""
+
+    def __init__(self, *, apply_failed: bool) -> None:
+        super().__init__(503, "decision_apply_failed", unavailable=True)
+        self.apply_failed = apply_failed
+
+
 @dataclass(frozen=True)
 class DecisionOutcome:
     """Чем кончилась отправка решения (architecture.md §7, §9).
 
     ``status``: ``accepted``, ``rejected``, ``not_loaded``, ``busy``, ``not_written``
-    или ``unknown``.
+    ``recorded_pending``, ``apply_failed`` или ``unknown``.
     ``code``: причина (``errors[].code``, код problem+json, ``unexpected_needs_confirm``…).
     ``results``: ``results[]`` сервиса, если был ответ 200.
     """
@@ -186,6 +194,27 @@ def _problem_code(response: httpx.Response) -> tuple[str, bool, float | None]:
         if isinstance(retry_after, int | float) and not isinstance(retry_after, bool)
         else fallback,
     )
+
+
+def _recorded_decision_problem(response: httpx.Response) -> _UnpublishedRecordedDecision | None:
+    media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type != "application/problem+json":
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if (
+        not isinstance(body, dict)
+        or body.get("type") != "urn:fas:problem:decision_apply_failed"
+        or body.get("status") != 503
+        or body.get("retryable") is not False
+    ):
+        return None
+    seq = body.get("recorded_state_seq")
+    if type(seq) is not int or seq <= 0:
+        return None
+    return _UnpublishedRecordedDecision(apply_failed=body.get("publication_status") == "failed")
 
 
 class FasClient:
@@ -664,6 +693,19 @@ class FasClient:
                 return self._outcome(job_id, "not_written", exc.code)
             return await self._check_journal(user, job_id, decisions, deadline, snapshot, exc.code)
         except FasError as exc:
+            if isinstance(exc, _UnpublishedRecordedDecision):
+                status = "apply_failed" if exc.apply_failed else "recorded_pending"
+                if len(decisions) != 1:
+                    # The final seq proves at least one write, not the entire batch.
+                    checked = await self._check_journal(
+                        user, job_id, decisions, deadline, snapshot, exc.code
+                    )
+                    if checked.status != "accepted":
+                        reason = (
+                            "recorded_partial" if checked.status == "not_written" else checked.code
+                        )
+                        return self._outcome(job_id, "unknown", reason)
+                return self._outcome(job_id, status, exc.code)
             if exc.unavailable:
                 # 5xx и обрыв после отправки: исход знает только журнал.
                 return await self._check_journal(
@@ -671,6 +713,21 @@ class FasClient:
                 )
             raise
         if response.status_code == 202:
+            try:
+                body = self._json(response)
+            except FasError:
+                body = None
+            if isinstance(body, dict) and body.get("kind") == "book.decisions":
+                return await self._after_decision(
+                    user,
+                    job_id,
+                    decisions,
+                    deadline,
+                    reserve,
+                    snapshot,
+                    response,
+                    recorded=self._decision_was_recorded(body, len(decisions)),
+                )
             if after_load:
                 return self._outcome(job_id, "not_loaded", "load_not_finished")
             return await self._after_load(
@@ -715,6 +772,62 @@ class FasClient:
         return await self._decide(
             user, job_id, decisions, after_key, deadline, reserve, snapshot, after_load=True
         )
+
+    @staticmethod
+    def _decision_was_recorded(operation: dict[str, Any], count: int) -> bool:
+        payload = operation.get("payload")
+        seq = payload.get("recorded_state_seq") if isinstance(payload, dict) else None
+        # Последний seq пакета не подтверждает, что записаны все его решения.
+        return count == 1 and type(seq) is int and seq > 0
+
+    async def _after_decision(
+        self,
+        user: str,
+        job_id: str,
+        decisions: list[dict[str, Any]],
+        deadline: float,
+        reserve: float,
+        snapshot: int | None,
+        response: httpx.Response,
+        *,
+        recorded: bool,
+    ) -> DecisionOutcome:
+        def observe(operation: dict[str, Any]) -> None:
+            nonlocal recorded
+            # Once acknowledged, a later poll without payload cannot undo the record.
+            recorded = recorded or self._decision_was_recorded(operation, len(decisions))
+
+        try:
+            operation = await self._wait_operation(
+                user,
+                self._operation_id(response),
+                deadline,
+                reserve,
+                return_terminal=True,
+                observe=observe,
+            )
+            if operation["status"] == "succeeded":
+                return self._parse_results(job_id, decisions, operation.get("result"))
+        except FasError as exc:
+            if recorded:
+                return self._outcome(job_id, "recorded_pending", exc.code)
+            checked = await self._check_journal(
+                user, job_id, decisions, deadline, snapshot, exc.code
+            )
+            status = "recorded_pending" if checked.status == "accepted" else "unknown"
+            return self._outcome(job_id, status, checked.code)
+
+        error = operation.get("error")
+        code = error.get("code") if isinstance(error, dict) else None
+        reason = code if isinstance(code, str) and code else f"operation_{operation['status']}"
+        if recorded:
+            return self._outcome(job_id, "apply_failed", reason)
+        if isinstance(error, dict) and error.get("status") in (409, 412):
+            raise FasError(error["status"], reason)
+        checked = await self._check_journal(user, job_id, decisions, deadline, snapshot, reason)
+        if checked.status == "accepted":
+            return self._outcome(job_id, "apply_failed", reason)
+        return checked
 
     async def _check_journal(
         self,
@@ -869,18 +982,26 @@ class FasClient:
                 yield body
 
     async def _wait_operation(
-        self, user: str, operation_id: str, deadline: float, reserve: float = 0.0
+        self,
+        user: str,
+        operation_id: str,
+        deadline: float,
+        reserve: float = 0.0,
+        *,
+        return_terminal: bool = False,
+        observe: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Ждёт, пока операция станет ``succeeded``, и отдаёт её тело как есть.
 
-        ``reserve`` — запас срока, которого ожидание не трогает (он нужен для чтения журнала).
+        ``reserve`` — запас срока для журнала; ``observe`` получает каждый успешный опрос.
         """
         path = f"/v1/operations/{quote(operation_id, safe='')}"
         last = "operation_running"
-        # Часы уже принятой операции стартуют здесь, а не от начала POST.
-        started_at = time.time()
+        started_at = 0.0
         op_deadline = deadline
         if self._op_wait is not None:
+            # Часы уже принятой операции стартуют здесь, а не от начала POST.
+            started_at = time.time()
             op_deadline = min(deadline, time.monotonic() + self._op_wait)
             updates = self._operation_events(user, path, op_deadline - reserve)
             async with aclosing(updates) as events:
@@ -925,12 +1046,20 @@ class FasClient:
                     "fas accepted operation held id=%s reason=poll_unavailable", operation_id,
                 )
                 raise FasOperationHeld(operation_id, started_at, last) from exc
+            if not isinstance(body, dict):
+                raise FasError(502, "bad_operation")
+            if observe is not None:
+                observe(body)
             status = body.get("status")
-            if isinstance(status, str) and status:
+            # Без op_wait код ожидания остаётся operation_running, как до фазы 7.
+            # С op_wait в pending_op попадает живой статус опроса.
+            if self._op_wait is not None and isinstance(status, str) and status:
                 last = status
             if status == "succeeded":
                 return body
             if status in _DONE:
+                if return_terminal:
+                    return body
                 logger.warning("fas operation ended id=%s status=%s", operation_id, status)
                 raise FasError(502, f"operation_{status}")
 
@@ -1086,6 +1215,15 @@ class FasClient:
                 response.status_code,
                 code,
             )
+            if (
+                method == "POST"
+                and path.endswith("/decisions")
+                and response.status_code == 503
+                and code == "decision_apply_failed"
+            ):
+                problem = _recorded_decision_problem(response)
+                if problem is not None:
+                    raise problem
             raise FasError(response.status_code, code, unavailable=unavailable)
 
     def _log_pending(self, method: str, path: str, deadline: float, last: str) -> None:

@@ -98,6 +98,7 @@ def _graph(
     *,
     saver: Any = None,
     registry: MemoryBookRegistry | None = None,
+    router: bool = False,
 ):
     parser = FakeParser()
     # Строки с таким названием в вопросах нет: ход строки её не найдёт (меню метрик).
@@ -106,7 +107,7 @@ def _graph(
         parser,
         model or _row_miss(),
         saver or InMemorySaver(),
-        Settings(_env_file=None),
+        Settings(_env_file=None, router_enabled=router),
         registry=registry or MemoryBookRegistry({owner_key("librechat", "alice"): [JOB]}),
         ranker=ranker,
         fas=fas,
@@ -847,6 +848,54 @@ async def test_an_unknown_outcome_status_keeps_the_question_open(
         "Не удалось записать выбор (brand_new). Ответьте ещё раз."
     )
     assert any("fas decision unknown outcome" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("then", [None, "metric"])
+@pytest.mark.parametrize(
+    ("status", "gap", "text"),
+    [
+        ("apply_failed", "recompute_failed:dscr", "пересчёт книги завершился ошибкой"),
+        ("recorded_pending", "recompute_pending:dscr", "пересчёта пока не подтверждено"),
+    ],
+)
+async def test_a_recorded_decision_with_unconfirmed_application_closes_the_question(
+    status: str, gap: str, text: str, then: str | None
+) -> None:
+    fas = _fas()
+    if then:
+        fas.add_metric("icr", "Коэффициент покрытия процентов")
+        # Only the initial route is ranked. A recorded decision whose application
+        # is unresolved must not start a second metric turn.
+        ranker = FakeRanker().push("books", BOOKS).push_answers(
+            {
+                "kind": ("metric", {"metric": 0.90}),
+                "then": (then, {then: 0.90}),
+                "metric": ("dscr", {"dscr": 0.90}),
+                "metric2": ("icr", {"icr": 0.90}),
+            }
+        )
+        phrase = "Какой DSCR и какой ICR за 2015?"
+    else:
+        ranker = _ranker()
+        phrase = QUESTION
+    graph = _graph(fas, ranker, router=then is not None)
+    paused = await _ask(graph, question=phrase)
+    assert paused.next == ("ask_user",)
+    expected_gaps = [gap]
+    if then:
+        assert paused.values["ask"]["then"] == then
+        expected_gaps.append("then_unanswered:metric")
+    fas.decision_outcome = DecisionOutcome(status)
+    rank_calls, ratio_calls = len(ranker.calls), len(fas.ratio_calls)
+    snap = await _reply(graph, "1")
+    assert len(ranker.calls) == rank_calls
+    assert len(fas.ratio_calls) == ratio_calls
+    assert snap.next == ()
+    assert snap.values["draft"].startswith("Выбор записан")
+    assert text in snap.values["draft"]
+    assert snap.values["gaps"] == expected_gaps
+    assert snap.values["satisfactory"] is False
+    assert len(fas.decisions) == 1
 
 
 async def test_a_shape_the_service_rejects_after_a_recorded_decision_says_it_was_recorded() -> None:
