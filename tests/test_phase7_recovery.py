@@ -7,6 +7,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from finance_context_agent.clients.fas import FasClient, FasError, FasOperationHeld, FasPending
 from finance_context_agent.clients.llm import ModelError
+from finance_context_agent.clients.parser import ParserClient
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
 from finance_context_agent.pending_op import make_op, merge_pending
@@ -52,7 +53,9 @@ async def test_ready_analysis_is_consumed_when_its_question_reaches_the_checkpoi
     assert looked_up == [(JOB, "a0")]
 
 
-@pytest.mark.parametrize("reason", ["failed", "unavailable", "timeout", "none"])
+@pytest.mark.parametrize(
+    "reason", ["failed", "unavailable", "timeout", "none", 404, 422, 408, 429, 500, 502, 503, 504]
+)
 async def test_ready_analysis_is_retryable_only_after_a_period_selection_failure(
     monkeypatch, reason
 ):
@@ -77,16 +80,22 @@ async def test_ready_analysis_is_retryable_only_after_a_period_selection_failure
             raise ModelError("temporary ranker failure")
         return await real_choose(state, questions)
 
-    if reason == "timeout":
+    if reason == "timeout" or isinstance(reason, int):
         real_axes = parser.get_axes
         timed_out = False
 
-        async def axes_once(*args, **kwargs):
+        async def axes_once(job_id):
             nonlocal timed_out
             if not timed_out:
                 timed_out = True
-                raise httpx.ReadTimeout("axes temporarily unavailable")
-            return await real_axes(*args, **kwargs)
+                if reason == "timeout":
+                    raise httpx.ReadTimeout("axes temporarily unavailable")
+                transport = httpx.MockTransport(
+                    lambda request: httpx.Response(reason, json={"error": "fixture"})
+                )
+                async with AsyncClient(transport=transport) as client:
+                    return await ParserClient("http://mock-parser", client=client).get_axes(job_id)
+            return await real_axes(job_id)
 
         monkeypatch.setattr(parser, "get_axes", axes_once)
     elif reason == "failed":
@@ -114,12 +123,19 @@ async def test_ready_analysis_is_retryable_only_after_a_period_selection_failure
     await before.aupdate_state(config, {"job_id": JOB, "pending_op": ready}, as_node="check")
     await before.ainvoke(new_turn_input("", JOB), config, durability="sync")
     first = (await before.aget_state(config)).values
-    expected_gap = (
-        "period_axes_unavailable:timeout" if reason == "timeout" else f"period_anchor_{reason}:"
+    expected_gap = {
+        "timeout": "period_axes_unavailable:timeout",
+        404: "period_axes_unavailable:not_found",
+        422: "period_axes_unavailable:error",
+    }.get(
+        reason,
+        "period_axes_unavailable:retryable_http"
+        if isinstance(reason, int) else f"period_anchor_{reason}:",
     )
     assert any(gap.startswith(expected_gap) for gap in first["gaps"])
     assert first["satisfactory"] is False
-    if reason == "none":
+    if reason in {"none", 404, 422}:
+        assert "Расчёт сохранён." not in first.get("unmet_note", "")
         assert first["pending_op"]["job_id"] == "job-other"
         assert not fas.ratio_calls
         return

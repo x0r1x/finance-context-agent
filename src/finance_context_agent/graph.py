@@ -6909,7 +6909,8 @@ def build_graph(
         for gap in answer.get("gaps") or []:
             kind, _, reason = gap.partition(":")
             if kind not in {"period_anchor_failed", "period_anchor_unavailable"} and not (
-                kind == "period_axes_unavailable" and reason in {"timeout", "down"}
+                kind == "period_axes_unavailable"
+                and reason in {"timeout", "down", "retryable_http"}
             ):
                 continue
             answer["pending_op"] = op
