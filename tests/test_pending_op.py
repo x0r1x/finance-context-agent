@@ -270,7 +270,7 @@ async def test_stream_emits_stage_chunks_then_done() -> None:
 async def test_a_dropped_stream_cancels_the_producer_before_the_lock_is_free() -> None:
     """Обрыв SSE отменяет ход. Второй запрос не входит, пока первый ещё пишет."""
     from tests.fakes import ScriptedModel
-    from tests.test_file_intake import KEY_LC, _bearer
+    from tests.test_file_intake import KEY_LC, _bearer, _state
 
     parser = FakeParser()
     parser.upload_ids = {"book.xlsx": "job-slow"}
@@ -338,9 +338,12 @@ async def test_a_dropped_stream_cancels_the_producer_before_the_lock_is_free() -
             await asyncio.sleep(0.01)
         drop.set()
 
-    await asyncio.gather(app(scope, receive, send), watcher())
+    await asyncio.wait_for(asyncio.gather(app(scope, receive, send), watcher()), 5)
     assert cancelled
     assert not inside
+    stored = (await _state(_graph, "librechat", "alice"))["pending_op"]
+    assert stored["job_id"] == "job-slow"
+    assert stored["for_question"] == "Какой DSCR?"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
         free = await client.post(
             "/v1/chat/completions",
@@ -499,8 +502,9 @@ async def test_an_upstream_error_after_progress_is_an_sse_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_timeout_after_progress_is_an_sse_error() -> None:
+async def test_a_timeout_after_progress_is_an_sse_error(monkeypatch) -> None:
     """Таймаут после первого кадра не закрывает поток как успешный [DONE]."""
+    from finance_context_agent.api.routes import chat
     from tests.fakes import ScriptedModel
     from tests.test_file_intake import KEY_LC, _bearer
 
@@ -508,6 +512,10 @@ async def test_a_timeout_after_progress_is_an_sse_error() -> None:
     parser.upload_ids = {"book.xlsx": "job-slow"}
     parser.upload_status = "running"
     parser.gate = asyncio.Event()
+    async def blocked_checkpoint(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(chat, "_store_pending", blocked_checkpoint)
     app, _graph = _app(
         parser, ScriptedModel(), _settings(op_wait_sec=0.2, lock_ttl_sec=1)
     )
@@ -533,15 +541,12 @@ async def test_a_timeout_after_progress_is_an_sse_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_binding_a_new_book_clears_the_previous_pending_op(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+async def test_binding_a_new_book_keeps_the_previous_analysis_retrievable() -> None:
     from tests.fakes import ScriptedModel
     from tests.test_file_intake import KEY_LC, _bearer, _parser, _state
 
     parser = _parser(**{"b.xlsx": "job-b"})
     app, graph = _app(parser, ScriptedModel(), _settings())
-    caplog.set_level("INFO", logger="finance_context_agent.graph")
     from finance_context_agent.session import dialog_key
     from finance_context_agent.turn import run_config
 
@@ -566,9 +571,8 @@ async def test_binding_a_new_book_clears_the_previous_pending_op(
     assert response.status_code == 200
     values = await _state(graph, "librechat", "alice")
     assert values.get("job_id") == "job-b"
-    assert not values.get("pending_op")
-    assert "pending_op closed" in caplog.text
-    assert "reason=replaced" in caplog.text
+    assert values["pending_op"]["job_id"] == "job-a"
+    assert values["pending_op"]["op_id"] == "op-a"
 
 
 @pytest.mark.asyncio
@@ -618,6 +622,7 @@ async def test_sse_resumes_with_last_event_id_and_stops_at_the_deadline() -> Non
             yield 'data: {"stage": "parse"}'
             raise httpx.ReadError("drop")
         yield "id: 8"
+        yield "event: done"
         yield 'data: {"stage": "done"}'
 
     found = []

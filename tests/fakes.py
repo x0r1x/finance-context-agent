@@ -731,6 +731,10 @@ class FakeFas:
             body["result"] = dict(self.op_body)
         return body
 
+    async def get_analysis(self, user: str, job_id: str, analysis_id: str) -> dict[str, Any]:
+        self._check()
+        return dict(self.analyses["dscr"])
+
     async def cancel_operation(self, user: str, operation_id: str) -> dict[str, Any]:
         self.cancel_calls.append(operation_id)
         self.op_status = "cancelled"
