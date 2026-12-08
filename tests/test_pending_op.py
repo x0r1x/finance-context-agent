@@ -10,6 +10,8 @@ import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from finance_context_agent.clients.lock import MemoryThreadLock
+from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.pending_op import (
     PENDING_KIND,
     decide_pending,
@@ -397,6 +399,140 @@ async def test_a_stream_stops_at_the_lock_deadline() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_timeout_before_the_first_frame_stops_the_producer_before_unlock() -> None:
+    """Дедлайн до первого кадра не отдаёт чат, пока ход ещё внутри create_job."""
+    from tests.fakes import ScriptedModel
+    from tests.test_file_intake import KEY_LC, _bearer
+
+    parser = FakeParser()
+    inside = False
+
+    class WatchingLock(MemoryThreadLock):
+        def __init__(self) -> None:
+            super().__init__()
+            self.released_while_inside = False
+
+        async def release(self, thread_id: str, token: str) -> None:
+            if inside:
+                self.released_while_inside = True
+            await super().release(thread_id, token)
+
+    async def blocked_create(_filename: str, _data: bytes) -> dict:
+        nonlocal inside
+        inside = True
+        try:
+            await asyncio.Event().wait()
+        finally:
+            inside = False
+        return {"job_id": "job-slow", "status": "running"}
+
+    parser.create_job = blocked_create  # type: ignore[method-assign]
+    app, _graph = _app(
+        parser, ScriptedModel().push_text("Хорошо."), _settings(op_wait_sec=0.2, lock_ttl_sec=1)
+    )
+    watch = WatchingLock()
+    app.state.lock = watch
+    headers = _bearer(KEY_LC)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "stream": True,
+                "model": "finance-context-agent",
+                "messages": [
+                    {"role": "user", "content": _with_file("Какой DSCR?", _part("book.xlsx"))}
+                ],
+                "thread_id": THREAD,
+            },
+            headers=headers,
+        )
+        follow = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "finance-context-agent",
+                "messages": [{"role": "user", "content": "ещё"}],
+                "thread_id": THREAD,
+            },
+            headers=headers,
+        )
+    assert response.status_code == 503
+    assert response.json()["error"] == "turn_timeout"
+    assert not watch.released_while_inside
+    assert not inside
+    assert follow.status_code != 409
+
+
+@pytest.mark.asyncio
+async def test_an_upstream_error_after_progress_is_an_sse_error() -> None:
+    """Ошибка после первого кадра остаётся кадром ошибки, а не тихим [DONE]."""
+    from tests.fakes import ScriptedModel
+    from tests.test_file_intake import KEY_LC, _bearer
+
+    parser = FakeParser()
+    parser.upload_ids = {"book.xlsx": "job-slow"}
+    parser.upload_status = "running"
+
+    async def broken_get(_job_id: str) -> dict:
+        raise ParserError(502, "boom")
+
+    parser.get_job = broken_get  # type: ignore[method-assign]
+    app, _graph = _app(parser, ScriptedModel(), _settings())
+    headers = _bearer(KEY_LC)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "stream": True,
+                "model": "finance-context-agent",
+                "messages": [
+                    {"role": "user", "content": _with_file("Какой DSCR?", _part("book.xlsx"))}
+                ],
+                "thread_id": THREAD,
+            },
+            headers=headers,
+        )
+    body = response.text
+    assert response.status_code == 200
+    assert "читаю файл" in body
+    assert '"error": "upstream_unavailable"' in body
+    assert "[DONE]" not in body
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_after_progress_is_an_sse_error() -> None:
+    """Таймаут после первого кадра не закрывает поток как успешный [DONE]."""
+    from tests.fakes import ScriptedModel
+    from tests.test_file_intake import KEY_LC, _bearer
+
+    parser = FakeParser()
+    parser.upload_ids = {"book.xlsx": "job-slow"}
+    parser.upload_status = "running"
+    parser.gate = asyncio.Event()
+    app, _graph = _app(
+        parser, ScriptedModel(), _settings(op_wait_sec=0.2, lock_ttl_sec=1)
+    )
+    headers = _bearer(KEY_LC)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "stream": True,
+                "model": "finance-context-agent",
+                "messages": [
+                    {"role": "user", "content": _with_file("Какой DSCR?", _part("book.xlsx"))}
+                ],
+                "thread_id": THREAD,
+            },
+            headers=headers,
+        )
+    body = response.text
+    assert response.status_code == 200
+    assert "читаю файл" in body
+    assert '"error": "turn_timeout"' in body
+    assert "[DONE]" not in body
+
+
+@pytest.mark.asyncio
 async def test_binding_a_new_book_clears_the_previous_pending_op(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -433,6 +569,42 @@ async def test_binding_a_new_book_clears_the_previous_pending_op(
     assert not values.get("pending_op")
     assert "pending_op closed" in caplog.text
     assert "reason=replaced" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_rebinding_the_current_book_closes_its_build(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Пустой next и та же книга не оставляют book_build этой джобы."""
+    from tests.fakes import ScriptedModel
+    from tests.test_file_intake import KEY_LC, _bearer, _parser, _state
+
+    parser = _parser(**{"b.xlsx": "job-b"})
+    app, graph = _app(parser, ScriptedModel(), _settings())
+    caplog.set_level("INFO", logger="finance_context_agent.graph")
+    from finance_context_agent.session import dialog_key
+    from finance_context_agent.turn import run_config
+
+    config = run_config(dialog_key("librechat", "alice", THREAD))
+    await graph.aupdate_state(
+        config,
+        {
+            "pending_op": make_op("book_build", job_id="job-b", started_at=time.time()),
+            "job_id": "job-b",
+            "book_name": "b.xlsx",
+        },
+        as_node="check",
+    )
+    snapshot = await graph.aget_state(config)
+    assert not tuple(getattr(snapshot, "next", ()) or ())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await _send(client, _with_file("", _part("b.xlsx")), _bearer(KEY_LC))
+    assert response.status_code == 200
+    values = await _state(graph, "librechat", "alice")
+    assert values.get("job_id") == "job-b"
+    assert not values.get("pending_op")
+    assert "pending_op closed" in caplog.text
+    assert "status=succeeded" in caplog.text
 
 
 @pytest.mark.asyncio

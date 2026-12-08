@@ -94,6 +94,14 @@ def _turn_timeout() -> JSONResponse:
     return response
 
 
+@dataclass(frozen=True)
+class _StreamError:
+    """Ошибка хода, который уже отдаёт SSE. Код тот же, что у JSON ``{"error": ...}``."""
+
+    code: str
+    status: int = 503
+
+
 @router.post("/v1/chat/completions", response_model=None)
 async def chat_completions(
     request: Request,
@@ -216,7 +224,7 @@ async def _run(
                 result = await task
                 if isinstance(result, dict):
                     return _event_stream(result)
-                return result
+                return _error_response(result)
             handed = True
             return StreamingResponse(
                 _relay(first, queue, task, lock, thread_key, token),
@@ -225,13 +233,10 @@ async def _run(
             )
         finally:
             # Если SET успел на сервере, но клиент не получил токен, ключ снимется по TTL.
-            # Поток с прогрессом отпускает блокировку сам, когда допишет ``[DONE]``.
+            # До первого кадра ход ещё в этой задаче: сначала дождаться его остановки.
             if token is not None and not handed:
-                async with cleanup:
-                    await lock.release(thread_key, token)
+                await _release_after_stop(task, lock, thread_key, token, cleanup)
     except TimeoutError:
-        if task is not None:
-            task.cancel()
         if not (budget.expired() or cleanup.expired()):
             raise
         return _turn_timeout()
@@ -251,17 +256,88 @@ async def _run(
 async def _produce(
     queue: asyncio.Queue, request: Request, deadline: float, **kwargs: Any
 ) -> Any:
-    """Ход потока. Дольше срока блокировки он не живёт: ключ Redis иначе истечёт раньше."""
+    """Ход потока. Дольше срока блокировки он не живёт: ключ Redis иначе истечёт раньше.
+
+    Любой исход — словарь ответа или ``_StreamError``. Исключение не остаётся в задаче:
+    после первого кадра его уже некому поймать в ``_run``.
+    """
     token = bind_progress(queue)
     try:
-        async with asyncio.timeout_at(deadline):
-            return await _run_locked(request, **kwargs)
-    except TimeoutError:
-        logger.warning("chat turn deadline exceeded")
-        return _turn_timeout()
+        try:
+            async with asyncio.timeout_at(deadline):
+                result = await _run_locked(request, **kwargs)
+        except TimeoutError:
+            logger.warning("chat turn deadline exceeded")
+            return _StreamError("turn_timeout")
+        except (
+            ModelError,
+            ParserError,
+            FasError,
+            OpenWebUIError,
+            httpx.HTTPError,
+            RedisError,
+            GraphRecursionError,
+        ) as exc:
+            logger.warning("upstream failed", exc_info=exc)
+            return _StreamError("upstream_unavailable")
+        return _as_producer_result(result)
     finally:
         unbind_progress(token)
         queue.put_nowait(end_marker())
+
+
+def _as_producer_result(result: Any) -> Any:
+    """JSON-ошибка хода становится тем же кодом, что уйдёт в кадр SSE."""
+    if isinstance(result, JSONResponse) and result.status_code >= 400:
+        return _StreamError(_error_code(result), result.status_code)
+    return result
+
+
+def _error_code(response: JSONResponse) -> str:
+    try:
+        payload = json.loads(bytes(response.body))
+    except (TypeError, json.JSONDecodeError):
+        return "upstream_unavailable"
+    code = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(code, str) and code:
+        return code
+    return "upstream_unavailable"
+
+
+def _error_response(result: Any) -> JSONResponse:
+    """Ответ до первого кадра: таймаут с ``Retry-After``, остальное — JSON с тем же кодом."""
+    if isinstance(result, _StreamError):
+        if result.code == "turn_timeout":
+            return _turn_timeout()
+        return error(result.status, result.code)
+    if isinstance(result, JSONResponse):
+        return result
+    return error(503, "upstream_unavailable")
+
+
+async def _release_after_stop(
+    task: asyncio.Task[Any] | None,
+    lock: Any,
+    thread_key: str,
+    token: str,
+    cleanup: Any,
+) -> None:
+    """Снять блокировку только после остановки хода. Отмена задачи сама по себе её не ждёт."""
+    try:
+        if task is not None and not task.done():
+            stopper = asyncio.create_task(_stop_producer(task))
+            await asyncio.shield(stopper)
+        async with cleanup:
+            await lock.release(thread_key, token)
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None:
+            current.uncancel()
+        if task is not None and not task.done():
+            await _stop_producer(task)
+        async with cleanup:
+            await lock.release(thread_key, token)
+        raise
 
 
 async def _stop_producer(task: asyncio.Task[Any]) -> None:
@@ -284,7 +360,7 @@ async def _relay(
     thread_key: str,
     token: str,
 ) -> AsyncIterator[str]:
-    """Прогресс, пока ход ещё идёт, затем итоговые кадры. Блокировка живёт до ``[DONE]``."""
+    """Прогресс, затем ответ. Ошибка — кадр ``error`` без ``[DONE]``. Блокировка до конца тела."""
     sent = [first]
     try:
         yield _progress_frame(first)
@@ -294,11 +370,19 @@ async def _relay(
                 break
             sent.append(str(item))
             yield _progress_frame(str(item))
-        result = await task
-        completion = result if isinstance(result, dict) else None
-        if completion is None:
-            yield "data: [DONE]\n\n"
+        try:
+            result = await task
+        except Exception:
+            logger.warning("stream producer failed", exc_info=True)
+            yield _error_frame("upstream_unavailable")
             return
+        if isinstance(result, _StreamError):
+            yield _error_frame(result.code)
+            return
+        if not isinstance(result, dict):
+            yield _error_frame("upstream_unavailable")
+            return
+        completion = result
         message = completion["choices"][0]["message"]["content"]
         for earlier in reversed(sent):
             if earlier and message.startswith(earlier):
@@ -375,6 +459,11 @@ async def _pending_view(request: Request, identity: Identity, op: dict[str, Any]
         user=owner_key(identity.client, identity.user_id),
         ttl_sec=request.app.state.settings.pending_op_ttl_sec,
     )
+
+
+def _error_frame(code: str) -> str:
+    """Тот же объект, что у JSON-ошибки. ``[DONE]`` после него значил бы нормальный конец."""
+    return f"data: {json.dumps({'error': code}, ensure_ascii=False)}\n\n"
 
 
 def _progress_frame(text: str) -> str:
@@ -881,18 +970,26 @@ async def _bind_book(graph: Any, config: dict[str, Any], job_id: str, book_name:
     values = getattr(snapshot, "values", None) or {}
     pending = next_nodes(snapshot)
     old = values.get("job_id")
-    if not pending and old == job_id:
-        logger.info("intake bind skipped job_id=%s reason=already_bound", job_id)
-        return
-    update: dict[str, Any] = {"job_id": job_id, "book_name": book_name}
     old_op = values.get("pending_op") or {}
+    update: dict[str, Any] = {}
     if old_op:
-        # Новая готовая книга закрывает чужую незаконченную операцию одним снимком.
+        # Готовая книга закрывает старую операцию, в том числе сборку этой же джобы.
         if old_op.get("job_id") == job_id and old_op.get("kind") == "book_build":
             log_pending("closed", old_op, status="succeeded")
         else:
             log_pending("closed", old_op, reason="replaced")
         update["pending_op"] = {}
+    if not pending and old == job_id:
+        if not update:
+            logger.info("intake bind skipped job_id=%s reason=already_bound", job_id)
+            return
+        await graph.aupdate_state(config, update, as_node="check")
+        logger.info(
+            "intake bind job_id %s -> %s dropped_pending=%s", old or "-", job_id, list(pending)
+        )
+        return
+    update["job_id"] = job_id
+    update["book_name"] = book_name
     await graph.aupdate_state(config, update, as_node="check")
     logger.info(
         "intake bind job_id %s -> %s dropped_pending=%s", old or "-", job_id, list(pending)
