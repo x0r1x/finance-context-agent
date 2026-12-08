@@ -853,14 +853,22 @@ async def test_a_recorded_decision_with_unconfirmed_application_closes_the_quest
     status: str, gap: str, text: str, then: str | None
 ) -> None:
     fas = _fas()
-    ranker = _ranker()
-    phrase = QUESTION
     if then:
         fas.add_metric("icr", "Коэффициент покрытия процентов")
-        ranker = FakeRanker().push("books", BOOKS).push_route(
-            "metric", then=then, metric="dscr", metric2="icr"
+        # Only the initial route is ranked. A recorded decision whose application
+        # is unresolved must not start a second metric turn.
+        ranker = FakeRanker().push("books", BOOKS).push_answers(
+            {
+                "kind": ("metric", {"metric": 0.90}),
+                "then": (then, {then: 0.90}),
+                "metric": ("dscr", {"dscr": 0.90}),
+                "metric2": ("icr", {"icr": 0.90}),
+            }
         )
         phrase = "Какой DSCR и какой ICR за 2015?"
+    else:
+        ranker = _ranker()
+        phrase = QUESTION
     graph = _graph(fas, ranker, router=then is not None)
     paused = await _ask(graph, question=phrase)
     assert paused.next == ("ask_user",)
@@ -869,7 +877,10 @@ async def test_a_recorded_decision_with_unconfirmed_application_closes_the_quest
         assert paused.values["ask"]["then"] == then
         expected_gaps.append("then_unanswered:metric")
     fas.decision_outcome = DecisionOutcome(status)
+    rank_calls, ratio_calls = len(ranker.calls), len(fas.ratio_calls)
     snap = await _reply(graph, "1")
+    assert len(ranker.calls) == rank_calls
+    assert len(fas.ratio_calls) == ratio_calls
     assert snap.next == ()
     assert snap.values["draft"].startswith("Выбор записан")
     assert text in snap.values["draft"]
