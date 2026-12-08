@@ -205,9 +205,10 @@ async def _run(
                 queue: asyncio.Queue = asyncio.Queue()
                 task = asyncio.create_task(
                     _produce(
-                        queue, request, identity=identity, chat_id=chat_id, thread_key=thread_key,
-                        job_id=job_id, text=text, derived=derived, follow_up=follow_up,
-                        stream=stream, history=history, attachments=attachments,
+                        queue, request, deadline, identity=identity, chat_id=chat_id,
+                        thread_key=thread_key, job_id=job_id, text=text, derived=derived,
+                        follow_up=follow_up, stream=stream, history=history,
+                        attachments=attachments,
                     )
                 )
                 first = await queue.get()
@@ -247,13 +248,32 @@ async def _run(
         return error(503, "upstream_unavailable")
 
 
-async def _produce(queue: asyncio.Queue, request: Request, **kwargs: Any) -> Any:
+async def _produce(
+    queue: asyncio.Queue, request: Request, deadline: float, **kwargs: Any
+) -> Any:
+    """Ход потока. Дольше срока блокировки он не живёт: ключ Redis иначе истечёт раньше."""
     token = bind_progress(queue)
     try:
-        return await _run_locked(request, **kwargs)
+        async with asyncio.timeout_at(deadline):
+            return await _run_locked(request, **kwargs)
+    except TimeoutError:
+        logger.warning("chat turn deadline exceeded")
+        return _turn_timeout()
     finally:
         unbind_progress(token)
         queue.put_nowait(end_marker())
+
+
+async def _stop_producer(task: asyncio.Task[Any]) -> None:
+    """Отменить ход, если клиент ушёл, и дождаться, пока он перестанет писать чекпоинт."""
+    if not task.done():
+        task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        return
+    except Exception:
+        logger.warning("stream producer stopped", exc_info=True)
 
 
 async def _relay(
@@ -277,6 +297,7 @@ async def _relay(
         result = await task
         completion = result if isinstance(result, dict) else None
         if completion is None:
+            yield "data: [DONE]\n\n"
             return
         message = completion["choices"][0]["message"]["content"]
         for earlier in reversed(sent):
@@ -289,7 +310,19 @@ async def _relay(
         yield _frame(base, {}, "stop")
         yield "data: [DONE]\n\n"
     finally:
-        await lock.release(thread_key, token)
+        # Сначала остановить ход, потом отпустить чат. Иначе второй запрос войдёт,
+        # пока первый ещё пишет чекпоинт.
+        stopper = asyncio.create_task(_stop_producer(task))
+        try:
+            await asyncio.shield(stopper)
+            await asyncio.shield(lock.release(thread_key, token))
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None:
+                current.uncancel()
+            await stopper
+            await lock.release(thread_key, token)
+            raise
 
 
 def _respond(
@@ -633,12 +666,16 @@ async def _take_files(
         elif ready:
             lines.append(f"Загрузил книгу {ready[0]}. Чтобы открыть её, напишите её имя.")
         held: dict[str, Any] = {}
+        warnings: list[dict[str, Any]] = []
         for name, job_id, final in outcomes:
             status, stage, started_at = final
             if status == "succeeded":
                 continue
             if status in BOOK_READY:
                 lines.append(f"Загрузил книгу {name}. Чтобы открыть её, напишите её имя.")
+                warning = parser_warning(status or "", {"status": status})
+                if warning is not None:
+                    warnings.append(warning)
                 continue
             if status in _BOOK_FAILED:
                 lines.append(f"Парсер не смог разобрать {name}.")
@@ -649,7 +686,13 @@ async def _take_files(
                 if not held:
                     held = _book_op(job_id, started_at, pending)
         kind = "several" if accepted else "problem"
-        return _Taken(reply="\n".join([*lines, *problems]), kind=kind, gaps=gaps, pending_op=held)
+        return _Taken(
+            reply="\n".join([*lines, *problems]),
+            kind=kind,
+            gaps=gaps,
+            pending_op=held,
+            warnings=warnings,
+        )
     if not accepted:
         return _Taken(reply=problems[0], kind="problem", gaps=gaps)
     name, job_id, status = accepted[0]
@@ -841,7 +884,16 @@ async def _bind_book(graph: Any, config: dict[str, Any], job_id: str, book_name:
     if not pending and old == job_id:
         logger.info("intake bind skipped job_id=%s reason=already_bound", job_id)
         return
-    await graph.aupdate_state(config, {"job_id": job_id, "book_name": book_name}, as_node="check")
+    update: dict[str, Any] = {"job_id": job_id, "book_name": book_name}
+    old_op = values.get("pending_op") or {}
+    if old_op:
+        # Новая готовая книга закрывает чужую незаконченную операцию одним снимком.
+        if old_op.get("job_id") == job_id and old_op.get("kind") == "book_build":
+            log_pending("closed", old_op, status="succeeded")
+        else:
+            log_pending("closed", old_op, reason="replaced")
+        update["pending_op"] = {}
+    await graph.aupdate_state(config, update, as_node="check")
     logger.info(
         "intake bind job_id %s -> %s dropped_pending=%s", old or "-", job_id, list(pending)
     )

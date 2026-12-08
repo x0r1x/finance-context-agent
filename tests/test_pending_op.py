@@ -265,6 +265,177 @@ async def test_stream_emits_stage_chunks_then_done() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_dropped_stream_cancels_the_producer_before_the_lock_is_free() -> None:
+    """Обрыв SSE отменяет ход. Второй запрос не входит, пока первый ещё пишет."""
+    from tests.fakes import ScriptedModel
+    from tests.test_file_intake import KEY_LC, _bearer
+
+    parser = FakeParser()
+    parser.upload_ids = {"book.xlsx": "job-slow"}
+    parser.upload_status = "running"
+    parser.status_script = ["running"]
+    inside = False
+    cancelled = False
+    real_get = parser.get_job
+
+    async def blocked_get(job_id: str) -> dict:
+        nonlocal inside, cancelled
+        inside = True
+        try:
+            await asyncio.Event().wait()
+            return await real_get(job_id)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            inside = False
+
+    parser.get_job = blocked_get  # type: ignore[method-assign]
+    app, _graph = _app(parser, ScriptedModel(), _settings(op_wait_sec=30, lock_ttl_sec=60))
+    body_json = json.dumps(
+        {
+            "stream": True,
+            "model": "finance-context-agent",
+            "messages": [
+                {"role": "user", "content": _with_file("Какой DSCR?", _part("book.xlsx"))}
+            ],
+            "thread_id": THREAD,
+        }
+    ).encode()
+    headers = _bearer(KEY_LC)
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/chat/completions",
+        "raw_path": b"/v1/chat/completions",
+        "query_string": b"",
+        "headers": [(key.lower().encode(), value.encode()) for key, value in headers.items()]
+        + [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 123),
+        "server": ("test", 80),
+    }
+    drop = asyncio.Event()
+    received = False
+
+    async def receive() -> dict:
+        nonlocal received
+        if received:
+            await drop.wait()
+            return {"type": "http.disconnect"}
+        received = True
+        return {"type": "http.request", "body": body_json, "more_body": False}
+
+    async def send(_message: dict) -> None:
+        return None
+
+    async def watcher() -> None:
+        while not inside:
+            await asyncio.sleep(0.01)
+        drop.set()
+
+    await asyncio.gather(app(scope, receive, send), watcher())
+    assert cancelled
+    assert not inside
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        free = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "finance-context-agent",
+                "messages": [{"role": "user", "content": "ещё"}],
+                "thread_id": THREAD,
+            },
+            headers=headers,
+        )
+    assert free.status_code != 409
+
+
+@pytest.mark.asyncio
+async def test_a_stream_stops_at_the_lock_deadline() -> None:
+    """Поток не живёт дольше срока блокировки: после дедлайна чат снова свободен."""
+    from tests.fakes import ScriptedModel
+    from tests.test_file_intake import KEY_LC, _bearer
+
+    parser = FakeParser()
+    parser.upload_ids = {"book.xlsx": "job-slow"}
+    parser.upload_status = "running"
+    parser.status_script = ["running"]
+    parser.gate = asyncio.Event()
+    app, _graph = _app(
+        parser, ScriptedModel(), _settings(op_wait_sec=0.2, lock_ttl_sec=1)
+    )
+    headers = _bearer(KEY_LC)
+    started = time.monotonic()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "stream": True,
+                "model": "finance-context-agent",
+                "messages": [
+                    {"role": "user", "content": _with_file("Какой DSCR?", _part("book.xlsx"))}
+                ],
+                "thread_id": THREAD,
+            },
+            headers=headers,
+        )
+    assert time.monotonic() - started < 2
+    assert response.status_code == 200
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        free = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "finance-context-agent",
+                "messages": [{"role": "user", "content": "ещё"}],
+                "thread_id": THREAD,
+            },
+            headers=headers,
+        )
+    assert free.status_code != 409
+
+
+@pytest.mark.asyncio
+async def test_binding_a_new_book_clears_the_previous_pending_op(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from tests.fakes import ScriptedModel
+    from tests.test_file_intake import KEY_LC, _bearer, _parser, _state
+
+    parser = _parser(**{"b.xlsx": "job-b"})
+    app, graph = _app(parser, ScriptedModel(), _settings())
+    caplog.set_level("INFO", logger="finance_context_agent.graph")
+    from finance_context_agent.session import dialog_key
+    from finance_context_agent.turn import run_config
+
+    config = run_config(dialog_key("librechat", "alice", THREAD))
+    await graph.aupdate_state(
+        config,
+        {
+            "pending_op": make_op(
+                "analysis",
+                job_id="job-a",
+                op_id="op-a",
+                started_at=time.time(),
+                for_question="Какой DSCR?",
+            ),
+            "job_id": "job-a",
+            "book_name": "a.xlsx",
+        },
+        as_node="check",
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await _send(client, _with_file("", _part("b.xlsx")), _bearer(KEY_LC))
+    assert response.status_code == 200
+    values = await _state(graph, "librechat", "alice")
+    assert values.get("job_id") == "job-b"
+    assert not values.get("pending_op")
+    assert "pending_op closed" in caplog.text
+    assert "reason=replaced" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_sse_resumes_with_last_event_id_and_stops_at_the_deadline() -> None:
     calls: list[str] = []
 

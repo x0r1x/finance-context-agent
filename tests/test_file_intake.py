@@ -317,6 +317,25 @@ async def test_several_files_with_a_mixed_outcome_get_a_line_per_file() -> None:
 
 
 @pytest.mark.asyncio
+async def test_several_files_keep_a_warning_for_each_damaged_book() -> None:
+    parser = _parser(**{"a.xlsx": "job-a", "b.xlsx": "job-b", "c.xlsx": "job-c"})
+    parser.upload_status = "queued"
+    parser.status_scripts = {
+        "job-a": ["succeeded"],
+        "job-b": ["degraded"],
+        "job-c": ["needs_input"],
+    }
+    app, _graph = _app(parser, ScriptedModel(), _settings(), MemoryBookRegistry())
+    content = _with_file("", _part("a.xlsx"), _part("b.xlsx"), _part("c.xlsx"))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await _send(client, content, _bearer(KEY_LC))
+    assert response.status_code == 200
+    codes = [item.get("code") for item in response.json()["warnings"]]
+    assert codes == ["degraded", "needs_input"]
+    assert "Парсер не смог разобрать" not in _reply(response)
+
+
+@pytest.mark.asyncio
 async def test_several_files_are_awaited_in_parallel() -> None:
     parser = _parser(**{"a.xlsx": "job-a", "b.xlsx": "job-b"})
     parser.upload_status = "queued"
