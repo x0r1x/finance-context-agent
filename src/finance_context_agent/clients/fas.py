@@ -887,7 +887,7 @@ class FasClient:
                 after_load=after_load,
             )
         try:
-            return self._parse_results(job_id, decisions, self._json(response))
+            parsed = self._parse_results(job_id, decisions, self._json(response))
         except FasError as exc:
             if exc.status != 502:
                 raise
@@ -895,6 +895,7 @@ class FasClient:
             return await self._check_journal(
                 user, job_id, decisions, deadline, snapshot, exc.code, absent_proven=False
             )
+        return await self._mark_evidence(user, job_id, decisions, deadline, parsed)
 
     async def _after_unpublished(
         self,
@@ -1048,6 +1049,7 @@ class FasClient:
             )
             if marks.decision and operation["status"] == "succeeded":
                 outcome = self._parse_results(job_id, decisions, operation.get("result"))
+                outcome = await self._mark_evidence(user, job_id, decisions, deadline, outcome)
                 if marks.recorded and outcome.status != "accepted":
                     # Запись уже подтверждена, а результат её отрицает: подтверждение не
                     # отменяем и пересчёт успешным не объявляем.
@@ -1399,7 +1401,8 @@ class FasClient:
         if len(decisions) > 1 and "none" in states and set(states) != {"none"}:
             # Часть пакета в журнале есть, части нет: «не записано» было бы неправдой, а
             # повтор всего пакета задвоил бы записанное. Исход по каждому решению.
-            names = {"none": "unknown", "new": "recorded", "older": "duplicate"}
+            # Старая такая же запись без строки дубля от сервера исходом пакета не считается.
+            names = {"none": "unknown", "new": "recorded", "older": "older_unconfirmed"}
             per_decision = tuple(names.get(state, state) for state in states)
             logger.warning(
                 "fas decision journal partial job_id=%s recorded=%d of=%d",
@@ -1431,6 +1434,71 @@ class FasClient:
             return self._outcome(job_id, "unknown", reason)
         logger.warning("fas decision not written job_id=%s reason=%s", job_id, reason)
         return self._outcome(job_id, "not_written", reason)
+
+    async def _mark_evidence(
+        self,
+        user: str,
+        job_id: str,
+        decisions: list[dict[str, Any]],
+        deadline: float,
+        outcome: DecisionOutcome,
+    ) -> DecisionOutcome:
+        """Успех со строкой дубля: отличается ли наше ``evidence`` от записанного (§7).
+
+        Журнал читаем только если в ответе есть ``duplicate=true`` для решения с ``evidence``:
+        без чтения журнала evidence не сравнить. Журнал не прочитался — исход не меняем
+        (WARNING ``fas decision evidence unchecked``).
+        """
+        if outcome.status != "accepted":
+            return outcome
+        rows = {
+            index: seq
+            for index, seq in _duplicate_rows(decisions, list(outcome.results)).items()
+            if decisions[index].get("evidence") is not None
+        }
+        if not rows:
+            return outcome
+        try:
+            items = await self._journal_items(user, job_id, deadline)
+        except FasError as exc:
+            logger.warning(
+                "fas decision evidence unchecked job_id=%s status=%s code=%s",
+                job_id,
+                exc.status,
+                exc.code or "-",
+            )
+            return outcome
+        by_seq = {
+            item["seq"]: item
+            for item in items
+            if isinstance(item, dict) and isinstance(item.get("seq"), int)
+        }
+        states = ["recorded"] * len(decisions)
+        differs = False
+        for index, seq in rows.items():
+            event = by_seq.get(seq)
+            if not _same_decision(event, decisions[index]):
+                continue
+            if _evidence_differs(event, decisions[index]):
+                logger.warning(
+                    "fas decision duplicate evidence differs job_id=%s index=%d record_seq=%d",
+                    job_id,
+                    index,
+                    seq,
+                )
+                states[index] = "duplicate_evidence_differs"
+                differs = True
+            else:
+                states[index] = "duplicate"
+        if not differs:
+            return outcome
+        return self._outcome(
+            job_id,
+            "accepted",
+            "duplicate_evidence_differs",
+            list(outcome.results),
+            states=tuple(states),
+        )
 
     def _parse_results(
         self, job_id: str, decisions: list[dict[str, Any]], body: Any

@@ -2895,7 +2895,7 @@ async def test_a_terminal_operation_with_a_record_and_no_publication_status_is_p
     assert len(_posts(script)) == 1
 
 
-async def test_an_older_record_in_a_partial_batch_is_a_duplicate_not_a_new_record() -> None:
+async def test_an_older_record_in_a_partial_batch_is_unconfirmed_not_a_new_record() -> None:
     old = {**_EVENT, "seq": 1}
     script = (
         _Script()
@@ -2905,7 +2905,7 @@ async def test_an_older_record_in_a_partial_batch_is_a_duplicate_not_a_new_recor
     fas, _ = _client(script)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
     assert outcome.status == "unknown"
-    assert outcome.states == ("duplicate", "unknown")
+    assert outcome.states == ("older_unconfirmed", "unknown")
 
 
 @pytest.mark.parametrize(
@@ -3059,3 +3059,89 @@ async def test_a_409_in_a_batch_with_an_unreadable_journal_is_unknown() -> None:
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
     assert outcome.status == "unknown"
     assert len(_posts(script)) == 1
+
+
+@pytest.mark.parametrize("route", ["direct", "operation"])
+async def test_an_old_matching_record_without_a_server_row_is_not_a_duplicate_in_a_conflict(
+    route: str,
+) -> None:
+    """Первый элемент конфликтует, до второго сервер не дошёл; старая запись — не его исход."""
+    old_b = {**_EVENT_B, "seq": 1}
+    if route == "direct":
+        script = (
+            _Script()
+            .push("GET", _DECISIONS, _journal(old_b), _journal(old_b))
+            .push("POST", _DECISIONS, _problem(409, "binding_conflict"))
+        )
+    else:
+        error = {"code": "binding_conflict", "status": 409}
+        poll = _decision_poll({"kind": "book.decisions", "status": "failed", "error": error})
+        script = _unnamed_script(poll, _journal(old_b), _journal(old_b))
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
+    assert (outcome.status, outcome.code) == ("unknown", "binding_conflict")
+    assert outcome.states == ("unknown", "older_unconfirmed")
+    assert len(_posts(script)) == 1
+
+
+def _evidence_decision() -> dict[str, Any]:
+    return {**_DECISION, "evidence": {"source": "new"}}
+
+
+@pytest.mark.parametrize("route", ["http_200", "operation_succeeded"])
+async def test_a_successful_duplicate_with_other_evidence_is_marked(
+    route: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    old = {**_OLD_RECORD, "evidence": {"source": "old"}}
+    if route == "http_200":
+        script = (
+            _Script()
+            .push("GET", _DECISIONS, _journal(old))
+            .push("POST", _DECISIONS, _ok(_duplicate(0, _ORIGINAL_Q, 1)))
+        )
+    else:
+        poll = _decision_poll(
+            {
+                "kind": "book.decisions",
+                "status": "succeeded",
+                "result": {"results": [_duplicate(0, _ORIGINAL_Q, 1)]},
+            }
+        )
+        script = _unnamed_script(poll, _journal(old))
+    fas, _ = _client(script)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
+        outcome = await fas.submit_decisions("u", "job-1", [_evidence_decision()], key="k-1")
+    assert (outcome.status, outcome.code) == ("accepted", "duplicate_evidence_differs")
+    assert outcome.states == ("duplicate_evidence_differs",)
+    assert "evidence differs" in caplog.text
+    assert len(_posts(script)) == 1
+
+
+async def test_a_successful_reply_rereads_the_journal_only_for_a_duplicate_with_evidence() -> None:
+    plain = _Script().push("GET", _DECISIONS, _journal()).push(
+        "POST", _DECISIONS, _ok(_accepted())
+    )
+    fas, _ = _client(plain)
+    assert (await fas.submit_decisions("u", "job-1", [_evidence_decision()], key="k")).code is None
+    assert len(_gets(plain)) == 1
+    dup_no_evidence = _Script().push("GET", _DECISIONS, _journal(_OLD_RECORD)).push(
+        "POST", _DECISIONS, _ok(_duplicate(0, _ORIGINAL_Q, 1))
+    )
+    fas, _ = _client(dup_no_evidence)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k")
+    assert (outcome.status, outcome.code, len(_gets(dup_no_evidence))) == ("accepted", None, 1)
+
+
+async def test_an_unreadable_journal_does_not_change_a_successful_duplicate(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    script = (
+        _Script()
+        .push("GET", _DECISIONS, _journal(_OLD_RECORD), _problem(500, "journal_down"))
+        .push("POST", _DECISIONS, _ok(_duplicate(0, _ORIGINAL_Q, 1)))
+    )
+    fas, _ = _client(script)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
+        outcome = await fas.submit_decisions("u", "job-1", [_evidence_decision()], key="k-1")
+    assert (outcome.status, outcome.code) == ("accepted", None)
+    assert "fas decision evidence unchecked job_id=job-1" in caplog.text
