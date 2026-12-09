@@ -803,12 +803,16 @@ class FasClient:
                 # Сервис отказал до записи, и ни одна попытка до него не дошла: решения нет.
                 return self._outcome(job_id, "busy", exc.code)
             # 504, таймаут, request_in_progress, 429 после попытки, которая могла дойти.
-            return await self._check_journal(user, job_id, decisions, deadline, snapshot, exc.code)
+            return await self._check_journal(
+                user, job_id, decisions, deadline, snapshot, exc.code, absent_proven=False
+            )
         except FasConnectFailed as exc:
             if not exc.maybe_sent:
                 # Соединения не было с первой попытки: запрос не дошёл, журнал не нужен.
                 return self._outcome(job_id, "not_written", exc.code)
-            return await self._check_journal(user, job_id, decisions, deadline, snapshot, exc.code)
+            return await self._check_journal(
+                user, job_id, decisions, deadline, snapshot, exc.code, absent_proven=False
+            )
         except FasError as exc:
             if isinstance(exc, _UnpublishedRecordedDecision):
                 return await self._after_unpublished(
@@ -817,7 +821,7 @@ class FasClient:
             if exc.unavailable:
                 # 5xx и обрыв после отправки: исход знает только журнал.
                 return await self._check_journal(
-                    user, job_id, decisions, deadline, snapshot, exc.code
+                    user, job_id, decisions, deadline, snapshot, exc.code, absent_proven=False
                 )
             raise
         if response.status_code == 202:
@@ -838,7 +842,9 @@ class FasClient:
             if exc.status != 502:
                 raise
             # 200 пришёл, но results нечитаем: записано ли решение, знает только журнал.
-            return await self._check_journal(user, job_id, decisions, deadline, snapshot, exc.code)
+            return await self._check_journal(
+                user, job_id, decisions, deadline, snapshot, exc.code, absent_proven=False
+            )
 
     async def _after_unpublished(
         self,

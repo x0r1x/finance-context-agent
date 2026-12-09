@@ -492,13 +492,13 @@ async def test_a_body_that_is_not_a_record_goes_to_the_journal(body: dict[str, A
     assert [call.method for call in script.calls] == ["GET", "POST", "GET"]
 
 
-async def test_a_body_that_is_not_a_record_and_an_empty_journal_is_not_written() -> None:
+async def test_a_body_that_is_not_a_record_and_an_empty_journal_is_unknown() -> None:
     script = (
         _Script().push("POST", _DECISIONS, _ok()).push("GET", _DECISIONS, _journal(), _journal())
     )
     fas, _ = _client(script)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
-    assert outcome.status == "not_written"
+    assert outcome.status == "unknown"
 
 
 async def test_a_body_that_is_not_json_goes_to_the_journal() -> None:
@@ -1080,7 +1080,7 @@ async def test_an_unknown_outcome_with_the_decision_in_the_journal_is_accepted(
 
 
 @pytest.mark.parametrize("answer", _UNKNOWN, ids=_UNKNOWN_IDS)
-async def test_an_unknown_outcome_without_the_decision_in_the_journal_is_not_written(
+async def test_an_unknown_outcome_without_the_decision_in_the_journal_is_unknown(
     answer: Any,
 ) -> None:
     other = {**_EVENT, "target": "bk1"}
@@ -1091,7 +1091,7 @@ async def test_an_unknown_outcome_without_the_decision_in_the_journal_is_not_wri
     )
     fas, _ = _client(script, wait=0.6)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
-    assert outcome.status == "not_written"
+    assert outcome.status == "unknown"
 
 
 async def test_an_unreadable_journal_is_unknown() -> None:
@@ -1136,7 +1136,7 @@ async def test_the_journal_match_needs_the_question_id() -> None:
     )
     fas, _ = _client(script, wait=0.0)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
-    assert outcome.status == "not_written"
+    assert outcome.status == "unknown"
 
 
 async def test_retries_of_a_decision_keep_one_key() -> None:
@@ -1285,7 +1285,7 @@ async def test_a_retryable_503_until_the_deadline_goes_to_the_journal() -> None:
     )
     fas, _ = _client(script, wait=0.6)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
-    assert (outcome.status, outcome.code) == ("not_written", "overloaded")
+    assert (outcome.status, outcome.code) == ("unknown", "overloaded")
 
 
 async def test_a_retryable_503_on_a_get_is_repeated_and_then_an_error() -> None:
@@ -1378,10 +1378,10 @@ async def test_an_old_identical_record_alone_is_unknown_not_not_written() -> Non
     assert (outcome.status, outcome.code) == ("unknown", "older_record")
 
 
-async def test_no_matching_record_at_all_is_not_written() -> None:
+async def test_no_matching_record_at_all_is_unknown() -> None:
     other = {**_EVENT, "seq": 3, "target": "bk-other"}
     outcome = await _after_snapshot(_DECISION, [other], [])
-    assert outcome.status == "not_written"
+    assert outcome.status == "unknown"
 
 
 async def test_a_repeating_page_token_in_the_check_is_a_bad_journal(
@@ -1434,7 +1434,7 @@ async def test_a_new_record_of_another_decision_is_not_the_decision() -> None:
     other = {**_EVENT, "seq": 4, "target": "bk1"}
     unrelated = {**_EVENT, "seq": 3, "target": "bk-x"}
     outcome = await _after_snapshot(_DECISION, [unrelated], [other])
-    assert outcome.status == "not_written"
+    assert outcome.status == "unknown"
 
 
 async def test_an_empty_journal_snapshot_is_zero() -> None:
@@ -1444,7 +1444,7 @@ async def test_an_empty_journal_snapshot_is_zero() -> None:
 
 async def test_the_question_id_must_match_in_a_new_record() -> None:
     outcome = await _after_snapshot(_DECISION, [], [{**_EVENT, "seq": 1, "question_id": "q-x"}])
-    assert outcome.status == "not_written"
+    assert outcome.status == "unknown"
 
 
 async def test_a_snapshot_that_could_not_be_read_makes_the_unknown_outcome_unknown(
@@ -1540,7 +1540,7 @@ async def test_a_409_in_progress_then_429_goes_to_the_journal() -> None:
     )
     fas, _ = _client(script, wait=2.0)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
-    assert outcome.status == "not_written"
+    assert outcome.status == "unknown"
 
 
 async def test_a_connect_error_on_the_first_attempt_is_still_not_written() -> None:
@@ -2607,7 +2607,7 @@ async def test_a_partly_recorded_batch_is_decided_per_decision_and_never_posted_
     assert len(_posts(script)) == 1
 
 
-async def test_a_batch_with_nothing_in_the_journal_is_still_not_written() -> None:
+async def test_a_batch_with_nothing_in_the_journal_is_still_unknown() -> None:
     script = (
         _Script()
         .push("GET", _DECISIONS, _journal(), _journal())
@@ -2615,7 +2615,7 @@ async def test_a_batch_with_nothing_in_the_journal_is_still_not_written() -> Non
     )
     fas, _ = _client(script)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
-    assert (outcome.status, outcome.states) == ("not_written", ())
+    assert (outcome.status, outcome.states) == ("unknown", ())
 
 
 @pytest.mark.parametrize("journal", ["record", "empty"])
@@ -2914,3 +2914,30 @@ async def test_an_older_record_in_a_partial_batch_is_a_duplicate_not_a_new_recor
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
     assert outcome.status == "unknown"
     assert outcome.states == ("duplicate", "unknown")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        _problem(504, "deadline_exceeded", retryable=True, retry_after=1),
+        _problem(503, "dependency_unavailable"),
+        httpx.ReadTimeout("slow"),
+    ],
+    ids=["504", "503", "read_timeout"],
+)
+async def test_a_failed_post_with_an_empty_journal_is_unknown_and_never_a_new_key(
+    failure: Any,
+) -> None:
+    """Запрос мог дойти: пустой журнал сразу после сбоя записи не отрицает. Новый ключ — нельзя.
+
+    Повторять можно только тем же ключом (сервис возвращает сохранённый исход по ключу).
+    """
+    script = (
+        _Script()
+        .push("GET", _DECISIONS, _journal(), _journal())
+        .push("POST", _DECISIONS, failure)
+    )
+    fas, _ = _client(script, wait=0.6)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "unknown"
+    assert {call.headers["idempotency-key"] for call in _posts(script)} == {"k-1"}
