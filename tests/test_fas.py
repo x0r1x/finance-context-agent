@@ -2990,3 +2990,72 @@ async def test_a_missing_snapshot_is_logged_with_the_job(
     with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
         await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
     assert "fas decision journal no snapshot job_id=job-1" in caplog.text
+
+
+@pytest.mark.parametrize("route", ["direct_503", "failed_operation"])
+async def test_a_duplicate_with_other_evidence_is_confirmed_but_the_new_evidence_is_not_saved(
+    route: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Сервис ищет дубль без evidence (service.py:1875, journal.py:108-111): запись подтверждена."""
+    old = {**_OLD_RECORD, "evidence": {"source": "old"}}
+    decision = {**_DECISION, "evidence": {"source": "new"}}
+    body = _duplicates_body(_duplicate(0, _ORIGINAL_Q, 1))
+    script = _dup_script(route, body, _journal(old))
+    fas, _ = _client(script)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
+        outcome = await fas.submit_decisions("u", "job-1", [decision], key="k-1")
+    assert (outcome.status, outcome.code) == ("recorded_pending", "duplicate_evidence_differs")
+    assert outcome.states == ("duplicate_evidence_differs",)
+    assert len(_posts(script)) == 1
+    assert "evidence differs" in caplog.text
+
+
+@pytest.mark.parametrize("route", ["direct", "operation"])
+@pytest.mark.parametrize(
+    ("journal_after", "status", "states"),
+    [
+        ([_EVENT], "unknown", ("recorded", "unknown")),
+        ([], None, ()),
+    ],
+    ids=["partly_written", "nothing_written"],
+)
+async def test_a_409_in_a_batch_keeps_what_the_journal_shows(
+    route: str, journal_after: list[dict[str, Any]], status: str | None, states: tuple[str, ...]
+) -> None:
+    """FAS пишет пакет построчно без отката: после 409 первая запись остаётся (journal.py:239+)."""
+    batch = [_DECISION, _DECISION_B]
+    if route == "direct":
+        script = (
+            _Script()
+            .push("GET", _DECISIONS, _journal(), _journal(*journal_after))
+            .push("POST", _DECISIONS, _problem(409, "binding_conflict"))
+        )
+    else:
+        error = {"code": "binding_conflict", "status": 409}
+        poll = _decision_poll({"kind": "book.decisions", "status": "failed", "error": error})
+        script = _unnamed_script(poll, _journal(), _journal(*journal_after))
+    fas, _ = _client(script)
+    if status is None:
+        with pytest.raises(FasError) as caught:
+            await fas.submit_decisions("u", "job-1", batch, key="k-1")
+        assert (caught.value.status, caught.value.code) == (409, "binding_conflict")
+    else:
+        outcome = await fas.submit_decisions("u", "job-1", batch, key="k-1")
+        assert (outcome.status, outcome.code, outcome.states) == (
+            status,
+            "binding_conflict",
+            states,
+        )
+    assert len(_posts(script)) == 1
+
+
+async def test_a_409_in_a_batch_with_an_unreadable_journal_is_unknown() -> None:
+    script = (
+        _Script()
+        .push("GET", _DECISIONS, _journal(), _problem(500, "journal_down"))
+        .push("POST", _DECISIONS, _problem(409, "binding_conflict"))
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
+    assert outcome.status == "unknown"
+    assert len(_posts(script)) == 1

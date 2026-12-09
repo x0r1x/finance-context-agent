@@ -252,19 +252,25 @@ def _duplicate_rows(decisions: list[dict[str, Any]], results: Any) -> dict[int, 
 def _same_decision(event: Any, decision: dict[str, Any]) -> bool:
     """Старая запись журнала — то же решение по смыслу, как его находит сервис (FAS #170).
 
-    ``journal.py:_duplicate_locked`` ищет дубль по ``(target, type, value[+evidence])``;
-    ``question_id`` в ключ не входит, поэтому здесь его тоже не сравниваем.
+    ``request_id`` сервиса — ``user:index:target:type:value`` (``application/service.py:1875``),
+    а ``journal.py:108–111`` ищет дубль по ``(target, type, value)``. ``question_id`` и
+    ``evidence`` в ключ не входят, поэтому здесь их не сравниваем (``_evidence_differs``).
     """
     if not isinstance(event, dict):
         return False
-    if (
-        event.get("type") != decision.get("kind")
-        or event.get("target") != decision.get("target")
-        or event.get("value") != decision.get("value")
-    ):
-        return False
+    return (
+        event.get("type") == decision.get("kind")
+        and event.get("target") == decision.get("target")
+        and event.get("value") == decision.get("value")
+    )
+
+
+def _evidence_differs(event: Any, decision: dict[str, Any]) -> bool:
+    """Наше evidence отличается от записанного: сервис вернёт старую запись, новое не сохранит."""
     evidence = decision.get("evidence")
-    return evidence is None or event.get("evidence") == evidence
+    return (
+        evidence is not None and isinstance(event, dict) and event.get("evidence") != evidence
+    )
 
 
 # Коды терминальной ошибки операции решения, которые сервис выдаёт строго ДО записи в журнал
@@ -863,6 +869,10 @@ class FasClient:
                 return await self._check_journal(
                     user, job_id, decisions, deadline, snapshot, exc.code, absent_proven=False
                 )
+            if exc.status in (409, 412) and len(decisions) > 1:
+                return await self._after_batch_conflict(
+                    user, job_id, decisions, deadline, snapshot, exc, {}
+                )
             raise
         if response.status_code == 202:
             return await self._after_started(
@@ -914,6 +924,10 @@ class FasClient:
                 return checked
             if checked.status != "accepted":
                 return self._outcome(job_id, "unknown", "recorded_partial", states=checked.states)
+            if "duplicate_evidence_differs" in checked.states:
+                return self._outcome(
+                    job_id, status, "duplicate_evidence_differs", states=checked.states
+                )
         return self._outcome(job_id, status, problem.code)
 
     async def _by_duplicates(
@@ -938,16 +952,33 @@ class FasClient:
             absent_proven=False, duplicates=rows,
         )
         if checked.status == "accepted":
+            differs = "duplicate_evidence_differs" in checked.states
             if len(rows) == len(decisions):
-                return self._duplicate_outcome(job_id, path, publication_status)
-            return self._outcome(job_id, _publication_outcome(publication_status), reason)
+                return self._duplicate_outcome(
+                    job_id,
+                    path,
+                    publication_status,
+                    "duplicate_evidence_differs" if differs else "duplicate_recorded",
+                    checked.states,
+                )
+            return self._outcome(
+                job_id,
+                _publication_outcome(publication_status),
+                "duplicate_evidence_differs" if differs else reason,
+                states=checked.states,
+            )
         logger.warning(
             "fas decision duplicates unproven job_id=%s path=%s rows=%d", job_id, path, len(rows)
         )
         return self._outcome(job_id, "unknown", checked.code, states=checked.states)
 
     def _duplicate_outcome(
-        self, job_id: str, path: str, publication_status: Any
+        self,
+        job_id: str,
+        path: str,
+        publication_status: Any,
+        code: str,
+        states: tuple[str, ...],
     ) -> DecisionOutcome:
         """Все решения уже были записаны раньше: новой записи и публикации не объявляем.
 
@@ -960,7 +991,7 @@ class FasClient:
             path,
             publication_status if isinstance(publication_status, str) else "-",
         )
-        return self._outcome(job_id, status, "duplicate_recorded")
+        return self._outcome(job_id, status, code, states=states)
 
     async def _after_started(
         self,
@@ -1248,6 +1279,11 @@ class FasClient:
                 error["status"],
                 reason,
             )
+            if len(decisions) > 1:
+                return await self._after_batch_conflict(
+                    user, job_id, decisions, deadline, snapshot,
+                    FasError(error["status"], reason), marks.dup_rows,
+                )
             raise FasError(error["status"], reason)
         # Кончилась операция (терминальный статус), но сервис, говоря о публикации, сам
         # говорит о записи: пустой журнал её тогда не отрицает.
@@ -1260,6 +1296,35 @@ class FasClient:
         if checked.status == "not_written":
             return checked
         return self._outcome(job_id, checked.status, checked.code, states=checked.states)
+
+    async def _after_batch_conflict(
+        self,
+        user: str,
+        job_id: str,
+        decisions: list[dict[str, Any]],
+        deadline: float,
+        snapshot: int | None,
+        conflict: FasError,
+        rows: dict[int, int],
+    ) -> DecisionOutcome:
+        """409/412 при пакете: сервис пишет его построчно без отката, часть могла записаться.
+
+        Журнал пуст — отказ чистый, ошибка поднимается как раньше. Иначе исход по решениям
+        (``states``) с кодом конфликта; журнал не читается — ``unknown``, без POST.
+        """
+        checked = await self._check_journal(
+            user, job_id, decisions, deadline, snapshot, conflict.code, duplicates=rows
+        )
+        if checked.status == "not_written":
+            raise conflict
+        logger.warning(
+            "fas decision batch conflict job_id=%s status=%s code=%s journal=%s",
+            job_id,
+            conflict.status,
+            conflict.code,
+            checked.status,
+        )
+        return self._outcome(job_id, "unknown", conflict.code, states=checked.states)
 
     async def _check_journal(
         self,
@@ -1311,7 +1376,16 @@ class FasClient:
         for index, decision in enumerate(decisions):
             seq = (duplicates or {}).get(index)
             if seq is not None and _same_decision(by_seq.get(seq), decision):
-                states.append("duplicate")
+                if _evidence_differs(by_seq.get(seq), decision):
+                    logger.warning(
+                        "fas decision duplicate evidence differs job_id=%s index=%d record_seq=%d",
+                        job_id,
+                        index,
+                        seq,
+                    )
+                    states.append("duplicate_evidence_differs")
+                else:
+                    states.append("duplicate")
                 continue
             if seq is not None:
                 logger.warning(
@@ -1321,13 +1395,12 @@ class FasClient:
                     seq,
                 )
             states.append(_state_in(items, decision, after_seq))
-        recorded = {"new", "duplicate"}
+        recorded = {"new", "duplicate", "duplicate_evidence_differs"}
         if len(decisions) > 1 and "none" in states and set(states) != {"none"}:
             # Часть пакета в журнале есть, части нет: «не записано» было бы неправдой, а
             # повтор всего пакета задвоил бы записанное. Исход по каждому решению.
-            names = {"none": "unknown", "new": "recorded", "older": "duplicate",
-                     "duplicate": "duplicate"}
-            per_decision = tuple(names[state] for state in states)
+            names = {"none": "unknown", "new": "recorded", "older": "duplicate"}
+            per_decision = tuple(names.get(state, state) for state in states)
             logger.warning(
                 "fas decision journal partial job_id=%s recorded=%d of=%d",
                 job_id,
@@ -1338,13 +1411,15 @@ class FasClient:
         if set(states) <= recorded:
             # Дубль старой записи и свежая запись соседа вместе — записано целиком.
             logger.info("fas decision journal checked job_id=%s found=true", job_id)
-            if "duplicate" in states:
+            confirmed = tuple(state for state in states if state.startswith("duplicate"))
+            if confirmed:
                 logger.info(
                     "fas decision journal duplicates job_id=%s confirmed=%d",
                     job_id,
-                    states.count("duplicate"),
+                    len(confirmed),
                 )
-            return self._outcome(job_id, "accepted", reason)
+            per_decision = tuple("recorded" if state == "new" else state for state in states)
+            return self._outcome(job_id, "accepted", reason, states=per_decision)
         if "none" not in states:
             # Повтор того же решения сервис считает дублем и новой записи не пишет:
             # старая такая же запись без строки дубля не доказывает «не записано».
