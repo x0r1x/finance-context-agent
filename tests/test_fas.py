@@ -122,6 +122,7 @@ async def test_retries_409_request_in_progress() -> None:
 
 
 _DECISIONS = "/v1/books/job-1/decisions"
+_FAILED_ERR = {"code": "decision_apply_failed", "publication_status": "failed"}
 
 
 async def test_wait_is_clamped_to_five_seconds() -> None:
@@ -595,13 +596,14 @@ async def test_a_failed_application_reports_that_the_decision_was_recorded() -> 
                 json={
                     "status": "failed",
                     "payload": {"stage": "decisions.apply", "recorded_state_seq": 1},
+                    "error": _FAILED_ERR,
                 },
             ),
         )
     )
     fas, _ = _client(script)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
-    assert (outcome.status, outcome.code) == ("apply_failed", "operation_failed")
+    assert (outcome.status, outcome.code) == ("apply_failed", "decision_apply_failed")
     assert len(_posts(script)) == 1
 
 
@@ -793,7 +795,7 @@ async def test_an_initial_record_survives_unavailable_operation_and_journal(
     [
         (1, 1, "error", "recorded_pending", "poll_failed"),
         (1, 1, "deadline", "recorded_pending", "operation_running"),
-        (1, 1, "failed", "apply_failed", "operation_failed"),
+        (1, 1, "failed", "apply_failed", "decision_apply_failed"),
         (1, 1, "bad_result", "recorded_pending", "bad_decisions"),
         (1, 1, "bad_poll", "recorded_pending", "bad_operation"),
         (1, 1, "succeeded", "accepted", None),
@@ -837,7 +839,7 @@ async def test_record_from_running_decision_operation_is_retained(
     responses = {
         "error": _problem(500, "poll_failed"),
         "deadline": _problem(504, "operation_running"),
-        "failed": httpx.Response(200, json={"status": "failed"}),
+        "failed": httpx.Response(200, json={"status": "failed", "error": _FAILED_ERR}),
         "bad_result": httpx.Response(200, json={"status": "succeeded", "result": {}}),
         "bad_poll": httpx.Response(200, json=[]),
         "succeeded": httpx.Response(
@@ -931,11 +933,15 @@ async def test_a_terminal_failure_does_not_discard_the_initial_record() -> None:
                 },
             ),
         )
-        .push("GET", operation, httpx.Response(200, json={"status": "failed"}))
+        .push(
+            "GET",
+            operation,
+            httpx.Response(200, json={"status": "failed", "error": _FAILED_ERR}),
+        )
     )
     fas, _ = _client(script)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
-    assert (outcome.status, outcome.code) == ("apply_failed", "operation_failed")
+    assert (outcome.status, outcome.code) == ("apply_failed", "decision_apply_failed")
     assert len(_posts(script)) == 1
 
 
@@ -995,7 +1001,7 @@ async def test_a_broken_poll_of_an_unnamed_operation_is_unknown_without_a_journa
     ("journal", "status", "code"),
     [
         ("record", "recorded_pending", None),
-        ("empty", "not_written", None),
+        ("empty", "unknown", None),
         ("down", "unknown", None),
         ("no_snapshot", "unknown", "no_snapshot"),
     ],
@@ -1324,10 +1330,10 @@ async def test_a_proven_refusal_is_raised_not_checked(status: int) -> None:
     assert [call.method for call in script.calls] == ["GET", "POST"]
 
 
-# Журнал: 404 — записи нет, прочее — неизвестно.
+# Журнал: 404 записи не отрицает, как и любой другой сбой чтения.
 
 
-async def test_a_journal_404_is_not_written() -> None:
+async def test_a_journal_404_is_unknown() -> None:
     script = (
         _Script()
         .push("POST", _DECISIONS, _problem(504, "deadline_exceeded", retryable=True, retry_after=1))
@@ -1335,7 +1341,7 @@ async def test_a_journal_404_is_not_written() -> None:
     )
     fas, _ = _client(script, wait=0.6)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
-    assert (outcome.status, outcome.code) == ("not_written", "not_found")
+    assert (outcome.status, outcome.code) == ("unknown", "not_found")
 
 
 async def test_a_journal_that_is_not_a_list_is_unknown() -> None:
@@ -1983,20 +1989,30 @@ def _held_client(script: _Script) -> FasClient:
     return FasClient("http://fas", client=http, wait=25.0, op_wait=0.05)
 
 
-@pytest.mark.parametrize("body", [{"id": "op-l", "kind": "book.load"}, {"id": "op-l"}])
-async def test_a_held_cold_load_returns_the_operation_without_a_second_post(
-    body: dict[str, Any],
-) -> None:
+async def test_a_held_named_load_returns_the_operation_without_a_second_post() -> None:
     """Загрузка не уложилась в ``OP_WAIT``: ход возобновит ту же операцию, второго POST нет."""
     script = (
         _Script()
         .push("GET", _DECISIONS, _journal())
-        .push("POST", _DECISIONS, httpx.Response(202, json=body))
+        .push("POST", _DECISIONS, httpx.Response(202, json={"id": "op-l", "kind": "book.load"}))
         .push("GET", "/v1/operations/op-l", _RUNNING_LOAD)
     )
     outcome = await _held_client(script).submit_decisions("u", "job-1", [_DECISION], key="k-1")
     assert (outcome.status, outcome.operation_id) == ("not_loaded", "op-l")
     assert outcome.started_at > 0
+    assert len(_posts(script)) == 1
+
+
+async def test_a_held_unnamed_operation_with_an_empty_journal_is_unknown_not_a_load() -> None:
+    """Операция ещё идёт и не названа: пустой журнал «не записано» не доказывает."""
+    script = (
+        _Script()
+        .push("GET", _DECISIONS, _journal(), _journal())
+        .push("POST", _DECISIONS, httpx.Response(202, json={"id": "op-l"}))
+        .push("GET", "/v1/operations/op-l", _RUNNING_LOAD)
+    )
+    outcome = await _held_client(script).submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "unknown"
     assert len(_posts(script)) == 1
 
 
@@ -2045,10 +2061,10 @@ def _recorded(seq: Any = 1) -> dict[str, Any]:
         (
             [
                 {"kind": "book.decisions", "status": "running", "payload": _recorded()},
-                {"kind": "book.decisions", "status": "failed"},
+                {"kind": "book.decisions", "status": "failed", "error": _FAILED_ERR},
             ],
             "apply_failed",
-            "operation_failed",
+            "decision_apply_failed",
         ),
         (
             [
@@ -2063,10 +2079,10 @@ def _recorded(seq: Any = 1) -> dict[str, Any]:
         (
             [
                 {"status": "running", "payload": _recorded()},
-                {"status": "failed"},
+                {"status": "failed", "error": _FAILED_ERR},
             ],
             "apply_failed",
-            "operation_failed",
+            "decision_apply_failed",
         ),
     ],
     ids=["accepted", "recorded_then_failed", "rejected_without_record", "record_without_kind"],
@@ -2312,6 +2328,9 @@ async def test_an_unnamed_operation_that_does_not_finish_is_decided_by_the_journ
     )
     fas, _ = _client(script)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    # Пустой журнал доказывает «не записано» только у кончившейся операции.
+    if journal == "empty" and poll != "failed":
+        status = "unknown"
     assert outcome.status == status
     assert len(_posts(script)) == 1
 
@@ -2664,7 +2683,7 @@ async def test_legacy_load_without_kind_is_decided_by_the_journal(
 @pytest.mark.parametrize(
     ("after", "status"),
     [
-        (_journal(), "not_written"),
+        (_journal(), "unknown"),
         (_journal(_EVENT), "recorded_pending"),
         (_problem(500, "journal_down"), "unknown"),
     ],
@@ -2741,7 +2760,8 @@ async def test_duplicates_that_do_not_cover_this_batch_leave_the_decision_to_the
         script = _unnamed_script(_failed_operation(**body), _journal(), _journal())
     fas, _ = _client(script)
     outcome = await fas.submit_decisions("u", "job-1", batch, key="k-1")
-    assert outcome.status in {"not_written", "unknown"}
+    # Сервис сам говорит о записи (decision_apply_failed), пустой журнал её не отрицает.
+    assert outcome.status == "unknown"
     assert outcome.code != "duplicate_recorded"
     assert len(_posts(script)) == 1
 
@@ -2834,3 +2854,63 @@ async def test_an_unnamed_202_is_classified_by_the_event_stream_like_by_a_poll()
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
     assert outcome.status == "recorded_pending"
     assert len(_posts(script)) == 1
+
+
+async def test_a_404_on_the_journal_is_unknown_and_never_a_repeat() -> None:
+    script = (
+        _Script()
+        .push("GET", _DECISIONS, _journal(), _problem(404, "not_found"))
+        .push("POST", _DECISIONS, httpx.Response(202, json={"id": "op-d"}), _ok(_accepted()))
+        .push("GET", _OP_DECISION, _decision_poll({"status": "succeeded"}))
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "unknown"
+    assert len(_posts(script)) == 1
+
+
+@pytest.mark.parametrize("route", ["direct_503", "failed_operation"])
+async def test_duplicates_with_a_failed_publication_are_apply_failed_with_the_duplicate_code(
+    route: str,
+) -> None:
+    extra = {**_duplicates_body(_duplicate(0, "q1", 7)), "publication_status": "failed"}
+    if route == "direct_503":
+        script = (
+            _Script()
+            .push("GET", _DECISIONS, _journal())
+            .push("POST", _DECISIONS, _decision_problem(**extra))
+        )
+    else:
+        script = _unnamed_script(_failed_operation(**extra), _journal())
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("apply_failed", "duplicate_recorded")
+    assert len(_posts(script)) == 1
+
+
+@pytest.mark.parametrize("terminal", ["failed", "cancelled"])
+async def test_a_terminal_operation_with_a_record_and_no_publication_status_is_pending(
+    terminal: str,
+) -> None:
+    """Сервис всегда кладёт ``publication_status``; без него публикация неизвестна."""
+    poll = _decision_poll(
+        {"kind": "book.decisions", "status": terminal, "payload": _recorded(2)}
+    )
+    script = _unnamed_script(poll, _journal())
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "recorded_pending"
+    assert len(_posts(script)) == 1
+
+
+async def test_an_older_record_in_a_partial_batch_is_a_duplicate_not_a_new_record() -> None:
+    old = {**_EVENT, "seq": 1}
+    script = (
+        _Script()
+        .push("GET", _DECISIONS, _journal(old), _journal(old))
+        .push("POST", _DECISIONS, _problem(503, "dependency_unavailable"))
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
+    assert outcome.status == "unknown"
+    assert outcome.states == ("duplicate", "unknown")
