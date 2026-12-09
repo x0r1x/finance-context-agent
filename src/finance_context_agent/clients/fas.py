@@ -218,35 +218,81 @@ def _record_seq(source: Any) -> int | None:
     return None
 
 
-def _duplicates_prove(decisions: list[dict[str, Any]], results: Any) -> bool:
-    """Все решения пакета — дубли записей того же вопроса (FAS #170, ``results`` без seq).
+def _duplicate_rows(decisions: list[dict[str, Any]], results: Any) -> dict[int, int]:
+    """Строки дублей FAS #170 (``results`` без нового seq): индекс решения -> ``record_seq``.
 
-    Нужен полный набор индексов, по строке на решение, ``duplicate`` строго ``True``,
-    положительный ``record_seq`` и ``question_id`` исходной записи, равный нашему.
-    Иначе подтверждения нет, исход решает журнал.
+    Берём только структурно верные строки: целый индекс в пакете без повтора, ``duplicate``
+    строго ``True``, положительный ``record_seq``. ``question_id`` в строке — ИСХОДНОЙ записи
+    (сервис отдаёт его, а не наш), поэтому равенства не требуем: совпадение решения
+    проверяет журнал по ``record_seq`` (``_same_decision``).
     """
-    if not isinstance(results, list) or len(results) != len(decisions) or not decisions:
-        return False
-    seen: set[int] = set()
+    if not isinstance(results, list):
+        return {}
+    rows: dict[int, int] = {}
+    repeated: set[int] = set()
     for item in results:
         if not isinstance(item, dict):
-            return False
+            continue
         index = item.get("index")
         seq = item.get("record_seq")
-        question = item.get("question_id")
         if (
             type(index) is not int
             or not 0 <= index < len(decisions)
-            or index in seen
             or item.get("duplicate") is not True
             or type(seq) is not int
             or seq <= 0
-            or not isinstance(question, str)
-            or question != decisions[index].get("question_id")
         ):
-            return False
-        seen.add(index)
-    return True
+            continue
+        if index in rows:
+            repeated.add(index)
+        rows[index] = seq
+    return {index: seq for index, seq in rows.items() if index not in repeated}
+
+
+def _same_decision(event: Any, decision: dict[str, Any]) -> bool:
+    """Старая запись журнала — то же решение по смыслу, как его находит сервис (FAS #170).
+
+    ``journal.py:_duplicate_locked`` ищет дубль по ``(target, type, value[+evidence])``;
+    ``question_id`` в ключ не входит, поэтому здесь его тоже не сравниваем.
+    """
+    if not isinstance(event, dict):
+        return False
+    if (
+        event.get("type") != decision.get("kind")
+        or event.get("target") != decision.get("target")
+        or event.get("value") != decision.get("value")
+    ):
+        return False
+    evidence = decision.get("evidence")
+    return evidence is None or event.get("evidence") == evidence
+
+
+# Коды терминальной ошибки операции решения, которые сервис выдаёт строго ДО записи в журнал
+# (FAS #170 92a29a0, application/service.py): ``not_found`` — книга не загружена
+# (``_write_decisions``, :1661), ``precondition_failed`` — If-Match не совпал (:1665),
+# ``invalid_argument`` — ``decisions`` не список (``_apply_decisions``, :1760). Остальное,
+# включая ``dependency_unavailable`` (его ставит и reaper без heartbeat при живой задаче
+# записи, adapters/queue/tasks.py:549-554), ``interrupted`` и неизвестные коды, «не записано»
+# не доказывает.
+_BEFORE_WRITE_CODES = frozenset({"not_found", "precondition_failed", "invalid_argument"})
+
+
+def _state_in(items: list[Any], decision: dict[str, Any], after_seq: int) -> str:
+    older = False
+    for item in items:
+        seq = item.get("seq") if isinstance(item, dict) else None
+        if not isinstance(seq, int) or not _is_decision(item, decision):
+            continue
+        if seq > after_seq:
+            return "new"
+        older = True
+    return "older" if older else "none"
+
+
+def _error_code(operation: dict[str, Any]) -> str | None:
+    error = operation.get("error")
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if isinstance(code, str) and code else None
 
 
 def _recorded_decision_problem(response: httpx.Response) -> _UnpublishedRecordedDecision | None:
@@ -295,7 +341,7 @@ class _Marks:
         self.decision = False
         self.load = False
         self.recorded = False
-        self.duplicates = False
+        self.dup_rows: dict[int, int] = {}
         self.dup_publication: Any = None
         self.operation_id = "-"
         self._conflict_logged = False
@@ -329,9 +375,11 @@ class _Marks:
             )
         # Последний seq пакета не подтверждает, что записаны все его решения.
         self.recorded = self.recorded or (len(self.decisions) == 1 and seq is not None)
-        if isinstance(error, dict) and _duplicates_prove(self.decisions, error.get("results")):
-            self.duplicates = True
-            self.dup_publication = error.get("publication_status")
+        if isinstance(error, dict):
+            rows = _duplicate_rows(self.decisions, error.get("results"))
+            if rows:
+                self.dup_rows.update(rows)
+                self.dup_publication = error.get("publication_status")
 
 
 class FasClient:
@@ -718,15 +766,7 @@ class FasClient:
     ) -> str:
         """``new``: запись новее снимка; ``older``: есть только старая такая же; ``none``: нет."""
         limit = deadline if deadline is not None else time.monotonic() + self._wait
-        older = False
-        for item in await self._journal_items(user, job_id, limit):
-            seq = item.get("seq") if isinstance(item, dict) else None
-            if not isinstance(seq, int) or not _is_decision(item, decision):
-                continue
-            if seq > after_seq:
-                return "new"
-            older = True
-        return "older" if older else "none"
+        return _state_in(await self._journal_items(user, job_id, limit), decision, after_seq)
 
     async def _journal_items(self, user: str, job_id: str, limit: float) -> list[Any]:
         """Весь журнал книги: страницы по ``next_page_token`` до конца."""
@@ -856,32 +896,55 @@ class FasClient:
         problem: _UnpublishedRecordedDecision,
     ) -> DecisionOutcome:
         """Прямой 503 ``decision_apply_failed``: запись подтверждает seq или полный набор дублей."""
+        rows = _duplicate_rows(decisions, problem.results)
         if problem.seq is None:
-            if _duplicates_prove(decisions, problem.results):
-                return self._duplicate_outcome(job_id, "direct", problem.publication_status)
-            # Дубли не покрывают пакет или чужой вопрос: подтверждения нет. Сервис сам говорит
-            # о записи, поэтому пустой журнал её не отрицает.
-            logger.warning("fas decision duplicates unproven job_id=%s path=direct", job_id)
-            checked = await self._check_journal(
-                user, job_id, decisions, deadline, snapshot, "unproven_duplicates",
-                absent_proven=False,
+            # Сервис говорит о записи, но новой нет: решает сверка дублей с журналом.
+            return await self._by_duplicates(
+                user, job_id, decisions, deadline, snapshot, rows, problem.publication_status,
+                problem.code, "direct",
             )
-            if checked.status == "accepted":
-                return self._outcome(
-                    job_id, _publication_outcome(problem.publication_status), problem.code
-                )
-            return self._outcome(job_id, "unknown", checked.code, states=checked.states)
         status = _publication_outcome(problem.publication_status)
         if len(decisions) != 1:
-            # Последний seq доказывает хотя бы одну запись, а не весь пакет.
+            # Последний seq доказывает хотя бы одну запись, а не весь пакет: остальные —
+            # новые записи журнала или подтверждённые дубли.
             checked = await self._check_journal(
-                user, job_id, decisions, deadline, snapshot, problem.code
+                user, job_id, decisions, deadline, snapshot, problem.code, duplicates=rows
             )
             if checked.status == "unknown":
                 return checked
             if checked.status != "accepted":
                 return self._outcome(job_id, "unknown", "recorded_partial", states=checked.states)
         return self._outcome(job_id, status, problem.code)
+
+    async def _by_duplicates(
+        self,
+        user: str,
+        job_id: str,
+        decisions: list[dict[str, Any]],
+        deadline: float,
+        snapshot: int | None,
+        rows: dict[int, int],
+        publication_status: Any,
+        reason: str,
+        path: str,
+    ) -> DecisionOutcome:
+        """Сервис говорит о записи, но нового seq нет: подтверждают только дубли и журнал.
+
+        Каждый дубль сверяется со старой записью по ``record_seq``; весь пакет записан, если
+        так подтверждены все его решения (дубль или новая запись журнала). Иначе ``unknown``.
+        """
+        checked = await self._check_journal(
+            user, job_id, decisions, deadline, snapshot, "unproven_duplicates",
+            absent_proven=False, duplicates=rows,
+        )
+        if checked.status == "accepted":
+            if len(rows) == len(decisions):
+                return self._duplicate_outcome(job_id, path, publication_status)
+            return self._outcome(job_id, _publication_outcome(publication_status), reason)
+        logger.warning(
+            "fas decision duplicates unproven job_id=%s path=%s rows=%d", job_id, path, len(rows)
+        )
+        return self._outcome(job_id, "unknown", checked.code, states=checked.states)
 
     def _duplicate_outcome(
         self, job_id: str, path: str, publication_status: Any
@@ -932,8 +995,11 @@ class FasClient:
             logger.warning("fas decision 202 without operation job_id=%s code=%s", job_id, exc.code)
             if marks.recorded:
                 return self._outcome(job_id, "recorded_pending", exc.code)
-            if marks.duplicates:
-                return self._duplicate_outcome(job_id, "operation", marks.dup_publication)
+            if marks.dup_rows:
+                return await self._by_duplicates(
+                    user, job_id, decisions, deadline, snapshot, marks.dup_rows,
+                    marks.dup_publication, exc.code, "operation",
+                )
             # Операции нет вовсе: журнал пуст — всё ещё не доказательство.
             checked = await self._check_journal(
                 user, job_id, decisions, deadline, snapshot, exc.code, absent_proven=False
@@ -983,8 +1049,11 @@ class FasClient:
                     kind,
                 )
                 return self._outcome(job_id, "recorded_pending", exc.code)
-            if marks.duplicates:
-                return self._duplicate_outcome(job_id, "operation", marks.dup_publication)
+            if marks.dup_rows:
+                return await self._by_duplicates(
+                    user, job_id, decisions, deadline, snapshot, marks.dup_rows,
+                    marks.dup_publication, exc.code, "operation",
+                )
             # Опрос не дошёл до конца: операция жива или неизвестна, «не записано» не доказано.
             checked = await self._check_journal(
                 user, job_id, decisions, deadline, snapshot, exc.code, absent_proven=False
@@ -1033,7 +1102,13 @@ class FasClient:
                 operation["status"],
             )
             checked = await self._check_journal(
-                user, job_id, decisions, deadline, snapshot, f"operation_{operation['status']}"
+                user,
+                job_id,
+                decisions,
+                deadline,
+                snapshot,
+                f"operation_{operation['status']}",
+                absent_proven=_error_code(operation) in _BEFORE_WRITE_CODES,
             )
             status = "recorded_pending" if checked.status == "accepted" else checked.status
             return self._outcome(job_id, status, checked.code, states=checked.states)
@@ -1141,12 +1216,10 @@ class FasClient:
         Исход публикации один на прямой 503 и операцию (``_publication_outcome``):
         ``failed`` — ``apply_failed``, ``unconfirmed`` и нет поля — ``recorded_pending``.
 
-        Пустой журнал здесь доказывает «не записано» (``absent_proven``), потому что сервис
-        пишет запись журнала до терминального статуса: ``_finish_decisions_op`` ждёт
-        ``write`` (``guard.write_decision`` пишет событие синхронно) и только потом зовёт
-        ``finish_op``, а ``GET /decisions`` читает то же хранилище (``list_decisions`` ->
-        ``guard.read_all``), FAS #170 ``application/service.py``. Исключение —
-        ``decision_apply_failed``: сервис сам говорит, что запись есть.
+        Пустой журнал доказывает «не записано» (``absent_proven``) только при коде из
+        ``_BEFORE_WRITE_CODES``: сервис выдаёт его до записи. Терминальный статус сам этого не
+        доказывает: reaper без heartbeat ставит ``dependency_unavailable`` при живой задаче
+        записи (FAS #170, ``adapters/queue/tasks.py:549-554``). Остальное — ``unknown``.
         """
         error = operation.get("error")
         code = error.get("code") if isinstance(error, dict) else None
@@ -1162,8 +1235,11 @@ class FasClient:
             )
         if marks.recorded:
             return self._outcome(job_id, failed, reason)
-        if marks.duplicates:
-            return self._duplicate_outcome(job_id, "operation", marks.dup_publication)
+        if marks.dup_rows:
+            return await self._by_duplicates(
+                user, job_id, decisions, deadline, snapshot, marks.dup_rows,
+                marks.dup_publication, reason, "operation",
+            )
         if isinstance(error, dict) and error.get("status") in (409, 412):
             logger.warning(
                 "fas decision operation refused job_id=%s operation_id=%s status=%s code=%s",
@@ -1177,7 +1253,7 @@ class FasClient:
         # говорит о записи: пустой журнал её тогда не отрицает.
         checked = await self._check_journal(
             user, job_id, decisions, deadline, snapshot, reason,
-            absent_proven=code != "decision_apply_failed",
+            absent_proven=code in _BEFORE_WRITE_CODES,
         )
         if checked.status == "accepted":
             return self._outcome(job_id, failed, reason)
@@ -1195,25 +1271,28 @@ class FasClient:
         reason: str,
         *,
         absent_proven: bool = True,
+        duplicates: dict[int, int] | None = None,
     ) -> DecisionOutcome:
         """Исход неизвестен: смотрим журнал книги, а не гадаем.
 
         Записью считаем только новую (``seq`` больше снимка до отправки). Нет снимка — старые
         записи от новых не отличить, исход ``unknown``. Пустой журнал даёт ``not_written``
-        (и значит допускает повтор) только при ``absent_proven``: операция кончилась или
-        ответа об операции нет вовсе. Живая, недоопрошенная или удержанная операция ещё
-        может записать, и журнал мог отстать: тогда ``unknown``, без POST.
+        (и значит допускает повтор) только при ``absent_proven``: операция кончилась кодом,
+        который сервис выдаёт до записи, или ответа об операции нет вовсе. Живая,
+        недоопрошенная, удержанная операция или неопределённый терминальный код ещё могут
+        значить запись, и журнал мог отстать: тогда ``unknown``, без POST.
+
+        ``duplicates`` — строки дублей сервиса (индекс -> ``record_seq`` исходной записи): такое
+        решение подтверждено (``duplicate``), если запись с этим ``seq`` в журнале совпадает с
+        ним по смыслу. Остальные решения пакета — по обычной сверке со снимком.
         """
-        if snapshot is None:
+        if snapshot is None and not duplicates:
             logger.warning("fas decision journal no snapshot job_id=%s reason=%s", job_id, reason)
             return self._outcome(job_id, "unknown", "no_snapshot")
+        # Без снимка новизну не определить: в пакете остаются только решения с дублями.
+        after_seq = snapshot if snapshot is not None else 2**62
         try:
-            states = [
-                await self._record_state(
-                    user, job_id, decision, after_seq=snapshot, deadline=deadline
-                )
-                for decision in decisions
-            ]
+            items = await self._journal_items(user, job_id, deadline)
         except FasError as exc:
             logger.warning(
                 "fas decision journal unreadable job_id=%s status=%s code=%s",
@@ -1223,10 +1302,31 @@ class FasClient:
             )
             # 404 журнала (книга выгружена, журнал недоступен) записи не отрицает.
             return self._outcome(job_id, "unknown", exc.code)
+        by_seq = {
+            item["seq"]: item
+            for item in items
+            if isinstance(item, dict) and isinstance(item.get("seq"), int)
+        }
+        states: list[str] = []
+        for index, decision in enumerate(decisions):
+            seq = (duplicates or {}).get(index)
+            if seq is not None and _same_decision(by_seq.get(seq), decision):
+                states.append("duplicate")
+                continue
+            if seq is not None:
+                logger.warning(
+                    "fas decision duplicate not in journal job_id=%s index=%d record_seq=%d",
+                    job_id,
+                    index,
+                    seq,
+                )
+            states.append(_state_in(items, decision, after_seq))
+        recorded = {"new", "duplicate"}
         if len(decisions) > 1 and "none" in states and set(states) != {"none"}:
             # Часть пакета в журнале есть, части нет: «не записано» было бы неправдой, а
             # повтор всего пакета задвоил бы записанное. Исход по каждому решению.
-            names = {"none": "unknown", "new": "recorded", "older": "duplicate"}
+            names = {"none": "unknown", "new": "recorded", "older": "duplicate",
+                     "duplicate": "duplicate"}
             per_decision = tuple(names[state] for state in states)
             logger.warning(
                 "fas decision journal partial job_id=%s recorded=%d of=%d",
@@ -1235,21 +1335,27 @@ class FasClient:
                 len(decisions),
             )
             return self._outcome(job_id, "unknown", "recorded_partial", states=per_decision)
-        if "none" not in states and "older" in states:
+        if set(states) <= recorded:
+            # Дубль старой записи и свежая запись соседа вместе — записано целиком.
+            logger.info("fas decision journal checked job_id=%s found=true", job_id)
+            if "duplicate" in states:
+                logger.info(
+                    "fas decision journal duplicates job_id=%s confirmed=%d",
+                    job_id,
+                    states.count("duplicate"),
+                )
+            return self._outcome(job_id, "accepted", reason)
+        if "none" not in states:
             # Повтор того же решения сервис считает дублем и новой записи не пишет:
-            # старая такая же запись не доказывает «не записано».
+            # старая такая же запись без строки дубля не доказывает «не записано».
             logger.info("fas decision journal checked job_id=%s found=older", job_id)
             return self._outcome(job_id, "unknown", "older_record")
-        found = all(state == "new" for state in states)
-        logger.info("fas decision journal checked job_id=%s found=%s", job_id, str(found).lower())
-        if not found and not absent_proven:
-            logger.warning(
-                "fas decision absence not proven job_id=%s reason=%s", job_id, reason
-            )
+        logger.info("fas decision journal checked job_id=%s found=false", job_id)
+        if not absent_proven:
+            logger.warning("fas decision absence not proven job_id=%s reason=%s", job_id, reason)
             return self._outcome(job_id, "unknown", reason)
-        if not found:
-            logger.warning("fas decision not written job_id=%s reason=%s", job_id, reason)
-        return self._outcome(job_id, "accepted" if found else "not_written", reason)
+        logger.warning("fas decision not written job_id=%s reason=%s", job_id, reason)
+        return self._outcome(job_id, "not_written", reason)
 
     def _parse_results(
         self, job_id: str, decisions: list[dict[str, Any]], body: Any

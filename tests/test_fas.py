@@ -2329,7 +2329,8 @@ async def test_an_unnamed_operation_that_does_not_finish_is_decided_by_the_journ
     fas, _ = _client(script)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
     # Пустой журнал доказывает «не записано» только у кончившейся операции.
-    if journal == "empty" and poll != "failed":
+    if journal == "empty":
+        # Ни живая, ни неопределённо кончившаяся операция «не записано» не доказывают.
         status = "unknown"
     assert outcome.status == status
     assert len(_posts(script)) == 1
@@ -2704,88 +2705,98 @@ def _duplicates_body(*items: dict[str, Any]) -> dict[str, Any]:
     return {"results": list(items)}
 
 
-@pytest.mark.parametrize("route", ["direct_503", "failed_operation"])
-async def test_a_complete_set_of_duplicates_of_the_same_question_is_recorded_earlier(
-    route: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    body = _duplicates_body(_duplicate(0, "q1", 7))
+# Исходная запись журнала решения A: в дубле сервис отдаёт ЕЁ question_id, а не наш (#170,
+# test_decisions_deadline.py:1003-1047 и :1374-1408).
+_ORIGINAL_Q = "a" * 40
+_OLD_RECORD = {**_EVENT, "seq": 1, "question_id": _ORIGINAL_Q}
+
+
+def _dup_script(route: str, body: dict[str, Any], *journal: httpx.Response) -> _Script:
     if route == "direct_503":
-        script = (
+        return (
             _Script()
-            .push("GET", _DECISIONS, _journal())
+            .push("GET", _DECISIONS, *journal)
             .push("POST", _DECISIONS, _decision_problem(**body))
         )
-    else:
-        script = _unnamed_script(_failed_operation(**body), _journal())
+    return _unnamed_script(_failed_operation(**body), *journal)
+
+
+@pytest.mark.parametrize("route", ["direct_503", "failed_operation"])
+@pytest.mark.parametrize(
+    ("publication_status", "expected"),
+    [("unconfirmed", "recorded_pending"), ("failed", "apply_failed")],
+)
+async def test_a_duplicate_of_an_earlier_record_with_the_original_question_is_recorded(
+    route: str,
+    publication_status: str,
+    expected: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Дубль несёт ИСХОДНЫЙ question_id: решение подтверждается записью журнала по record_seq."""
+    body = {
+        **_duplicates_body(_duplicate(0, _ORIGINAL_Q, 1)),
+        "publication_status": publication_status,
+    }
+    script = _dup_script(route, body, _journal(_OLD_RECORD))
     fas, _ = _client(script)
     with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
         outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
-    assert (outcome.status, outcome.code) == ("recorded_pending", "duplicate_recorded")
+    assert (outcome.status, outcome.code) == (expected, "duplicate_recorded")
     assert len(_posts(script)) == 1
     assert any("fas decision duplicate of earlier record" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize("route", ["direct_503", "failed_operation"])
 @pytest.mark.parametrize(
-    "items",
+    ("items", "journal"),
     [
-        [_duplicate(0, "other-question")],
-        [_duplicate(0, "q1"), _duplicate(0, "q2")],
-        [_duplicate(1, "q2")],
-        [_duplicate(0, "q1", 0)],
-        [{**_duplicate(0, "q1"), "duplicate": False}],
-        [{**_duplicate(0, "q1"), "question_id": None}],
+        # Строка указывает на запись, которой в журнале нет.
+        ([_duplicate(0, _ORIGINAL_Q, 9)], [_OLD_RECORD]),
+        # Запись по record_seq — другое решение (другая цель).
+        ([_duplicate(0, _ORIGINAL_Q, 1)], [{**_OLD_RECORD, "target": "bk9"}]),
+        # Запись по record_seq — другое значение.
+        ([_duplicate(0, _ORIGINAL_Q, 1)], [{**_OLD_RECORD, "value": "other"}]),
+        ([_duplicate(0, _ORIGINAL_Q, 0)], [_OLD_RECORD]),
+        ([{**_duplicate(0, _ORIGINAL_Q, 1), "duplicate": False}], [_OLD_RECORD]),
+        ([_duplicate(1, _ORIGINAL_Q, 1)], [_OLD_RECORD]),
     ],
-    ids=[
-        "other_question",
-        "index_repeated",
-        "index_missing",
-        "no_record_seq",
-        "not_a_duplicate",
-        "no_question",
-    ],
+    ids=["no_such_record", "other_target", "other_value", "no_record_seq", "not_a_duplicate",
+         "index_outside"],
 )
-async def test_duplicates_that_do_not_cover_this_batch_leave_the_decision_to_the_journal(
-    route: str, items: list[dict[str, Any]]
+async def test_a_duplicate_row_that_the_journal_does_not_confirm_is_unknown(
+    route: str, items: list[dict[str, Any]], journal: list[dict[str, Any]]
 ) -> None:
-    body = _duplicates_body(*items)
-    batch = [_DECISION, _DECISION_B] if len(items) == 2 else [_DECISION]
-    if route == "direct_503":
-        script = (
-            _Script()
-            .push("GET", _DECISIONS, _journal(), _journal())
-            .push("POST", _DECISIONS, _decision_problem(**body))
-        )
-    else:
-        script = _unnamed_script(_failed_operation(**body), _journal(), _journal())
+    script = _dup_script(route, _duplicates_body(*items), _journal(*journal))
     fas, _ = _client(script)
-    outcome = await fas.submit_decisions("u", "job-1", batch, key="k-1")
-    # Сервис сам говорит о записи (decision_apply_failed), пустой журнал её не отрицает.
-    assert outcome.status == "unknown"
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    # Сервис сам говорит о записи (decision_apply_failed): пустой журнал её не отрицает.
+    assert outcome.status in {"unknown"}
     assert outcome.code != "duplicate_recorded"
     assert len(_posts(script)) == 1
 
 
 @pytest.mark.parametrize("route", ["direct_503", "failed_operation"])
-async def test_duplicates_with_a_new_record_in_a_batch_are_decided_by_the_journal(
-    route: str,
-) -> None:
-    """Индекс 0 — дубль, индекс 1 записан заново (seq 2): подтверждена не вся пара."""
-    body = {**_duplicates_body(_duplicate(0, "q1", 1)), "recorded_state_seq": 2}
-    old = {**_EVENT, "seq": 1}
-    if route == "direct_503":
-        script = (
-            _Script()
-            .push("GET", _DECISIONS, _journal(old), _journal(old, {**_EVENT_B, "seq": 2}))
-            .push("POST", _DECISIONS, _decision_problem(**body))
-        )
-    else:
-        script = _unnamed_script(
-            _failed_operation(**body), _journal(old), _journal(old, {**_EVENT_B, "seq": 2})
-        )
+async def test_a_repeated_index_in_the_duplicates_confirms_nothing(route: str) -> None:
+    items = [_duplicate(0, _ORIGINAL_Q, 1), _duplicate(0, _ORIGINAL_Q, 1)]
+    script = _dup_script(route, _duplicates_body(*items), _journal(_OLD_RECORD))
     fas, _ = _client(script)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
     assert outcome.status == "unknown"
+    assert len(_posts(script)) == 1
+
+
+@pytest.mark.parametrize("route", ["direct_503", "failed_operation"])
+@pytest.mark.parametrize("fresh_in_journal", [True, False])
+async def test_a_duplicate_and_a_new_record_in_one_batch_are_recorded_together(
+    route: str, fresh_in_journal: bool
+) -> None:
+    """Индекс 0 — дубль старой записи, индекс 1 записан заново (seq 2): записано целиком."""
+    body = {**_duplicates_body(_duplicate(0, _ORIGINAL_Q, 1)), "recorded_state_seq": 2}
+    after = [_OLD_RECORD, {**_EVENT_B, "seq": 2}] if fresh_in_journal else [_OLD_RECORD]
+    script = _dup_script(route, body, _journal(_OLD_RECORD), _journal(*after))
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
+    assert outcome.status == ("recorded_pending" if fresh_in_journal else "unknown")
     assert len(_posts(script)) == 1
 
 
@@ -2869,25 +2880,6 @@ async def test_a_404_on_the_journal_is_unknown_and_never_a_repeat() -> None:
     assert len(_posts(script)) == 1
 
 
-@pytest.mark.parametrize("route", ["direct_503", "failed_operation"])
-async def test_duplicates_with_a_failed_publication_are_apply_failed_with_the_duplicate_code(
-    route: str,
-) -> None:
-    extra = {**_duplicates_body(_duplicate(0, "q1", 7)), "publication_status": "failed"}
-    if route == "direct_503":
-        script = (
-            _Script()
-            .push("GET", _DECISIONS, _journal())
-            .push("POST", _DECISIONS, _decision_problem(**extra))
-        )
-    else:
-        script = _unnamed_script(_failed_operation(**extra), _journal())
-    fas, _ = _client(script)
-    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
-    assert (outcome.status, outcome.code) == ("apply_failed", "duplicate_recorded")
-    assert len(_posts(script)) == 1
-
-
 @pytest.mark.parametrize("terminal", ["failed", "cancelled"])
 async def test_a_terminal_operation_with_a_record_and_no_publication_status_is_pending(
     terminal: str,
@@ -2943,19 +2935,39 @@ async def test_a_failed_post_with_an_empty_journal_is_unknown_and_never_a_new_ke
     assert {call.headers["idempotency-key"] for call in _posts(script)} == {"k-1"}
 
 
-async def test_a_terminal_operation_error_before_the_write_with_an_empty_journal_is_not_written(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        # Коды, которые сервис выдаёт строго до записи (_BEFORE_WRITE_CODES).
+        ({"code": "not_found", "status": 404}, "not_written"),
+        ({"code": "invalid_argument", "status": 400}, "not_written"),
+        ({"code": "precondition_failed"}, "not_written"),
+        # Reaper без heartbeat: реальный формат adapters/queue/tasks.py:549-554. Задача
+        # записи может ещё работать, пустой журнал «не записано» не доказывает.
+        ({"code": "dependency_unavailable", "title": "Нет heartbeat операции"}, "unknown"),
+        ({"code": "dependency_unavailable", "status": 503}, "unknown"),
+        ({"code": "interrupted", "status": 503}, "unknown"),
+        ({"code": "some_new_code"}, "unknown"),
+        (None, "unknown"),
+    ],
+    ids=["not_found", "invalid_argument", "precondition_failed", "reaper", "dependency",
+         "interrupted", "unknown_code", "no_error"],
+)
+async def test_only_a_code_issued_before_the_write_proves_that_nothing_was_written(
+    error: dict[str, Any] | None, status: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Журнал пишется до терминального статуса: пустой после ``failed`` — «не записано»."""
-    error = {"code": "dependency_unavailable", "status": 503}
-    poll = _decision_poll({"kind": "book.decisions", "status": "failed", "error": error})
-    script = _unnamed_script(poll, _journal(), _journal())
+    """Терминальный статус и пустой журнал: «не записано» только при коде строго до записи."""
+    body: dict[str, Any] = {"kind": "book.decisions", "status": "failed"}
+    if error is not None:
+        body["error"] = error
+    script = _unnamed_script(_decision_poll(body), _journal(), _journal())
     fas, _ = _client(script)
     with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
         outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
-    assert outcome.status == "not_written"
+    assert outcome.status == status
     assert len(_posts(script)) == 1
-    assert any("fas decision not written job_id=job-1" in r.getMessage() for r in caplog.records)
+    if status == "not_written":
+        assert "fas decision not written job_id=job-1" in caplog.text
 
 
 @pytest.mark.parametrize("status", ["succeeded", "failed"])
