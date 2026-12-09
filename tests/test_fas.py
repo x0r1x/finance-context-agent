@@ -2941,3 +2941,40 @@ async def test_a_failed_post_with_an_empty_journal_is_unknown_and_never_a_new_ke
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
     assert outcome.status == "unknown"
     assert {call.headers["idempotency-key"] for call in _posts(script)} == {"k-1"}
+
+
+async def test_a_terminal_operation_error_before_the_write_with_an_empty_journal_is_not_written(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Журнал пишется до терминального статуса: пустой после ``failed`` — «не записано»."""
+    error = {"code": "dependency_unavailable", "status": 503}
+    poll = _decision_poll({"kind": "book.decisions", "status": "failed", "error": error})
+    script = _unnamed_script(poll, _journal(), _journal())
+    fas, _ = _client(script)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
+        outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "not_written"
+    assert len(_posts(script)) == 1
+    assert any("fas decision not written job_id=job-1" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("status", ["succeeded", "failed"])
+async def test_an_unnamed_terminal_operation_logs_its_operation_id(
+    status: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    script = _unnamed_script(_decision_poll({"status": status}), _journal(), _journal())
+    fas, _ = _client(script)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
+        await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    unnamed = [r.getMessage() for r in caplog.records if "fas operation unnamed" in r.getMessage()]
+    assert unnamed and all("operation_id=op-d" in message for message in unnamed)
+
+
+async def test_a_missing_snapshot_is_logged_with_the_job(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    script = _unnamed_script(_decision_poll({"status": "succeeded"}), _problem(500, "snap"))
+    fas, _ = _client(script)
+    with caplog.at_level(logging.WARNING, logger="finance_context_agent.clients.fas"):
+        await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert "fas decision journal no snapshot job_id=job-1" in caplog.text

@@ -1027,7 +1027,10 @@ class FasClient:
         if not marks.load and operation["status"] != "succeeded":
             # Операция не названа и не кончилась успехом: запись знает только журнал.
             logger.warning(
-                "fas operation unnamed ended job_id=%s status=%s", job_id, operation["status"]
+                "fas operation unnamed ended job_id=%s operation_id=%s status=%s",
+                job_id,
+                marks.operation_id,
+                operation["status"],
             )
             checked = await self._check_journal(
                 user, job_id, decisions, deadline, snapshot, f"operation_{operation['status']}"
@@ -1040,7 +1043,10 @@ class FasClient:
                 user, job_id, decisions, deadline, snapshot, "operation_unnamed"
             )
             logger.warning(
-                "fas operation unnamed succeeded job_id=%s journal=%s", job_id, checked.status
+                "fas operation unnamed succeeded job_id=%s operation_id=%s journal=%s",
+                job_id,
+                marks.operation_id,
+                checked.status,
             )
             if checked.status == "accepted":
                 return self._outcome(job_id, "recorded_pending", checked.code)
@@ -1132,8 +1138,15 @@ class FasClient:
     ) -> DecisionOutcome:
         """Операция решения закончилась не ``succeeded``: запись знают признаки или журнал.
 
-        Как у прямого 503: ``publication_status=failed`` — ``apply_failed``, ``unconfirmed`` —
-        ``recorded_pending``. Терминальная ``failed`` без поля — пересчёт упал (``apply_failed``).
+        Исход публикации один на прямой 503 и операцию (``_publication_outcome``):
+        ``failed`` — ``apply_failed``, ``unconfirmed`` и нет поля — ``recorded_pending``.
+
+        Пустой журнал здесь доказывает «не записано» (``absent_proven``), потому что сервис
+        пишет запись журнала до терминального статуса: ``_finish_decisions_op`` ждёт
+        ``write`` (``guard.write_decision`` пишет событие синхронно) и только потом зовёт
+        ``finish_op``, а ``GET /decisions`` читает то же хранилище (``list_decisions`` ->
+        ``guard.read_all``), FAS #170 ``application/service.py``. Исключение —
+        ``decision_apply_failed``: сервис сам говорит, что запись есть.
         """
         error = operation.get("error")
         code = error.get("code") if isinstance(error, dict) else None
@@ -1192,6 +1205,7 @@ class FasClient:
         может записать, и журнал мог отстать: тогда ``unknown``, без POST.
         """
         if snapshot is None:
+            logger.warning("fas decision journal no snapshot job_id=%s reason=%s", job_id, reason)
             return self._outcome(job_id, "unknown", "no_snapshot")
         try:
             states = [
@@ -1233,6 +1247,8 @@ class FasClient:
                 "fas decision absence not proven job_id=%s reason=%s", job_id, reason
             )
             return self._outcome(job_id, "unknown", reason)
+        if not found:
+            logger.warning("fas decision not written job_id=%s reason=%s", job_id, reason)
         return self._outcome(job_id, "accepted" if found else "not_written", reason)
 
     def _parse_results(
