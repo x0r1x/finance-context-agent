@@ -43,6 +43,7 @@ from finance_context_agent.citations import (
 )
 from finance_context_agent.clients.fas import (
     FINDINGS_PAGE_SIZE,
+    DecisionOutcome,
     FasClient,
     FasError,
     FasOperationHeld,
@@ -2816,31 +2817,45 @@ def build_graph(
             try:
                 prior = await send(pending_decision, pending_key)
             except FasError as exc:
-                if exc.status not in _PROVEN_REFUSALS and not (
-                    exc.status == 409 and exc.code == "binding_conflict"
-                ):
+                if exc.status == 409 and exc.code == "binding_conflict":
+                    # Повтор сохранённого тела: строка уже привязана, новый выбор не шлём.
+                    logger.warning(
+                        "fas decision previous attempt settled job_id=%s status=%s code=%s",
+                        job_id,
+                        exc.status,
+                        exc.code,
+                    )
+                    settled_other = True
+                    outcome = DecisionOutcome(status="accepted", code=exc.code)
+                elif exc.status not in _PROVEN_REFUSALS:
                     return hold_previous(f"error_{exc.status}", exc.code)
-                return on_send_error(exc)
-            if prior.status == "unknown":
-                return hold_previous(prior.status, prior.code)
-            if prior.status in {"not_written", "busy", "rejected", "not_loaded"}:
-                logger.warning(
-                    "fas decision previous attempt absent job_id=%s status=%s code=%s",
-                    job_id,
-                    prior.status,
-                    prior.code or "-",
-                )
-            elif prior.status in {"accepted", "recorded_pending", "apply_failed"}:
-                logger.warning(
-                    "fas decision previous attempt settled job_id=%s status=%s code=%s",
-                    job_id,
-                    prior.status,
-                    prior.code or "-",
-                )
-                settled_other = True
-                outcome = prior
+                else:
+                    return on_send_error(exc)
             else:
-                return hold_previous(prior.status, prior.code)
+                # older_record: журнал уже содержит это решение, вопрос надо закрыть.
+                settled = prior.code == "older_record" or prior.status in {
+                    "accepted",
+                    "recorded_pending",
+                    "apply_failed",
+                }
+                if settled:
+                    logger.warning(
+                        "fas decision previous attempt settled job_id=%s status=%s code=%s",
+                        job_id,
+                        prior.status,
+                        prior.code or "-",
+                    )
+                    settled_other = True
+                    outcome = prior
+                elif prior.status in {"not_written", "busy", "rejected", "not_loaded"}:
+                    logger.warning(
+                        "fas decision previous attempt absent job_id=%s status=%s code=%s",
+                        job_id,
+                        prior.status,
+                        prior.code or "-",
+                    )
+                else:
+                    return hold_previous(prior.status, prior.code)
         try:
             if outcome is None:
                 outcome = await send(decision, key)
@@ -2851,6 +2866,10 @@ def build_graph(
             if not settled_other:
                 return text
             return f"Предыдущий выбор уже записан, новый не отправлен. {text}"
+
+        if outcome.status == "unknown" and outcome.code == "older_record":
+            # Журнал уже содержит это решение: меню не крутим, считаем метрику.
+            outcome = replace(outcome, status="accepted")
         if outcome.status == "rejected":
             if outcome.code in _AGENT_FAULT_CODES:
                 logger.error(

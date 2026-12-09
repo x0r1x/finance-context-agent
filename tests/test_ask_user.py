@@ -608,6 +608,60 @@ async def test_a_different_choice_is_not_sent_when_the_unknown_attempt_was_recor
     assert "новый не отправлен" in snap.values["draft"]
 
 
+_OLDER = DecisionOutcome("unknown", "older_record", states=("older_unconfirmed",))
+
+
+async def test_an_older_journal_row_finishes_the_same_choice() -> None:
+    """Повтор того же выбора с ``older_record`` закрывает паузу: журнал уже содержит решение."""
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("unknown", "down")
+    await _reply(graph, "1")
+    fas.decision_outcome = _OLDER
+    fas.analyses["dscr"] = _computed()
+    snap = await _reply(graph, "1")
+    assert fas.decision_keys[0] == fas.decision_keys[1]
+    assert [item["decisions"][0]["target"] for item in fas.decisions] == ["bk1", "bk1"]
+    assert snap.next == ()
+    assert snap.values["ask"] == {}
+    assert "| 2015 | 1.88 |" in snap.values["draft"]
+
+
+async def test_a_different_choice_is_not_sent_when_the_journal_already_has_the_row() -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("unknown", "down")
+    await _reply(graph, "1")
+    fas.decision_outcome = None
+    fas.decision_script = [_OLDER]
+    fas.analyses["dscr"] = _computed()
+    snap = await _reply(graph, "2")
+    assert [item["decisions"][0]["target"] for item in fas.decisions] == ["bk1", "bk1"]
+    assert fas.decision_keys[0] == fas.decision_keys[1]
+    assert snap.next == ()
+    assert "новый не отправлен" in snap.values["draft"]
+    assert "| 2015 | 1.88 |" in snap.values["draft"]
+
+
+async def test_a_conflict_on_the_saved_body_keeps_that_choice_and_shows_the_metric() -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("unknown", "down")
+    await _reply(graph, "1")
+    fas.decision_error = FasError(409, "binding_conflict")
+    fas.analyses["dscr"] = _computed()
+    snap = await _reply(graph, "2")
+    assert [item["decisions"][0]["target"] for item in fas.decisions] == ["bk1"]
+    assert snap.next == ()
+    assert snap.values["ask"] == {}
+    assert "новый не отправлен" in snap.values["draft"]
+    assert "| 2015 | 1.88 |" in snap.values["draft"]
+    assert "уже сделан" not in snap.values["draft"]
+
+
 async def test_two_failed_answers_do_not_stack_the_reasons() -> None:
     fas = _fas()
     graph = _graph(fas, _ranker())
