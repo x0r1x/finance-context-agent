@@ -7,15 +7,18 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
 import httpx
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from langgraph.errors import GraphInterrupt, GraphRecursionError
 from redis.exceptions import RedisError
+from starlette.types import Receive, Scope, Send
 
 from finance_context_agent.api.auth import LOCAL, Identity, require_identity
 from finance_context_agent.api.schemas import (
@@ -32,6 +35,22 @@ from finance_context_agent.clients.openwebui import OpenWebUIError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
 from finance_context_agent.intake import Attachment, attachments_from, text_of
+from finance_context_agent.pending_op import (
+    BOOK_READY,
+    bind_progress,
+    building_line,
+    end_marker,
+    log_pending,
+    make_op,
+    merge_pending,
+    note_progress,
+    parser_warning,
+    progress_queue,
+    remove_book_build,
+    saved_book_build,
+    still_working_text,
+    unbind_progress,
+)
 from finance_context_agent.session import (
     JobMismatchError,
     abandoned_turn,
@@ -51,10 +70,15 @@ router = APIRouter()
 logger = logging.getLogger("finance_context_agent.api")
 
 _TURN_LOCK_GRACE_SEC = 5.0
+_UPSTREAM_ERRORS = (
+    ModelError, ParserError, FasError, OpenWebUIError, httpx.HTTPError, RedisError,
+    GraphRecursionError,
+)
 _THREAD_ID = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
 _JOB_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 # Статусы джобы парсера, после которых она не меняется.
-_FINAL_STATUSES = {"succeeded", "degraded", "failed"}
+_FINAL_STATUSES = {"succeeded", "degraded", "failed", "needs_input"}
+_BOOK_FAILED = {"failed"}
 # Причины ответа приёма файла без графа (docs/architecture.md §6): без имени файла и текста ошибки.
 INTAKE_PARSE_FAILED = "intake:parse_failed"
 INTAKE_REFUSED = "intake:refused"
@@ -63,9 +87,10 @@ INTAKE_BUILDING = "intake:building"
 INTAKE_QUESTION_PENDING = "intake:question_pending"
 
 
-def _building_text(name: str) -> str:
-    """Ответ про книгу, которая не успела собраться; срок не обещаем меньше реального."""
-    return f"Книга {name} собирается. Большие книги собираются до 40 минут — спросите о ней позже."
+def _building_text(name: str, stage: str = "queued", started_at: float | None = None) -> str:
+    """Ответ про книгу, которая не успела собраться за ``OP_WAIT_SEC``."""
+    moment = time.time() if started_at is None else started_at
+    return building_line(name, stage or "queued", moment)
 
 
 def error(status: int, code: str) -> JSONResponse:
@@ -79,6 +104,14 @@ def _turn_timeout() -> JSONResponse:
     return response
 
 
+@dataclass(frozen=True)
+class _StreamError:
+    """Ошибка хода, который уже отдаёт SSE. Код тот же, что у JSON ``{"error": ...}``."""
+
+    code: str
+    status: int = 503
+
+
 @router.post("/v1/chat/completions", response_model=None)
 async def chat_completions(
     request: Request,
@@ -87,13 +120,18 @@ async def chat_completions(
 ) -> JSONResponse | StreamingResponse:
     # Файлы берём только из последнего сообщения и разбираем один раз (разбор пишет в лог).
     attachments: list[Attachment] = []
+    empty_pending = False
     try:
         text = last_user_text(body.messages)
     except ValueError as exc:
         # Сообщение только с Excel-файлом без текста допустимо. Проверка ролей уже пройдена.
+        # Пустой текст без файла — только если в чате уже есть pending_op (забрать результат).
         if str(exc) == "user_message_required":
             attachments = _usable(attachments_from(body.messages[-1].content), identity, request)
-        if not attachments:
+            if not attachments:
+                empty_pending = True
+                text = ""
+        if not attachments and not empty_pending:
             return error(400, str(exc))
         text = ""
     else:
@@ -127,6 +165,32 @@ async def chat_completions(
     )
 
 
+async def _stop_stream_turn(task: asyncio.Task[Any]) -> None:
+    if not task.done() and not task.cancelling():
+        logger.info("stream disconnected, cancelling turn")
+        task.cancel()
+    # Starlette отменяет отправку потока; дождаться очистки нужно вне этой отмены.
+    with CancelScope(shield=True), suppress(asyncio.CancelledError):
+        await asyncio.shield(task)
+
+
+class _TurnStreamResponse(StreamingResponse):
+    def __init__(self, content: AsyncIterator[str], task: asyncio.Task[Any]) -> None:
+        super().__init__(
+            content,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache"},
+        )
+        self.turn_task = task
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # При обрыве во время send генератор может остаться на yield.
+            await _stop_stream_turn(self.turn_task)
+
+
 async def _run(
     request: Request,
     *,
@@ -152,6 +216,7 @@ async def _run(
     budget = asyncio.timeout_at(deadline)
     cleanup = asyncio.timeout_at(lease_deadline)
     token: str | None = None
+    handed = False
     try:
         try:
             async with budget:
@@ -160,31 +225,203 @@ async def _run(
                     return error(409, "thread_busy")
                 if loop.time() >= deadline:
                     return _turn_timeout()
-                return await _run_locked(
-                    request, identity=identity, chat_id=chat_id, thread_key=thread_key,
-                    job_id=job_id, text=text, derived=derived, follow_up=follow_up,
-                    stream=stream, history=history, attachments=attachments,
+                if not stream:
+                    return await _run_locked(
+                        request, identity=identity, chat_id=chat_id, thread_key=thread_key,
+                        job_id=job_id, text=text, derived=derived, follow_up=follow_up,
+                        stream=stream, history=history, attachments=attachments,
+                    )
+                queue: asyncio.Queue = asyncio.Queue()
+                base = _chunk_base(message_completion("", thread_id=chat_id))
+                task = asyncio.create_task(
+                    _produce(
+                        queue, request, deadline=deadline, lease_deadline=lease_deadline,
+                        lock=lock, token=token, identity=identity, chat_id=chat_id,
+                        thread_key=thread_key,
+                        job_id=job_id, text=text, derived=derived, follow_up=follow_up,
+                        stream=stream, history=history, attachments=attachments,
+                    )
                 )
+                # После запуска задаче принадлежат и дедлайн, и блокировка, даже без HTTP-клиента.
+                handed = True
+                first = await queue.get()
+            if first is end_marker():
+                result = await task
+                if isinstance(result, dict):
+                    return _event_stream(result)
+                return _error_response(result)
+            return _TurnStreamResponse(_relay(first, queue, task, base), task)
         finally:
             # Если SET успел на сервере, но клиент не получил токен, ключ снимется по TTL.
-            if token is not None:
+            if token is not None and not handed:
                 async with cleanup:
                     await lock.release(thread_key, token)
     except TimeoutError:
         if not (budget.expired() or cleanup.expired()):
             raise
         return _turn_timeout()
-    except (
-        ModelError,
-        ParserError,
-        FasError,
-        OpenWebUIError,
-        httpx.HTTPError,
-        RedisError,
-        GraphRecursionError,
-    ) as exc:
+    except _UPSTREAM_ERRORS as exc:
         logger.warning("upstream failed", exc_info=exc)
         return error(503, "upstream_unavailable")
+
+
+async def _produce(
+    queue: asyncio.Queue, request: Request, *, deadline: float, lease_deadline: float,
+    lock: Any, token: str, thread_key: str, **kwargs: Any,
+) -> Any:
+    progress = bind_progress(queue)
+    try:
+        budget = asyncio.timeout_at(deadline)
+        try:
+            async with budget:
+                result = await _run_locked(request, thread_key=thread_key, **kwargs)
+        except TimeoutError as exc:
+            if budget.expired():
+                logger.warning("chat turn deadline exceeded")
+                result = _StreamError("turn_timeout")
+            else:
+                logger.warning("stream upstream timed out", exc_info=exc)
+                result = _StreamError("upstream_unavailable")
+        except _UPSTREAM_ERRORS as exc:
+            logger.warning("stream upstream failed", exc_info=exc)
+            result = _StreamError("upstream_unavailable")
+        except Exception:
+            logger.exception("stream producer failed")
+            result = _StreamError("internal_error", 500)
+        return _as_producer_result(result)
+    finally:
+        try:
+            async with asyncio.timeout_at(lease_deadline):
+                await lock.release(thread_key, token)
+        except (TimeoutError, RedisError) as exc:
+            logger.warning("stream lock release failed error=%s", type(exc).__name__)
+        finally:
+            unbind_progress(progress)
+            queue.put_nowait(end_marker())
+
+
+def _as_producer_result(result: Any) -> Any:
+    """JSON-ошибка хода становится тем же кодом, что уйдёт в кадр SSE."""
+    if isinstance(result, JSONResponse) and result.status_code >= 400:
+        return _StreamError(_error_code(result), result.status_code)
+    return result
+
+
+def _error_code(response: JSONResponse) -> str:
+    try:
+        payload = json.loads(bytes(response.body))
+    except (TypeError, json.JSONDecodeError):
+        return "upstream_unavailable"
+    code = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(code, str) and code:
+        return code
+    return "upstream_unavailable"
+
+
+def _error_response(result: Any) -> JSONResponse:
+    """Ответ до первого кадра: таймаут с ``Retry-After``, остальное — JSON с тем же кодом."""
+    if isinstance(result, _StreamError):
+        if result.code == "turn_timeout":
+            return _turn_timeout()
+        return error(result.status, result.code)
+    if isinstance(result, JSONResponse):
+        return result
+    return error(503, "upstream_unavailable")
+
+
+async def _relay(
+    first: str,
+    queue: asyncio.Queue,
+    task: asyncio.Task[Any],
+    base: dict[str, Any],
+) -> AsyncIterator[str]:
+    """Передаёт прогресс. Ход сам освобождает блокировку после остановки."""
+    sent = [first]
+    try:
+        yield _frame(base, {"role": "assistant", "content": first}, None)
+        while True:
+            item = await queue.get()
+            if item is end_marker():
+                break
+            sent.append(str(item))
+            yield _frame(base, {"content": str(item)}, None)
+        result = await task
+        if not isinstance(result, dict):
+            code = result.code if isinstance(result, _StreamError) else "upstream_unavailable"
+            yield f"data: {json.dumps({'error': code}, ensure_ascii=False)}\n\n"
+            return
+        message = result["choices"][0]["message"]["content"]
+        for earlier in reversed(sent):
+            if earlier and message.startswith(earlier):
+                message = message[len(earlier):]
+                break
+        if message:
+            yield _frame(base, {"content": message}, None)
+        yield _frame(base, {}, "stop")
+        yield "data: [DONE]\n\n"
+    finally:
+        await _stop_stream_turn(task)
+
+
+def _respond(
+    completion: dict[str, Any], stream: bool
+) -> JSONResponse | StreamingResponse | dict[str, Any]:
+    """Пока ход пишет прогресс в очередь, наружу уходит словарь: кадры соберёт ``_relay``."""
+    if progress_queue() is not None:
+        return completion
+    if stream:
+        return _event_stream(completion)
+    return JSONResponse(completion)
+
+
+async def _store_pending(
+    graph: Any,
+    config: dict[str, Any],
+    op: dict[str, Any],
+    previous: dict[str, Any],
+    text: str,
+) -> None:
+    stored = dict(op)
+    if text.strip() and not stored.get("for_question"):
+        stored["for_question"] = text
+    same = (
+        previous
+        and previous.get("kind") == stored.get("kind")
+        and previous.get("job_id") == stored.get("job_id")
+        and previous.get("op_id", "") == stored.get("op_id", "")
+    )
+    if same:
+        log_pending("checked", stored, status="running")
+    else:
+        log_pending("created", stored)
+    await graph.aupdate_state(
+        config, {"pending_op": merge_pending(stored, previous)}, as_node="check",
+    )
+
+
+async def _pending_view(request: Request, identity: Identity, op: dict[str, Any]) -> dict[str, Any]:
+    from finance_context_agent.pending_op import load_pending_view
+
+    fas = getattr(request.app.state, "fas", None)
+    # Клиент анализа живёт в графе. Пустой снимок: узел сам спросит статус один раз.
+    if op.get("kind") != "book_build" and fas is None:
+        return {}
+    return await load_pending_view(
+        op,
+        parser=request.app.state.parser,
+        fas=fas,
+        user=owner_key(identity.client, identity.user_id),
+        ttl_sec=request.app.state.settings.pending_op_ttl_sec,
+    )
+
+
+def _chunk_base(completion: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": completion["id"],
+        "object": "chat.completion.chunk",
+        "created": completion["created"],
+        "model": completion["model"],
+    }
 
 
 async def _run_locked(
@@ -210,15 +447,42 @@ async def _run_locked(
     )
     graph = request.app.state.graph
     completion: dict[str, Any] | None = None
+    existing_op: dict[str, Any] = {}
+    taken: _Taken | None = None
+    if attachments or text.strip() == "":
+        peeked = await graph.aget_state(config)
+        existing_op = dict((getattr(peeked, "values", None) or {}).get("pending_op") or {})
+        if not attachments and not existing_op:
+            return error(400, "user_message_required")
     if attachments:
-        taken = await _take_files(request, identity, attachments)
+        async def remember_builds(builds: dict[str, Any]) -> None:
+            nonlocal existing_op
+            existing_op = merge_pending(builds, existing_op)
+            await graph.aupdate_state(config, {"pending_op": existing_op}, as_node="check")
+
+        taken = await _take_files(
+            request, identity, attachments, existing_op,
+            remember=remember_builds if stream else None, question=text,
+        )
         if taken.ready and taken.job_id:
             await _bind_book(graph, config, taken.job_id, taken.book_name)
             job_id = taken.job_id
         if taken.reply is None and not text.strip():
             # Вопроса нет: граф не запускаем, спрашиваем, что узнать о книге.
-            taken.reply = f"Книга {taken.book_name} загружена. Что хотите узнать?"
+            note = ""
+            if taken.warnings:
+                warning = taken.warnings[0]
+                note = f" Предупреждение парсера: {warning.get('message') or warning.get('code')}."
+            taken.reply = f"Книга {taken.book_name} загружена. Что хотите узнать?{note}"
             taken.kind = "loaded"
+        for settled_job in taken.settled_builds:
+            if build := saved_book_build(existing_op, settled_job):
+                log_pending("closed", build, reason="intake_finished")
+                existing_op = remove_book_build(existing_op, settled_job)
+        if taken.pending_op:
+            await _store_pending(graph, config, taken.pending_op, existing_op, text)
+        elif taken.settled_builds:
+            await graph.aupdate_state(config, {"pending_op": existing_op}, as_node="check")
         if taken.reply is not None:
             if text.strip():
                 # Граф не запускался: вопрос остался без ответа на любом исходе приёма.
@@ -233,7 +497,9 @@ async def _run_locked(
             completion = message_completion(
                 taken.reply, thread_id=chat_id, gaps=taken.gaps
             )
-            return _event_stream(completion) if stream else JSONResponse(completion)
+            if taken.warnings:
+                completion["warnings"] = list(taken.warnings)
+            return _respond(completion, stream)
     if job_id:
         # Книга пользователя попадает в реестр, как только он прислал её job_id.
         await request.app.state.registry.add(
@@ -259,18 +525,30 @@ async def _run_locked(
                 )
                 logger.info("turn abandoned: new question replaces the unfinished one")
             payload = decide_input(snapshot, text, job_id, history)
+            if taken is not None and taken.warnings and isinstance(payload, dict):
+                payload["warnings"] = [
+                    *list(payload.get("warnings") or []),
+                    *taken.warnings,
+                ]
+            op = dict((getattr(snapshot, "values", None) or {}).get("pending_op") or {})
+            if op and isinstance(payload, dict):
+                payload["pending_view"] = await _pending_view(request, identity, op)
             logger.info("turn input kind=%s", input_kind(payload))
             try:
-                await graph.ainvoke(payload, config, durability="sync")
+                if stream and progress_queue() is not None:
+                    async for _chunk in graph.astream(
+                        payload, config, stream_mode="custom", durability="sync"
+                    ):
+                        pass
+                else:
+                    await graph.ainvoke(payload, config, durability="sync")
             except GraphInterrupt:
                 pass
             snapshot = await graph.aget_state(config)
     except JobMismatchError:
         return error(409, "job_mismatch")
     completion = render_completion(snapshot, thread_id=chat_id)
-    if stream:
-        return _event_stream(completion)
-    return JSONResponse(completion)
+    return _respond(completion, stream)
 
 
 # Сколько символов вопроса показывать в логе: хватает, чтобы узнать шаблон клиента.
@@ -316,6 +594,9 @@ class _Taken:
     kind: str = ""
     # Причины, по которым приём не дал книгу: по одной на каждый неготовый или отказанный файл.
     gaps: list[str] = field(default_factory=list)
+    pending_op: dict[str, Any] = field(default_factory=dict)
+    warnings: list[dict[str, Any]] = field(default_factory=list)
+    settled_builds: list[str] = field(default_factory=list)
 
 
 def _usable(
@@ -341,7 +622,13 @@ def _usable(
 
 
 async def _take_files(
-    request: Request, identity: Identity, attachments: list[Attachment]
+    request: Request,
+    identity: Identity,
+    attachments: list[Attachment],
+    pending: dict[str, Any] | None = None,
+    *,
+    remember: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    question: str = "",
 ) -> _Taken:
     """Загрузить файлы в парсер и записать в реестр владельца.
 
@@ -401,50 +688,106 @@ async def _take_files(
             continue
         await state.registry.add(owner, str(job["job_id"]))
         accepted.append((item.filename, str(job["job_id"]), job.get("status")))
+    saved = pending
+    if remember is not None:
+        # После первого кадра клиент может уйти: к этому моменту работа уже записана.
+        started = time.time()
+        builds: dict[str, Any] = {}
+        for name, job_id, status in accepted:
+            if status in _FINAL_STATUSES or _same_build(pending, job_id):
+                continue
+            op = _book_op(job_id, name, started, pending)
+            if question.strip():
+                op["for_question"] = question
+            builds = merge_pending(builds, op)
+            log_pending("created", op)
+        if builds:
+            await remember(builds)
+            saved = merge_pending(builds, pending or {})
     if len(attachments) > 1:
         # Ждём все джобы параллельно: общее ожидание не больше INTAKE_WAIT_SEC, а не N раз по нему.
         finals = await asyncio.gather(
             *(
-                _wait_for_job(state.parser, state.settings, job_id, status)
+                _wait_for_job(
+                    state.parser,
+                    state.settings,
+                    job_id,
+                    status,
+                    once=_same_build(pending, job_id),
+                )
                 for _name, job_id, status in accepted
             )
         )
         outcomes = [
-            (name, final) for (name, _job, _status), final in zip(accepted, finals, strict=True)
+            (name, job_id, final)
+            for (name, job_id, _status), final in zip(accepted, finals, strict=True)
         ]
-        ready = [name for name, final in outcomes if final == "succeeded"]
+        ready = [name for name, _job, final in outcomes if final[0] == "succeeded"]
         lines: list[str] = []
         if len(ready) > 1:
             lines.append(f"Загрузил книги: {', '.join(ready)}. Какую открыть?")
         elif ready:
             lines.append(f"Загрузил книгу {ready[0]}. Чтобы открыть её, напишите её имя.")
-        for name, final in outcomes:
-            if final == "succeeded":
+        held: dict[str, Any] = {}
+        warnings: list[dict[str, Any]] = []
+        for name, job_id, final in outcomes:
+            status, stage, started_at = final
+            if status == "succeeded":
                 continue
-            if final in _FINAL_STATUSES:
+            if status in BOOK_READY:
+                lines.append(f"Загрузил книгу {name}. Чтобы открыть её, напишите её имя.")
+                warning = parser_warning(status or "", {"status": status})
+                if warning is not None:
+                    warnings.append(warning)
+                continue
+            if status in _BOOK_FAILED:
                 lines.append(f"Парсер не смог разобрать {name}.")
                 gaps.append(INTAKE_PARSE_FAILED)
             else:
-                lines.append(_building_text(name))
+                lines.append(_building_text(name, stage, started_at))
                 gaps.append(INTAKE_BUILDING)
+                held = merge_pending(held, _book_op(job_id, name, started_at, saved))
         kind = "several" if accepted else "problem"
-        return _Taken(reply="\n".join([*lines, *problems]), kind=kind, gaps=gaps)
+        return _Taken(
+            reply="\n".join([*lines, *problems]),
+            kind=kind,
+            gaps=gaps,
+            pending_op=held,
+            warnings=warnings,
+            settled_builds=[
+                job_id for _, job_id, final in outcomes if final[0] in _FINAL_STATUSES
+            ],
+        )
     if not accepted:
         return _Taken(reply=problems[0], kind="problem", gaps=gaps)
     name, job_id, status = accepted[0]
-    final = await _wait_for_job(state.parser, state.settings, job_id, status)
-    if final == "succeeded":
-        return _Taken(job_id=job_id, book_name=name, ready=True)
-    if final in _FINAL_STATUSES:
+    final, stage, started_at = await _wait_for_job(
+        state.parser,
+        state.settings,
+        job_id,
+        status,
+        once=_same_build(pending, job_id),
+    )
+    if final in BOOK_READY:
+        warning = None if final == "succeeded" else parser_warning(final or "", {"status": final})
         return _Taken(
-            reply=f"Парсер не смог разобрать {name}.", kind="failed", gaps=[INTAKE_PARSE_FAILED]
+            job_id=job_id,
+            book_name=name,
+            ready=True,
+            warnings=[warning] if warning else [],
+        )
+    if final in _BOOK_FAILED:
+        return _Taken(
+            reply=f"Парсер не смог разобрать {name}.", kind="failed", gaps=[INTAKE_PARSE_FAILED],
+            settled_builds=[job_id],
         )
     return _Taken(
-        reply=_building_text(name),
+        reply=_building_text(name, stage, started_at),
         job_id=job_id,
         book_name=name,
         kind="building",
         gaps=[INTAKE_BUILDING],
+        pending_op=_book_op(job_id, name, started_at, saved),
     )
 
 
@@ -492,15 +835,106 @@ async def _bytes_of(
         raise
 
 
-async def _wait_for_job(parser: Any, settings: Any, job_id: str, status: object) -> str | None:
-    """Статус джобы к концу ожидания ``INTAKE_WAIT_SEC``; не конечный, если не успела."""
+def _same_build(pending: dict[str, Any] | None, job_id: str) -> bool:
+    """Та же сборка уже в чате: один GET, без второго ``OP_WAIT_SEC``."""
+    return saved_book_build(pending or {}, job_id) is not None
+
+
+def _book_op(
+    job_id: str, name: str, started_at: float, pending: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if saved := saved_book_build(pending or {}, job_id):
+        return saved
+    return {**make_op("book_build", job_id=job_id, started_at=started_at), "book_name": name}
+
+
+def _event_progress(payload: str) -> tuple[str, str] | None:
+    """Стадия из data SSE, если это JSON со ``status`` или ``stage``. Иначе события нет."""
+    try:
+        body = json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    status = body.get("status")
+    stage = body.get("stage") or status
+    if not isinstance(status, str) and not isinstance(stage, str):
+        return None
+    return (status if isinstance(status, str) else "", str(stage or ""))
+
+
+async def _read_job_events(
+    parser: Any,
+    job_id: str,
+    *,
+    deadline: float,
+    status: object,
+    stage: str,
+    started_at: float,
+    once: bool,
+) -> tuple[object, str]:
+    """SSE джобы, если клиент его умеет. Нет метода или это не поток — остаётся опрос."""
+    watch = getattr(parser, "iter_job_events", None)
+    if watch is None or once or status in _FINAL_STATUSES:
+        return status, stage
+    try:
+        async with aclosing(watch(job_id, deadline=deadline)) as events:
+            async for _event_id, payload in events:
+                parsed = _event_progress(payload)
+                if parsed is None:
+                    continue
+                status, stage = parsed
+                if status in _FINAL_STATUSES:
+                    return status, stage
+                note_progress(still_working_text(stage or "queued", started_at, kind="book_build"))
+    except (OSError, httpx.HTTPError, TimeoutError):
+        logger.warning("parser events failed job_id=%s", job_id)
+    return status, stage
+
+
+async def _wait_for_job(
+    parser: Any,
+    settings: Any,
+    job_id: str,
+    status: object,
+    *,
+    once: bool = False,
+) -> tuple[str | None, str, float]:
+    """Статус джобы к концу ``OP_WAIT_SEC``. ``once`` — только один GET, без нового ожидания."""
+    started_at = time.time()
     started = time.monotonic()
-    deadline = started + settings.intake_wait_sec
+    deadline = started + settings.op_wait_sec
+    stage = str(status or "")
     polls = 0
-    while status not in _FINAL_STATUSES and time.monotonic() < deadline:
-        await asyncio.sleep(settings.intake_poll_sec)
-        status = (await parser.get_job(job_id)).get("status")
-        polls += 1
+    shown = stage
+    if status not in _FINAL_STATUSES:
+        note_progress(still_working_text(stage or "queued", started_at, kind="book_build"))
+    status, stage = await _read_job_events(
+        parser,
+        job_id,
+        deadline=deadline,
+        status=status,
+        stage=stage,
+        started_at=started_at,
+        once=once,
+    )
+    try:
+        async with asyncio.timeout(max(deadline - time.monotonic(), 0)):
+            while status not in _FINAL_STATUSES and time.monotonic() < deadline:
+                body = await parser.get_job(job_id)
+                status = body.get("status") if isinstance(body, dict) else status
+                stage = str((body.get("stage") if isinstance(body, dict) else "") or status or "")
+                if stage != shown and status not in _FINAL_STATUSES:
+                    note_progress(
+                        still_working_text(stage or "queued", started_at, kind="book_build")
+                    )
+                    shown = stage
+                polls += 1
+                if once or status in _FINAL_STATUSES:
+                    break
+                await asyncio.sleep(settings.intake_poll_sec)
+    except TimeoutError:
+        logger.info("intake poll deadline job_id=%s", job_id)
     logger.info(
         "intake wait job_id=%s polls=%d status=%s seconds=%.1f",
         job_id,
@@ -508,7 +942,7 @@ async def _wait_for_job(parser: Any, settings: Any, job_id: str, status: object)
         status,
         time.monotonic() - started,
     )
-    return status if isinstance(status, str) else None
+    return (status if isinstance(status, str) else None), stage, started_at
 
 
 async def _bind_book(graph: Any, config: dict[str, Any], job_id: str, book_name: str) -> None:
@@ -521,10 +955,17 @@ async def _bind_book(graph: Any, config: dict[str, Any], job_id: str, book_name:
     values = getattr(snapshot, "values", None) or {}
     pending = next_nodes(snapshot)
     old = values.get("job_id")
-    if not pending and old == job_id:
+    old_op = values.get("pending_op") or {}
+    remaining = remove_book_build(old_op, job_id)
+    if not pending and old == job_id and remaining == old_op:
         logger.info("intake bind skipped job_id=%s reason=already_bound", job_id)
         return
-    await graph.aupdate_state(config, {"job_id": job_id, "book_name": book_name}, as_node="check")
+    await graph.aupdate_state(
+        config, {"job_id": job_id, "book_name": book_name, "pending_op": remaining},
+        as_node="check",
+    )
+    if build := saved_book_build(old_op, job_id):
+        log_pending("closed", build, status="succeeded")
     logger.info(
         "intake bind job_id %s -> %s dropped_pending=%s", old or "-", job_id, list(pending)
     )

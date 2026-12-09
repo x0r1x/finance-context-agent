@@ -65,6 +65,8 @@ _KEYS = (
     "OPENWEBUI_API_KEY",
     "INTAKE_WAIT_SEC",
     "INTAKE_POLL_SEC",
+    "OP_WAIT_SEC",
+    "PENDING_OP_TTL_SEC",
 )
 
 
@@ -112,6 +114,8 @@ def test_defaults_match_today(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.openwebui_api_key == ""
     assert settings.intake_wait_sec == 60
     assert settings.intake_poll_sec == 2
+    assert settings.op_wait_sec == 60
+    assert settings.pending_op_ttl_sec == 86400
     assert settings.saver_ttl() == {"default_ttl": 1440, "refresh_on_read": True}
     assert os.environ["LANGGRAPH_STRICT_MSGPACK"] == "true"
     assert field_default("parser_timeout_sec") == 15
@@ -372,3 +376,24 @@ def test_open_webui_loopback_becomes_the_docker_host_inside_a_container(
     assert Settings(_env_file=None).resolved_openwebui_base_url() == (
         "http://host.docker.internal:3000"
     )
+
+
+def test_op_wait_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear(monkeypatch)
+    settings = Settings(_env_file=None)
+    assert settings.op_wait_sec == 60
+    assert settings.pending_op_ttl_sec == 86400
+    monkeypatch.setenv("OP_WAIT_SEC", " ")
+    monkeypatch.setenv("PENDING_OP_TTL_SEC", "")
+    blank = Settings(_env_file=None)
+    assert blank.op_wait_sec == 60
+    assert blank.pending_op_ttl_sec == 86400
+
+
+def test_op_wait_must_be_shorter_than_the_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear(monkeypatch)
+    monkeypatch.setenv("OP_WAIT_SEC", "900")
+    monkeypatch.setenv("LOCK_TTL_SEC", "900")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+    assert Settings(_env_file=None, op_wait_sec=60, lock_ttl_sec=900).op_wait_sec == 60

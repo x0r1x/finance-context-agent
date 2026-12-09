@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
+import time
 from typing import Any
 
-from finance_context_agent.clients.fas import DecisionOutcome, FasError, FasPending
+from finance_context_agent.clients.fas import (
+    DecisionOutcome,
+    FasError,
+    FasOperationHeld,
+    FasPending,
+)
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.ranker import MAX_OPTIONS, Choice, TooManyOptionsError
@@ -175,6 +182,10 @@ class FakeParser:
         # Сценарии по job_id: счёт по вызовам этой джобы; без записи действует status_script.
         self.status_scripts: dict[str, list[str]] = {}
         self.status_calls: list[str] = []
+        # Стадия джобы для текста «ещё считаю». Пусто — берётся status.
+        self.stages: dict[str, str] = {}
+        # Пока событие не установлено, get_job ждёт: стрим успевает отдать прогресс.
+        self.gate: asyncio.Event | None = None
 
     async def list_jobs(
         self, *, status: str | None = None, q: str | None = None
@@ -195,13 +206,22 @@ class FakeParser:
 
     async def get_job(self, job_id: str) -> dict[str, Any]:
         self._raise()
+        if self.gate is not None:
+            await self.gate.wait()
         self.status_calls.append(job_id)
         script = self.status_scripts.get(job_id)
         if script is None:
             step = min(len(self.status_calls), len(self.status_script)) - 1
-            return {"job_id": job_id, "status": self.status_script[step]}
-        step = min(self.status_calls.count(job_id), len(script)) - 1
-        return {"job_id": job_id, "status": script[step]}
+            status = self.status_script[step]
+        else:
+            step = min(self.status_calls.count(job_id), len(script)) - 1
+            status = script[step]
+        body: dict[str, Any] = {"job_id": job_id, "status": status}
+        if job_id in self.stages:
+            body["stage"] = self.stages[job_id]
+        elif self.stages.get("") :
+            body["stage"] = self.stages[""]
+        return body
 
     async def get_summary(self, job_id: str) -> tuple[dict[str, Any], str]:
         self._raise()
@@ -629,6 +649,14 @@ class FakeFas:
         self.job_errors: dict[str, FasError] = {}
         self.question_list: list[dict[str, Any]] = []
         self.pending = 0
+        # 202, который не успевает за OP_WAIT: ratios поднимает FasOperationHeld, не считая.
+        self.hold_op = False
+        self.op_id = "op-1"
+        self.op_status = "running"
+        self.op_body: dict[str, Any] = {}
+        self.operation_gets: list[str] = []
+        self.cancel_calls: list[str] = []
+        self.missing_operation = False
         self.error: FasError | None = None
         self.decision_error: FasError | None = None
         self.decision_outcome: DecisionOutcome | None = None
@@ -694,6 +722,24 @@ class FakeFas:
             if str(card.get("definition") or "").strip()
         }
 
+    async def get_operation(self, user: str, operation_id: str) -> dict[str, Any]:
+        self.operation_gets.append(operation_id)
+        if self.missing_operation:
+            raise FasError(404, "not_found")
+        body = {"id": operation_id, "status": self.op_status}
+        if self.op_body:
+            body["result"] = dict(self.op_body)
+        return body
+
+    async def get_analysis(self, user: str, job_id: str, analysis_id: str) -> dict[str, Any]:
+        self._check()
+        return dict(self.analyses["dscr"])
+
+    async def cancel_operation(self, user: str, operation_id: str) -> dict[str, Any]:
+        self.cancel_calls.append(operation_id)
+        self.op_status = "cancelled"
+        return {"id": operation_id, "status": "cancelled"}
+
     async def metric(self, user: str, metric_id: str) -> dict[str, Any]:
         self.metric_calls.append(metric_id)
         if self.error is not None:
@@ -706,6 +752,8 @@ class FakeFas:
         self.ratio_calls.append(
             {"user": user, "job_id": job_id, "metrics": list(metrics), "key": key}
         )
+        if self.hold_op:
+            raise FasOperationHeld(self.op_id, time.time(), self.op_status)
         self._check()
         if job_id in self.job_errors:
             raise self.job_errors[job_id]

@@ -280,7 +280,8 @@ from finance_context_agent.clients.parser import ParserError  # noqa: E402
     ("error", "reason", "words"),
     [
         (ParserError(404, "not_found"), "not_found", "не нашёл эту книгу"),
-        (ParserError(503, "unavailable"), "error", "ответил ошибкой"),
+        (ParserError(503, "unavailable"), "retryable_http", "временно недоступен"),
+        (ParserError(422, "invalid"), "error", "ответил ошибкой"),
         (httpx.ReadTimeout("slow"), "timeout", "не ответил вовремя"),
         (httpx.ConnectError("down"), "down", "недоступен"),
         (ValueError("bad json"), "bad_response", "не разобрать"),

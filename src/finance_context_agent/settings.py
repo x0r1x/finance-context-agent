@@ -32,6 +32,7 @@ _BLANK_INTS = (
     "ranker_menu_cap",
     "why_findings_shown",
     "prior_turns",
+    "pending_op_ttl_sec",
 )
 _BLANK_FLOATS = (
     "parser_timeout_sec",
@@ -53,6 +54,7 @@ _BLANK_FLOATS = (
     "pick_zero_floor",
     "intake_wait_sec",
     "intake_poll_sec",
+    "op_wait_sec",
 )
 _BLANK_BOOLS = (
     "checkpoint_refresh_on_read",
@@ -241,6 +243,11 @@ class Settings(BaseSettings):
     # Сколько секунд ждать готовности загруженной книги и как часто спрашивать парсер.
     intake_wait_sec: float = Field(default=60, ge=0)
     intake_poll_sec: float = Field(default=2, gt=0)
+    # Сколько ждать уже принятую операцию внутри хода (§4, §11). Дольше блокировки нельзя:
+    # ход не успеет отпустить чат. Ровно lock_ttl_sec тоже нельзя.
+    op_wait_sec: float = Field(default=60, gt=0)
+    # Сколько помним pending_op. Ровно этот срок ещё не истёк (сравнение строгое).
+    pending_op_ttl_sec: int = Field(default=86400, ge=1)
 
     @field_validator(*_BLANK_STRINGS, mode="before")
     @classmethod
@@ -509,6 +516,16 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"ranker_menu_cap must not exceed {limit} (the CLM protocol limit {MAX_OPTIONS} "
                 f"minus 3 extra options of the menu-by-words question): {self.ranker_menu_cap}"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_op_wait(self) -> Settings:
+        """Ожидание операции короче блокировки чата, иначе ход не успевает её отпустить."""
+        if self.op_wait_sec >= self.lock_ttl_sec:
+            raise ValueError(
+                "op_wait_sec must be shorter than lock_ttl_sec: "
+                f"{self.op_wait_sec} >= {self.lock_ttl_sec}"
             )
         return self
 

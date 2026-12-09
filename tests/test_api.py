@@ -867,7 +867,7 @@ async def test_turn_deadline_cancels_the_graph_and_releases_the_thread(
 ) -> None:
     parser = FakeParser()
     _ready(parser)
-    settings = Settings(_env_file=None, auth_disabled=True, lock_ttl_sec=1)
+    settings = Settings(_env_file=None, auth_disabled=True, lock_ttl_sec=1, op_wait_sec=0.2)
     app, graph = _app(parser, ScriptedModel().push_text("Ready."), settings)
     original = graph.ainvoke
     cancelled = asyncio.Event()

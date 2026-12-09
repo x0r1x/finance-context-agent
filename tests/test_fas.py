@@ -1894,3 +1894,35 @@ async def test_metric_registry_shares_one_deadline_with_capabilities(
         with pytest.raises(FasPending, match="504 timeout"):
             await asyncio.wait_for(fas.metric_registry("u"), 0.5)
     assert called == ["/v1/capabilities", "/v1/metrics"]
+
+
+async def test_a_record_seen_on_the_event_stream_survives_a_failed_poll() -> None:
+    """С ``op_wait`` (как в проде) ожидание идёт по SSE: запись из progress-события не теряется."""
+    operation = "/v1/operations/op-decision"
+    progress = (
+        "id: 1\n"
+        'data: {"seq":1,"type":"progress","payload":'
+        '{"stage":"decisions.apply","recorded_state_seq":3}}\n\n'
+    )
+    script = (
+        _Script()
+        .push("GET", _DECISIONS, _problem(500, "snapshot_failed"))
+        .push(
+            "POST",
+            _DECISIONS,
+            httpx.Response(202, json={"id": "op-decision", "kind": "book.decisions"}),
+        )
+        .push(
+            "GET",
+            operation + "/events",
+            httpx.Response(
+                200, content=progress.encode(), headers={"content-type": "text/event-stream"}
+            ),
+        )
+        .push("GET", operation, _problem(500, "poll_failed"))
+    )
+    http = httpx.AsyncClient(transport=httpx.MockTransport(script.handler))
+    fas = FasClient("http://fas", client=http, wait=25.0, op_wait=30.0)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "recorded_pending"
+    assert len(_posts(script)) == 1

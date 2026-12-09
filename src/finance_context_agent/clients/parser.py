@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 from urllib.parse import urlencode
 
@@ -102,12 +105,51 @@ class ParserClient:
 
     async def get_job(self, job_id: str) -> dict[str, Any]:
         """Статус одной джобы. Не кешируется: статус меняется."""
-        response = await self._client.get(f"{self._base}/v1/context-jobs/{job_id}")
-        self._raise_for_status(response)
+        started = time.monotonic()
+        path = f"/v1/context-jobs/{job_id}"
+        response = await self._client.get(f"{self._base}{path}")
+        try:
+            self._raise_for_status(response)
+        except ParserError as exc:
+            logger.info(
+                "parser call method=GET path=%s status=%s ms=%d attempt=1",
+                path,
+                exc.status,
+                int((time.monotonic() - started) * 1000),
+            )
+            raise
         body = response.json()
+        logger.info(
+            "parser call method=GET path=%s status=%s ms=%d attempt=1",
+            path,
+            response.status_code,
+            int((time.monotonic() - started) * 1000),
+        )
         if not isinstance(body, dict):
             raise ParserError(502, "bad_job")
         return body
+
+    async def iter_job_events(
+        self, job_id: str, *, deadline: float, last_event_id: str = ""
+    ) -> AsyncIterator[tuple[str, str]]:
+        """SSE джобы, если парсер его отдаёт. Иначе вызывающий опрашивает ``get_job``.
+
+        Обрыв возобновляется с ``Last-Event-ID``. Чтение не длиннее ``deadline``.
+        """
+        from finance_context_agent.pending_op import follow_sse, is_event_stream
+
+        async def open_stream(last_id: str) -> AsyncIterator[str]:
+            headers = {"Last-Event-ID": last_id} if last_id else {}
+            url = f"{self._base}/v1/context-jobs/{job_id}/events"
+            async with self._client.stream("GET", url, headers=headers) as response:
+                if not is_event_stream(response.headers.get("content-type", "")):
+                    return
+                async for line in response.aiter_lines():
+                    yield line
+
+        async with aclosing(follow_sse(open_stream, deadline, last_event_id)) as events:
+            async for item in events:
+                yield item
 
     async def get_summary(self, job_id: str) -> tuple[dict[str, Any], str]:
         body, etag = await self._get(f"/v1/context-jobs/{job_id}/summary", [])

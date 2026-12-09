@@ -115,11 +115,14 @@ def axes_failure(exc: Exception) -> tuple[str, str]:
     """Сбой чтения осей: ``(причина, текст)``. Каждая причина — своя строка, как у списка книг.
 
     ``not_found`` — парсер не знает книгу (404), ``error`` — ответил ошибкой, ``timeout`` — не
-    ответил вовремя, ``down`` — недоступен (сеть), ``bad_response`` — ответ не разобрался.
+    ответил вовремя, ``down`` — недоступен (сеть), ``retryable_http`` — временный статус HTTP,
+    ``bad_response`` — ответ не разобрался.
     """
     if isinstance(exc, ParserError):
         if exc.status == 404:
             return "not_found", "парсер не нашёл эту книгу"
+        if exc.status in {408, 429, 500, 502, 503, 504}:
+            return "retryable_http", "парсер временно недоступен"
         return "error", "парсер ответил ошибкой"
     if isinstance(exc, httpx.TimeoutException):
         return "timeout", "парсер не ответил вовремя"

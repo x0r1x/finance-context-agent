@@ -99,6 +99,7 @@ async def lifespan(app: FastAPI):
             settings.resolved_fas_base_url(),
             timeout=settings.fas_timeout_sec,
             wait=settings.fas_wait_sec,
+            op_wait=settings.op_wait_sec,
         )
         if settings.fas_base_url
         else None

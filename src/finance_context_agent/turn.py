@@ -25,6 +25,8 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
         "citations": [],
         "gaps": [],
         "warnings": [],
+        # Снимок статуса pending_op на этот ход. Сама операция живёт дольше хода.
+        "pending_view": {},
         "assumptions": [],
         "satisfactory": False,
         "nudged": False,

@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -248,7 +248,7 @@ dev = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.141" },
     { name = "httpx", specifier = ">=0.28" },
-    { name = "langgraph", specifier = ">=1.0" },
+    { name = "langgraph", specifier = ">=1.2.12" },
     { name = "langgraph-checkpoint-redis", specifier = ">=0.5.2,<0.6" },
     { name = "pydantic", specifier = ">=2.9" },
     { name = "pydantic-settings", specifier = ">=2.6" },

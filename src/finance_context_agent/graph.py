@@ -7,6 +7,7 @@ import heapq
 import json
 import logging
 import re
+import time
 from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
@@ -40,7 +41,13 @@ from finance_context_agent.citations import (
     satisfactory_of,
     wants_influence,
 )
-from finance_context_agent.clients.fas import FINDINGS_PAGE_SIZE, FasError, FasPending
+from finance_context_agent.clients.fas import (
+    FINDINGS_PAGE_SIZE,
+    FasClient,
+    FasError,
+    FasOperationHeld,
+    FasPending,
+)
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import TRACE_DIRECTIONS, ParserClient, ParserError
 from finance_context_agent.clients.ranker import (
@@ -96,6 +103,21 @@ from finance_context_agent.path_result import (
     metric_step,
     numbers_mode,
     tool_step,
+)
+from finance_context_agent.pending_op import (
+    PENDING_CANCEL,
+    PENDING_KIND,
+    PENDING_TEXT,
+    advance_pending,
+    book_label,
+    decide_pending,
+    load_pending_view,
+    log_pending,
+    make_op,
+    merge_pending,
+    note_progress,
+    same_running_analysis,
+    still_working_text,
 )
 from finance_context_agent.period_ask import (
     AskPlan,
@@ -317,6 +339,11 @@ class AgentState(TypedDict, total=False):
     # чтобы ход после меню (пути, показателя, «показатель или строка») шёл с тем же прошлым ходом,
     # что и без меню. Живёт один ход: ``new_turn_input`` его сбрасывает, ``ask_user`` переносит.
     turn_prior: str
+    # Незаконченная операция (§4). ``new_turn_input`` её не стирает: она живёт, пока результат
+    # не отдан, срок не вышел или её не сменили.
+    pending_op: dict[str, Any]
+    # Один GET статуса на этот ход. Новый ход ставит пусто, чат записывает свежий снимок.
+    pending_view: dict[str, Any]
 
 
 def build_graph(
@@ -720,6 +747,7 @@ def build_graph(
         extra_books: list[str] | None = None,
         ready_snapshot: tuple[list[dict[str, Any]] | None, str] | None = None,
         trace_ok: bool = True,
+        continuation_key: str = "",
     ) -> PathResult:
         """Значения метрики или вопрос пользователю, если сервису не хватает понятия.
 
@@ -783,29 +811,100 @@ def build_graph(
             return payload
 
         try:
+            held_op = state.get("pending_op") or {}
+            replay_key = str(state.get("_replay_analysis_key") or "")
+            stored_key = str(held_op.get("idempotency_key") or "")
+            same_calc = (
+                held_op.get("kind") in {"analysis", "fas_load"}
+                and stored_key
+                and held_op.get("job_id") == job_id
+                and held_op.get("metric", metric) == metric
+                and (state.get("pending_view") or {}).get("status")
+                not in {"expired", "not_found", "failed", "cancelled"}
+                and str(
+                    held_op.get("metric_question") or held_op.get("for_question") or ""
+                ).strip() == question.strip()
+            )
+            ratio_key = (
+                (continuation_key or replay_key or stored_key if same_calc else "")
+                or _action_key(config, messages, f"ratios:{metric}", job_id=job_id)
+            )
+            if prefetched is None and same_calc and same_running_analysis(
+                held_op, dict(state.get("pending_view") or {}),
+                str(state.get("question") or question), job_id,
+            ):
+                view_status = str((state.get("pending_view") or {}).get("status") or "-")
+                log_pending("checked", held_op, status=view_status)
+                return deferrable(
+                    "pending",
+                    _pending_spoken(
+                        state,
+                        messages,
+                        still_working_text(
+                            str((state.get("pending_view") or {}).get("status") or "running"),
+                            float(held_op.get("started_at") or 0),
+                            kind="analysis",
+                        ),
+                        clear=False,
+                    ),
+                )
             analysis = (
                 prefetched
                 if prefetched is not None
-                else await fas.ratios(
-                    owner,
-                    job_id,
-                    [metric],
-                    key=_action_key(config, messages, f"ratios:{metric}", job_id=job_id),
-                )
+                else await fas.ratios(owner, job_id, [metric], key=ratio_key)
             )
+        except FasOperationHeld as exc:
+            if after_decision:
+                raise
+            previous = state.get("pending_op") or {}
+            if (state.get("pending_view") or {}).get("status") in {
+                "expired", "not_found", "failed", "cancelled",
+            } or previous.get("kind") == "fas_load" and (
+                same_calc
+                and (state.get("pending_view") or {}).get("status") == "succeeded"
+            ):
+                previous = advance_pending(previous)
+            created = make_op(
+                "fas_load" if exc.book_load else "analysis",
+                job_id=job_id,
+                op_id=exc.operation_id,
+                started_at=exc.started_at,
+                idempotency_key=stored_key if same_calc else ratio_key,
+                for_question=question,
+            )
+            created.update(
+                metric=metric, definition=definition, book_name=book_name, why=why, compare=compare,
+                extra_books=list(extra_books or []),
+            )
+            if same_calc:
+                for field in ("for_question", "metric_question", "other_parts"):
+                    if field in held_op:
+                        created[field] = held_op[field]
+            if exc.book_load and exc.request_key:
+                created["load_request_key"] = exc.request_key
+            log_pending("created", created, status=exc.op_status)
+            spoken_hold = _pending_spoken(
+                state,
+                messages,
+                still_working_text(exc.op_status, exc.started_at, kind="analysis"),
+                clear=False,
+            )
+            spoken_hold["pending_op"] = merge_pending(created, previous)
+            return deferrable("pending", spoken_hold)
         except FasPending as exc:
             if after_decision:
                 raise
             logger.warning("metric ratios pending code=%s", exc.code or "-")
             # Текст — из общего правила «код сервиса → строка»; метрика вписана в него один раз.
-            return deferrable(
-                "pending",
-                spoken(
-                    _ratios_failure(exc, metric) or "",
-                    [metric],
-                    gaps=[f"fas_pending:{metric}"],
-                ),
+            waiting = spoken(
+                _ratios_failure(exc, metric) or "",
+                [metric],
+                gaps=[f"fas_pending:{metric}"],
             )
+            if same_calc and held_op.get("kind") == "fas_load":
+                log_pending("checked", held_op, reason="analysis_start_pending")
+                waiting["pending_op"] = held_op
+            return deferrable("pending", waiting)
         except FasError as exc:
             if exc.status == 409 and exc.code == "unsupported_builder_shape":
                 logger.warning("metric ratios shape_rejected code=%s", exc.code or "-")
@@ -2317,6 +2416,63 @@ def build_graph(
             *list(state.get("messages") or []),
             {"role": "assistant", "content": str(state.get("user_question") or "")},
         ]
+        if ask.get("kind") == PENDING_CANCEL:
+            choice = text.casefold()
+            confirm = choice in {"1", "отменить", "да"}
+            refuse = choice in {"2", "не отменять", "нет"}
+            if not confirm and not refuse:
+                logger.info("ask closed reason=not_a_choice kind=%s", PENDING_CANCEL)
+                return {
+                    **new_turn_input(text),
+                    "messages": messages,
+                    "ask": {},
+                    "user_question": "",
+                }
+            op = dict(state.get("pending_op") or {})
+            if refuse or not op or op.get("kind") == "book_build":
+                log_pending("checked", op or {"kind": "-"}, cancel="refused")
+                return {
+                    "ask": {},
+                    "user_question": "",
+                    **_spoken(
+                        messages,
+                        "Оставляю расчёт.",
+                        steps=list(state.get("steps") or []),
+                        job_id=str(state.get("job_id") or ""),
+                        book_name=str(state.get("book_name") or ""),
+                        evidence=list(state.get("evidence") or []),
+                    ),
+                }
+            status = ""
+            if fas is not None and op.get("op_id"):
+                cancelled = await fas.cancel_operation(owner, str(op["op_id"]))
+                status = str(cancelled.get("status") or "")
+            if status != "cancelled":
+                log_pending("checked", op, cancel="unconfirmed", status=status or "-")
+                line = (
+                    "Расчёт уже завершился. Можно забрать результат."
+                    if status == "succeeded"
+                    else "Отмена не подтверждена. Операция сохранена."
+                )
+                return {
+                    "ask": {},
+                    "user_question": "",
+                    **_pending_spoken(state, messages, line, clear=False),
+                }
+            log_pending("closed", op, status="cancelled")
+            return {
+                "ask": {},
+                "user_question": "",
+                "pending_op": advance_pending(op),
+                **_spoken(
+                    messages,
+                    "Расчёт отменён.",
+                    steps=list(state.get("steps") or []),
+                    job_id=str(state.get("job_id") or ""),
+                    book_name=str(state.get("book_name") or ""),
+                    evidence=list(state.get("evidence") or []),
+                ),
+            }
         if ask.get("kind") == ROUTE_PICK:
             # Меню пути не зависит от сервиса анализа: разбор ответа идёт и без него.
             chosen = await _pick_reply(text, ask, state)
@@ -2659,11 +2815,23 @@ def build_graph(
                 outcome.code,
             )
         if outcome.status == "not_loaded":
-            return kept_open(
+            kept = kept_open(
                 "Сервис анализа ещё загружает книгу, выбор не записан. Ответьте ещё раз позже.",
                 outcome.status,
                 outcome.code,
             )
+            if outcome.operation_id:
+                created = make_op(
+                    "fas_load",
+                    job_id=job_id,
+                    op_id=outcome.operation_id,
+                    started_at=outcome.started_at or time.time(),
+                    for_question=str(state.get("question") or ""),
+                )
+                previous = state.get("pending_op") or {}
+                log_pending("created", created, status="running")
+                kept["pending_op"] = merge_pending(created, previous)
+            return kept
         if outcome.status == "busy":
             return kept_open(
                 "Сервис анализа занят, выбор не записан. Ответьте ещё раз чуть позже.",
@@ -4876,6 +5044,7 @@ def build_graph(
         prior_turns: Any = None,
         rows_cache: dict[str, Any] | None = None,
         labels: list[str] | None = None,
+        pending: bool = False,
     ) -> tuple[RouteChoice, str]:
         """Запросы CLM: «продолжает ли» (если есть прошлый ход этой книги), затем роутер.
 
@@ -4940,6 +5109,7 @@ def build_graph(
                 phrase_count(question, [metric_name(criteria, k) for k in criteria]),
                 chain,
             ),
+            kind_criteria={**KIND_CRITERIA, PENDING_KIND: PENDING_TEXT} if pending else None,
         )
         route = replace(
             route, ready_books=cache.get("books"), ready_failed=str(cache.get("books_failed") or "")
@@ -5138,6 +5308,7 @@ def build_graph(
                 prior_turns=state.get("prior_turns"),
                 rows_cache=rows_cache,
                 labels=_op_labels(state),
+                pending=bool(state.get("pending_op")),
             )
         except TooManyOptionsError:
             # Ошибка агента, а не сбой CLM: запрос не уместился в протокол.
@@ -5156,6 +5327,41 @@ def build_graph(
                 return {**result, "turn_prior": prior}
             return result
 
+        async def _ready_analysis(op: dict[str, Any], decision: Any) -> dict[str, Any] | None:
+            """Готовый расчёт по виду pending: тот же ключ, не фраза «расчёт готов»."""
+            view = dict(state.get("pending_view") or {})
+            if not (
+                decision.deliver_analysis
+                and op.get("kind") == "analysis"
+                and not op.get("metric")
+                and job_id == op.get("job_id")
+                and str(view.get("status") or "") == "succeeded"
+                and op.get("idempotency_key")
+            ):
+                return None
+            replay_q = str(op.get("for_question") or question)
+            state["_replay_analysis_key"] = str(op["idempotency_key"])
+            state["question"] = replay_q
+            followed = await _rules_turn(
+                state,
+                messages,
+                question=replay_q,
+                job_id=job_id or str(op.get("job_id") or ""),
+                book_name=book_name,
+                prior_user=prior_user,
+                prior_answer=prior_answer,
+                owner=owner,
+                config=config,
+                catalog=None,
+            )
+            if followed is None:
+                return None
+            if "pending_op" not in followed and not _keep_ready_for_period_retry(followed, op):
+                followed["pending_op"] = advance_pending(op)
+                log_pending("closed", op, status="succeeded", ask=bool(followed.get("ask")))
+            followed["_pending_done"] = True
+            return followed
+
         logger.info(
             "router choice kind=%s kind_top=%.2f kind_second=%.2f then=%s "
             "metric=%s metric_top=%.2f more=%s kind_act=%s",
@@ -5168,6 +5374,39 @@ def build_graph(
             ",".join(route.rest.more) or "-",
             route.kind_decision.get("act"),
         )
+        act, taken = effective_act(route.kind_decision)
+        if taken == PENDING_KIND and state.get("pending_op"):
+            decision = decide_pending(
+                dict(state.get("pending_op") or {}),
+                dict(state.get("pending_view") or {}),
+                question,
+                book_name=book_name,
+                job_id=job_id,
+                router_kind=PENDING_KIND,
+                router_on=True,
+            )
+            ready_calc = await _ready_analysis(dict(state.get("pending_op") or {}), decision)
+            if ready_calc is not None:
+                return carried(ready_calc)
+            if decision.log_verb:
+                log_pending(decision.log_verb, dict(state["pending_op"]), **decision.log_extra)
+            if decision.deliver_analysis:
+                answered_pending = await _resume_ready_analysis(state, config, question)
+            else:
+                answered_pending = _apply_pending_decision(state, decision, question=question)
+            if answered_pending is None and decision.line:
+                answered_pending = _pending_spoken(
+                    state,
+                    messages,
+                    decision.line,
+                    clear=decision.clear,
+                    warnings=decision.warnings,
+                    job_id=job_id,
+                    book_name=book_name,
+                )
+            if answered_pending is not None:
+                answered_pending["_pending_done"] = True
+                return carried(answered_pending)
         if route.rest.ambiguous:
             return carried(
                 slot_clarification(route.rest, state, messages, job_id=job_id, book_name=book_name)
@@ -5750,6 +5989,13 @@ def build_graph(
         ``books``: книги частей из слота «книга» (``_part_books``); не переданы — определяются здесь
         (продолжение паузы). Часть из другой книги читается из неё, а не из открытой.
         """
+        pending = first.get("pending_op")
+        if pending and pending.get("metric") == metric:
+            pending["metric_question"] = pending["for_question"]
+            pending["for_question"] = question
+            pending["other_parts"] = bool(
+                then or rest.more or rest.unshown or rest.stop or rest.rows or rest.rows_unshown
+            )
         if books is None:
             books = await _part_books(
                 rest,
@@ -6619,8 +6865,279 @@ def build_graph(
             gaps=[RANKING_ROWS_GAP],
         )
 
+    def _pending_messages(state: dict[str, Any], question: str) -> list[dict[str, Any]]:
+        messages = list(state.get("messages") or [])
+        last = messages[-1] if messages else {}
+        if question and (last.get("role") != "user" or last.get("content") != question):
+            messages = [*messages, {"role": "user", "content": question}]
+        return messages
+
+    def _pending_spoken(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        line: str,
+        *,
+        clear: bool,
+        warnings: list[dict[str, Any]] | None = None,
+        gaps: list[str] | None = None,
+        job_id: str = "",
+        book_name: str = "",
+    ) -> dict[str, Any]:
+        """Строка про операцию. Цифры минут кладём в ``unmet_note``: сверка чисел их не ест."""
+        visible = line if not any(ch.isdigit() for ch in line) else "ещё считаю."
+        payload = _spoken(
+            messages,
+            visible,
+            steps=list(state.get("steps") or []),
+            job_id=job_id or str(state.get("job_id") or ""),
+            book_name=book_name or str(state.get("book_name") or ""),
+            evidence=list(state.get("evidence") or []),
+            gaps=gaps,
+        )
+        if visible != line:
+            payload["unmet_note"] = line
+        if warnings:
+            payload["warnings"] = list(warnings)
+        if clear:
+            payload["pending_op"] = advance_pending(state.get("pending_op") or {})
+        note_progress(line)
+        return payload
+
+    async def _ensure_pending_view(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+        op = state.get("pending_op") or {}
+        if not op or state.get("pending_view"):
+            return state
+        view = await load_pending_view(
+            op,
+            parser=parser,
+            fas=fas,
+            user=_owner(config),
+            ttl_sec=settings.pending_op_ttl_sec,
+        )
+        return {**state, "pending_view": view}
+
+    def _keep_ready_for_period_retry(answer: dict[str, Any], op: dict[str, Any]) -> bool:
+        # После сбоя выбора периода число не было выдано. Не снимаем готовую операцию с очереди.
+        for gap in answer.get("gaps") or []:
+            kind, _, reason = gap.partition(":")
+            if kind not in {"period_anchor_failed", "period_anchor_unavailable"} and not (
+                kind == "period_axes_unavailable"
+                and reason in {"timeout", "down", "retryable_http"}
+            ):
+                continue
+            answer["pending_op"] = op
+            old = answer.get("unmet_note")
+            note = "Расчёт сохранён. Повторите исходный вопрос, чтобы получить его без пересчёта."
+            answer["unmet_note"] = f"{old}\n{note}" if old else note
+            log_pending("checked", op, reason="period_retry", cause=kind)
+            return True
+        return False
+
+    async def _resume_ready_analysis(
+        state: dict[str, Any], config: RunnableConfig, question: str,
+    ) -> dict[str, Any]:
+        """Читает закреплённый результат операции без повторного POST."""
+        op = state["pending_op"]
+        body = (state.get("pending_view") or {}).get("body") or {}
+        result = body.get("result") or {}
+        analysis_id = result.get("analysis_id") if isinstance(result, dict) else None
+        metric = str(op.get("metric") or "")
+        messages = _pending_messages(state, question)
+        loading = op.get("kind") == "fas_load"
+        if fas is None or not metric or (not loading and not isinstance(analysis_id, str)):
+            log_pending("checked", op, reason="result_reference_missing")
+            line = (
+                "Книга загружена в сервис анализа. Повторите исходный запрос."
+                if loading
+                else "Расчёт готов. Повторите исходный вопрос, чтобы забрать результат."
+            )
+            return _pending_spoken(
+                state, messages, line,
+                clear=False, gaps=["pending_result_missing"],
+            )
+        job_id = str(op["job_id"])
+        owner = _owner(config)
+        try:
+            analysis = None if loading else await fas.get_analysis(owner, job_id, analysis_id)
+        except FasError as exc:
+            log_pending("checked", op, reason="result_unavailable", status=exc.status)
+            return _pending_spoken(
+                state, messages, "Расчёт готов, но его результат пока недоступен. Спросите позже.",
+                clear=False, gaps=["pending_result_unavailable"],
+            )
+        continuation_key = ""
+        if loading and op.get("load_request_key"):
+            continuation_key = FasClient.ratios_after_load_key(op["load_request_key"], op["op_id"])
+        answer = await _metric_reply(
+            state, messages,
+            question=str(op.get("metric_question") or op.get("for_question") or question),
+            job_id=job_id,
+            book_name=str(op.get("book_name") or state.get("book_name") or ""),
+            owner=owner, metric=metric, definition=str(op.get("definition") or ""), config=config,
+            why=bool(op.get("why")), compare=bool(op.get("compare")), prefetched=analysis,
+            extra_books=list(op.get("extra_books") or []), continuation_key=continuation_key,
+        )
+        current_job = state.get("job_id")
+        if current_job and current_job != job_id:
+            if answer.get("ask"):
+                log_pending("checked", op, reason="result_requires_other_book")
+                return _pending_spoken(
+                    state, messages,
+                    "Для завершения расчёта нужно уточнение. Откройте книгу этого расчёта.",
+                    clear=False, gaps=["pending_result_other_book"],
+                )
+            answer["job_id"] = current_job
+            answer["book_name"] = str(state.get("book_name") or "")
+            old = str(answer.get("unmet_note") or "")
+            name = str(op.get("book_name") or "")
+            line = f"Расчёт по книге {name}." if name else "Расчёт по ранее открытой книге."
+            answer["unmet_note"] = "\n".join(piece for piece in (old, line) if piece)
+        # Уточнение по этой книге сохраняется в чекпоинте тем же переходом, что снимает операцию.
+        if "pending_op" not in answer and not _keep_ready_for_period_retry(answer, op):
+            if op.get("other_parts"):
+                old = str(answer.get("unmet_note") or "")
+                line = "Показан результат ожидавшего расчёта. Остальные части спросите отдельно."
+                answer["unmet_note"] = "\n".join(piece for piece in (old, line) if piece)
+                answer["gaps"] = [*answer.get("gaps", []), "pending_other_parts"]
+            answer["pending_op"] = advance_pending(op)
+            log_pending("closed", op, status="succeeded", ask=bool(answer.get("ask")))
+        return answer
+
+    def _apply_pending_decision(
+        state: dict[str, Any], decision: Any, *, question: str
+    ) -> dict[str, Any] | None:
+        """``None`` — ход идёт дальше, строку допишет ``_attach_pending_line``."""
+        op = dict(state.get("pending_op") or {})
+        if decision.cancel == "ask":
+            ask = {
+                "kind": PENDING_CANCEL,
+                "options": [
+                    {"n": 1, "label": "Отменить"},
+                    {"n": 2, "label": "Не отменять"},
+                ],
+            }
+            text = "Отменить расчёт?\n\n1. Отменить\n2. Не отменять"
+            return _ask_payload(
+                state,
+                _pending_messages(state, question),
+                ask,
+                text,
+                job_id=str(state.get("job_id") or ""),
+                book_name=str(state.get("book_name") or ""),
+            )
+        if not decision.stop:
+            return None
+        payload = _pending_spoken(
+            state,
+            _pending_messages(state, question),
+            decision.line,
+            clear=decision.clear,
+            warnings=decision.warnings,
+        )
+        if decision.clear and str((state.get("pending_view") or {}).get("status") or "") in {
+            "succeeded",
+            "degraded",
+            "needs_input",
+        }:
+            op_job = str(op.get("job_id") or "")
+            if op.get("kind") == "book_build" and op_job:
+                payload["job_id"] = op_job
+                payload["book_name"] = book_label(
+                    op, state.get("pending_view") or {}, str(state.get("book_name") or ""),
+                    str(state.get("job_id") or ""),
+                )
+        return payload
+
+    def _attach_pending_line(
+        payload: dict[str, Any], decision: Any, op: dict[str, Any],
+    ) -> dict[str, Any]:
+        if decision is None or decision.stop or not decision.line:
+            return payload
+        if decision.line in str(payload.get("draft") or ""):
+            return payload
+        if decision.line in str(payload.get("unmet_note") or ""):
+            return payload
+        old = str(payload.get("unmet_note") or "")
+        payload["unmet_note"] = "\n".join(item for item in (old, decision.line) if item)
+        if decision.clear:
+            payload.setdefault("pending_op", advance_pending(op))
+        if decision.warnings:
+            payload["warnings"] = [*list(payload.get("warnings") or []), *decision.warnings]
+        note_progress(decision.line)
+        return payload
+
     async def model_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
         _AXES_MEMO.set({})  # память осей живёт один узел хода
+        state = await _ensure_pending_view(state, config)
+        pending_line: Any = None
+        op = state.get("pending_op") or {}
+        if op and not state.get("turn_messages"):
+            asked = str(state.get("question") or "")
+            view_status = str((state.get("pending_view") or {}).get("status") or "")
+            replay_calc = (
+                op.get("kind") in {"analysis", "fas_load"}
+                and view_status == "succeeded"
+                and bool(op.get("idempotency_key"))
+                and (
+                    str(state.get("job_id") or "") == op.get("job_id")
+                    or (not asked.strip() and bool(op.get("metric")))
+                )
+                and (
+                    not asked.strip()
+                    or asked.strip() == str(op.get("for_question") or "").strip()
+                )
+            )
+            if replay_calc and op.get("metric"):
+                return await _resume_ready_analysis(state, config, asked)
+            if replay_calc:
+                # Готовый расчёт забираем тем же ключом, не фразой «расчёт готов».
+                state = {
+                    **state,
+                    "question": asked.strip() or str(op.get("for_question") or ""),
+                    "_replay_analysis_key": str(op.get("idempotency_key") or ""),
+                }
+                pending_line = None
+                stopped = None
+            else:
+                pending_line = decide_pending(
+                    op,
+                    dict(state.get("pending_view") or {}),
+                    asked,
+                    book_name=str(state.get("book_name") or ""),
+                    job_id=str(state.get("job_id") or ""),
+                    router_kind=None,
+                    router_on=bool(settings.router_enabled),
+                )
+                if pending_line.deliver_analysis:
+                    return await _resume_ready_analysis(state, config, asked)
+                stopped = _apply_pending_decision(state, pending_line, question=asked)
+            if stopped is not None:
+                if pending_line.log_verb:
+                    log_pending(pending_line.log_verb, op, **pending_line.log_extra)
+                return stopped
+            view = dict(state.get("pending_view") or {})
+            question = str(state.get("question") or "")
+            if same_running_analysis(op, view, question, str(state.get("job_id") or "")):
+                log_pending(
+                    "checked",
+                    op,
+                    status=str((state.get("pending_view") or {}).get("status") or "-"),
+                )
+                return _pending_spoken(
+                    state,
+                    _pending_messages(state, str(state.get("question") or "")),
+                    still_working_text(
+                        str((state.get("pending_view") or {}).get("status") or "running"),
+                        float(op.get("started_at") or 0),
+                        kind="analysis",
+                    ),
+                    clear=False,
+                )
+            if pending_line is not None and pending_line.line:
+                # Строка допишется к ответу хода. Пока роутер включён, вид pending решает сам.
+                pass
+            else:
+                pending_line = None
         if not state.get("turn_messages"):
             catalog_size = getattr(fas, "cached_metric_count", None)
             config = {
@@ -6649,7 +7166,7 @@ def build_graph(
             early.setdefault("what_if_open", False)
             early["operator_labels"] = carried_labels
             early["operator_metrics"] = carried_metrics
-            return early
+            return _attach_pending_line(early, pending_line, op)
         assumed: list[dict[str, Any]] = []
         llm_gap: list[Unmet] = []
         answered: list[str] = []
@@ -6688,7 +7205,41 @@ def build_graph(
         if state.get("route"):
             # Выбор человека из меню пути действует один ход: следующий вопрос идёт через роутер.
             payload["route"] = {}
-        return payload
+        if payload.pop("_pending_done", False):
+            return payload
+        pending_open = (
+            pending_line is None
+            and op
+            and not state.get("_replay_analysis_key")
+            and not state.get("turn_messages")
+        )
+        if pending_open and not payload.get("ask"):
+            pending_line = decide_pending(
+                op,
+                dict(state.get("pending_view") or {}),
+                str(state.get("question") or ""),
+                book_name=str(state.get("book_name") or ""),
+                job_id=str(state.get("job_id") or ""),
+                router_kind="",
+                router_on=bool(settings.router_enabled),
+            )
+            if pending_line.log_verb:
+                log_pending(pending_line.log_verb, op, **pending_line.log_extra)
+            if pending_line.stop:
+                return _apply_pending_decision(
+                    state, pending_line, question=str(state.get("question") or "")
+                ) or payload
+        elif pending_line is not None and pending_line.log_verb:
+            log_pending(pending_line.log_verb, op, **pending_line.log_extra)
+        if (
+            state.get("_replay_analysis_key")
+            and "pending_op" not in payload
+            and not payload.get("ask")
+            and not _keep_ready_for_period_retry(payload, op)
+        ):
+            payload["pending_op"] = advance_pending(op)
+            log_pending("closed", op, status="succeeded")
+        return _attach_pending_line(payload, pending_line, op)
 
     async def _model_step(
         state: dict[str, Any],
@@ -8185,6 +8736,7 @@ async def route_question(
     row_cap: Callable[[int], int] | None = None,
     book_names: BookNames | None = None,
     book_cap: int = 0,
+    kind_criteria: dict[str, str] | None = None,
 ) -> RouteChoice:
     """Один запрос CLM: ``kind``, ``then`` и, если есть ``criteria``, первый показатель.
 
@@ -8197,17 +8749,18 @@ async def route_question(
     находит цикл «какой ещё» (``find_more_metrics``), ``metrics_limit`` — потолок показателей в
     вопросе (``Settings.metric_list_limit``).
     """
+    kinds = KIND_CRITERIA if kind_criteria is None else kind_criteria
     answers = await _choose_with_metrics(
         ranker,
         router_state(question, criteria, prior),
         {
-            "kind": (KIND_INSTRUCTIONS, KIND_CRITERIA),
+            "kind": (KIND_INSTRUCTIONS, kinds),
             "then": (THEN_INSTRUCTIONS, THEN_CRITERIA),
         },
         criteria,
         {"metric": _METRIC_INSTRUCTIONS},
     )
-    route = build_route(answers, definitions, margins, metrics_skipped)
+    route = build_route(answers, definitions, margins, metrics_skipped, set(kinds))
     return await check_metrics_named(
         ranker,
         question,
