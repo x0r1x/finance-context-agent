@@ -82,11 +82,19 @@ class FasOperationHeld(FasPending):
 
 
 class _UnpublishedRecordedDecision(FasError):
-    """Типизированный ответ POST: запись подтверждена, публикация не удалась или неизвестна."""
+    """Типизированный ответ POST ``decision_apply_failed``: запись есть, публикация не удалась.
 
-    def __init__(self, *, apply_failed: bool) -> None:
+    ``seq`` — ``recorded_state_seq`` новой записи (``None``, если все решения были дублями);
+    ``results`` — строки дублей с исходным ``question_id``, как отдаёт сервис.
+    """
+
+    def __init__(
+        self, *, seq: int | None, publication_status: Any, results: Any
+    ) -> None:
         super().__init__(503, "decision_apply_failed", unavailable=True)
-        self.apply_failed = apply_failed
+        self.seq = seq
+        self.apply_failed = publication_status == "failed"
+        self.results = results
 
 
 @dataclass(frozen=True)
@@ -105,6 +113,8 @@ class DecisionOutcome:
     # Загрузка не дождалась OP_WAIT: ход помнит операцию, не выдумывая полей pending_op.
     operation_id: str = ""
     started_at: float = 0.0
+    # Пакет записан частично: по каждому решению ``recorded`` (журнал подтвердил) или ``unknown``.
+    states: tuple[str, ...] = ()
 
 
 def _first_error_code(item: dict[str, Any]) -> str:
@@ -196,6 +206,49 @@ def _problem_code(response: httpx.Response) -> tuple[str, bool, float | None]:
     )
 
 
+def _record_seq(source: Any) -> int | None:
+    """Положительное целое ``recorded_state_seq`` из ``payload`` или самого объекта."""
+    if not isinstance(source, dict):
+        return None
+    payload = source.get("payload")
+    for holder in (source, payload):
+        seq = holder.get("recorded_state_seq") if isinstance(holder, dict) else None
+        if type(seq) is int and seq > 0:
+            return seq
+    return None
+
+
+def _duplicates_prove(decisions: list[dict[str, Any]], results: Any) -> bool:
+    """Все решения пакета — дубли записей того же вопроса (FAS #170, ``results`` без seq).
+
+    Нужен полный набор индексов, по строке на решение, ``duplicate`` строго ``True``,
+    положительный ``record_seq`` и ``question_id`` исходной записи, равный нашему.
+    Иначе подтверждения нет, исход решает журнал.
+    """
+    if not isinstance(results, list) or len(results) != len(decisions) or not decisions:
+        return False
+    seen: set[int] = set()
+    for item in results:
+        if not isinstance(item, dict):
+            return False
+        index = item.get("index")
+        seq = item.get("record_seq")
+        question = item.get("question_id")
+        if (
+            type(index) is not int
+            or not 0 <= index < len(decisions)
+            or index in seen
+            or item.get("duplicate") is not True
+            or type(seq) is not int
+            or seq <= 0
+            or not isinstance(question, str)
+            or question != decisions[index].get("question_id")
+        ):
+            return False
+        seen.add(index)
+    return True
+
+
 def _recorded_decision_problem(response: httpx.Response) -> _UnpublishedRecordedDecision | None:
     media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
     if media_type != "application/problem+json":
@@ -211,10 +264,55 @@ def _recorded_decision_problem(response: httpx.Response) -> _UnpublishedRecorded
         or body.get("retryable") is not False
     ):
         return None
-    seq = body.get("recorded_state_seq")
-    if type(seq) is not int or seq <= 0:
+    seq = _record_seq(body)
+    results = body.get("results")
+    if seq is None and not isinstance(results, list):
         return None
-    return _UnpublishedRecordedDecision(apply_failed=body.get("publication_status") == "failed")
+    return _UnpublishedRecordedDecision(
+        seq=seq, publication_status=body.get("publication_status"), results=results
+    )
+
+
+class _Marks:
+    """Признаки операции ``POST /decisions``: из 202, каждого опроса и каждого события потока.
+
+    Одна функция на все три источника, а увиденный признак не пропадает (architecture.md §7).
+    """
+
+    def __init__(self, job_id: str, decisions: list[dict[str, Any]]) -> None:
+        self.job_id = job_id
+        self.decisions = decisions
+        self.decision = False
+        self.load = False
+        self.recorded = False
+        self.duplicates = False
+        self._conflict_logged = False
+
+    def feed(self, operation: Any) -> None:
+        if not isinstance(operation, dict):
+            return
+        error = operation.get("error")
+        result = operation.get("result")
+        seq = _record_seq(operation) or _record_seq(error)
+        named = (
+            operation.get("kind") == "book.decisions"
+            or seq is not None
+            or (isinstance(result, dict) and "results" in result)
+            or (isinstance(error, dict) and "results" in error)
+        )
+        if named and not self.decision:
+            self.decision = True
+            logger.info("fas operation kind from poll job_id=%s kind=decision", self.job_id)
+        if operation.get("kind") == "book.load":
+            self.load = True
+        if self.load and self.decision and not self._conflict_logged:
+            # Исход как у решения: второй POST задвоил бы принятую операцию.
+            self._conflict_logged = True
+            logger.warning("fas operation kind conflict job_id=%s", self.job_id)
+        # Последний seq пакета не подтверждает, что записаны все его решения.
+        self.recorded = self.recorded or (len(self.decisions) == 1 and seq is not None)
+        if isinstance(error, dict) and _duplicates_prove(self.decisions, error.get("results")):
+            self.duplicates = True
 
 
 class FasClient:
@@ -694,18 +792,9 @@ class FasClient:
             return await self._check_journal(user, job_id, decisions, deadline, snapshot, exc.code)
         except FasError as exc:
             if isinstance(exc, _UnpublishedRecordedDecision):
-                status = "apply_failed" if exc.apply_failed else "recorded_pending"
-                if len(decisions) != 1:
-                    # The final seq proves at least one write, not the entire batch.
-                    checked = await self._check_journal(
-                        user, job_id, decisions, deadline, snapshot, exc.code
-                    )
-                    if checked.status != "accepted":
-                        reason = (
-                            "recorded_partial" if checked.status == "not_written" else checked.code
-                        )
-                        return self._outcome(job_id, "unknown", reason)
-                return self._outcome(job_id, status, exc.code)
+                return await self._after_unpublished(
+                    user, job_id, decisions, deadline, snapshot, exc
+                )
             if exc.unavailable:
                 # 5xx и обрыв после отправки: исход знает только журнал.
                 return await self._check_journal(
@@ -732,6 +821,41 @@ class FasClient:
             # 200 пришёл, но results нечитаем: записано ли решение, знает только журнал.
             return await self._check_journal(user, job_id, decisions, deadline, snapshot, exc.code)
 
+    async def _after_unpublished(
+        self,
+        user: str,
+        job_id: str,
+        decisions: list[dict[str, Any]],
+        deadline: float,
+        snapshot: int | None,
+        problem: _UnpublishedRecordedDecision,
+    ) -> DecisionOutcome:
+        """Прямой 503 ``decision_apply_failed``: запись подтверждает seq или полный набор дублей."""
+        if problem.seq is None:
+            if _duplicates_prove(decisions, problem.results):
+                return self._duplicate_outcome(job_id, "direct")
+            # Дубли не покрывают пакет или чужой вопрос: подтверждения нет, решает журнал.
+            logger.warning("fas decision duplicates unproven job_id=%s path=direct", job_id)
+            return await self._check_journal(
+                user, job_id, decisions, deadline, snapshot, problem.code
+            )
+        status = "apply_failed" if problem.apply_failed else "recorded_pending"
+        if len(decisions) != 1:
+            # Последний seq доказывает хотя бы одну запись, а не весь пакет.
+            checked = await self._check_journal(
+                user, job_id, decisions, deadline, snapshot, problem.code
+            )
+            if checked.status == "unknown":
+                return checked
+            if checked.status != "accepted":
+                return self._outcome(job_id, "unknown", "recorded_partial")
+        return self._outcome(job_id, status, problem.code)
+
+    def _duplicate_outcome(self, job_id: str, path: str) -> DecisionOutcome:
+        """Все решения уже были записаны раньше: новой записи и публикации не объявляем."""
+        logger.warning("fas decision duplicate of earlier record job_id=%s path=%s", job_id, path)
+        return self._outcome(job_id, "recorded_pending", "duplicate_recorded")
+
     async def _after_started(
         self,
         user: str,
@@ -748,47 +872,25 @@ class FasClient:
         """202: сервис начал операцию. Какую, говорит ``kind``, а если его нет, то опрос.
 
         Операция решения (``book.decisions``) уже приняла запрос: её итог ждём, второй POST
-        не шлём. Операция загрузки (``book.load`` или ответ старой версии без ``kind``):
-        решение не записано, ждём загрузку и шлём заново. Запись решения доказывает только
-        явный признак: ``kind`` операции решения или положительный ``recorded_state_seq``.
+        не шлём. Операция загрузки (``book.load``): решение не записано, ждём загрузку и шлём
+        заново. Запись решения доказывает только явный признак (``_Marks``). Безымянную
+        успешную операцию, как и ответ старой версии без ``kind``, решает журнал.
         """
+        marks = _Marks(job_id, decisions)
         try:
-            body = self._json(response)
+            marks.feed(self._json(response))
         except FasError as exc:
             logger.warning("fas decision 202 body unreadable job_id=%s code=%s", job_id, exc.code)
-            body = None
-        known = isinstance(body, dict)
-        decision = known and (
-            body.get("kind") == "book.decisions" or self._has_record_seq(body)
-        )
-        load = known and body.get("kind") == "book.load"
-        recorded = known and self._decision_was_recorded(body, len(decisions))
-
-        def observe(operation: dict[str, Any]) -> None:
-            nonlocal decision, load, recorded
-            if not decision and (
-                operation.get("kind") == "book.decisions"
-                or self._has_record_seq(operation)
-                or self._has_results(operation)
-            ):
-                decision = True
-                logger.info("fas operation kind from poll job_id=%s kind=decision", job_id)
-            if operation.get("kind") == "book.load":
-                load = True
-            if load and decision:
-                # Исход как у решения: второй POST задвоил бы принятую операцию.
-                logger.warning("fas operation kind conflict job_id=%s", job_id)
-            # Once acknowledged, a later poll without payload cannot undo the record.
-            recorded = recorded or self._decision_was_recorded(operation, len(decisions))
-
         try:
             operation_id = self._operation_id(response)
         except FasError as exc:
             # Операцию не опознать: загрузка это или решение, неизвестно. «Не загружено» не
             # объявляем, исход покажет журнал.
             logger.warning("fas decision 202 without operation job_id=%s code=%s", job_id, exc.code)
-            if recorded:
+            if marks.recorded:
                 return self._outcome(job_id, "recorded_pending", exc.code)
+            if marks.duplicates:
+                return self._duplicate_outcome(job_id, "operation")
             checked = await self._check_journal(
                 user, job_id, decisions, deadline, snapshot, exc.code
             )
@@ -801,11 +903,11 @@ class FasClient:
                 deadline,
                 reserve,
                 return_terminal=True,
-                observe=observe,
+                observe=marks.feed,
             )
-            if decision and operation["status"] == "succeeded":
+            if marks.decision and operation["status"] == "succeeded":
                 outcome = self._parse_results(job_id, decisions, operation.get("result"))
-                if recorded and outcome.status != "accepted":
+                if marks.recorded and outcome.status != "accepted":
                     # Запись уже подтверждена, а результат её отрицает: подтверждение не
                     # отменяем и пересчёт успешным не объявляем.
                     logger.warning(
@@ -816,11 +918,11 @@ class FasClient:
                     return self._outcome(job_id, "recorded_pending", "result_contradicts_record")
                 return outcome
         except FasError as exc:
-            if isinstance(exc, FasOperationHeld) and not decision:
+            if isinstance(exc, FasOperationHeld) and not marks.decision:
                 return await self._held_load(
-                    user, job_id, decisions, deadline, snapshot, exc, named_load=load
+                    user, job_id, decisions, deadline, snapshot, exc, named_load=marks.load
                 )
-            if load and not decision:
+            if marks.load and not marks.decision:
                 # Названа загрузка: решение точно не записано.
                 logger.warning(
                     "fas decision operation failed job_id=%s code=%s kind=load recorded=false",
@@ -828,14 +930,17 @@ class FasClient:
                     exc.code,
                 )
                 return self._outcome(job_id, "not_loaded", exc.code)
-            if recorded:
+            kind = "decision" if marks.decision else "unnamed"
+            if marks.recorded:
                 logger.warning(
                     "fas decision operation failed job_id=%s code=%s kind=%s recorded=true",
                     job_id,
                     exc.code,
-                    "decision" if decision else "unnamed",
+                    kind,
                 )
                 return self._outcome(job_id, "recorded_pending", exc.code)
+            if marks.duplicates:
+                return self._duplicate_outcome(job_id, "operation")
             checked = await self._check_journal(
                 user, job_id, decisions, deadline, snapshot, exc.code
             )
@@ -843,47 +948,64 @@ class FasClient:
                 "fas decision operation failed job_id=%s code=%s kind=%s recorded=%s",
                 job_id,
                 exc.code,
-                "decision" if decision else "unnamed",
+                kind,
                 str(checked.status == "accepted").lower(),
             )
             if checked.status == "accepted":
                 # Причина сбоя операции важнее кода проверки журнала (он идёт в лог).
                 return self._outcome(job_id, "recorded_pending", exc.code)
-            if decision:
+            if marks.decision:
                 return self._outcome(job_id, "unknown", checked.code)
             # Операция не названа: «нет записи в журнале» остаётся «не записано».
             return self._outcome(job_id, checked.status, checked.code)
 
-        if not decision:
-            if not load and operation["status"] != "succeeded":
-                # Операция не названа и не кончилась успехом: запись знает только журнал.
-                logger.warning(
-                    "fas operation unnamed ended job_id=%s status=%s", job_id, operation["status"]
-                )
-                checked = await self._check_journal(
-                    user, job_id, decisions, deadline, snapshot, f"operation_{operation['status']}"
-                )
-                status = "recorded_pending" if checked.status == "accepted" else checked.status
-                return self._outcome(job_id, status, checked.code)
-            if not load and operation["status"] == "succeeded":
-                # Безымянная успешная операция: загрузкой её делает только журнал.
-                checked = await self._check_journal(
-                    user, job_id, decisions, deadline, snapshot, "operation_unnamed"
-                )
-                logger.warning(
-                    "fas operation unnamed succeeded job_id=%s journal=%s",
-                    job_id,
-                    checked.status,
-                )
-                if checked.status == "accepted":
-                    return self._outcome(job_id, "recorded_pending", checked.code)
-                if checked.status != "not_written":
-                    return self._outcome(job_id, checked.status, checked.code)
-            return await self._after_load_operation(
-                user, job_id, decisions, key, deadline, reserve, snapshot, operation, after_load
+        if not marks.decision:
+            return await self._after_unnamed_or_load(
+                user, job_id, decisions, key, deadline, reserve, snapshot, operation, marks,
+                after_load,
             )
         return await self._after_failed_decision(
-            user, job_id, decisions, deadline, snapshot, operation, recorded
+            user, job_id, decisions, deadline, snapshot, operation, marks
+        )
+
+    async def _after_unnamed_or_load(
+        self,
+        user: str,
+        job_id: str,
+        decisions: list[dict[str, Any]],
+        key: str,
+        deadline: float,
+        reserve: float,
+        snapshot: int | None,
+        operation: dict[str, Any],
+        marks: _Marks,
+        after_load: bool,
+    ) -> DecisionOutcome:
+        """Операция без признаков решения закончилась: названная загрузка или безымянная."""
+        if not marks.load and operation["status"] != "succeeded":
+            # Операция не названа и не кончилась успехом: запись знает только журнал.
+            logger.warning(
+                "fas operation unnamed ended job_id=%s status=%s", job_id, operation["status"]
+            )
+            checked = await self._check_journal(
+                user, job_id, decisions, deadline, snapshot, f"operation_{operation['status']}"
+            )
+            status = "recorded_pending" if checked.status == "accepted" else checked.status
+            return self._outcome(job_id, status, checked.code, states=checked.states)
+        if not marks.load:
+            # Безымянная успешная операция: загрузкой её делает только журнал.
+            checked = await self._check_journal(
+                user, job_id, decisions, deadline, snapshot, "operation_unnamed"
+            )
+            logger.warning(
+                "fas operation unnamed succeeded job_id=%s journal=%s", job_id, checked.status
+            )
+            if checked.status == "accepted":
+                return self._outcome(job_id, "recorded_pending", checked.code)
+            if checked.status != "not_written":
+                return self._outcome(job_id, checked.status, checked.code, states=checked.states)
+        return await self._after_load_operation(
+            user, job_id, decisions, key, deadline, reserve, snapshot, operation, after_load
         )
 
     async def _held_load(
@@ -959,36 +1081,28 @@ class FasClient:
         deadline: float,
         snapshot: int | None,
         operation: dict[str, Any],
-        recorded: bool,
+        marks: _Marks,
     ) -> DecisionOutcome:
-        """Операция решения закончилась не ``succeeded``: запись знает признак или журнал."""
+        """Операция решения закончилась не ``succeeded``: запись знают признаки или журнал.
+
+        Как у прямого 503: ``publication_status=failed`` — ``apply_failed``, ``unconfirmed`` —
+        ``recorded_pending``. Терминальная ``failed`` без поля — пересчёт упал (``apply_failed``).
+        """
         error = operation.get("error")
         code = error.get("code") if isinstance(error, dict) else None
         reason = code if isinstance(code, str) and code else f"operation_{operation['status']}"
-        if recorded:
-            return self._outcome(job_id, "apply_failed", reason)
+        unconfirmed = isinstance(error, dict) and error.get("publication_status") == "unconfirmed"
+        failed = "recorded_pending" if unconfirmed else "apply_failed"
+        if marks.recorded:
+            return self._outcome(job_id, failed, reason)
+        if marks.duplicates:
+            return self._duplicate_outcome(job_id, "operation")
         if isinstance(error, dict) and error.get("status") in (409, 412):
             raise FasError(error["status"], reason)
         checked = await self._check_journal(user, job_id, decisions, deadline, snapshot, reason)
         if checked.status == "accepted":
-            return self._outcome(job_id, "apply_failed", reason)
+            return self._outcome(job_id, failed, reason)
         return checked
-
-    @staticmethod
-    def _has_results(operation: dict[str, Any]) -> bool:
-        result = operation.get("result")
-        return isinstance(result, dict) and "results" in result
-
-    @staticmethod
-    def _has_record_seq(operation: dict[str, Any]) -> bool:
-        payload = operation.get("payload")
-        seq = payload.get("recorded_state_seq") if isinstance(payload, dict) else None
-        return type(seq) is int and seq > 0
-
-    @staticmethod
-    def _decision_was_recorded(operation: dict[str, Any], count: int) -> bool:
-        # Последний seq пакета не подтверждает, что записаны все его решения.
-        return count == 1 and FasClient._has_record_seq(operation)
 
     async def _check_journal(
         self,
@@ -1024,6 +1138,17 @@ class FasClient:
                 # Нет книги или журнала: решения в нём быть не может.
                 return self._outcome(job_id, "not_written", exc.code)
             return self._outcome(job_id, "unknown", exc.code)
+        if len(decisions) > 1 and "none" in states and set(states) != {"none"}:
+            # Часть пакета в журнале есть, части нет: «не записано» было бы неправдой, а
+            # повтор всего пакета задвоил бы записанное. Исход по каждому решению.
+            per_decision = tuple("unknown" if state == "none" else "recorded" for state in states)
+            logger.warning(
+                "fas decision journal partial job_id=%s recorded=%d of=%d",
+                job_id,
+                per_decision.count("recorded"),
+                len(decisions),
+            )
+            return self._outcome(job_id, "unknown", "recorded_partial", states=per_decision)
         if "none" not in states and "older" in states:
             # Повтор того же решения сервис считает дублем и новой записи не пишет:
             # старая такая же запись не доказывает «не записано».
@@ -1085,6 +1210,8 @@ class FasClient:
         status: str,
         code: str | None,
         results: list[dict[str, Any]] | None = None,
+        *,
+        states: tuple[str, ...] = (),
     ) -> DecisionOutcome:
         logger.log(
             logging.INFO if status == "accepted" else logging.WARNING,
@@ -1093,7 +1220,9 @@ class FasClient:
             status,
             code or "-",
         )
-        return DecisionOutcome(status=status, code=code, results=tuple(results or ()))
+        return DecisionOutcome(
+            status=status, code=code, results=tuple(results or ()), states=states
+        )
 
     @staticmethod
     def _operation_id(response: httpx.Response) -> str:
