@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.memory import InMemorySaver
@@ -12,6 +13,7 @@ from langgraph.types import Command
 
 from finance_context_agent.app import create_app
 from finance_context_agent.clients.fas import DecisionOutcome, FasError, FasPending
+from finance_context_agent.clients.fas import FasClient as RealFasClient
 from finance_context_agent.clients.lock import MemoryThreadLock
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import _action_key, build_graph
@@ -1052,3 +1054,107 @@ async def test_a_refused_decision_is_never_satisfactory(case: str, gap: str) -> 
     assert fas.decisions == []
     assert snap.values["gaps"] == [gap]
     assert snap.values["satisfactory"] is False
+
+
+class _WireFas(FakeFas):
+    """FakeFas, чей ``submit_decisions`` идёт через настоящий ``FasClient`` и скрипт ответов."""
+
+    def __init__(self, handler: Any) -> None:
+        super().__init__()
+        self.posts: list[str] = []
+
+        def routed(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                self.posts.append(request.headers["idempotency-key"])
+            return handler(request)
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(routed))
+        self.wire = RealFasClient("http://fas", client=http, wait=5.0)
+
+    async def submit_decisions(self, user, job_id, decisions, *, key):
+        outcome = await self.wire.submit_decisions(user, job_id, decisions, key=key)
+        self.decision_outcome = None if outcome.status == "accepted" else outcome
+        return await super().submit_decisions(user, job_id, decisions, key=key)
+
+
+def _wire_fas(*, kind: bool, poll: list[dict[str, Any]]) -> _WireFas:
+    polls = list(poll)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST":
+            body: dict[str, Any] = {"id": "op-d", "status": "running"}
+            if kind:
+                body["kind"] = "book.decisions"
+            return httpx.Response(202, json=body)
+        if path.endswith("/decisions"):
+            return httpx.Response(200, json={"items": [], "next_page_token": None})
+        item = polls.pop(0) if len(polls) > 1 else polls[0]
+        return httpx.Response(200, json={"id": "op-d", **item})
+
+    fas = _WireFas(handler)
+    fas.add_metric("dscr", "Коэффициент покрытия обслуживания долга")
+    fas.analyses["dscr"] = _missing()
+    fas.after_decision["dscr"] = _computed()
+    fas.question_list = [_question()]
+    return fas
+
+
+_REJECTED = {"index": 0, "status": "rejected", "errors": [{"code": "supersede_required"}]}
+_RECORD = {"stage": "decisions.apply", "recorded_state_seq": 1}
+
+
+@pytest.mark.parametrize("kind", [True, False])
+async def test_a_confirmed_record_closes_the_pause_without_a_second_post(kind: bool) -> None:
+    # Подтверждённая запись и противоречивый результат: вопрос не открывается заново.
+    fas = _wire_fas(
+        kind=kind,
+        poll=[
+            {"kind": "book.decisions", "status": "running", "payload": _RECORD},
+            {"kind": "book.decisions", "status": "succeeded", "result": {"results": [_REJECTED]}},
+        ],
+    )
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    ratio_calls = len(fas.ratio_calls)
+    snap = await _reply(graph, "1")
+    assert len(fas.posts) == 1
+    assert snap.next == ()
+    assert snap.values["draft"].startswith("Выбор записан")
+    assert snap.values["gaps"] == ["recompute_pending:dscr"]
+    assert snap.values["satisfactory"] is False
+    assert len(fas.ratio_calls) == ratio_calls
+
+
+async def test_a_decision_operation_without_kind_in_202_is_not_posted_again() -> None:
+    fas = _wire_fas(
+        kind=False,
+        poll=[
+            {
+                "kind": "book.decisions",
+                "status": "succeeded",
+                "result": {"results": [{"index": 0, "status": "accepted", "errors": []}]},
+            }
+        ],
+    )
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    snap = await _reply(graph, "1")
+    assert len(fas.posts) == 1
+    assert snap.next == ()
+    assert snap.values["satisfactory"] is True
+
+
+async def test_a_rejection_without_a_record_keeps_the_pause_open() -> None:
+    fas = _wire_fas(
+        kind=True,
+        poll=[
+            {"kind": "book.decisions", "status": "succeeded", "result": {"results": [_REJECTED]}},
+        ],
+    )
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    snap = await _reply(graph, "1")
+    assert len(fas.posts) == 1
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["question_id"] == "q1"
