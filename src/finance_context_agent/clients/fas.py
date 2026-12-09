@@ -1006,6 +1006,9 @@ class FasClient:
             updates = self._operation_events(user, path, op_deadline - reserve)
             async with aclosing(updates) as events:
                 async for event in events:
+                    # progress-событие решения несёт payload.recorded_state_seq: как и опрос.
+                    if observe is not None:
+                        observe(event)
                     status = event.get("status")
                     if status == "succeeded":
                         return event
