@@ -509,14 +509,6 @@ _NOT_RECORDED = [
         "Сервис анализа занят, выбор не записан. Ответьте ещё раз чуть позже.",
     ),
     (DecisionOutcome("not_written", "timeout"), "Выбор не записан. Ответьте ещё раз."),
-    (
-        DecisionOutcome("unknown", "down"),
-        "Не удалось проверить, записан ли выбор. Ответьте ещё раз: повтор не задвоит решение.",
-    ),
-    (
-        DecisionOutcome("unknown", "older_record"),
-        "Не удалось проверить, записан ли выбор. Ответьте ещё раз: повтор не задвоит решение.",
-    ),
 ]
 
 
@@ -549,6 +541,71 @@ async def test_a_decision_that_is_not_recorded_keeps_the_question_open(
     assert len(fas.ratio_calls) == 2
     assert snap.next == ()
     assert "| 2015 | 1.88 |" in snap.values["draft"]
+
+
+_UNKNOWN_OPEN = "Не удалось проверить, записан ли выбор."
+
+
+async def test_an_unknown_decision_reuses_the_key_when_the_same_choice_is_repeated() -> None:
+    """После ``unknown`` тот же выбор уходит с тем же ключом: новый ключ задвоил бы запись."""
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("unknown", "down")
+    snap = await _reply(graph, "1")
+    assert snap.next == ("ask_user",)
+    assert snap.values["user_question"].startswith(_UNKNOWN_OPEN)
+    assert "не задвоит" not in snap.values["user_question"]
+    assert snap.values["ask"]["pending_key"] == fas.decision_keys[0]
+    fas.decision_outcome = None
+    snap = await _reply(graph, "1")
+    assert fas.decision_keys[0] == fas.decision_keys[1]
+    assert [item["decisions"][0]["target"] for item in fas.decisions] == ["bk1", "bk1"]
+    assert snap.next == ()
+
+
+async def test_a_different_choice_is_not_sent_while_the_previous_attempt_is_unknown() -> None:
+    """Другое тело под тем же ключом не уходит, пока исход первой попытки неизвестен."""
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("unknown", "down")
+    await _reply(graph, "1")
+    snap = await _reply(graph, "2")
+    assert snap.next == ("ask_user",)
+    assert [item["decisions"][0]["target"] for item in fas.decisions] == ["bk1", "bk1"]
+    assert fas.decision_keys[0] == fas.decision_keys[1]
+    assert "Новый выбор не отправлен" in snap.values["user_question"]
+    assert snap.values["ask"]["pending_key"] == fas.decision_keys[0]
+
+
+async def test_a_different_choice_uses_a_new_key_after_the_attempt_is_proven_absent() -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("unknown", "down")
+    await _reply(graph, "1")
+    fas.decision_outcome = None
+    fas.decision_script = [DecisionOutcome("not_written", "timeout")]
+    snap = await _reply(graph, "2")
+    assert [item["decisions"][0]["target"] for item in fas.decisions] == ["bk1", "bk1", "bk2"]
+    assert fas.decision_keys[0] == fas.decision_keys[1]
+    assert fas.decision_keys[1] != fas.decision_keys[2]
+    assert snap.next == ()
+
+
+async def test_a_different_choice_is_not_sent_when_the_unknown_attempt_was_recorded() -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("unknown", "down")
+    await _reply(graph, "1")
+    fas.decision_outcome = None
+    snap = await _reply(graph, "2")
+    assert [item["decisions"][0]["target"] for item in fas.decisions] == ["bk1", "bk1"]
+    assert fas.decision_keys[0] == fas.decision_keys[1]
+    assert snap.next == ()
+    assert "новый не отправлен" in snap.values["draft"]
 
 
 async def test_two_failed_answers_do_not_stack_the_reasons() -> None:

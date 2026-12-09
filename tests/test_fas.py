@@ -1376,6 +1376,7 @@ async def test_an_old_identical_record_alone_is_unknown_not_not_written() -> Non
     old = {**_EVENT, "seq": 3}
     outcome = await _after_snapshot(_DECISION, [old], [])
     assert (outcome.status, outcome.code) == ("unknown", "older_record")
+    assert outcome.states == ("older_unconfirmed",)
 
 
 async def test_no_matching_record_at_all_is_unknown() -> None:
@@ -2797,6 +2798,132 @@ async def test_a_duplicate_and_a_new_record_in_one_batch_are_recorded_together(
     fas, _ = _client(script)
     outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
     assert outcome.status == ("recorded_pending" if fresh_in_journal else "unknown")
+    if fresh_in_journal:
+        assert outcome.states == ("duplicate", "recorded")
+    assert len(_posts(script)) == 1
+
+
+async def test_a_confirmed_duplicate_next_to_an_older_record_keeps_both_states() -> None:
+    """Дубль подтверждён строкой сервиса, сосед — только старой записью: оба состояния видны."""
+    old_b = {**_EVENT_B, "seq": 2}
+    body = _duplicates_body(_duplicate(0, _ORIGINAL_Q, 1))
+    script = _dup_script("direct_503", body, _journal(_OLD_RECORD, old_b))
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
+    assert (outcome.status, outcome.code) == ("unknown", "older_record")
+    assert outcome.states == ("duplicate", "older_unconfirmed")
+    assert len(_posts(script)) == 1
+
+
+async def test_a_fresh_neighbor_without_a_snapshot_is_unknown_not_older() -> None:
+    """Без снимка свежую запись не с чем сравнить: это ``unknown``, не ``older``."""
+    fresh = {**_EVENT_B, "seq": 5}
+    body = _duplicates_body(_duplicate(0, _ORIGINAL_Q, 1))
+    script = (
+        _Script()
+        .push("GET", _DECISIONS, _problem(500, "snapshot_failed"), _journal(_OLD_RECORD, fresh))
+        .push("POST", _DECISIONS, _decision_problem(**body))
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
+    assert outcome.status == "unknown"
+    assert outcome.states == ("duplicate", "unknown")
+    assert len(_posts(script)) == 1
+
+
+async def test_a_duplicate_in_result_survives_a_bare_failed_poll() -> None:
+    """Ранний ``result.results`` с дублем не пропадает, если ``failed`` пришёл без строк."""
+    running = _decision_poll(
+        {"status": "running", "result": {"results": [_duplicate(0, _ORIGINAL_Q, 1)]}}
+    )
+    failed = _decision_poll(
+        {
+            "kind": "book.decisions",
+            "status": "failed",
+            "error": {"code": "decision_apply_failed", "status": 503},
+        }
+    )
+    script = (
+        _Script()
+        .push("GET", _DECISIONS, _journal(_OLD_RECORD), _journal(_OLD_RECORD))
+        .push("POST", _DECISIONS, httpx.Response(202, json={"id": "op-d"}))
+        .push("GET", _OP_DECISION, running, failed)
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert (outcome.status, outcome.code) == ("recorded_pending", "duplicate_recorded")
+    assert outcome.states == ("duplicate",)
+    assert len(_posts(script)) == 1
+
+
+async def test_a_later_poll_does_not_erase_a_seen_publication_failure() -> None:
+    rows = [_duplicate(0, _ORIGINAL_Q, 1)]
+    running = _decision_poll(
+        {
+            "status": "running",
+            "error": {"results": rows, "publication_status": "failed"},
+        }
+    )
+    failed = _decision_poll(
+        {
+            "kind": "book.decisions",
+            "status": "failed",
+            "error": {"code": "decision_apply_failed", "status": 503, "results": rows},
+        }
+    )
+    script = (
+        _Script()
+        .push("GET", _DECISIONS, _journal(_OLD_RECORD), _journal(_OLD_RECORD))
+        .push("POST", _DECISIONS, httpx.Response(202, json={"id": "op-d"}))
+        .push("GET", _OP_DECISION, running, failed)
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION], key="k-1")
+    assert outcome.status == "apply_failed"
+    assert outcome.states == ("duplicate",)
+    assert len(_posts(script)) == 1
+
+
+def _both_new() -> list[dict[str, Any]]:
+    return [{**_EVENT, "seq": 4}, {**_EVENT_B, "seq": 5}]
+
+
+async def test_a_broken_poll_keeps_states_when_the_journal_confirms_the_batch() -> None:
+    script = (
+        _Script()
+        .push("GET", _DECISIONS, _journal(), _journal(*_both_new()))
+        .push(
+            "POST",
+            _DECISIONS,
+            httpx.Response(202, json={"id": "op-d", "kind": "book.decisions"}),
+        )
+        .push("GET", _OP_DECISION, _problem(500, "poll_failed"))
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
+    assert outcome.status == "recorded_pending"
+    assert outcome.states == ("recorded", "recorded")
+    assert len(_posts(script)) == 1
+
+
+async def test_an_unnamed_success_keeps_states_the_journal_confirmed() -> None:
+    script = _unnamed_script(
+        _decision_poll({"status": "succeeded"}), _journal(), _journal(*_both_new())
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
+    assert (outcome.status, outcome.states) == ("recorded_pending", ("recorded", "recorded"))
+    assert len(_posts(script)) == 1
+
+
+async def test_a_failed_decision_operation_keeps_states_the_journal_confirmed() -> None:
+    script = _unnamed_script(
+        _failed_operation(publication_status="failed"), _journal(), _journal(*_both_new())
+    )
+    fas, _ = _client(script)
+    outcome = await fas.submit_decisions("u", "job-1", [_DECISION, _DECISION_B], key="k-1")
+    assert outcome.status == "apply_failed"
+    assert outcome.states == ("recorded", "recorded")
     assert len(_posts(script)) == 1
 
 

@@ -660,6 +660,8 @@ class FakeFas:
         self.error: FasError | None = None
         self.decision_error: FasError | None = None
         self.decision_outcome: DecisionOutcome | None = None
+        # Очередь исходов на следующие вызовы. ``None`` в очереди — обычное ``accepted``.
+        self.decision_script: list[DecisionOutcome | None] = []
         self.ratio_error_after_decision: FasError | None = None
         self.decision_keys: list[str] = []
         self.metric_ids_calls: list[str] = []
@@ -825,7 +827,11 @@ class FakeFas:
             raise self.decision_error
         self.decisions.append({"user": user, "job_id": job_id, "decisions": list(decisions)})
         self.decision_keys.append(key)
-        if self.decision_outcome is not None:
+        if self.decision_script:
+            scripted = self.decision_script.pop(0)
+            if scripted is not None:
+                return scripted
+        elif self.decision_outcome is not None:
             return self.decision_outcome
         self._decided = True
         self.analyses.update(self.after_decision)

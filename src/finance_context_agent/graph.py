@@ -2755,14 +2755,19 @@ def build_graph(
             decision["target"] if picked["kind"] == "set" else "-",
         )
         action = f"decision:{question_id}:{decision['target']}:{decision['value']}"
-        try:
-            outcome = await fas.submit_decisions(
-                owner,
-                job_id,
-                [decision],
-                key=_action_key(config, messages, action, job_id=job_id),
-            )
-        except FasError as exc:
+        pending_key = ask.pop("pending_key", None)
+        pending_decision = ask.pop("pending_decision", None)
+        fresh_key = _action_key(config, messages, action, job_id=job_id)
+        # После unknown тот же выбор повторяется тем же ключом. Другой выбор сначала
+        # выясняет исход сохранённой попытки и не уходит под её ключом (§7).
+        settled_other = False
+        outcome = None
+        key = fresh_key
+
+        async def send(body: dict[str, Any], idem_key: str) -> Any:
+            return await fas.submit_decisions(owner, job_id, [body], key=idem_key)
+
+        def on_send_error(exc: FasError) -> dict[str, Any]:
             if exc.status == 409 and exc.code == "binding_conflict":
                 logger.warning(
                     "fas decision conflict job_id=%s question_id=%s", job_id, question_id
@@ -2795,6 +2800,57 @@ def build_graph(
                 f"Сервис анализа отказал{_code_note(exc.code)}.",
                 log_reason="refused",
             )
+
+        def hold_previous(status: str, code: str | None) -> dict[str, Any]:
+            ask["pending_key"] = pending_key
+            ask["pending_decision"] = pending_decision
+            return kept_open(
+                "Не удалось проверить, записан ли предыдущий выбор. Новый выбор не отправлен.",
+                status,
+                code,
+            )
+
+        if isinstance(pending_key, str) and pending_key and pending_decision == decision:
+            key = pending_key
+        elif isinstance(pending_key, str) and pending_key and isinstance(pending_decision, dict):
+            try:
+                prior = await send(pending_decision, pending_key)
+            except FasError as exc:
+                if exc.status not in _PROVEN_REFUSALS and not (
+                    exc.status == 409 and exc.code == "binding_conflict"
+                ):
+                    return hold_previous(f"error_{exc.status}", exc.code)
+                return on_send_error(exc)
+            if prior.status == "unknown":
+                return hold_previous(prior.status, prior.code)
+            if prior.status in {"not_written", "busy", "rejected", "not_loaded"}:
+                logger.warning(
+                    "fas decision previous attempt absent job_id=%s status=%s code=%s",
+                    job_id,
+                    prior.status,
+                    prior.code or "-",
+                )
+            elif prior.status in {"accepted", "recorded_pending", "apply_failed"}:
+                logger.warning(
+                    "fas decision previous attempt settled job_id=%s status=%s code=%s",
+                    job_id,
+                    prior.status,
+                    prior.code or "-",
+                )
+                settled_other = True
+                outcome = prior
+            else:
+                return hold_previous(prior.status, prior.code)
+        try:
+            if outcome is None:
+                outcome = await send(decision, key)
+        except FasError as exc:
+            return on_send_error(exc)
+
+        def note_settled(text: str) -> str:
+            if not settled_other:
+                return text
+            return f"Предыдущий выбор уже записан, новый не отправлен. {text}"
         if outcome.status == "rejected":
             if outcome.code in _AGENT_FAULT_CODES:
                 logger.error(
@@ -2842,20 +2898,21 @@ def build_graph(
             return kept_open("Выбор не записан. Ответьте ещё раз.", outcome.status, outcome.code)
         if outcome.status == "apply_failed":
             return closed(
-                "Выбор записан, но пересчёт книги завершился ошибкой.",
+                note_settled("Выбор записан, но пересчёт книги завершился ошибкой."),
                 gaps=[f"recompute_failed:{metric}"],
                 reason="apply_failed",
             )
         if outcome.status == "recorded_pending":
             return closed(
-                "Выбор записан. Завершение пересчёта пока не подтверждено.",
+                note_settled("Выбор записан. Завершение пересчёта пока не подтверждено."),
                 gaps=[f"recompute_pending:{metric}"],
                 reason="apply_pending",
             )
         if outcome.status == "unknown":
+            ask["pending_key"] = key
+            ask["pending_decision"] = decision
             return kept_open(
-                "Не удалось проверить, записан ли выбор. "
-                "Ответьте ещё раз: повтор не задвоит решение.",
+                "Не удалось проверить, записан ли выбор.",
                 outcome.status,
                 outcome.code,
             )
@@ -2892,7 +2949,7 @@ def build_graph(
                 exc.code or "-",
             )
             reply = closed(
-                f"Выбор записан. {exc.text}",
+                note_settled(f"Выбор записан. {exc.text}"),
                 exc.gaps,
                 exc.labels,
                 reason="recompute_failed",
@@ -2912,7 +2969,10 @@ def build_graph(
                 metric=metric,
             )
             reply = closed(
-                text, [f"recompute_failed:{metric}"], labels, reason="recompute_failed"
+                note_settled(text),
+                [f"recompute_failed:{metric}"],
+                labels,
+                reason="recompute_failed",
             )
             # Анализа нет, а книга после решения уже другая: старые предупреждения не к месту.
             reply["warnings"] = _drop_metric_warnings(
@@ -2935,6 +2995,8 @@ def build_graph(
             owner=owner,
             config=config,
         )
+        if settled_other and isinstance(payload.get("draft"), str):
+            payload["draft"] = note_settled(str(payload["draft"]))
         return {
             **done,
             **payload,
