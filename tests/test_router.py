@@ -141,6 +141,20 @@ def _ranker(*route_args: Any, **route_kwargs: Any) -> FakeRanker:
     return FakeRanker().push("books", BOOKS).push_route(*route_args, **route_kwargs)
 
 
+async def test_value_and_explicit_sources_are_not_silently_reported_complete() -> None:
+    fas = _fas()
+    fas.trace_error = FasError(500, "internal")
+    ranker = _ranker("metric", metric="dscr", then="none")
+    graph = _graph(ranker, fas=fas)
+    snap = await _ask(graph, "Покажи DSCR за 2016 и укажи, из каких ячеек он получился")
+
+    # The value is grounded, but the analysis service did not supply the requested trace.
+    assert "1.88" in snap.values["draft"]
+    assert [call["metric"] for call in fas.trace_calls] == ["dscr"]
+    assert "why_trace_failed:dscr" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+
+
 def _router_calls(ranker: FakeRanker) -> list[dict[str, Any]]:
     return [call for call in ranker.calls if "kind" in call.get("questions", {})]
 
@@ -189,6 +203,76 @@ async def test_the_row_kind_reads_the_row() -> None:
     snap = await _ask(_graph(ranker, parser=_traffic_parser()), "Покажи Traffic Evolution")
     assert "1000" in snap.values["draft"]
     assert len(_router_calls(ranker)) == 1
+
+
+@pytest.mark.parametrize("with_formula", [True, False])
+async def test_row_value_and_formula_are_independently_reported(
+    with_formula: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ranker = _ranker("row")
+    choose = ranker.choose
+
+    async def choose_formula(state: str, criteria: dict[str, str], **kwargs: Any) -> Choice:
+        for key in ("structure", "value_and_formula"):
+            if key in criteria:
+                ranker.push(key, {key: 0.95})
+                break
+        return await choose(state, criteria, **kwargs)
+
+    monkeypatch.setattr(ranker, "choose", choose_formula)
+    parser = _traffic_parser()
+    expected_formula = "=C17*D17"
+    if with_formula:
+        parser.observations[(JOB, "traffic")][0]["formula"] = {
+            "text": expected_formula,
+            "class": "same_period",
+            "precedents": [],
+        }
+
+    snap = await _ask(
+        _graph(ranker, parser=parser), "Покажи значение Traffic Evolution за 2015 и формулу"
+    )
+
+    assert "1000" in snap.values["draft"]
+    assert (expected_formula in snap.values["draft"]) is with_formula
+    assert ("row_formula_unconfirmed" in snap.values["gaps"]) is not with_formula
+    assert snap.values["satisfactory"] is with_formula
+
+
+@pytest.mark.parametrize("sources", ["complete", "missing", "partial"])
+async def test_row_value_and_cells_use_the_same_period(sources: str) -> None:
+    parser = _traffic_parser()
+    item = parser.observations[(JOB, "traffic")][0]
+    item["formula"] = {"class": None, "precedents": [], "precedents_total": 0}
+    if sources != "missing":
+        item["formula"] = {
+            "text": "=Inputs!C17" if sources == "complete" else "=Inputs!C17+D17",
+            "class": "same_period",
+            "precedents": [{"label": "Объём", "cell": "Inputs!C17", "depth": 1}],
+            "precedents_total": 1 if sources == "complete" else 2,
+        }
+    ranker = _ranker("row")
+    choose = ranker.choose
+
+    async def choose_cells(state: str, criteria: dict[str, str], **kwargs: Any) -> Choice:
+        # Вид показа называет CLM, а не слова вопроса: «структура», затем «значение и ячейки».
+        for key in ("structure", "value_and_cells"):
+            if key in criteria:
+                ranker.push(key, {key: 0.95})
+                break
+        return await choose(state, criteria, **kwargs)
+
+    ranker.choose = choose_cells  # type: ignore[method-assign]
+    graph = _graph(ranker, parser=parser)
+    snap = await _ask(
+        graph, "Покажи значение Traffic Evolution за 2015 и из каких ячеек оно получилось"
+    )
+    text = snap.values["draft"]
+    assert "1000" in text
+    assert ("| Inputs!C17 |" in text) is (sources != "missing")
+    assert ("row_sources_unconfirmed" in snap.values["gaps"]) is (sources != "complete")
+    assert snap.values["satisfactory"] is (sources == "complete")
+    assert parser.trace_calls == []
 
 
 async def test_the_row_kind_without_a_row_says_so() -> None:
@@ -332,7 +416,7 @@ async def test_the_metric_kind_gives_the_table_and_drops_an_extra_metric_nobody_
     # outside, роутер, шаг цикла «какой ещё» и проверка «назван ли ICR»: внутри хода метрики
     # CLM больше не спрашивают.
     assert len(ranker.calls) == 4
-    assert set(_router_calls(ranker)[0]["questions"]) == {"kind", "then", "metric"}
+    assert set(_router_calls(ranker)[0]["questions"]) == {"kind", "then", "operation", "metric"}
     assert set(ranker.calls[2]["questions"]) == {"more"}
     assert set(ranker.calls[3]["questions"]) == {"named_more_1"}
     assert model.seen == []
@@ -499,7 +583,7 @@ async def test_a_label_from_the_path_menu_is_a_choice() -> None:
 
 async def test_other_text_from_the_path_menu_is_a_new_question() -> None:
     ranker = _ranker("metric", kind_probabilities=_UNSURE).push("books", BOOKS)
-    ranker.push_route("other")
+    ranker.push_answers({"follow": ("no", {"no": 0.9})}).push_route("other")
     model = ScriptedModel().push_text("Здравствуйте.")
     graph = _graph(ranker, model=model)
     await _ask(graph, "Странный вопрос")
@@ -518,16 +602,17 @@ async def test_the_path_menu_survives_a_new_graph_on_the_same_checkpointer() -> 
     assert "1000" in snap.values["draft"]
 
 
-async def test_a_clm_failure_falls_back_to_the_word_rules(
+async def test_a_clm_timeout_reports_route_unavailability(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     ranker = FakeRanker().push("books", BOOKS).fail()
-    model = ScriptedModel().push_text("Кратко о книге.")
+    model = ScriptedModel()
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(_graph(ranker, model=model, parser=_brief_parser()), "Дай саммари")
-    assert any(step.get("name") == "book_brief" for step in snap.values["steps"])
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert "router failed error=ModelError:boom fallback=rules" in warnings
+    assert not any(step.get("name") == "book_brief" for step in snap.values["steps"])
+    assert snap.values["satisfactory"] is False
+    assert snap.values["gaps"] == ["clm_unavailable:route"]
+    assert "clm unavailable step=route status=None" in _warnings(caplog)
 
 
 async def test_no_leader_among_kinds_and_no_menu_falls_back_to_the_rules(
@@ -566,7 +651,7 @@ async def test_without_the_analysis_service_the_router_asks_no_metric_question(
     model = ScriptedModel().push_text("перевод")
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(_graph(ranker, model=model), "Какой DSCR?")
-    assert set(_router_calls(ranker)[0]["questions"]) == {"kind", "then"}
+    assert set(_router_calls(ranker)[0]["questions"]) == {"kind", "then", "operation"}
     assert snap.values["draft"].startswith("Не понял, какую строку")
     assert "router path=metric reason=no_metrics" in _lines(caplog)
 
@@ -580,7 +665,7 @@ async def test_a_broken_metric_catalog_leaves_the_router_without_metric_question
     model = ScriptedModel().push_text("перевод")
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         await _ask(_graph(ranker, model=model, fas=fas), "Какой DSCR?")
-    assert set(_router_calls(ranker)[0]["questions"]) == {"kind", "then"}
+    assert set(_router_calls(ranker)[0]["questions"]) == {"kind", "then", "operation"}
     assert "metric catalog unavailable status=429 code=rate_limited" in _lines(caplog)
 
 
@@ -614,7 +699,7 @@ async def test_a_long_catalog_is_split_into_parts_for_both_metric_questions() ->
     snap = await _ask(_graph(ranker, fas=fas), "m03 и ещё показатель про последнюю метрику")
     first = _router_calls(ranker)[0]
     second = next(c for c in ranker.calls if set(c.get("questions", {})) == {"metric"})
-    assert set(first["questions"]) == {"kind", "then", "metric_1", "metric_2"}
+    assert set(first["questions"]) == {"kind", "then", "operation", "metric_1", "metric_2"}
     assert all(len(options) <= 26 for options in first["questions"].values())
     assert set(second["questions"]) == {"metric"}
     more = [
@@ -826,7 +911,7 @@ async def test_a_path_chosen_from_the_menu_does_not_outlive_a_failed_turn() -> N
     await _ask(graph, "Покажи Traffic Evolution")
     with pytest.raises(FasError):
         await _reply(graph, "1")
-    ranker.push("books", BOOKS).push_route("other")
+    ranker.push("books", BOOKS).push_answers({"follow": ("no", {"no": 0.9})}).push_route("other")
     snap = await _ask(graph, "Покажи Traffic Evolution")
     assert snap.values["draft"] == "Здравствуйте."
     # Запросы роутера (с вопросом «then»): первый ход и новый ход. Принудительный путь
@@ -1206,6 +1291,9 @@ async def test_a_pause_saved_without_the_new_fields_continues_as_before() -> Non
     }
     await graph.aupdate_state(run_config("t"), {"ask": ask})
     snap = await _reply(graph, "1")
+    # Вторая часть потеряна молча (пауза не несёт её): это названо, ответ не полный.
+    assert snap.values["satisfactory"] is False
+    assert snap.values["gaps"] == ["plan_unmet:icr:part"]
     assert snap.values["draft"].startswith("dscr\n\n| Период | Значение |")
     assert "icr\n\n|" not in snap.values["draft"]
     assert len(fas.ratio_calls) == 1
@@ -1238,7 +1326,8 @@ class _RulesRanker(FakeRanker):
         return Choice("books", dict(BOOKS))
 
     async def choose_many(self, state, questions):
-        if "row" in questions:
+        if "row" in questions or "verify" in questions:
+            # Строка по смыслу: единственная подпись идёт сразу в ``verify``, без ``row``.
             raise ModelError("row meaning not scripted")
         shown = {name: dict(item[1]) for name, item in questions.items()}
         self.calls.append({"state": state, "questions": shown})
@@ -1567,7 +1656,8 @@ async def test_a_service_question_answered_without_the_fields_continues_as_befor
     await _ask(graph, "Какой NPV и IRR за 2016?")
     snap = await _reply(graph, "1")
     ask = {k: v for k, v in snap.values["ask"].items() if k not in ("then", "metrics")}
-    await graph.aupdate_state(run_config("t"), {"ask": ask})
+    # Пауза старого формата: плана хода в чекпоинте нет, вторую часть она не называла.
+    await graph.aupdate_state(run_config("t"), {"ask": ask, "plan": None})
     snap = await _reply(graph, "1")
     assert snap.values["draft"].startswith("npv\n\n| Период | Значение |")
     assert "irr\n\n|" not in snap.values["draft"]

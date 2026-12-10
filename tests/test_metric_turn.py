@@ -647,7 +647,8 @@ async def test_a_metric_without_a_definition_in_the_catalog_is_left_out() -> Non
     fas.metrics["icr"]["definition"] = ""
     ranker = _ranker()
     snap = await _turn(_graph(fas, ranker), "Какой DSCR?")
-    assert list(ranker.calls[1]["criteria"]) == ["dscr"]
+    # Остался один показатель без определения «icr» — вопрос ``metric`` с двумя не ушёл бы.
+    assert "metric" not in ranker.calls[1]["questions"]
     assert "| 2015 |" in snap.values["draft"]
 
 

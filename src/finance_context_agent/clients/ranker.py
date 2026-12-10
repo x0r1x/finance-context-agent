@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -161,7 +163,14 @@ class RankerClient:
             }
         except ModelError as exc:
             logger.warning(
-                "ranker choose_many failed questions=%s error=%s", "+".join(questions), exc
+                "ranker choose_many failed questions=%s options=%s type=%s status=%s "
+                "error=%s detail=%s",
+                "+".join(questions),
+                ",".join(str(len(criteria)) for _text, criteria in questions.values()),
+                type(exc).__name__,
+                getattr(exc, "status", None),
+                exc,
+                _detail(exc),
             )
             raise
         logger.info("ranker post %s %s", self._url, "+".join(questions))
@@ -187,6 +196,38 @@ class RankerClient:
             raise ModelError(
                 "ranker bad json", status=response.status_code, body=response.text[:300]
             ) from exc
+
+
+_SAFE = re.compile(r"[\w.\-]{1,40}")
+
+
+def _safe(value: Any) -> str:
+    """Короткий структурный токен (имя типа, кода, поля); свободный текст не пропускаем."""
+    text = str(value)
+    return text if _SAFE.fullmatch(text) else "?"
+
+
+def _detail(exc: ModelError) -> str:
+    """Структура тела отказа для лога: ``type``, ``code``, ``detail[].type`` и ``loc``.
+
+    Тело 422 у pydantic и vLLM может повторять запрос, а в нём вопрос пользователя, поэтому
+    свободный текст не логируем. Не JSON (или обрезанный) — только длина.
+    """
+    body = str(getattr(exc, "body", "") or "")
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return f"non_json len={len(body)}"
+    if not isinstance(data, dict):
+        return f"json_{type(data).__name__} len={len(body)}"
+    parts = [f"{key}={_safe(data[key])}" for key in ("type", "code") if key in data]
+    items = data.get("detail")
+    for item in (items if isinstance(items, list) else [])[:5]:
+        if isinstance(item, dict):
+            loc = item.get("loc")
+            where = ".".join(_safe(x) for x in loc[:6]) if isinstance(loc, list) else "-"
+            parts.append(f"detail={_safe(item.get('type', '-'))}@{where}")
+    return " ".join(parts) or f"json_keys={','.join(_safe(k) for k in list(data)[:8])}"
 
 
 def decide_margin(

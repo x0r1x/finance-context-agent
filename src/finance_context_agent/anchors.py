@@ -22,6 +22,7 @@ from typing import Any
 
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.ranker import MAX_OPTIONS, Margins, decide_margin
+from finance_context_agent.periods import YEAR
 from finance_context_agent.select import without_file_names
 
 logger = logging.getLogger(__name__)
@@ -189,6 +190,8 @@ async def choose_anchor(
     margins: Margins,
     cache: OrderedDict[tuple[str, str, tuple[str, ...]], AnchorChoice] | None = None,
     model: str = "",
+    *,
+    on_error: Callable[[ModelError], None] | None = None,
 ) -> AnchorChoice:
     """Какую точку называет фраза: один запрос CLM, варианты — точки книги и «никакой».
 
@@ -205,7 +208,7 @@ async def choose_anchor(
         cache.move_to_end(signature)
         logger.info("period anchor cached status=%s", cache[signature].status)
         return cache[signature]
-    choice = await _choose_anchor(ranker, question, anchors, margins)
+    choice = await _choose_anchor(ranker, question, anchors, margins, on_error)
     if cache is not None and choice.status == "chosen":
         cache[signature] = choice
         if len(cache) > CACHE_LIMIT:
@@ -215,7 +218,8 @@ async def choose_anchor(
 
 
 async def _choose_anchor(
-    ranker: Any, question: str, anchors: list[Anchor], margins: Margins
+    ranker: Any, question: str, anchors: list[Anchor], margins: Margins,
+    on_error: Callable[[ModelError], None] | None,
 ) -> AnchorChoice:
     if not anchors:
         logger.info("period anchor none reason=no_anchors_in_book")
@@ -232,6 +236,8 @@ async def _choose_anchor(
         )
         probabilities = dict(answers[ANCHOR_QUESTION].probabilities)
     except ModelError as exc:
+        if on_error is not None:
+            on_error(exc)
         logger.warning(
             "period anchor failed reason=clm error=%s", type(exc.__cause__ or exc).__name__
         )
@@ -274,18 +280,20 @@ _NUM_WORDS = (
 _NOUN = r"(?:год\w*|лет|период\w*|месяц\w*|квартал\w*|полугоди\w*|недел\w*)"
 _EN_NOUN = r"(?:year|period|month|quarter|week)s?"
 _ORD = r"(?:перв\w+|последн\w+|втор\w+|трет\w+|четв[её]рт\w+|пят\w+|\d+-?[йоеюя]\w*)"
+# Число перед существительным периода: год («за 2024 год») — это дата, а не количество периодов.
+_COUNT_NUM = rf"(?!{YEAR}(?!\d))\d+"
 _PERIOD_WORDS = re.compile(
     rf"(?<!\w)(?:"
     rf"{_ORD}\s+(?:\w+\s+)?{_NOUN}"
     rf"|(?:весь|вс[её]|вся|всю|всей)\s+(?:\w+\s+)?(?:время|период\w*|срок\w*|прогноз\w*|горизонт\w*|ряд\w*)"
     rf"|(?:за|на|в\s+течение|на\s+протяжении)\s+срок\w*(?:\s+(?:кредит|займ|ссуд|проект|жизни|"
     rf"погашен|аренд)\w*)?"
-    rf"|(?:начал\w+|начин\w+|конец|конц\w+|окончани\w+|завершени\w+)\s+(?:\w+\s+)?"
+    rf"|(?:начал\w+|начин\w+|конец|конц\w+|окончани\w+|завершени\w+)\s+(?:(?!{YEAR}(?!\d))\w+\s+)?"
     rf"(?:строй\w+|строительств\w+|эксплуатац\w+|погашени\w+|кредит\w*|проект\w*|прогноз\w*|"
     rf"{_NOUN})"
     rf"|{_NOUN}\s+(?:выхода|рвэ|запуска|ввода|погашени\w+|начала|окончани\w+|закрыти\w+|"
     rf"завершени\w+)"
-    rf"|(?:за|на|в\s+течение|на\s+протяжении)\s+(?:\d+|{_NUM_WORDS})\s+{_NOUN}"
+    rf"|(?:за|на|в\s+течение|на\s+протяжении)\s+(?:{_COUNT_NUM}|{_NUM_WORDS})\s+{_NOUN}"
     rf"|(?:first|last|final|second|third|\d+(?:st|nd|rd|th))\s+(?:\w+\s+)?{_EN_NOUN}"
     rf"|(?:whole|entire|full|all)\s+(?:\w+\s+)?(?:forecast|term|period|horizon|time)"
     rf"|(?:end|start|beginning)\s+of\s+(?:the\s+)?\w+"
@@ -293,6 +301,11 @@ _PERIOD_WORDS = re.compile(
     rf")(?!\w)",
     re.IGNORECASE,
 )
+
+
+def period_phrase_spans(question: str) -> list[tuple[int, int]]:
+    """Отрезки слов периода («первый год», «весь срок») в вопросе, без хвоста окна."""
+    return [(m.start(), m.end()) for m in _PERIOD_WORDS.finditer(question)]
 
 
 def period_phrases(question: str) -> list[str]:
@@ -318,7 +331,8 @@ def _window(question: str, match: re.Match[str]) -> str:
     tail = re.split(r"[,;.?!:()]", question[match.end():], maxsplit=1)[0].split()
     words = [match.group(0)]
     for word in tail[:3]:
-        if word.casefold() in _PHRASE_STOP:
+        # Календарный год в хвосте — уже не слова периода, а дата другой части вопроса.
+        if word.casefold() in _PHRASE_STOP or re.fullmatch(YEAR, word):
             break
         words.append(word)
     return " ".join(" ".join(words).casefold().split())
@@ -347,7 +361,7 @@ _COUNTS = {
 }
 _COUNT_RE = re.compile(
     rf"(?<!\w)(?P<side>последни\w+|перв\w+(?=\s+(?:\d+|{_NUM_WORDS})\s)|за|first|last)?\s*"
-    rf"(?P<n>\d+|{_NUM_WORDS})\s+{_NOUN}(?!\w)",
+    rf"(?P<n>{_COUNT_NUM}|{_NUM_WORDS})\s+{_NOUN}(?!\w)",
     re.IGNORECASE,
 )
 _ORDINAL_RE = re.compile(

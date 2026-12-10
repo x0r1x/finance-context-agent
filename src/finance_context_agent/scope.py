@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from finance_context_agent.clients.llm import ModelError
@@ -30,13 +31,15 @@ def topic_query(question: str, book_name: str, prior: str) -> str:
 
 _BOOKS = (
     "Открыть файл, список файлов, саммари, подпись строки, ячейка, "
-    "расчёт по кэшу, продолжение этой работы или короткое приветствие."
+    "расчёт по данным книги (разность, отношение, сравнение), "
+    "продолжение этой работы или короткое приветствие."
 )
-_OTHER = "Арифметика, погода и посторонний разговор."
+_OTHER = "Арифметика вне книги (например, сколько будет 2+2), погода и посторонний разговор."
 
 
 async def outside(
-    ranker: Any, question: str, book_name: str, prior: str, *, margins: Margins
+    ranker: Any, question: str, book_name: str, prior: str, *, margins: Margins,
+    on_error: Callable[[ModelError], None] | None = None,
 ) -> bool:
     """True only when CLM takes ``other``. A miss or a failure stays inside."""
     if ranker is None:
@@ -44,7 +47,9 @@ async def outside(
     criteria = {"books": _BOOKS, "other": _OTHER}
     try:
         choice = await ranker.choose(topic_query(question, book_name, prior), criteria)
-    except ModelError:
+    except ModelError as exc:
+        if on_error is not None:
+            on_error(exc)
         return False
     decision = decide_margin(
         choice.probabilities, set(criteria), menu_open=False, margins=margins

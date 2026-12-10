@@ -457,7 +457,7 @@ async def test_a_ratio_cites_both_inputs() -> None:
         )
         .push_text("В Y5 EBITDA 10, в Y10 EBITDA 20, отношение 2.")
     )
-    snap = await _turn(_graph(parser, model), "Посчитай отношение EBITDA в Y10 к EBITDA в Y5.")
+    snap = await _turn(_graph(parser, model), "Посчитай частное EBITDA в Y10 и EBITDA в Y5.")
     assert "2" in snap.values["draft"]
     pairs = {(item["period_id"], item["value"]) for item in snap.values["citations"]}
     assert pairs == {("Y5", "10"), ("Y10", "20")}
@@ -653,8 +653,9 @@ async def test_the_verdict_is_logged_without_the_numbers_of_the_answer(
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _turn(_graph(FakeParser(), model), "Какой EBITDA?")
     assert snap.values["satisfactory"] is False
-    assert "check verdict satisfactory=False gaps=1 gap_kinds=number" in caplog.text
-    assert "7777" not in caplog.text
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "check verdict satisfactory=False gaps=1 gap_kinds=number" in messages
+    assert "7777" not in messages
 
 
 @pytest.mark.asyncio
@@ -670,6 +671,7 @@ async def test_an_outside_turn_drops_the_gaps_of_the_replaced_text(
             "draft": "Будет 4.",
             "outside": True,
             "gaps": ["missing_input:cfads"],
+            "prior_context": {"confirmed": {"job_id": "job-1", "question": "Покажи Альфу"}},
         },
         as_node="model",
     )
@@ -681,6 +683,8 @@ async def test_an_outside_turn_drops_the_gaps_of_the_replaced_text(
     assert snap.values["gaps"] == ["missing_input:cfads"]
     assert snap.values["satisfactory"] is False
     assert "check answer replaced reason=outside_with_numbers" in caplog.text
+    assert snap.values["prior_context"] == {}
+    assert "prior context dropped reason=outside" in caplog.text
 
 @pytest.mark.asyncio
 async def test_the_next_turn_sees_the_open_book() -> None:
@@ -977,7 +981,7 @@ async def test_several_summary_files_are_named_when_the_ranker_misses() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_ranker_error_on_several_files_names_them() -> None:
+async def test_a_scope_ranker_error_does_not_guess_between_files() -> None:
     parser = _brief_parser()
     parser.jobs = [
         {"job_id": "a", "source_filename": "packt-project-finance.xlsx"},
@@ -991,7 +995,7 @@ async def test_a_ranker_error_on_several_files_names_them() -> None:
         job=None,
     )
     assert model.seen == []
-    assert snap.values["draft"] == "packt-project-finance.xlsx, rvi-project-finance.xlsx"
+    assert snap.values["gaps"] == ["clm_unavailable:scope"]
 
 
 def _two_rows() -> FakeParser:
@@ -3713,3 +3717,68 @@ async def test_axes_memo_does_not_survive_into_the_next_turn() -> None:
     parser.axes = _forecast("Y1", "Y2", "Y3")
     await _turn(graph, "Выведи мне Capex", thread="t-2")
     assert parser.axes_calls > first
+
+
+@pytest.mark.asyncio
+async def test_scope_refusal_cannot_be_a_complete_book_answer() -> None:
+    ranker = FakeRanker().push("other", {"other": 0.99, "books": 0.01})
+    snap = await _turn(_graph(FakeParser(), ScriptedModel(), ranker), "Сравни А и Б.")
+    assert snap.values["draft"] == SCOPE_REPLY
+    assert snap.values["satisfactory"] is False
+    assert "answer_generic_refusal" in snap.values["gaps"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [None, 408, 422, 502])
+async def test_scope_model_failure_is_not_an_out_of_scope_answer(
+    caplog: pytest.LogCaptureFixture, status: int | None,
+) -> None:
+    class BrokenScopeRanker(FakeRanker):
+        async def choose(self, *args, **kwargs):
+            raise ModelError("upstream failure", status=status)
+
+    ranker = BrokenScopeRanker()
+    snap = await _turn(_graph(FakeParser(), ScriptedModel(), ranker), "Выручка за 2030?")
+    assert snap.values["satisfactory"] is False
+    assert "clm_unavailable:scope" in snap.values["gaps"]
+    assert snap.values["draft"] != SCOPE_REPLY
+    assert "clm unavailable step=scope" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_row_selection_502_survives_the_fallback() -> None:
+    from finance_context_agent.clients.llm import ModelError
+
+    class BrokenRowRanker(FakeRanker):
+        async def choose_many(self, *args, **kwargs):
+            raise ModelError("upstream unavailable", status=502)
+
+    parser = _two_rows()
+    model = ScriptedModel().push_text("Сведения неизвестны.")
+    snap = await _turn(_graph(parser, model, BrokenRowRanker()), "Какое отношение?")
+    assert "clm_unavailable:row_choice" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert "Сервис выбора недоступен" in snap.values["draft"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_empty_path_does_not_close_a_recognized_operation() -> None:
+    from finance_context_agent.coverage import TurnPlan
+
+    graph = _graph(FakeParser(), ScriptedModel())
+    config = run_config("empty-operation-path")
+    question = "Посчитай разность за 2030."
+    await graph.aupdate_state(
+        config,
+        {
+            **new_turn_input(question, "job-1"),
+            "draft": "Не могу ответить.",
+            "plan": TurnPlan(operations=["diff"], period=True).to_state(),
+        },
+        as_node="model",
+    )
+    await graph.ainvoke(None, config, durability="sync")
+    state = (await graph.aget_state(config)).values
+    assert state["satisfactory"] is False
+    assert "answer_generic_refusal" in state["gaps"]
+    assert any(gap.startswith("plan_unmet:") for gap in state["gaps"])

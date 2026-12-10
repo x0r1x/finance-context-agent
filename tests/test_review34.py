@@ -223,7 +223,7 @@ async def test_the_menu_resumes_with_the_router_on_and_off() -> None:
     # Продолжение не зависит от флага роутера: пауза строки не идёт через ``route``.
     for router in (True, False):
         ranker = router_ranker("row") if router else FakeRanker().push("books", BOOKS)
-        ranker.push_answers(_pick("Traffic Evolution")).push_answers(_verify(0.4))
+        ranker.push_answers(_verify(0.4))
         ranker.push("values", _VALUES)
         graph = router_graph(ranker, parser=_traffic(), router=router)
         paused = await router_ask(graph, "что-то про трафик")
@@ -234,7 +234,7 @@ async def test_the_menu_resumes_with_the_router_on_and_off() -> None:
 
 async def test_an_asked_row_is_a_prior_turn_only_after_the_yes() -> None:
     ranker = router_ranker("row")
-    ranker.push_answers(_pick("Traffic Evolution")).push_answers(_verify(0.4))
+    ranker.push_answers(_verify(0.4))
     ranker.push("values", _VALUES)
     graph = router_graph(ranker, parser=_traffic())
     paused = await router_ask(graph, "что-то про трафик")
@@ -249,7 +249,7 @@ async def test_the_words_ask_resumes_the_mode_it_did_not_answer() -> None:
     # «Почему» про строку без трассы ушло в ход строки и встало на «Вы про строку?»: после «да»
     # ответ говорит, что «почему» не разобрано, как и без паузы.
     ranker = router_ranker("why")
-    ranker.push_answers(_pick("Traffic Evolution")).push_answers(_verify(0.4))
+    ranker.push_answers(_verify(0.4))
     ranker.push("values", _VALUES)
     graph = router_graph(ranker, parser=_traffic())
     paused = await router_ask(graph, "почему про трафик так")
@@ -469,7 +469,9 @@ async def _second_turn(*, menu: bool, follow: float) -> tuple[Any, FakeRanker]:
         ranker.push_route("metric", kind_probabilities=_UNSURE)
     else:
         ranker.push_route("row")
-    ranker.push_answers(_BASE).push_answers(_YES).push("values", _VALUES)
+    if follow < 0.2:
+        # Прошлый ход не продолжен: вопрос без контекста, строка ищется по смыслу.
+        ranker.push_answers(_BASE).push_answers(_YES).push("values", _VALUES)
     snap = await router_ask(graph, "А за 2015?")
     if menu:
         assert snap.next == ("ask_user",)
@@ -482,9 +484,8 @@ async def test_a_row_chosen_in_the_menu_is_searched_with_the_same_prior_as_witho
 ) -> None:
     _snap, with_menu = await _second_turn(menu=True, follow=0.6)
     _snap, without = await _second_turn(menu=False, follow=0.6)
-    shown = _meaning_states(without)
-    assert len(shown) == 2 and "Прошлый вопрос: «Покажи Base rate»" in shown[0]
-    assert _meaning_states(with_menu) == shown
+    # Контекст достроил вопрос («Покажи Base rate за 2015»): строка названа, смысл не угадывается.
+    assert _meaning_states(without) == [] and _meaning_states(with_menu) == []
     assert "menu resume prior=kept kind=route_pick" in _infos(caplog)
 
 
@@ -522,11 +523,11 @@ async def test_a_declined_metric_menu_keeps_the_prior_for_the_row_turn() -> None
     assert paused.next == ("ask_user",)
     assert paused.values["ask"]["kind"] == "metric_pick"
     # После «0» тема проверяется заново, затем идёт ход строки.
-    ranker.push("books", BOOKS).push_answers(_BASE).push_answers(_YES).push("values", _VALUES)
+    ranker.push("books", BOOKS)
     snap = await router_reply(graph, "0")
-    states = _meaning_states(ranker)
-    assert len(states) == 2
-    assert all("Прошлый вопрос: «Покажи Base rate»" in state for state in states)
+    # Ход строки идёт по вопросу, достроенному из контекста («Покажи Base rate за 2015»): строка
+    # названа дословно, смысл CLM не угадывает.
+    assert _meaning_states(ranker) == []
     assert "Base rate" in snap.values["draft"] or "7" in snap.values["draft"]
 
 
@@ -673,7 +674,7 @@ async def test_a_declined_row_menu_names_the_mode_it_did_not_answer(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     ranker = router_ranker("why")
-    ranker.push_answers(_pick("Traffic Evolution")).push_answers(_verify(0.4))
+    ranker.push_answers(_verify(0.4))
     graph = router_graph(ranker, parser=_traffic())
     paused = await router_ask(graph, "почему про трафик так")
     assert paused.values["ask"]["kind"] == "row_verify"
@@ -688,11 +689,11 @@ async def test_a_new_question_after_the_row_menu_logs_the_lost_second_part(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     ranker = router_ranker("why")
-    ranker.push_answers(_pick("Traffic Evolution")).push_answers(_verify(0.4))
+    ranker.push_answers(_verify(0.4))
     model = ScriptedModel().push_text("Здравствуйте.")
     graph = router_graph(ranker, parser=_traffic(), model=model)
     await router_ask(graph, "почему про трафик так")
-    ranker.push("books", BOOKS).push_route("other")
+    ranker.push("books", BOOKS).push_answers({"follow": ("no", {"no": 0.9})}).push_route("other")
     await router_reply(graph, "Привет")
     assert "row verify second part lost reason=not_a_choice parts=why" in _warns(caplog)
 
@@ -716,7 +717,8 @@ async def test_a_row_missing_after_the_yes_is_searched_with_the_kept_prior() -> 
     graph = router_graph(ranker, parser=parser)
     await _first_turn(graph)
     ranker.calls.clear()
-    ranker.push("books", BOOKS).push_answers(_follow(0.6)).push_route("row")
+    ranker.push("books", BOOKS).push_answers(_follow(0.6))
+    ranker.push_route("row")
     ranker.push_answers({"row": ("Special rate", {"Special rate": 0.9})})
     ranker.push_answers({"verify": ("yes", {"yes": 0.4, "no": 0.6})})
     paused = await router_ask(graph, "А специальная?")
@@ -733,7 +735,6 @@ def _metric_book_ranker(probs: dict[str, float]) -> FakeRanker:
     from tests.test_metric_turn import _ranker as metric_ranker
 
     ranker = metric_ranker("dscr", probs)
-    ranker.push_answers(_pick("Traffic Evolution"))
     ranker.push_answers(_verify(0.4))
     return ranker
 

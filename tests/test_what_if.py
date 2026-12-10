@@ -125,7 +125,7 @@ async def test_a_new_question_after_the_menu_starts_clean() -> None:
         {"configurable": {"thread_id": "t"}, "recursion_limit": 40},
         durability="sync",
     )
-    ranker.push("books", BOOKS).push_route("row")
+    ranker.push("books", BOOKS).push_answers({"follow": ("no", {"no": 0.9})}).push_route("row")
     snap = await _reply(graph, "Покажи Traffic Evolution")
     assert snap.values.get("what_if") is False
     assert WHAT_IF_NOTE not in snap.values["draft"]

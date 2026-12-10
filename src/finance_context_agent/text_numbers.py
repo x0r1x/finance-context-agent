@@ -21,6 +21,16 @@ def scale_display(scale: str) -> str:
     return f"{words[1]}."
 
 
+_SCALE_DIVISOR = {"тыс": 1_000, "млн": 1_000_000, "млрд": 1_000_000_000}
+
+
+def scale_divisor(unit: str) -> int:
+    """Во сколько раз нормализованное значение крупнее значения в ячейке: по подписи единицы
+    («тыс.», «млн. руб.»); подписи нет или она незнакома — 1."""
+    first = (unit.split() or [""])[0].casefold().rstrip(".")
+    return _SCALE_DIVISOR.get(first, 1)
+
+
 def display_cached(value: Any, *, percent: bool) -> str | None:
     """Glyphs for a stored cache string. Book overview only; row answers stay raw."""
     folded = fold_decimal(value)

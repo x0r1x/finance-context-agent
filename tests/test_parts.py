@@ -13,6 +13,7 @@ from finance_context_agent.routing import (
     SlotValue,
     Subject,
     bind_slot,
+    period_values,
 )
 from finance_context_agent.select import book_key
 
@@ -50,7 +51,7 @@ def test_a_year_before_the_period_words_is_still_a_period() -> None:
     periods, books, _ = slot_values("DSCR и ICR в 2026 году", BOOKS, [], [])
     assert _texts(periods) == ["2026"]
     periods, _books, _ = slot_values("DSCR в Q3 2027", BOOKS, [], [])
-    assert _texts(periods) == ["2027"]
+    assert _texts(periods) == ["q3 2027"]  # квартал с годом — один период, а не год
 
 
 def test_the_year_inside_a_row_label_is_not_a_period() -> None:
@@ -256,3 +257,23 @@ def test_a_pause_from_before_the_aggregate_slots_is_read_as_before() -> None:
     rest = MetricRest.from_ask({"metric_slots": {"icr": {"aggregate": ["avg"]}}})
     assert rest.slots == {"icr": {"aggregate": ["avg"]}}
     assert MetricRest(slots=rest.slots).to_ask()["metric_slots"] == {"icr": {"aggregate": ["avg"]}}
+
+
+def test_two_parts_with_periods_in_different_notations_each_keep_their_own() -> None:
+    question = "маржа за Q3 2025 и выручка за 3кв. 2026"
+    values = period_values(question)
+    assert _texts(values) == ["q3 2025", "3кв. 2026"]
+    subjects = _subjects(("маржа", question.index("маржа")), ("выручка", question.index("выручка")))
+    slots, unbound = bind_slot(SLOT_PERIOD, subjects, values)
+    assert unbound == []
+    assert {key: slot.values for key, slot in slots.items()} == {
+        "маржа": ("q3 2025",), "выручка": ("3кв. 2026",),
+    }
+
+
+def test_an_end_of_year_part_keeps_its_own_words_in_the_rebuilt_question() -> None:
+    periods, _books, _ = slot_values("остаток на конец 2027 и ICR на 31.12.2028", BOOKS, [], [])
+    assert _texts(periods) == ["на конец 2027", "на 31.12.2028"]
+    assert question_with_periods("остаток на конец 2027", [periods[0].text]) == (
+        "остаток на конец 2027"
+    )

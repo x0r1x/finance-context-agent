@@ -355,6 +355,17 @@ class Outcome:
     # Периоды, где условие выполнено, и сколько проверено: зависимая часть берёт их («в эти годы»).
     hits: list[str] = field(default_factory=list)
     checked: int = 0
+    # Операция (``operations``) хоть раз дала число: явный признак «выполнена», а не наличие полей.
+    done: bool = False
+    # Какие виды операции дали число (не все названные в вопросе): шаг ``calculate`` несёт их,
+    # а ``coverage`` сверяет с требованием части.
+    kinds_done: list[str] = field(default_factory=list)
+    # Каждый удавшийся расчёт отдельно: ``(виды через запятую или один вид, операнды)``. Шаг
+    # ``calculate`` пишется по расчёту, а не один на все строки: ``coverage`` не должен считать
+    # расчётом части пару, которой не было.
+    calc_steps: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
+    operation_facts: list[dict[str, Any]] = field(default_factory=list)
+    operation_required: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _decimal(value: str | None) -> Decimal | None:

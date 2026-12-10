@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 
 from finance_context_agent.aggregates import (
+    KIND_SUM,
     SOURCE_BOOK,
     Condition,
     Outcome,
@@ -44,8 +45,29 @@ from finance_context_agent.anchors import (
     period_phrases,
 )
 from finance_context_agent.clients.parser import ParserError
+from finance_context_agent.operations import (
+    MODEL_KINDS,
+    OP_FIRST,
+    detect_operations,
+    first_period_line,
+)
 from finance_context_agent.parts import blank_spans, operator_text
-from finance_context_agent.periods import RANGE_YEARS_CAP, year_ranges
+from finance_context_agent.periods import (
+    RANGE_YEARS_CAP,
+    Canonical,
+    blank_end_of_year,
+    blank_excluded,
+    blank_quarter_lists,
+    canonicalize,
+    end_of_year_spans,
+    excluded_phrases,
+    exclusion_spans,
+    normalize_quarter_lists,
+    unrecognized_year_marker,
+    year_keys,
+    year_ranges,
+)
+from finance_context_agent.sheets import without_sheet_names
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +88,9 @@ class Scope:
     gaps: list[str] = field(default_factory=list)
     asked: bool = False
     note: str = ""
+    quarter_keys: list[str] = field(default_factory=list)
+    # Доли года, исключённые вопросом («2024 без 3 квартала»): их вычитают из периодов года.
+    excluded_keys: list[str] = field(default_factory=list)
 
 
 def axes_for_periods(axes: list[dict[str, Any]], period_ids: list[str]) -> list[str]:
@@ -82,9 +107,19 @@ def axes_for_periods(axes: list[dict[str, Any]], period_ids: list[str]) -> list[
 
 
 def period_question(question: str, labels: Iterable[str] = ()) -> str:
-    """Для разбора периода исключаем имена файлов, подписи и числовые пороги условий."""
-    text = operator_text(question, labels)
-    return blank_spans(text, threshold_spans(text))
+    """Для разбора периода исключаем имена файлов и листов, подписи и числовые пороги условий."""
+    text = _masked_period_question(without_sheet_names(question), labels)
+    return normalize_quarter_lists(blank_end_of_year(blank_excluded(text)))[0]
+
+
+def _masked_period_question(question: str, labels: Iterable[str]) -> str:
+    return _canonical_question(question, labels)[1]
+
+
+def _canonical_question(question: str, labels: Iterable[str]) -> tuple[Canonical, str]:
+    """Вопрос с канонными формами периода (для правил) и тот же текст без порогов условий."""
+    canon = canonicalize(operator_text(question, labels))
+    return canon, blank_spans(canon.text, threshold_spans(canon.text))
 
 
 def range_reply(question: str) -> Scope | None:
@@ -103,9 +138,9 @@ def range_reply(question: str) -> Scope | None:
     )
 
 
-def _wants_scope(question: str, aggregates: bool) -> bool:
+def _wants_scope(question: str, aggregates: bool, written: str) -> bool:
     return bool(
-        period_phrases(question)
+        period_phrases(written)
         or month_named(question)
         or (aggregates and _PER_YEAR.search(question) and not _YEAR_TOKEN.search(question))
     )
@@ -149,11 +184,38 @@ async def period_scope(
     парсера и каждая неудача выбора — своя причина в ответе, в gap и в логе. ``axes_reader`` —
     общее на ход чтение осей (``graph``: кэш хода); без него ось читает ``parser.get_axes``.
     """
-    question = period_question(question, labels)
+    canon, masked = _canonical_question(question, labels)
+    excluded = excluded_phrases(masked)
+    # CLM и текст ответа получают слова человека («кроме», «Q3 2025»), а не канон для правил.
+    excluded_written = [
+        canon.source[slice(*canon.origin(start, end))] for start, end in exclusion_spans(masked)
+    ]
+    written = canon.restore(blank_quarter_lists(blank_end_of_year(blank_excluded(masked))))
+    end_years = [year for _s, _e, year in end_of_year_spans(blank_excluded(masked))]
+    # Календарный период (год, квартал, полугодие, «конец N года») CLM не выбирает: он назван
+    # прямо, его ключ берётся строго с оси. Тексту для слов-периодов остаются только относительные.
+    question, quarter_keys = normalize_quarter_lists(blank_end_of_year(blank_excluded(masked)))
+    if excluded:
+        logger.info("period exclusion dropped count=%d", len(excluded))
     bad = range_reply(question)
     if bad is not None:
         return bad
-    if not _wants_scope(question, aggregates):
+    # Страховка: доля года или конец года рядом с годом, а запись грамматика не разобрала.
+    marker = unrecognized_year_marker(
+        blank_quarter_lists(blank_end_of_year(blank_excluded(masked)))
+    )
+    if marker:
+        logger.warning("period form unrecognized marker=%s", marker)
+        return Scope(
+            reply="Не понял, какая часть года имеется в виду: запись периода мне незнакома. "
+            "Назовите период иначе, например «3 квартал 2025», «1 полугодие 2025» или "
+            "«на конец 2025 года».",
+            gaps=["period_form_unrecognized"],
+            asked=True,
+        )
+    if not (quarter_keys or end_years or excluded) and not _wants_scope(
+        question, aggregates, written
+    ):
         return Scope()
     try:
         if axes_reader is not None:
@@ -172,8 +234,21 @@ async def period_scope(
             "не определён.",
             gaps=[f"period_axes_unavailable:{reason}"],
         )
+    if quarter_keys:
+        allowed = set(axis_ids or [])
+        available = {
+            str(period.get("period_key"))
+            for axis in axes if not allowed or str(axis.get("id")) in allowed
+            for period in (axis.get("periods") or []) if isinstance(period, dict)
+        }
+        missing = [key for key in quarter_keys if key not in available]
+        if missing:
+            return Scope(
+                reply=f"На оси книги нет кварталов: {', '.join(missing)}.",
+                gaps=[f"period_quarter_absent:{key}" for key in missing],
+            )
     if not axis_keys(axes) and (
-        period_phrases(question) or month_named(question)
+        period_phrases(written) or month_named(question)
     ):
         logger.info("period scope none reason=no_axes")
         return Scope(
@@ -183,6 +258,23 @@ async def period_scope(
             asked=True,
         )
     ids = axis_ids or axes_for_periods(axes, period_ids or [])
+    year_ends: list[str] = []
+    for year in dict.fromkeys(end_years):
+        found = year_keys(year, axis_keys(axes, ids))
+        if not found:
+            logger.info(
+                "period calendar absent kind=year_end axis_keys=%d", len(axis_keys(axes, ids))
+            )
+            return Scope(
+                reply=f"В ряду периодов ({_axis_span(axis_keys(axes, ids))}) нет {year} года: "
+                "конец года взять не из чего. Назовите период из ряда.",
+                gaps=[f"period_year_absent:{year}"],
+                asked=True,
+            )
+        year_ends.append(found[-1])
+        logger.info("period calendar resolved kind=year_end keys=1")
+    if quarter_keys:
+        logger.info("period calendar resolved kind=quarters keys=%d", len(quarter_keys))
     problem = grain_problem(question, axes, ids)
     if problem is not None:
         return Scope(reply=problem.text, gaps=[problem.gap], asked=problem.ask)
@@ -198,9 +290,31 @@ async def period_scope(
             gaps=["period_year_missing"],
             asked=True,
         )
-    keys: list[str] = []
+    keys: list[str] = [*quarter_keys, *year_ends]
     notes: list[str] = []
     gaps: list[str] = []
+    excluded_keys: list[str] = []
+    if excluded:
+        year, removed = _excluded_keys(excluded, question)
+        row_keys = year_keys(year, axis_keys(axes, ids)) if year else []
+        if not removed:
+            applied = False
+        elif keys:
+            applied = not removed.intersection(keys)
+        else:
+            # Год и исключённая доля: квартальная ось строки раскрывает год в доли, годовая нет.
+            excluded_keys = [key for key in sorted(removed) if key in row_keys]
+            applied = any(key != year for key in row_keys)
+        if applied:
+            logger.info("period exclusion applied keys=%d", len(excluded_keys))
+        else:
+            excluded_keys = []
+            notes.append(
+                "Исключение из периода («" + "», «".join(excluded_written) + "») не применено: "
+                "показываю период целиком."
+            )
+            gaps.append("period_exclusion_not_applied")
+            logger.warning("period exclusion not applied count=%d", len(excluded))
     if month_named(question):
         found_months = calendar_month_keys(question, axes, ids)
         if not found_months:
@@ -213,7 +327,10 @@ async def period_scope(
                 asked=True,
             )
         keys.extend(found_months)
-    for phrase in period_phrases(question):
+    phrases = period_phrases(written)
+    if phrases:
+        logger.info("period relative phrases=%d", len(phrases))
+    for phrase in phrases:
         anchors = build_anchors(axes, ids)
         choice = await chooser(phrase, anchors)
         if choice.anchor is None:
@@ -242,7 +359,26 @@ async def period_scope(
             )
             gaps.append(f"period_offset_truncated:{phrase}")
         keys.extend(found)
-    return Scope(keys=list(dict.fromkeys(keys)), gaps=gaps, note=" ".join(notes))
+    return Scope(
+        keys=list(dict.fromkeys(keys)), gaps=gaps, note=" ".join(notes), quarter_keys=quarter_keys,
+        excluded_keys=excluded_keys,
+    )
+
+
+def _excluded_keys(excluded: list[str], question: str) -> tuple[str, set[str]]:
+    """Год вопроса и ключи исключённых долей года (``normalize_quarter_lists``: квартал — один
+    ключ, полугодие — два). Год не один или долю не разобрать — пустой набор: применить нечем."""
+    years = {m.group(0) for m in _YEAR_TOKEN.finditer(question)}
+    if len(years) != 1:
+        return "", set()
+    year = next(iter(years))
+    removed: set[str] = set()
+    for phrase in excluded:
+        found = normalize_quarter_lists(re.sub(r"\bне\b", " ", f"{phrase} {year}"))[1]
+        if not found:
+            return year, set()
+        removed.update(found)
+    return year, removed
 
 
 def _axis_span(order: list[str]) -> str:
@@ -281,6 +417,8 @@ class AskPlan:
 
     aggregates: list[str] = field(default_factory=list)
     condition: Condition | None = None
+    # Операция части (``operations``): изменение, доля, разность, «впервые».
+    operations: list[str] = field(default_factory=list)
     reply: str = ""
     gaps: list[str] = field(default_factory=list)
     # Порог из книги: фраза, по которой граф ищет строку, и найденное — число или ряд по периодам.
@@ -289,17 +427,25 @@ class AskPlan:
     limit_label: str = ""
 
     def __bool__(self) -> bool:
-        return bool(self.aggregates or self.condition or self.reply)
+        return bool(self.aggregates or self.condition or self.operations or self.reply)
 
 
-def plan_ask(question: str, labels: Iterable[str] = ()) -> AskPlan:
+def plan_ask(question: str, labels: Iterable[str] = (), operation: str = "") -> AskPlan:
     """Агрегат и условие вопроса; не хватает порога, направления или единиц — уточнение.
 
     ``labels`` — подписи предметов (показатель, строка): слова агрегата и условия ищутся вне
     них (``parts.operator_text``): «Minimum DSCR» — название, а не просьба о минимуме.
     """
     question = operator_text(question, labels)
-    plan = AskPlan(aggregates=detect_aggregates(question))
+    plan = AskPlan(aggregates=detect_aggregates(question), operations=detect_operations(question))
+    model = operation
+    if model and question.strip() and not plan.operations and not plan.aggregates:
+        # Операцию назвал CLM роутера, слов нет (``parts.model_operation``): вид — аргумент.
+        if model == "sum":
+            plan.aggregates = [KIND_SUM]
+        elif model in MODEL_KINDS:
+            plan.operations = [MODEL_KINDS[model]]
+        logger.info("operation from model kind=%s", model)
     if which_without_extremum(question) and not period_phrases(question):
         logger.info("aggregate asked reason=extremum_missing")
         plan.reply = (
@@ -315,6 +461,13 @@ def plan_ask(question: str, labels: Iterable[str] = ()) -> AskPlan:
         plan.gaps = ["condition_ambiguous"]
         return plan
     if not conditions:
+        if OP_FIRST in plan.operations:
+            logger.info("operation asked reason=first_without_condition")
+            plan.reply = (
+                "Спрошено «впервые», а условие не названо: когда считать, что значение «пройдено» "
+                "(выше или ниже какого порога)?"
+            )
+            plan.gaps = ["operation_first_condition"]
         return plan
     cond = conditions[0]
     plan.condition = cond
@@ -405,6 +558,10 @@ def answer_ask(
                 source=cond.source, unit=unit, limits=plan.limits, limit_label=plan.limit_label,
             )
         )
+    if OP_FIRST in plan.operations and pieces and plan.condition is not None:
+        # «Впервые»: первый период из тех, где условие выполнено; ряд и порядок — по оси строки.
+        last = pieces[-1]
+        pieces.append(first_period_line(subject, series, last.hits, last.checked))
     merged = Outcome()
     for piece in pieces:
         merged.text = "\n\n".join(part for part in (merged.text, piece.text) if part)

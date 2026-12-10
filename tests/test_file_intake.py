@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import re
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from finance_context_agent.api.routes import chat as chat_routes
 from finance_context_agent.clients.openwebui import OpenWebUIClient
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
@@ -35,6 +38,26 @@ from tests.test_api import (
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 BOOK = b"PK\x03\x04 workbook bytes"
 NEW_JOB = "job-new"
+
+
+@pytest.fixture(autouse=True)
+def _virtual_intake_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ожидание сборки книги идёт по виртуальным часам, а не по реальным.
+
+    Срок ``intake_wait_sec`` (30 мс) в реальном времени на нагруженной машине выходил раньше
+    опросов, и книга со сценарием статусов оказывалась «не готова». Теперь ``sleep`` двигает
+    часы на свой срок, и число опросов до срока не зависит от скорости машины.
+    """
+    now = 0.0
+
+    async def sleep(delay: float) -> None:
+        nonlocal now
+        now += delay
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(chat_routes, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    patched = SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
+    monkeypatch.setattr(chat_routes, "asyncio", patched)
 
 
 def _settings(**extra) -> Settings:

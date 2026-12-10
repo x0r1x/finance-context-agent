@@ -196,15 +196,77 @@ def _citation_ok(citation: dict[str, Any], observation: dict[str, Any]) -> bool:
 
 
 def direct_precedents(precedents: list[Any]) -> list[dict[str, Any]]:
-    """Inputs of the formula itself. A missing depth is that same first hop."""
+    """Inputs of the formula itself. A missing depth is that same first hop.
+
+    Глубина — целое не меньше 1: ``2`` и больше — вход глубже первого шага (не прямой, не сбой);
+    нецелое, ``0``, отрицательное, ``True`` и нечисловое — битая глубина, такой вход прямым не
+    считается, а число их в WARNING без подписей (``bad_depth``)."""
     found: list[dict[str, Any]] = []
+    bad = 0
     for item in precedents:
         if not isinstance(item, dict):
             continue
         depth = item.get("depth")
-        if depth in (None, "", 1, "1"):
+        if depth in (None, ""):
             found.append(item)
+            continue
+        level = _depth_of(depth)
+        if level is None:
+            bad += 1
+        elif level == 1:
+            found.append(item)
+    if bad:
+        # Подписи входов в лог не идут: это текст книги.
+        logger.warning("direct precedents skipped reason=bad_depth count=%d", bad)
     return found
+
+
+def _depth_of(value: Any) -> int | None:
+    """Глубина входа как целое не меньше 1; иначе ``None``."""
+    if isinstance(value, bool) or isinstance(value, float) and not value.is_integer():
+        return None
+    try:
+        level = int(str(value).strip()) if isinstance(value, str) else int(value)
+    except (TypeError, ValueError):
+        return None
+    return level if level >= 1 else None
+
+
+# Имя листа в апострофах: апостроф внутри имени удваивается (``'O''Brien'!B5``).
+_CELL = r"(?:(?:'(?:[^']|'')+'|[\w.]+)!)?\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?"
+_CELL_REF = re.compile(_CELL)
+_SUM_CALL = re.compile(r"\bSUM\s*\(", re.IGNORECASE)
+
+
+def additive_formula(text: Any) -> bool:
+    """Формула складывает свои входы: только ссылки на ячейки, ``+`` и ``SUM(...)``.
+
+    Вычитание, среднее, произведение, константа или другая функция сумму не доказывают: совпадение
+    входов с названными строками тогда не делает результат целым для их долей. Пустой текст
+    (парсер формулу не назвал) — не доказательство."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    body = text.strip().removeprefix("=")
+    body = _SUM_CALL.sub("(", _CELL_REF.sub("R", body))
+    if not re.fullmatch(r"[R+(),\s]+", body) or "R" not in body:
+        return False
+    # Две ссылки через пробел — оператор пересечения диапазонов (``SUM(B5:B7 B6:B8)``), а не
+    # сложение входов: сумму всех ссылок он не доказывает.
+    if re.search(r"R\s+R", body):
+        return False
+    # Запятая допустима только внутри скобок (аргументы ``SUM``), скобки сбалансированы.
+    depth = 0
+    for char in body:
+        depth += (char == "(") - (char == ")")
+        if depth < 0 or (char == "," and depth == 0):
+            return False
+    return depth == 0
+
+
+def formula_text_of(item: Any) -> str:
+    formula = item.get("formula") if isinstance(item, dict) else None
+    text = formula.get("text") if isinstance(formula, dict) else None
+    return text if isinstance(text, str) else ""
 
 
 def _numbers(

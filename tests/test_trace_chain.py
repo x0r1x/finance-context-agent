@@ -134,7 +134,7 @@ async def test_the_chain_names_rows_up_to_its_cap_and_reads_values_for_few() -> 
     assert "trace:values" in snap.values["gaps"]
 
 
-async def test_the_row_aspect_takes_the_source_words_without_asking_the_model(
+async def test_the_row_aspect_falls_back_to_the_source_words_when_the_model_does_not_answer(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     parser = _parser(precedents=_deep())

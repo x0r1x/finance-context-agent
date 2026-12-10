@@ -224,6 +224,8 @@ class Settings(BaseSettings):
     # Сколько последних ходов книги помнит роутер (``AgentState.prior_turns``). 1 замерено на
     # настроечной части, больше 1 не замерено. 0: прошлый ход не используется вовсе.
     prior_turns: int = Field(default=1, ge=0)
+    reference_semantic_menu_enabled: bool = True
+    reference_crosscheck_enabled: bool = True
     # Сколько замечаний сервиса анализа показано в ответе «почему»; остальные считаются.
     why_findings_shown: int = Field(default=5, ge=1)
     # Путь вопроса выбирает CLM (docs/architecture.md §8). Выключен: работают правила по словам.
@@ -296,6 +298,17 @@ class Settings(BaseSettings):
             + calls * self.ranker_timeout_sec
             + (self.fas_wait_sec if catalog_cold else 0)
         )
+
+    def reference_worst(self) -> float:
+        """Cold router budget, axis read and bounded semantic/role validation."""
+        return self.compare_books_worst(0) + self.parser_timeout_sec + 4 * self.ranker_timeout_sec
+
+    def reference_part_timeout(self) -> float:
+        """A narrow row part gets one capped resolution and one capped reading."""
+        return min(50.0, self.ranker_timeout_sec)
+
+    def reference_parts_worst(self) -> float:
+        return self.compare_books_worst(0) + 4 * self.reference_part_timeout()
 
     def compare_books_limit(self, *, catalog_cold: bool = True, router_steps: int = 2) -> int:
         """Действующий лимит других книг: наибольшее n до ``compare_books_max``, при котором

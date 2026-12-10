@@ -6,6 +6,7 @@ import importlib.util
 import json
 import logging
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -478,7 +479,7 @@ async def test_route_question_without_metrics_asks_only_kind_and_then() -> None:
     ranker = FakeRanker().push_route("books")
     route = await route_question(ranker, "Какие книги?", {}, {}, _MARGINS, **_FLOORS)
     assert route.kind == "books" and route.metric == "" and not route.rest
-    assert set(ranker.calls[0]["questions"]) == {"kind", "then"}
+    assert set(ranker.calls[0]["questions"]) == {"kind", "then", "operation"}
 
 
 async def test_run_routes_continues_after_a_clm_error() -> None:
@@ -496,7 +497,7 @@ async def test_no_book_means_no_metric_questions_even_with_a_catalog() -> None:
     fas = _fas()
     records = [_record("r1", "other", book="")]
     await router_eval.run_routes(records, ranker=ranker, fas=fas, user="eval", margins=_MARGINS)
-    assert set(ranker.calls[0]["questions"]) == {"kind", "then"}
+    assert set(ranker.calls[0]["questions"]) == {"kind", "then", "operation"}
     ranker = FakeRanker().push_route("metric", metric="dscr")
     records = [_record("r1", "metric", book="b")]
     await router_eval.run_routes(records, ranker=ranker, fas=fas, user="u", margins=_MARGINS)
@@ -1031,3 +1032,30 @@ def test_unscored_metric_of_a_continuation_changes_the_exit_code_only_if_it_was_
     monkeypatch.setattr(router_eval, "run_routes", fake_run)
     monkeypatch.setenv("OUT_DIR", str(tmp_path))
     assert router_eval.main([str(SAMPLE)]) == code
+
+
+def test_an_expected_operation_loads_and_an_unknown_one_names_the_line(tmp_path: Path) -> None:
+    loaded = router_eval.load_questions(_write(tmp_path, _row(operation="change_percent")))
+    assert loaded[0]["operation"] == "change_percent"
+    assert router_eval.load_questions(_write(tmp_path, _row()))[0]["operation"] == ""
+    path = _write(tmp_path, _row(id="a"), _row(id="b", operation="divide", question="СЕКРЕТ"))
+    with pytest.raises(router_eval.EvalInputError) as caught:
+        router_eval.load_questions(path)
+    assert "line 2" in str(caught.value) and "СЕКРЕТ" not in str(caught.value)
+
+
+def test_the_operation_is_scored_only_where_it_is_marked() -> None:
+    records = [
+        _record("o1", "row", operation="change"),
+        _record("o2", "row", operation="share"),
+        _record("o3", "row", operation="none"),
+        _record("o4", "row"),
+    ]
+    routes = {
+        "o1": replace(_route("row"), operation="change", operation_act="take"),
+        "o2": replace(_route("row"), operation="none", operation_act="menu"),
+        "o3": replace(_route("row"), operation="none", operation_act="take"),
+        "o4": replace(_route("row"), operation="share", operation_act="take"),
+    }
+    total = router_eval.score(records, routes)["total"]
+    assert total["operation_n"] == 3 and total["operation_ok"] == 2

@@ -11,11 +11,13 @@ import pytest
 from finance_context_agent.trace_words import (
     WHAT_IF_GAP,
     WHAT_IF_NOTE,
+    has_operator_candidate,
     split_what_if,
     subjectless,
     wants_link,
     wants_ranking,
     wants_source_chain,
+    wants_value_and_formula,
 )
 
 
@@ -52,6 +54,49 @@ def test_the_source_words_ask_for_the_chain(question: str) -> None:
 )
 def test_ordinary_phrases_are_not_the_chain(question: str) -> None:
     assert wants_source_chain(question) is False
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Покажи DSCR за 2027 и укажи, из каких ячеек он получился",
+        "Покажи выручку и из каких исходных ячеек она взята",
+        "Покажи выручку и скажи, из какой исходной ячейки взята цифра",
+    ],
+)
+def test_explicit_cell_sources_are_not_silently_lost(question: str) -> None:
+    assert has_operator_candidate(question)
+    assert wants_source_chain(question)
+
+
+@pytest.mark.parametrize(
+    ("question", "labels"),
+    [
+        ("Покажи ячейки D7 и E7", []),
+        ("Покажи DSCR и ссылку на отчёт", []),
+        ('Открой "из каких ячеек.xlsx" и покажи DSCR', []),
+        ("Покажи строку «Ссылки на ячейки»", ["Ссылки на ячейки"]),
+    ],
+)
+def test_cell_mentions_are_not_always_source_requests(question: str, labels: list[str]) -> None:
+    assert not wants_source_chain(question, labels)
+
+
+@pytest.mark.parametrize(
+    ("question", "labels", "expected"),
+    [
+        ("Покажи значение выручки за 2015 и формулу", [], True),
+        ("Дай значения EBIT и укажи Excel-формулы", [], True),
+        ("Покажи формулу EBIT", [], False),
+        ("Покажи значение EBIT", [], False),
+        ("Покажи Значение и формулу", ["Значение и формулу"], False),
+        ('Открой "Покажи значение и формулу.xlsx"', [], False),
+    ],
+)
+def test_value_and_formula_is_an_explicit_compound(
+    question: str, labels: list[str], expected: bool
+) -> None:
+    assert wants_value_and_formula(question, labels) is expected
 
 
 @pytest.mark.parametrize(
@@ -196,3 +241,10 @@ def test_a_question_without_a_subject_is_clarified(question: str, kind: str) -> 
 )
 def test_a_question_with_a_subject_word_is_not_clarified(question: str) -> None:
     assert subjectless(question) == ""
+
+
+def test_a_quarter_written_in_roman_digits_is_closed_for_the_operators() -> None:
+    from finance_context_agent.trace_words import operator_text
+
+    text = operator_text("Откуда взялся DSCR за III кв. 2025, до вводных")
+    assert "2025" not in text and "кв" not in text

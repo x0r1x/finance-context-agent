@@ -293,7 +293,8 @@ async def test_too_many_labels_skip_the_step_with_a_warning(
     snap = await _turn(_graph(parser, model, ranker), "абракадабра")
     assert "row meaning skipped reason=too_many_options count=651" in _warnings(caplog)
     assert _row_calls(ranker) == []
-    assert snap.values["draft"].startswith("Не понял, какую строку")
+    assert _gaps(snap) == ["row_choice_capacity"]
+    assert snap.values["satisfactory"] is False
 
 
 async def test_the_limit_itself_is_still_chosen_by_meaning(
@@ -335,10 +336,11 @@ async def test_labels_without_two_letters_are_not_options() -> None:
     ]
     for row in parser.rows["job-1"]:
         row["disposition"] = None
-    ranker = _ranker("Occupancy rate")
-    ranker.push_answers(_verify(0.05))
+    ranker = _ranker(None, 0.05)
     await _turn(_graph(parser, ScriptedModel(), ranker), "чистая прибыль на акцию")
-    assert list(_row_calls(ranker)[0]["questions"]["row"]) == ["Occupancy rate"]
+    # Единственная подпись: запрос ``row`` не уходит, лидера проверяет ``verify``.
+    assert all("row" not in call["questions"] for call in _row_calls(ranker))
+    assert "verify" in _row_calls(ranker)[0]["questions"]
 
 
 # --- настройка -----------------------------------------------------------------------------------
@@ -373,7 +375,6 @@ async def test_the_router_row_kind_says_the_row_is_absent() -> None:
     from tests.test_router import _ranker as router_ranker
 
     ranker = router_ranker("row")
-    ranker.push_answers(_pick("Traffic Evolution"))
     ranker.push_answers(_verify(0.05))
     from tests.test_router import _ask as router_ask
 
@@ -396,7 +397,6 @@ async def test_a_metric_menu_still_replaces_an_absent_row(
         "adscr", "Среднегодовой DSCR. Подробности после точки"
     )
     ranker = metric_ranker("dscr", {"dscr": 0.40, "icr": 0.30, "adscr": 0.26})
-    ranker.push_answers(_pick("Traffic Evolution"))
     ranker.push_answers(_verify(0.05))
     snap = await _turn_metric(metric_graph(fas, ranker, ScriptedModel(), _book()))
     assert snap.next == ("ask_user",)

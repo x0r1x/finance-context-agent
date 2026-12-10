@@ -40,6 +40,8 @@ class PathStep(TypedDict, total=False):
     reads_book: bool
     # Обзор: текст собрал код, а не модель (вместе с ``numbers: "rendered"``).
     rendered: bool
+    # Путь отобрал названные в вопросе периоды, а не показал весь ряд (``coverage``).
+    asked_period: bool
     # Шаг метрики и сравнения.
     metric: str
     periods: list[str]
@@ -51,6 +53,14 @@ class PathStep(TypedDict, total=False):
     others: list[dict[str, Any]]
     # Шаг хода по трассе строки: ``trace_precedents`` (входы) или ``trace_dependents`` (зависимые).
     direction: str
+    # Операция над найденными значениями (``operations``): виды через запятую, только посчитанные.
+    operation: str
+    # Предмет шага (ключ показателя или подпись строки) и операнды расчёта: по ним ``coverage``
+    # относит результат к части плана, а не к любому шагу хода.
+    part: str
+    operands: list[str]
+    # Предметы прошлого хода, над значениями которого посчитана операция (``prior_context``).
+    subjects: list[dict[str, Any]]
     dependent_depth: int
     stopped: Any
     origin: str
@@ -70,6 +80,8 @@ class PathResult(TypedDict, total=False):
     appendix: str
     evidence: list[dict[str, Any]]
     calculations: list[dict[str, Any]]
+    plan_items: list[dict[str, Any]]
+    plan_required: list[dict[str, Any]]
     brief_values: list[str]
     citations: list[dict[str, Any]]
     steps: list[PathStep]
@@ -106,11 +118,13 @@ def tool_step(name: str, **extra: Any) -> PathStep:
     return step
 
 
-def metric_step(metric: str, periods: list[str]) -> PathStep:
+def metric_step(metric: str, periods: list[str], *, asked_period: bool = False) -> PathStep:
     """Шаг метрики: числа таблицы факты, только если периоды показаны."""
-    step: PathStep = {"kind": "metric", "metric": metric, "periods": periods}
+    step: PathStep = {"kind": "metric", "metric": metric, "part": metric, "periods": periods}
     if periods:
         step["numbers"] = NUMBERS_FACTS
+    if asked_period:
+        step["asked_period"] = True
     return step
 
 

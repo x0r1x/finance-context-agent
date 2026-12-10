@@ -287,7 +287,7 @@ async def test_a_pause_keeps_the_prior_turn_of_the_last_answer() -> None:
     assert paused.values["prior_turns"] == [DSCR_PRIOR]
 
 
-async def test_a_turn_without_a_router_path_clears_the_prior_turn() -> None:
+async def test_a_turn_without_a_router_path_keeps_the_prior_turn() -> None:
     saver = InMemorySaver()
     ranker = _ranker("metric", metric="dscr")
     fas = _fas()
@@ -297,10 +297,11 @@ async def test_a_turn_without_a_router_path_clears_the_prior_turn() -> None:
     rules = FakeRanker().push("books", BOOKS)
     model = ScriptedModel().push_text("Здравствуйте.")
     snap = await _ask(_graph(rules, model=model, fas=fas, saver=saver, router=False), "Привет")
-    assert snap.values["prior_turns"] == []
+    # Ход без пути роутера подтверждённый прошлый ход не стирает (§2, «контекст прошлых ходов»).
+    assert snap.values["prior_turns"] == [DSCR_PRIOR]
 
 
-async def test_a_failed_router_clears_the_prior_turn() -> None:
+async def test_a_failed_router_keeps_the_prior_turn() -> None:
     saver = InMemorySaver()
     ranker = _ranker("metric", metric="dscr")
     fas = _fas()
@@ -308,7 +309,7 @@ async def test_a_failed_router_clears_the_prior_turn() -> None:
     failing = FakeRanker().push("books", BOOKS).push_answers(_follow(0.9)).fail()
     model = ScriptedModel().push_text("Не знаю.")
     snap = await _ask(_graph(failing, model=model, fas=fas, saver=saver), "А ICR?")
-    assert snap.values["prior_turns"] == []
+    assert snap.values["prior_turns"] == [DSCR_PRIOR]
 
 
 async def test_the_prior_turn_of_another_book_is_not_read(
@@ -372,8 +373,10 @@ async def test_a_clarification_after_a_metric_answer_goes_to_the_new_metric(
     )
     # Роутеру прошлый ход уходит без вида ответа: CLM копирует его в выбор пути.
     assert _route_calls(ranker)[-1]["state"] == (
-        f"{_LIST}\nПрошлый вопрос: «{DSCR_Q}». Речь шла о: показатель DSCR.\nВопрос: А ICR?"
+        f"{_LIST}\nПрошлый вопрос: «{DSCR_Q}». Речь шла о: показатель DSCR."
+        "\nВопрос: А ICR?"  # период идёт отдельно, исходный вопрос не изменяется
     )
+    assert "| 2016 |" in snap.values["draft"]
     assert "router follow p_yes=0.600 floor=0.20 outcome=prior" in _infos(caplog)
 
 
@@ -416,7 +419,8 @@ async def test_a_row_clarification_is_found_by_meaning_with_the_prior_turn() -> 
     graph = _graph(ranker, parser=_rates_parser())
     first = await _ask(graph, "Покажи Base rate")
     assert first.values["prior_turns"][-1]["row"] == "Base rate"
-    ranker.push("books", BOOKS).push_answers(_follow(0.5)).push_route("row")
+    ranker.push("books", BOOKS).push_answers(_follow(0.5))
+    ranker.push_route("row")
     ranker.push_answers({"row": ("Increased rate", {"Increased rate": 0.9})})
     ranker.push_answers({"verify": ("yes", {"yes": 0.9, "no": 0.1})})
     snap = await _ask(graph, "а повышенная?")
@@ -533,24 +537,26 @@ async def _seeded(graph: Any, question: str, priors: list[Any], job: str | None 
     return await graph.aget_state(run_config("t"))
 
 
-async def test_a_row_that_is_not_found_writes_nothing(caplog: pytest.LogCaptureFixture) -> None:
+async def test_a_row_that_is_not_found_keeps_the_prior_turn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     ranker = FakeRanker().push("books", BOOKS).push_answers(_follow(0.6)).push_route("row")
     model = ScriptedModel().push_text("перевод")
     graph = _graph(ranker, model=model, parser=_traffic_parser())
     snap = await _seeded(graph, "что-то странное", [DSCR_PRIOR])
     assert snap.values["draft"].startswith("Не понял, какую строку")
-    assert snap.values["prior_turns"] == []
-    assert "router prior cleared reason=no_answer" in _infos(caplog)
+    assert snap.values["prior_turns"] == [DSCR_PRIOR]
+    assert "router prior kept reason=no_answer count=1" in _infos(caplog)
 
 
-async def test_a_dual_row_question_writes_nothing() -> None:
+async def test_a_dual_row_question_keeps_the_prior_turn() -> None:
     from tests.test_row_logs import _project_irr_parser
 
     ranker = FakeRanker().push("books", BOOKS).push_answers(_follow(0.6)).push_route("row")
     graph = _graph(ranker, parser=_project_irr_parser())
     snap = await _seeded(graph, "выведи из листа Ratios Project IRR", [DSCR_PRIOR])
     assert "лейбл Project IRR" in snap.values["draft"]
-    assert snap.values["prior_turns"] == []
+    assert snap.values["prior_turns"] == [DSCR_PRIOR]
 
 
 def test_an_answer_without_a_metric_step_or_a_row_is_no_prior_turn() -> None:
