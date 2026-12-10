@@ -3919,6 +3919,8 @@ def build_graph(
         own_keys = {str(row.get("row_key") or "") for row in rows}
         # Строки, чьи ячейки все пусты: среди показанных строк они не молчат (``row_empty``).
         blank_labels: list[tuple[str, str]] = []
+        # Ячейки с формулой без сохранённого значения: это не «пусто», ответ показывает формулу.
+        uncached: list[dict[str, Any]] = []
         for row in rows:
             row_key = str(row.get("row_key") or "")
             row_label = str(row.get("label") or row_key or "-")
@@ -3986,6 +3988,10 @@ def build_graph(
                 part = (row_parts or {}).get(book_key(row_label), MAIN_PART)
                 exact_reads.append((part, row_key, row_periods, stamped))
             kept_items = [item for item in stamped if not _observation_blank(item)]
+            no_cache = [item for item in stamped if _value_uncached(item)]
+            # Период не назван и часть ряда прочитана: пустой текст формулы («""») — обычное дело.
+            if no_cache and (asks_period or scope.quarter_keys or not kept_items):
+                uncached.extend(no_cache)
             if scope.quarter_keys and _own_axis(row) and aspect == "values":
                 sheet = str(row.get("sheet") or "")
                 row_place = f"{sheet} / {row_label}" if sheet else row_label
@@ -3999,7 +4005,7 @@ def build_graph(
                         quarter_gaps.append(f"row_observation_missing:{quarter}")
                     elif all(item.get("value_status") == "not_applicable" for item in observations):
                         quarter_notes.append(f"{row_place}, {quarter}: не применимо.")
-                    else:
+                    elif not any(_value_uncached(item) for item in observations):
                         quarter_notes.append(f"{row_place}, {quarter}: нет данных.")
             if plan.aggregates or plan.condition is not None or plan.operations:
                 name = _subject_key(row, rows)
@@ -4023,7 +4029,8 @@ def build_graph(
                 kept.extend(kept_items)
             else:
                 empty_rows.append(row)
-                blank_labels.append((row_key, row_label))
+                if not no_cache:
+                    blank_labels.append((row_key, row_label))
         if aspect == "input_values":
             input_facts: dict[tuple[str, str], list[dict[str, Any]]] = {}
             read = await _input_values_reply(
@@ -4045,7 +4052,8 @@ def build_graph(
         if aspect not in _ASPECT_ASKED or text == "не нашёл":
             # Таблицы аспекта нет (или аспект — значения): решают прочитанные значения.
             scalar, scalar_values, scalar_keys = await _scalar_lines(job_id, empty_rows)
-            if not kept and not scalar and not quarter_notes:
+            uncached = [i for i in uncached if str(i.get("row_key") or "") not in scalar_keys]
+            if not kept and not scalar and not quarter_notes and not uncached:
                 if aspect in _ASPECT_ASKED:
                     logger.info("row read not_found aspect=%s raw=%d", aspect, len(raw))
                 else:
@@ -4095,6 +4103,17 @@ def build_graph(
                 shown = f"{shown}\n\n{scalar}" if shown else scalar
             if quarter_notes:
                 shown = "\n\n".join(filter(None, (shown, "\n".join(quarter_notes))))
+            uncached_gap = ""
+            if uncached:
+                named = ", ".join(dict.fromkeys(_place(item, "label") for item in uncached))
+                shown = "\n\n".join(filter(None, (
+                    shown,
+                    "Есть формула, но сохранённого значения в файле нет "
+                    "(книгу нужно пересчитать и сохранить в Excel):",
+                    _formula_table(uncached),
+                )))
+                uncached_gap = f"row_value_uncached:{named}"
+                logger.warning("row read value_uncached cells=%d kept=%d", len(uncached), len(kept))
             if partial:
                 shown = f"{shown}\n\nПоказана только часть интервала."
             blank_gap = ""
@@ -4164,6 +4183,8 @@ def build_graph(
                         _operation_plan_required(done_op.operation_required, job_id)
                     )
             gaps: list[str] = [*scope.gaps, *quarter_gaps, *ask_gaps]
+            if uncached_gap:
+                gaps.append(uncached_gap)
             if blank_gap:
                 gaps.append(blank_gap)
                 ask_calcs.append(literals_calculation(blank_named))
@@ -4195,7 +4216,7 @@ def build_graph(
             ):
                 shown += "\n\nДля части показанных значений формулу подтвердить не удалось."
                 gaps.append("row_formula_unconfirmed")
-            if aspect in _ASPECT_ASKED:
+            if aspect in _ASPECT_ASKED and (kept or scalar or quarter_notes):
                 reason = _empty_reason(aspect, raw, rows, partial)
                 # Запасной путь (значения вместо таблицы аспекта): WARNING, причина названа.
                 logger.warning(
@@ -4220,7 +4241,7 @@ def build_graph(
                 steps=steps,
                 job_id=job_id,
                 book_name=book_name,
-                evidence=[*evidence, *kept],
+                evidence=[*evidence, *kept, *uncached],
                 brief_values=scalar_values,
                 gaps=gaps,
                 calculations=ask_calcs,
@@ -12961,7 +12982,9 @@ def _row_plan_items(
             field, period = entry.aspect, entry.period
             observations = subjects.get(period, [])
             nonblank = [row for row in observations if not _observation_blank(row)]
-            formula_rows = observations if aspect in ("formula", "input_values") else nonblank
+            formula_rows = observations if aspect in ("formula", "input_values") else [
+                row for row in observations if row in nonblank or _value_uncached(row)
+            ]
             if field == "value" and empty_quarters and (row_key, period) in empty_quarters:
                 entries.append(explained(entry, "row_observation_missing"))
                 continue
@@ -13352,6 +13375,14 @@ def _observation_blank(item: dict[str, Any]) -> bool:
         return False
     value = item.get("value")
     return value is None or str(value).strip() == ""
+
+
+def _value_uncached(item: dict[str, Any]) -> bool:
+    """В ячейке своя формула, а сохранённого значения файл не несёт (парсер: ``empty``)."""
+    return (
+        item.get("value_status") == "empty" and _observation_blank(item)
+        and bool(_linked_formula(item))
+    )
 
 
 def _shown_value(item: dict[str, Any]) -> Any:

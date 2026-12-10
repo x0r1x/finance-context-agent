@@ -450,7 +450,7 @@ def _change(
         _fail(
             out,
             f"{subject}: для изменения нужны ровно два периода, в вопросе их {len(series)}; "
-            "назовите два (например, «с 2023 по 2024»).",
+            "назовите начальный и конечный.",
             f"operation_periods:{len(series)}",
             literals=[str(len(series)), *periods],
         )

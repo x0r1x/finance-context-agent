@@ -94,7 +94,8 @@ GAP_KINDS: dict[str, str] = {
         part_slot_ambiguous row_place_unanswered second_not_taken rows_read_failed
         rows_catalog_failed compare_rows"""),
     **_kinds(SUBJECT, """
-        row_empty input_value_missing input_value_ambiguous input_values_incomplete
+        row_empty row_value_uncached
+        input_value_missing input_value_ambiguous input_values_incomplete
         row_not_found row_choice_capacity row_absent row_needs_input row_places
         row_place_missing row_formula_missing row_aspect_unmet
         row_observation_missing row_fallback metric_failed metric_needs_input missing_input
