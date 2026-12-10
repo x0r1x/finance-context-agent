@@ -16,7 +16,7 @@ from finance_context_agent.clients.fas import DecisionOutcome, FasError, FasPend
 from finance_context_agent.clients.fas import FasClient as RealFasClient
 from finance_context_agent.clients.lock import MemoryThreadLock
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
-from finance_context_agent.graph import _action_key, build_graph
+from finance_context_agent.graph import _action_key, _decision_key, build_graph
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
 from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel, catalog_row
@@ -556,7 +556,8 @@ async def test_an_unknown_decision_reuses_the_key_when_the_same_choice_is_repeat
     assert snap.next == ("ask_user",)
     assert snap.values["user_question"].startswith(_UNKNOWN_OPEN)
     assert "не задвоит" not in snap.values["user_question"]
-    assert snap.values["ask"]["pending_key"] == fas.decision_keys[0]
+    assert snap.values["ask"]["pending_decision"]["target"] == "bk1"
+    assert "pending_key" not in snap.values["ask"]
     fas.decision_outcome = None
     snap = await _reply(graph, "1")
     assert fas.decision_keys[0] == fas.decision_keys[1]
@@ -576,7 +577,7 @@ async def test_a_different_choice_is_not_sent_while_the_previous_attempt_is_unkn
     assert [item["decisions"][0]["target"] for item in fas.decisions] == ["bk1", "bk1"]
     assert fas.decision_keys[0] == fas.decision_keys[1]
     assert "Новый выбор не отправлен" in snap.values["user_question"]
-    assert snap.values["ask"]["pending_key"] == fas.decision_keys[0]
+    assert snap.values["ask"]["pending_decision"]["target"] == "bk1"
 
 
 async def test_a_different_choice_uses_a_new_key_after_the_attempt_is_proven_absent() -> None:
@@ -673,7 +674,7 @@ async def test_two_failed_answers_do_not_stack_the_reasons() -> None:
     assert snap.values["user_question"] == (
         f"Выбор не записан. Ответьте ещё раз.\n\n{first.values['user_question']}"
     )
-    assert len(set(fas.decision_keys)) == 2
+    assert len(set(fas.decision_keys)) == 1  # тот же выбор: ключ от содержания
 
 
 async def test_a_kept_open_question_is_logged_without_the_text(
@@ -1269,3 +1270,43 @@ async def test_a_rejection_without_a_record_keeps_the_pause_open() -> None:
     assert len(fas.posts) == 1
     assert snap.next == ("ask_user",)
     assert snap.values["ask"]["question_id"] == "q1"
+
+
+async def test_the_same_choice_gets_the_same_key_in_a_new_chat_after_a_lost_pause() -> None:
+    """Пауза и чекпоинт потеряны (другой чат), вопрос задан заново: тот же выбор, тот же ключ."""
+    fas = _fas()
+    for thread in ("t1", "t2"):
+        graph = _graph(fas, _ranker())
+        config = _config(thread=thread)
+        await _ask(graph, config)
+        fas.decision_outcome = DecisionOutcome("unknown", "down")
+        await _reply(graph, "1", config)
+    assert len(fas.decision_keys) == 2
+    assert fas.decision_keys[0] == fas.decision_keys[1]
+
+
+async def test_another_choice_after_a_lost_pause_is_a_new_choice_with_its_own_key() -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph, _config(thread="t1"))
+    fas.decision_outcome = DecisionOutcome("unknown", "down")
+    await _reply(graph, "1", _config(thread="t1"))
+    graph = _graph(fas, _ranker())
+    await _ask(graph, _config(thread="t2"))
+    fas.decision_outcome = None
+    await _reply(graph, "2", _config(thread="t2"))
+    assert [d["decisions"][0]["target"] for d in fas.decisions] == ["bk1", "bk2"]
+    assert fas.decision_keys[0] != fas.decision_keys[1]
+
+
+def test_the_decision_key_depends_on_user_book_question_and_body_only() -> None:
+    body = {"kind": "concept.set", "target": "bk1", "value": "cfads", "question_id": "q1"}
+    base = _decision_key("alice", JOB, "q1", body)
+    assert len(base) == 64
+    assert base == _decision_key("alice", JOB, "q1", dict(reversed(list(body.items()))))
+    assert base != _decision_key("bob", JOB, "q1", body)
+    assert base != _decision_key("alice", "job-2", "q1", body)
+    assert base != _decision_key("alice", JOB, "q2", body)
+    assert base != _decision_key("alice", JOB, "q1", {**body, "target": "bk2"})
+    assert base != _decision_key("alice", JOB, "q1", {**body, "value": "ebitda"})
+    assert base != _decision_key("alice", JOB, "q1", {**body, "kind": "concept.absent"})

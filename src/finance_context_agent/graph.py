@@ -2755,10 +2755,10 @@ def build_graph(
             decision["kind"],
             decision["target"] if picked["kind"] == "set" else "-",
         )
-        action = f"decision:{question_id}:{decision['target']}:{decision['value']}"
-        pending_key = ask.pop("pending_key", None)
         pending_decision = ask.pop("pending_decision", None)
-        fresh_key = _action_key(config, messages, action, job_id=job_id)
+        # Ключ — от содержания выбора, а не от хода: тот же выбор уходит с тем же ключом и после
+        # закрытой паузы, потерянного чекпоинта и повторного вопроса (§7).
+        fresh_key = _decision_key(owner, job_id, question_id, decision)
         # После unknown тот же выбор повторяется тем же ключом. Другой выбор сначала
         # выясняет исход сохранённой попытки и не уходит под её ключом (§7).
         settled_other = False
@@ -2803,7 +2803,6 @@ def build_graph(
             )
 
         def hold_previous(status: str, code: str | None) -> dict[str, Any]:
-            ask["pending_key"] = pending_key
             ask["pending_decision"] = pending_decision
             return kept_open(
                 "Не удалось проверить, записан ли предыдущий выбор. Новый выбор не отправлен.",
@@ -2811,11 +2810,12 @@ def build_graph(
                 code,
             )
 
-        if isinstance(pending_key, str) and pending_key and pending_decision == decision:
-            key = pending_key
-        elif isinstance(pending_key, str) and pending_key and isinstance(pending_decision, dict):
+        if isinstance(pending_decision, dict) and pending_decision != decision:
+            # Пауза помнит прежний неподтверждённый выбор: сначала выясняем его исход тем же
+            # ключом (он считается от содержания). Потерянная пауза — обычный новый выбор.
+            prior_key = _decision_key(owner, job_id, question_id, pending_decision)
             try:
-                prior = await send(pending_decision, pending_key)
+                prior = await send(pending_decision, prior_key)
             except FasError as exc:
                 if exc.status == 409 and exc.code == "binding_conflict":
                     # Повтор сохранённого тела: строка уже привязана, новый выбор не шлём.
@@ -2928,7 +2928,6 @@ def build_graph(
                 reason="apply_pending",
             )
         if outcome.status == "unknown":
-            ask["pending_key"] = key
             ask["pending_decision"] = decision
             return kept_open(
                 "Не удалось проверить, записан ли выбор.",
@@ -8902,6 +8901,21 @@ class _NotRecomputed(Exception):
         self.code = code
         # Подписи, вписанные в text: сверка чисел не считает их числами без источника.
         self.labels = list(labels or [])
+
+
+def _decision_key(
+    owner: str, job_id: str, question_id: str, decision: dict[str, Any]
+) -> str:
+    """Ключ идемпотентности решения: от содержания, а не от хода (architecture.md §7).
+
+    sha256 от пользователя, книги, вопроса и тела (``kind``, ``target``, ``value``). Тот же
+    выбор на тот же вопрос даёт тот же ключ всегда, другой выбор — другой.
+    """
+    body = {key: decision.get(key) for key in ("kind", "target", "value")}
+    raw = json.dumps(
+        [owner, job_id, question_id, body], ensure_ascii=False, sort_keys=True, default=str
+    )
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 def _action_key(
