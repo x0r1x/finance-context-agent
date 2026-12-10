@@ -1310,3 +1310,23 @@ def test_the_decision_key_depends_on_user_book_question_and_body_only() -> None:
     assert base != _decision_key("alice", JOB, "q1", {**body, "target": "bk2"})
     assert base != _decision_key("alice", JOB, "q1", {**body, "value": "ebitda"})
     assert base != _decision_key("alice", JOB, "q1", {**body, "kind": "concept.absent"})
+
+
+async def test_a_pause_in_the_old_format_repeats_the_body_with_its_own_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Пауза 06c6233 хранит ``pending_key``: повтор идёт с ним, а не с ключом от содержания."""
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    config = _config()
+    await _ask(graph, config)
+    snap = await graph.aget_state(config)
+    body = {"kind": "concept.set", "target": "bk1", "value": "cfads", "question_id": "q1"}
+    old = {**snap.values["ask"], "pending_key": "legacy-key", "pending_decision": body}
+    await graph.aupdate_state(config, {"ask": old})  # через сериализатор чекпоинта
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        done = await _reply(graph, "1", config)
+    assert fas.decision_keys == ["legacy-key"]
+    assert fas.decisions[0]["decisions"][0]["target"] == "bk1"
+    assert "decision key legacy" in caplog.text
+    assert done.next == ()

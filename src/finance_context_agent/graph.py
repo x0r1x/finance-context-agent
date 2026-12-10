@@ -2756,6 +2756,12 @@ def build_graph(
             decision["target"] if picked["kind"] == "set" else "-",
         )
         pending_decision = ask.pop("pending_decision", None)
+        # Пауза старого формата (06c6233) хранит ключ первой отправки: повтор идёт с ним.
+        legacy_key = ask.pop("pending_key", None)
+        if not (isinstance(legacy_key, str) and legacy_key and isinstance(pending_decision, dict)):
+            legacy_key = None
+        else:
+            logger.info("decision key legacy job_id=%s question_id=%s", job_id, question_id)
         # Ключ — от содержания выбора, а не от хода: тот же выбор уходит с тем же ключом и после
         # закрытой паузы, потерянного чекпоинта и повторного вопроса (§7).
         fresh_key = _decision_key(owner, job_id, question_id, decision)
@@ -2763,7 +2769,7 @@ def build_graph(
         # выясняет исход сохранённой попытки и не уходит под её ключом (§7).
         settled_other = False
         outcome = None
-        key = fresh_key
+        key = legacy_key if legacy_key and pending_decision == decision else fresh_key
 
         async def send(body: dict[str, Any], idem_key: str) -> Any:
             return await fas.submit_decisions(owner, job_id, [body], key=idem_key)
@@ -2804,6 +2810,8 @@ def build_graph(
 
         def hold_previous(status: str, code: str | None) -> dict[str, Any]:
             ask["pending_decision"] = pending_decision
+            if legacy_key:
+                ask["pending_key"] = legacy_key
             return kept_open(
                 "Не удалось проверить, записан ли предыдущий выбор. Новый выбор не отправлен.",
                 status,
@@ -2813,7 +2821,7 @@ def build_graph(
         if isinstance(pending_decision, dict) and pending_decision != decision:
             # Пауза помнит прежний неподтверждённый выбор: сначала выясняем его исход тем же
             # ключом (он считается от содержания). Потерянная пауза — обычный новый выбор.
-            prior_key = _decision_key(owner, job_id, question_id, pending_decision)
+            prior_key = legacy_key or _decision_key(owner, job_id, question_id, pending_decision)
             try:
                 prior = await send(pending_decision, prior_key)
             except FasError as exc:
@@ -2929,6 +2937,8 @@ def build_graph(
             )
         if outcome.status == "unknown":
             ask["pending_decision"] = decision
+            if key != fresh_key:
+                ask["pending_key"] = key
             return kept_open(
                 "Не удалось проверить, записан ли выбор.",
                 outcome.status,
