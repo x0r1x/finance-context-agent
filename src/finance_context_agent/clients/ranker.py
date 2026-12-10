@@ -21,6 +21,10 @@ MAX_OPTIONS = 26
 logger = logging.getLogger(__name__)
 
 
+class RankerSchemaError(ModelError):
+    """Ответ CLM пришёл, но не соответствует контракту выбора."""
+
+
 @dataclass(frozen=True)
 class Margins:
     """Пороги решений по ответу CLM: единственное место, где они лежат.
@@ -269,7 +273,7 @@ def _probability(score: Any, name: str) -> float:
     оценки, а не распределение.
     """
     if isinstance(score, bool) or not isinstance(score, (int, float)):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     try:
         value = float(score)
     except OverflowError:
@@ -278,7 +282,7 @@ def _probability(score: Any, name: str) -> float:
     # NaN и inf не проходят это сравнение, отдельная проверка не нужна.
     if not 0.0 <= value <= 1.0:
         logger.warning("ranker bad probability reason=out_of_range name=%s", name)
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     return value
 
 
@@ -287,51 +291,51 @@ def _choice(body: Any, criteria: dict[str, str], name: str = "pick") -> Choice:
     key = pick.get("choice")
     raw = pick.get("probabilities")
     if not isinstance(key, str) or key not in criteria or not isinstance(raw, dict):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     probabilities: dict[str, float] = {}
     for name, score in raw.items():
         if name not in criteria:
-            raise ModelError("ranker schema")
+            raise RankerSchemaError("ranker schema")
         probabilities[str(name)] = _probability(score, str(name))
     if key not in probabilities:
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     return Choice(key, probabilities)
 
 
 def _scored(body: Any) -> dict[str, Any]:
     if not isinstance(body, dict):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     scored = body.get("questions")
     if not isinstance(scored, dict):
         scored = body.get("answers")
     if not isinstance(scored, dict):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     return scored
 
 
 def _pick(body: Any, name: str = "pick") -> dict[str, Any]:
     pick = _scored(body).get(name)
     if not isinstance(pick, dict):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     return pick
 
 
 def _sheets(body: Any) -> float:
     act = _scored(body).get("act")
     if not isinstance(act, dict):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     return _named_score(act, "sheets")
 
 
 def _hold(body: Any) -> float:
     hold = _scored(body).get("hold")
     if not isinstance(hold, dict):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     return _named_score(hold, "hold")
 
 
 def _named_score(question: dict[str, Any], name: str) -> float:
     raw = question.get("probabilities")
     if not isinstance(raw, dict):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     return _probability(raw.get(name), name)

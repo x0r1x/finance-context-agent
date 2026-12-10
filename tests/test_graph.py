@@ -3762,6 +3762,22 @@ async def test_row_selection_502_survives_the_fallback() -> None:
 
 
 @pytest.mark.asyncio
+async def test_malformed_row_selection_is_not_reported_as_missing_row() -> None:
+    from finance_context_agent.clients.ranker import _choice
+
+    class MalformedRowRanker(FakeRanker):
+        async def choose_many(self, *args, **kwargs):
+            _choice({}, {"a": "row"})
+
+    parser = _two_rows()
+    model = ScriptedModel().push_text("Сведения неизвестны.")
+    snap = await _turn(_graph(parser, model, MalformedRowRanker()), "Какое отношение?")
+    assert "clm_unavailable:row_choice" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert "Сервис выбора недоступен" in snap.values["draft"]
+
+
+@pytest.mark.asyncio
 async def test_legacy_empty_path_does_not_close_a_recognized_operation() -> None:
     from finance_context_agent.coverage import TurnPlan
 

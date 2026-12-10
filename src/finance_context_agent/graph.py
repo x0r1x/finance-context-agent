@@ -59,6 +59,7 @@ from finance_context_agent.clients.ranker import (
     MAX_OPTIONS,
     Choice,
     Margins,
+    RankerSchemaError,
     TooManyOptionsError,
     decide_margin,
 )
@@ -9765,7 +9766,8 @@ _CLM_FAILURES: ContextVar[list[str] | None] = ContextVar("clm_failures", default
 
 def _note_clm_unavailable(step: str, exc: ModelError) -> None:
     transport = isinstance(exc.__cause__, (httpx.TransportError, TimeoutError, OSError))
-    if exc.status is None and not transport and step != "period_anchor":
+    unavailable = transport or isinstance(exc, RankerSchemaError)
+    if exc.status is None and not unavailable and step != "period_anchor":
         return
     failed = _CLM_FAILURES.get()
     if failed is not None:
