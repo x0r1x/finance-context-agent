@@ -3775,6 +3775,10 @@ def build_graph(
                 found.add(key)
                 if key in own:
                     continue
+                if hop > _ADDITIVE_HOPS:
+                    logger.warning("additive inputs cut hops=%d", _ADDITIVE_HOPS)
+                    unread.add("depth")
+                    continue
                 slot = (key, period)
                 if slot not in seen:
                     if reads >= _ADDITIVE_READS:
@@ -3819,15 +3823,9 @@ def build_graph(
                         (obs.get("formula") or {}).get("precedents") or []
                     )
                 ]
-                if hop < _ADDITIVE_HOPS:
-                    pending.extend((child, hop + 1) for child in children)
-                else:
-                    # Входы последнего уровня берём, глубже не идём: найденное остаётся
-                    # доказанным, недостающее оставит структуру молчать.
-                    found.update(str(child.get("row_key") or "") for child in children)
-                    if any(str(child.get("row_key") or "") not in own for child in children):
-                        logger.warning("additive inputs cut hops=%d", hop)
-                        unread.add("depth")
+                # На границе глубины вход всё равно должен пройти общую проверку периода.
+                # Наблюдения за пределом глубины не читаем.
+                pending.extend((child, hop + 1) for child in children)
             found.discard("")
             proved[period] = frozenset(found)
         return proved

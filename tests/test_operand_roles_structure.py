@@ -181,6 +181,18 @@ async def test_one_level_that_is_not_a_sum_stops_the_proof(hops):
     assert "operation_base_unclear" in snap.values["gaps"], snap.values["draft"]
 
 
+@pytest.mark.parametrize("hops", [1, 2])
+async def test_a_precedent_from_another_period_cannot_prove_the_whole(hops):
+    parser = _chain_book(hops, True)
+    last = parser.observations[("job-1", f"m_a{hops}")][0]
+    last["formula"]["precedents"][0]["period_id"] = "2021"
+    question = "Какая доля по строкам Сборы, Поступления и Взносы за 2022?"
+    plan = {"Сборы": "base", "Поступления": "compared", "Взносы": "compared"}
+    snap, _ = await _ask(parser, question, plan, together="separate")
+    assert "operation_base_unclear" not in snap.values["gaps"], snap.values["draft"]
+    assert "| 2022 | 70.00 | 30.00 | 233.33% |" in snap.values["draft"]
+
+
 async def test_a_failed_read_of_a_subtotal_is_logged_and_the_structure_stays_silent(caplog):
     parser = _chain_book(0, True)
     parser.observation_errors[("job-1", "m_a0")] = ValueError("boom")
