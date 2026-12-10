@@ -1,0 +1,234 @@
+"""Продолжение запроса: спрошенное отдельно от доказательств, повтор на новом периоде.
+
+Книги синтетические, формулировки продолжений не из прогонов: смысл решает CLM, код их не разбирает.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from finance_context_agent.clients.ranker import Choice
+from finance_context_agent.prior_context import context_of, next_context
+from finance_context_agent.settings import Settings
+from tests.fakes import FakeRanker, ScriptedModel, observation
+from tests.test_graph import _graph, _turn
+from tests.test_operations import _book, _obs, _row
+
+SHEET = "Факт_2023"
+STRUCTURE = {"values": 0.02, "structure": 0.95, "reading": 0.03}
+
+
+# --- спрошенное отдельно от доказательств -------------------------------------------------------
+
+
+def _cell(row: str, label: str, value: str, period: str = "2022", cell: str = "C5") -> dict:
+    return {**observation(row, period, value, cell, label=label), "job_id": "job-1", "sheet": SHEET}
+
+
+def _context(evidence: list[dict], steps: list[dict], old: Any = None) -> dict:
+    built = context_of(
+        job_id="job-1", question="Покажи строку за 2022", asked="Покажи строку за 2022", plan=None,
+        steps=steps, evidence=evidence, satisfactory=True, labels=[],
+        citations=[
+            {"row_key": e["row_key"], "period_id": e["period_id"], "cell": e["source"]["cell"],
+             "job_id": "job-1", "sheet": e["sheet"]}
+            for e in evidence
+        ],
+    )
+    return next_context(old, built)
+
+
+def _read(label: str) -> dict:
+    return {"kind": "tool", "name": "read_cells", "part": label}
+
+
+@pytest.mark.parametrize("extra", ["after", "before", "twice"])
+def test_a_metric_input_shown_beside_the_asked_row_is_not_an_operand(extra):
+    asked = _cell("p", "Отгрузки", "48")
+    shown = _cell("x", "Штрафы", "7", cell="G9")
+    evidence = {
+        "after": [asked, shown], "before": [shown, asked], "twice": [dict(asked), shown, asked],
+    }[extra]
+    metric = {"kind": "metric", "metric": "coverage"}
+    first = _context(evidence, [metric, _read("Отгрузки")])
+    second = _context([_cell("f", "Возвраты", "64", cell="E5")], [_read("Возвраты")], first)
+    assert second["confirmed"]["previous_value"]["row_key"] == "p"
+
+
+def test_two_asked_rows_in_one_turn_are_not_reduced_to_one():
+    both = [_cell("p", "Отгрузки", "48"), _cell("x", "Штрафы", "7", cell="G9")]
+    first = _context(both, [_read("Отгрузки"), _read("Штрафы")])
+    second = _context([_cell("f", "Возвраты", "64", cell="E5")], [_read("Возвраты")], first)
+    assert "previous_value" not in second["confirmed"]
+
+
+# --- повтор на новом периоде --------------------------------------------------------------------
+
+
+class _Dialogue:
+    def __init__(
+        self, verdict: str = "yes", *, formula: bool = True, second: bool = True,
+        roles: tuple[str, str] = ("compared", "base"),
+    ) -> None:
+        years = [("2022", "48"), ("2023", "50")]
+        returns = [("2022", "64"), ("2023", "40")] if second else [("2022", "64")]
+        self.parser = _book(
+            [_row("p", "Отгрузки"), _row("f", "Возвраты")],
+            {"p": _obs("p", years, cells="CD"), "f": _obs("f", returns, cells="EF")},
+        )
+        for items in self.parser.observations.values():
+            for item in items:
+                item["source"]["sheet"] = SHEET
+        self.parser.traces[("job-1", "p")] = {
+            "origin": "p", "direction": "dependents", "depth": 1, "stopped": "complete",
+            "nodes": [
+                {"node_id": f"{SHEET}!C5", "row_key": "p", "depth": 0},
+                {"node_id": f"{SHEET}!G8", "row_key": "ratio", "depth": 1},
+            ],
+            "edges": [{"source": f"{SHEET}!G8", "target": f"{SHEET}!C5", "kind": "ref"}],
+        }
+        if formula:
+            cells = []
+            for period, cell, text in (("2022", "G8", "=C5/E5"), ("2023", "H8", "=D5/F5")):
+                item = observation("ratio", period, None, cell, status="empty")
+                item["source"]["sheet"] = SHEET
+                item["formula"]["text"] = text
+                cells.append(item)
+            self.parser.observations[("job-1", "ratio")] = cells
+        self.repeats: list[str] = []
+        self.follow = "yes"
+        self.ranker = FakeRanker()
+        ordinary = self.ranker.choose_many
+
+        async def choose_many(question: str, menu: dict) -> dict:
+            def sure(picks: dict[str, str]) -> dict:
+                return {k: Choice(v, {v: 0.99}) for k, v in picks.items() if k in menu}
+
+            if set(menu) == {"follow"}:
+                key = self.follow
+                return {"follow": Choice(key, {key: 0.99, "no" if key == "yes" else "yes": 0.01})}
+            if "0" in menu:
+                if "прошлый запрос ещё раз" in menu["0"][0]:
+                    self.repeats.append(menu["0"][0])
+                    if verdict == "boom":
+                        raise TimeoutError
+                    return {k: Choice(verdict, {verdict: 0.99}) for k in menu}
+                return {k: Choice("yes", {"yes": 0.99}) for k in menu}
+            if "role_1" in menu:
+                return sure({"role_1": roles[0], "role_2": roles[1]})
+            if "kind" in menu:
+                return sure({"kind": "row", "then": "none", "operation": "none"})
+            return await ordinary(question, menu)
+
+        self.ranker.choose_many = choose_many
+        settings = Settings(_env_file=None, router_enabled=True, reference_crosscheck_enabled=True)
+        self.graph = _graph(
+            self.parser, ScriptedModel().push_text("Не получилось."), self.ranker, settings
+        )
+
+    async def say(self, question: str) -> Any:
+        return (await _turn(self.graph, question)).values
+
+    async def ratio(
+        self, tail: str = " и укажи формулу из книги.", operation: str = "отношение",
+    ) -> Any:
+        await self.say("Покажи Отгрузки за 2022")
+        await self.say("Покажи Возвраты за 2022")
+        return await self.say(f"Посчитай их {operation}{tail}")
+
+
+REPEATS = ["Сделай так же для 2023", "теперь тоже самое но 2023 год", "А за 2023?"]
+
+
+@pytest.mark.parametrize("question", REPEATS)
+async def test_the_calculation_is_run_again_on_the_new_period(question):
+    talk = _Dialogue()
+    first = await talk.ratio()
+    assert "| 2022 | 48 | 64 | в 0.75 раз |" in first["draft"]
+    again = await talk.say(question)
+    assert "| 2023 | 50 | 40 | в 1.25 раз |" in again["draft"]
+    assert "0.75" not in again["draft"] and "!G8" not in again["draft"]
+    assert "!H8): =D5/F5" in again["draft"]
+    assert {c["cell"] for c in again["citations"]} >= {"D5", "F5"}
+    assert again["satisfactory"]
+
+
+async def test_a_repeated_calculation_can_be_repeated_back():
+    talk = _Dialogue()
+    await talk.ratio()
+    await talk.say("Сделай так же для 2023")
+    back = await talk.say("и снова для 2022")
+    assert "| 2022 | 48 | 64 | в 0.75 раз |" in back["draft"]
+    assert "| 2023 |" not in back["draft"]
+
+
+async def test_the_formula_is_not_added_when_it_was_not_asked():
+    talk = _Dialogue()
+    await talk.ratio(tail=".")
+    again = await talk.say("Сделай так же для 2023")
+    assert "| 2023 | 50 | 40 | в 1.25 раз |" in again["draft"]
+    assert "Формула в файле" not in again["draft"]
+
+
+@pytest.mark.parametrize("roles", [("compared", "base"), ("base", "compared")])
+@pytest.mark.parametrize(
+    ("operation", "straight", "reverse"),
+    [("отношение", "в 1.25 раз", "в 0.8 раз"), ("разность", "| +10 |", "| -10 |"),
+     ("долю", "125%", "80%")],
+)
+async def test_the_repeat_keeps_the_operation_and_the_order(roles, operation, straight, reverse):
+    talk = _Dialogue(roles=roles)
+    await talk.ratio(tail=".", operation=operation)
+    again = await talk.say("Сделай так же для 2023")
+    assert (straight if roles[0] == "compared" else reverse) in again["draft"]
+
+
+@pytest.mark.parametrize("verdict", ["no", "unclear", "boom"])
+async def test_an_unconfirmed_repeat_does_not_calculate(verdict):
+    talk = _Dialogue(verdict)
+    await talk.ratio()
+    again = await talk.say("Сделай так же для 2023")
+    assert talk.repeats
+    assert "1.25" not in again["draft"] and "0.75" not in again["draft"]
+
+
+async def test_a_period_without_one_operand_names_it_and_keeps_old_numbers_out():
+    talk = _Dialogue(second=False)
+    await talk.ratio()
+    again = await talk.say("Сделай так же для 2023")
+    assert "0.75" not in again["draft"] and "64" not in again["draft"]
+    assert "Возвраты" in again["draft"]
+    assert not again["satisfactory"]
+
+
+async def test_a_named_row_or_a_new_topic_is_not_a_repeat():
+    talk = _Dialogue()
+    await talk.ratio()
+    named = await talk.say("Покажи Возвраты за 2023")
+    assert talk.repeats == []
+    assert "40" in named["draft"] and "1.25" not in named["draft"]
+    talk = _Dialogue()
+    await talk.ratio()
+    talk.follow = "no"
+    await talk.say("Сделай так же для 2023")
+    assert talk.repeats == []
+
+
+@pytest.mark.parametrize("question", REPEATS)
+async def test_a_question_with_its_own_operation_is_run_again_in_full(question):
+    talk = _Dialogue()
+    first = await talk.say("Во сколько раз Отгрузки больше Возвраты за 2022?")
+    assert "в 0.75 раз" in first["draft"]
+    again = await talk.say(question)
+    assert "в 1.25 раз" in again["draft"] and "0.75" not in again["draft"]
+    back = await talk.say("и снова для 2022")
+    assert "в 0.75 раз" in back["draft"] and "1.25" not in back["draft"]
+
+
+async def test_a_turn_without_a_calculation_pays_no_extra_check():
+    talk = _Dialogue()
+    await talk.say("Покажи Отгрузки за 2022")
+    await talk.say("Сделай так же для 2023")
+    assert talk.repeats == []

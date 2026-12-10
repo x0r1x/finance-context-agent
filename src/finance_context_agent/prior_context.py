@@ -34,7 +34,10 @@ from finance_context_agent.operations import (
     OP_DIFF,
     OP_RATIO,
     OP_SHARE,
+    ROLE_BASE,
+    ROLE_COMPARED,
     STEPPED_OPERATIONS,
+    RolePlan,
     detect_operations,
     operand_hints,
     operation_mentions,
@@ -130,6 +133,9 @@ def context_of(
     if not job_id or not question.strip():
         return {}
     subjects: list[dict[str, str]] = []
+    read: set[str] = set()
+    calculation: dict[str, Any] = {}
+    calculated = False
     for step in steps:
         if not isinstance(step, dict):
             continue
@@ -137,8 +143,11 @@ def context_of(
             item = {"kind": "metric", "key": str(step["metric"])}
         elif step.get("kind") == "tool" and step.get("name") == "read_cells" and step.get("part"):
             item = {"kind": "row", "key": str(step["part"])}
+            read.add(_norm(step["part"]))
         elif step.get("kind") == "tool" and step.get("name") == "calculate":
             # Операция над значениями прошлого хода несёт его предметы (``ValuesAnswer``).
+            calculation = step.get("calculation") or calculation
+            calculated = True
             for carried in step.get("subjects") or []:
                 if isinstance(carried, dict) and carried not in subjects:
                     subjects.append(carried)
@@ -155,7 +164,11 @@ def context_of(
     )
     if foreign:
         logger.info("prior context values skipped reason=other_book count=%d", foreign)
-    values, cut = _capped([{key: item[key] for key in _VALUE_KEYS if key in item} for item in own])
+    if calculation:
+        read = set()  # Все ячейки расчёта — его операнды.
+    values, cut = _capped(_asked(
+        [{key: item[key] for key in _VALUE_KEYS if key in item} for item in own], read,
+    ))
     if satisfactory and not (values or subjects):
         # Разговорный ход («Привет»): продолжать его нечем, контекст прошлых ходов он не трогает.
         return {}
@@ -173,7 +186,28 @@ def context_of(
         "labels": list(labels),
         "values": values if confirmed else [],
         "values_cut": bool(cut and confirmed),
+        **({"calculation": calculation} if calculation else {}),
+        **({"calculated": True} if calculated else {}),
     }
+
+
+def _asked(values: list[dict[str, Any]], read: set[str]) -> list[dict[str, Any]]:
+    """Одна запись на ячейку. Ячейки, показанные рядом со спрошенными строками (входы показателя),
+    не хранятся: они доказательство ответа, а не операнды следующего вопроса."""
+    def asked(item: dict[str, Any]) -> bool:
+        return bool({_norm(item.get("label")), _norm(item.get("row_key"))} & read)
+
+    found: dict[tuple[str, str], dict[str, Any]] = {}
+    for index, item in enumerate(values):
+        key = (str(item.get("row_key") or index), str(item.get("period_id") or ""))
+        if key not in found or asked(item):
+            found[key] = item
+    kept = [item for item in found.values() if asked(item)] or list(found.values())
+    if len(kept) < len(found):
+        logger.info(
+            "prior context values dropped reason=not_asked count=%d", len(found) - len(kept)
+        )
+    return kept
 
 
 def _capped(values: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
@@ -306,7 +340,7 @@ _PERIOD_WORD = re.compile(
 )
 
 
-def _names_other_subject(question: str, labels: Any) -> bool:
+def names_other_subject(question: str, labels: Any) -> bool:
     """После вычеркивания периода, операции и листа в вопросе остались слова кроме служебных."""
     folded = book_key(operator_text(question, labels))
     spans = [(start, end) for _value, start, end in period_spans(folded)]
@@ -489,6 +523,8 @@ class Continuation:
     carried: dict[str, list[str]] = field(default_factory=dict)
     reference_periods: tuple[str, ...] = ()
     reference_operation: str = ""
+    # Прошлый расчёт показывал формулу файла: повтор показывает её же для нового периода.
+    with_formula: bool = False
     scoped_references: tuple[ScopedReference, ...] = ()
 
 
@@ -1045,6 +1081,7 @@ def continue_question(
     subject_named: bool,
     names: dict[str, str] | None = None,
     structured_period: bool = False,
+    same_request: bool = False,
 ) -> Continuation:
     """Вопрос хода, продолженный контекстом: заменяются все названные слоты, остальные — из
     контекста.
@@ -1110,7 +1147,8 @@ def continue_question(
     asked_sheets = _sheets_of(question)
     base = str(ctx.get("question") or "")
     carried_labels = list(ctx.get("labels") or [])
-    if subject_named or _names_other_subject(question, labels):
+    # ``same_request``: CLM подтвердила, что слова вопроса нового предмета не называют.
+    if subject_named or (not same_request and names_other_subject(question, labels)):
         # Предмет назван: вопрос человека, а слоты, которых в нём нет, — из контекста.
         text = question
         replaced = [SLOT_SUBJECT]
@@ -1209,6 +1247,60 @@ def _with_year(taken: dict[str, list[str]], year: list[str]) -> dict[str, list[s
     return {SLOT_PERIOD_YEAR: year, **taken} if year else taken
 
 
+# --- Повтор прошлого расчёта на новом периоде ----------------------------------------------------
+
+
+def repeated_periods(question: str, labels: list[str]) -> list[str]:
+    """Период, если кроме него в вопросе нет ни операции, ни листа; что просят остальные слова,
+    код не решает (``repeat_checks``)."""
+    if detect_operations(operator_text(question, labels)) or _sheets_of(question):
+        return []
+    return periods_of(question, labels)
+
+
+def calculation_of(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Прошлый расчёт: вид и упорядоченные операнды; другой формы (старый чекпоинт) — пусто."""
+    raw = ctx.get("calculation")
+    if not isinstance(raw, dict) or raw.get("kind") not in STEPPED_OPERATIONS:
+        return {}
+    operands = [i for i in raw.get("operands") or [] if isinstance(i, dict) and i.get("row_key")]
+    return {**raw, "operands": operands} if len(operands) == 2 else {}
+
+
+def repeat_checks(ctx: dict[str, Any], periods: list[str]) -> tuple[ReferenceCheck, ...]:
+    """Три простых утверждения вместо одного составного: нужны все."""
+    past = str(ctx.get("question") or "")
+    if calculation := calculation_of(ctx):
+        first, second = (str(i.get("label") or i["row_key"]) for i in calculation["operands"])
+        past = f"{CANON_OPERATION[calculation['kind']]}: «{first}» и «{second}»"
+    return tuple(ReferenceCheck(slot, "binary", text) for slot, text in (
+        ("repeat", "Пользователь просит выполнить прошлый запрос ещё раз, но за период "
+                   f"{', '.join(periods)}. Прошлый запрос: {past}."),
+        ("repeat_subject", "Реплика не называет новой строки или показателя, нужны те же, что в "
+                           f"прошлом запросе: {past}."),
+        ("repeat_operation", "Реплика не просит сделать с этими числами что-то другое, нужно то "
+                             f"же действие, что в прошлом запросе: {past}."),
+    ))
+
+
+def repeat_roles(kinds: list[str], names: dict[str, str]) -> RolePlan | None:
+    """Роли повтора — подтверждённый порядок прошлого расчёта, CLM их заново не решает."""
+    if len(names) != 2:
+        logger.warning("operand roles skipped reason=prior_operands_merged count=%d", len(names))
+        return None
+    logger.info("operand roles via=prior_calculation kinds=%s", ",".join(kinds))
+    first, second = names
+    return RolePlan(roles={first: ROLE_COMPARED, second: ROLE_BASE})
+
+
+def repeat_carried(ctx: dict[str, Any]) -> dict[str, list[str]]:
+    calculation = calculation_of(ctx)
+    return {
+        SLOT_SUBJECT: [str(i.get("label") or i["row_key"]) for i in calculation["operands"]],
+        SLOT_OPERATION: [CANON_OPERATION[calculation["kind"]]],
+    }
+
+
 # --- Операция над подтверждёнными значениями прошлого хода -------------------------------------
 
 # Слова ответа, которые сами по себе операции не меняют: «в рублях», «мне нужен». Всё прочее
@@ -1262,6 +1354,8 @@ class ValuesAnswer:
     # Слоты, взятые из прошлого хода (предметы и периоды значений): ответ называет их
     # (``carried_note``), как у достроенного вопроса.
     carried: dict[str, list[str]] = field(default_factory=dict)
+    # Вид и упорядоченные операнды: по ним следующий ход повторяет расчёт на новом периоде.
+    calculation: dict[str, Any] = field(default_factory=dict)
 
 
 def _identity_of(item: dict[str, Any]) -> tuple[str, str, str, str]:
@@ -1489,7 +1583,8 @@ async def operation_over_confirmed(
         text = "\n\n".join(part for part in (text, line) if part)
     cells = [v for v in values if _identity_of(v) in series]
     formula_pairs = {}
-    if kinds_override:
+    ordered: set[tuple[str, str]] = set()
+    if len(kinds) == 1:
         for fact in out.operation_facts:
             if fact.get("gap") or len(fact["subjects"]) != 2:
                 continue
@@ -1501,6 +1596,15 @@ async def operation_over_confirmed(
             ]
             if all(len(items) == 1 for items in pair):
                 formula_pairs[period] = [items[0] for items in pair]
+                ordered.add(tuple(fact["subjects"]))
+    calculation = {}
+    if len(ordered) == 1 and len(names) == 2:
+        by_name = {name: ident for ident, name in names.items()}
+        calculation = {"kind": kinds[0], "operands": [
+            {key: cell[key] for key in ("row_key", "sheet", "section", "label") if cell.get(key)}
+            for name in next(iter(ordered))
+            for cell in [next(v for v in cells if _identity_of(v) == by_name[name])]
+        ]}
     logger.info(
         "prior context replaced slot=%s via=values kinds=%s", SLOT_OPERATION, ",".join(kinds)
     )
@@ -1518,6 +1622,7 @@ async def operation_over_confirmed(
         carried=_carried_slots(
             ctx, None, period=True, operation=False, sheet=False, subject=True
         ),
+        calculation=calculation,
     )
 
 

@@ -180,18 +180,25 @@ from finance_context_agent.prior_context import (
     ReferenceDemand,
     ScopedReference,
     base_context,
+    calculation_of,
     carried_note,
     context_of,
     context_prior,
     continue_question,
     followup_calculation,
+    names_other_subject,
     next_context,
     operation_over_confirmed,
     periods_of,
     reference_demand,
     reference_menu,
     reference_period_polarity,
+    repeat_carried,
+    repeat_checks,
+    repeat_roles,
+    repeated_periods,
     resolve_reference,
+    with_period,
 )
 from finance_context_agent.prompts import (
     dialogue_state,
@@ -6180,6 +6187,75 @@ def build_graph(
             return False
         return True
 
+    async def _repeat_calculation(
+        ctx: dict[str, Any], question: str, job_id: str, cache: dict[str, Any],
+        values_check: Callable[..., Awaitable[Any]],
+    ) -> Continuation:
+        """Прошлый расчёт на новом периоде: те же строки читаются заново, прежние числа, ячейки и
+        формула не берутся. Нет значения операнда — уточнение с его подписью."""
+        calculation = calculation_of(ctx)
+        operands = calculation["operands"]
+        catalog = {str(row.get("row_key") or ""): row for row in cache.get("catalog") or []}
+        values: list[dict[str, Any]] = []
+        lacking: list[str] = []
+        try:
+            for operand in operands:
+                row_key, label = operand["row_key"], str(operand.get("label") or operand["row_key"])
+                row = catalog.get(row_key)
+                keys, missed = (
+                    await _period_keys(question, [row], job_id) if row else ([], True)
+                )
+                items, cut = ([], False) if missed else await _axis_periods(job_id, row_key, keys)
+                found = [
+                    {**_stamp(item, operand), **operand} for item in items
+                    if item.get("row_key") == row_key and not _observation_blank(item)
+                ]
+                if cut or len(found) != len(keys) or not found:
+                    lacking.append(label)
+                values.extend(found)
+        except (ParserError, httpx.HTTPError, ValueError) as exc:
+            logger.warning("prior repeat failed reason=read error=%s", type(exc).__name__)
+            return Continuation(
+                clarify="Не удалось прочитать строки прошлого расчёта. Повторите запрос.",
+                gaps=["rows_read_failed"],
+            )
+        if lacking:
+            logger.warning("prior repeat unmet reason=operands_missing count=%d", len(lacking))
+            named = " и ".join(f"«{label}»" for label in lacking)
+            return Continuation(
+                clarify=f"Не нашёл за названный период значений для прошлого расчёта: {named}.",
+                labels=lacking,
+                gaps=["operation_operands_missing"],
+            )
+
+        async def roles(
+            _question: str, kinds: list[str], names: dict[str, str], _sheets: dict[str, str],
+            **_checks: Any,
+        ) -> RolePlan | None:
+            return repeat_roles(kinds, names)
+
+        periods = list(dict.fromkeys(str(item.get("period_id") or "") for item in values))
+        fresh = {
+            **ctx, "status": "confirmed", "values": values, "values_cut": False,
+            "previous_value": None, "periods": periods,
+            "question": with_period(str(ctx.get("question") or ""), periods),
+        }
+        hit = await values_check(
+            fresh, kinds_override=[calculation["kind"]], roles_of=roles, verify_reference=False,
+        )
+        if hit is None:
+            logger.warning("prior repeat unmet reason=not_calculated")
+            return Continuation(
+                clarify="Не удалось повторить прошлый расчёт. Укажите две строки и период.",
+                gaps=["operation_operands_missing"],
+            )
+        hit.carried = repeat_carried(ctx)
+        logger.info("prior repeat done kind=%s periods=%d", calculation["kind"], len(periods))
+        return Continuation(
+            answer=hit, reference_operation=calculation["kind"],
+            with_formula=bool(calculation.get("formula")),
+        )
+
     async def _route(
         question: str,
         *,
@@ -6388,6 +6464,38 @@ def build_graph(
                     # still sent to the normal path, and a positive explicit scope wins.
                     question = blank_spans(question, excluded)
                     original_question = question
+            repeat = (
+                [] if named or values_check is None or not followed.get("calculated")
+                else repeated_periods(question, labels or [])
+            )
+            confirmed = bool(repeat)
+            if repeat and names_other_subject(question, labels or []):
+                # Остались слова кроме периода: повтор это или новый предмет, решает CLM. Без «да»
+                # вопрос идёт обычным путём, прежние числа в нём не участвуют.
+                confirmed = False
+                if (
+                    settings.reference_crosscheck_enabled
+                    and settings.reference_worst() < settings.lock_ttl_sec
+                ):
+                    verdict = await confirm_reference(
+                        ranker, question, repeat_checks(followed, repeat), margins,
+                        context=str(followed.get("question") or ""),
+                    )
+                    if verdict == "error":
+                        return None, prior, Continuation(
+                            clarify="Сервис выбора недоступен, повторите позже.",
+                            gaps=["clm_unavailable:continuation"],
+                        )
+                    confirmed = verdict == "yes"
+                    logger.info("prior repeat checked confirmed=%s", "yes" if confirmed else "no")
+                else:
+                    logger.info("prior repeat skipped reason=check_unavailable")
+            # Вопрос прошлого хода, который сам называет строки и действие, выполняется заново
+            # целиком (``continue_question``); операция над прошлыми значениями — по операндам.
+            if confirmed and calculation_of(followed):
+                return None, prior, await _repeat_calculation(
+                    followed, question, job_id, cache, values_check,
+                )
             reference = None
             confirmed_periods = (
                 followed.get("periods") or [] if followed.get("status") == "confirmed" else []
@@ -6436,6 +6544,7 @@ def build_graph(
                     subject_named=named,
                     names={key: metric_name(criteria, key) for key in criteria},
                     structured_period=experimental and followed.get("status") == "confirmed",
+                    same_request=confirmed,
                 )
             if cont.clarify:
                 return None, prior, cont
@@ -6793,11 +6902,13 @@ def build_graph(
                 values_check=lambda ctx, **overrides: operation_over_confirmed(
                     question,
                     ctx,
-                    job_id=job_id,
-                    prior_user=prior_user,
-                    roles_of=_operand_roles,
-                    verify_reference=settings.reference_crosscheck_enabled,
-                    **overrides,
+                    **{
+                        "job_id": job_id,
+                        "prior_user": prior_user,
+                        "roles_of": _operand_roles,
+                        "verify_reference": settings.reference_crosscheck_enabled,
+                        **overrides,
+                    },
                 ),
                 pending=bool(state.get("pending_op")),
             )
@@ -6852,8 +6963,13 @@ def build_graph(
             return out
         if route is None and cont.answer is not None:
             logger.info("prior context followup matched kind=values_operation via=follow")
-            result = _values_turn(cont.answer, state, messages, plan, job_id, book_name)
-            if cont.reference_operation and wants_value_and_formula(question, _op_labels(state)):
+            with_formula = bool(cont.reference_operation) and (
+                cont.with_formula or wants_value_and_formula(question, _op_labels(state))
+            )
+            result = _values_turn(
+                cont.answer, state, messages, plan, job_id, book_name, with_formula=with_formula,
+            )
+            if with_formula:
                 periods = sorted({
                     str(item.get("period_id") or "") for item in cont.answer.observations
                 } - {""})
@@ -9059,6 +9175,8 @@ def build_graph(
         plan: TurnPlan,
         job_id: str,
         book_name: str,
+        *,
+        with_formula: bool = False,
     ) -> dict[str, Any]:
         """Ответ хода «операция над подтверждёнными значениями прошлого хода»."""
         # Вопрос и предметы прошлого хода остаются базой следующего продолжения.
@@ -9070,7 +9188,10 @@ def build_graph(
         steps = list(state.get("steps") or [])
         if any(fact.get("value") is not None and not fact.get("gap")
                for fact in compared.operation_facts):
-            steps.append(tool_step("calculate", subjects=compared.subjects))
+            extra = {}
+            if compared.calculation:
+                extra = {"calculation": {**compared.calculation, "formula": with_formula}}
+            steps.append(tool_step("calculate", subjects=compared.subjects, **extra))
         result = _spoken(
             messages,
             compared.text,
@@ -9175,7 +9296,9 @@ def build_graph(
                     gaps=["operation_operands_missing"],
                 )
             else:
-                result = _values_turn(compared, state, messages, plan, job_id, book_name)
+                result = _values_turn(
+                    compared, state, messages, plan, job_id, book_name, with_formula=wants_formula,
+                )
                 if wants_formula:
                     await _attach_prior_formula(result, compared, job_id, kind, periods)
             result["plan_required"] = required
