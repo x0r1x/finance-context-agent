@@ -47,7 +47,6 @@ from finance_context_agent.citations import (
 )
 from finance_context_agent.clients.fas import (
     FINDINGS_PAGE_SIZE,
-    DecisionOutcome,
     FasClient,
     FasError,
     FasOperationHeld,
@@ -63,7 +62,7 @@ from finance_context_agent.clients.ranker import (
     TooManyOptionsError,
     decide_margin,
 )
-from finance_context_agent.clients.registry import owner_key
+from finance_context_agent.clients.registry import DecisionAttempt, decision_scope, owner_key
 from finance_context_agent.compound_rows import prepare_row_parts, resolve_row_parts
 from finance_context_agent.coverage import (
     MAIN_PART,
@@ -2989,7 +2988,6 @@ def build_graph(
         # После unknown тот же выбор повторяется тем же ключом. Другой выбор сначала
         # выясняет исход сохранённой попытки и не уходит под её ключом (§7).
         settled_other = False
-        outcome = None
         key = legacy_key if legacy_key and pending_decision == decision else fresh_key
 
         async def send(body: dict[str, Any], idem_key: str) -> Any:
@@ -3029,76 +3027,79 @@ def build_graph(
                 log_reason="refused",
             )
 
-        def hold_previous(status: str, code: str | None) -> dict[str, Any]:
-            ask["pending_decision"] = pending_decision
+        def hold_previous(
+            body: dict[str, Any], status: str, code: str | None, *, changed: bool
+        ) -> dict[str, Any]:
+            ask["pending_decision"] = body
             if legacy_key:
                 ask["pending_key"] = legacy_key
-            return kept_open(
-                "Не удалось проверить, записан ли предыдущий выбор. Новый выбор не отправлен.",
-                status,
-                code,
-            )
+            message = "Не удалось проверить, записан ли выбор."
+            if changed:
+                message = (
+                    "Не удалось проверить, записан ли предыдущий выбор. Новый выбор не отправлен."
+                )
+            return kept_open(message, status, code)
 
-        if isinstance(pending_decision, dict) and pending_decision != decision:
-            # Пауза помнит прежний неподтверждённый выбор: сначала выясняем его исход тем же
-            # ключом (он считается от содержания). Потерянная пауза — обычный новый выбор.
-            prior_key = legacy_key or _decision_key(owner, job_id, question_id, pending_decision)
-            try:
-                prior = await send(pending_decision, prior_key)
-            except FasError as exc:
-                if exc.status == 409 and exc.code == "binding_conflict":
-                    # Повтор сохранённого тела: строка уже привязана, новый выбор не шлём.
-                    logger.warning(
-                        "fas decision previous attempt settled job_id=%s status=%s code=%s",
-                        job_id,
-                        exc.status,
-                        exc.code,
-                    )
-                    settled_other = True
-                    outcome = DecisionOutcome(status="accepted", code=exc.code)
-                elif exc.status not in _PROVEN_REFUSALS:
-                    return hold_previous(f"error_{exc.status}", exc.code)
-                else:
-                    return on_send_error(exc)
-            else:
-                # older_record: журнал уже содержит это решение, вопрос надо закрыть.
-                settled = prior.code == "older_record" or prior.status in {
-                    "accepted",
-                    "recorded_pending",
-                    "apply_failed",
-                }
-                if settled:
-                    logger.warning(
-                        "fas decision previous attempt settled job_id=%s status=%s code=%s",
-                        job_id,
-                        prior.status,
-                        prior.code or "-",
-                    )
-                    settled_other = True
-                    outcome = prior
-                elif prior.status in {"not_written", "busy", "rejected", "not_loaded"}:
-                    logger.warning(
-                        "fas decision previous attempt absent job_id=%s status=%s code=%s",
-                        job_id,
-                        prior.status,
-                        prior.code or "-",
-                    )
-                else:
-                    return hold_previous(prior.status, prior.code)
+        scope = decision_scope(owner, job_id, subject)
+        # Lock scope is wider than a thread. The reservation itself has no TTL.
+        lock_ttl = max(settings.lock_ttl_sec, int(settings.fas_wait_sec) + 1)
+        token = await registry.lock_decision(scope, ttl=lock_ttl)
+        if token is None:
+            if isinstance(pending_decision, dict):
+                return hold_previous(pending_decision, "decision_in_progress", None, changed=True)
+            return kept_open("Другая запись ещё проверяется.", "decision_in_progress", None)
+
         try:
-            if outcome is None:
-                outcome = await send(decision, key)
-        except FasError as exc:
-            return on_send_error(exc)
+            stored = await registry.decision_attempt(scope)
+            # Migrate an old checkpoint only when there is no canonical reservation.
+            replay = stored is not None or isinstance(pending_decision, dict)
+            if stored is None:
+                body = pending_decision if isinstance(pending_decision, dict) else decision
+                sent_key = legacy_key or _decision_key(owner, job_id, question_id, body)
+                stored = DecisionAttempt(sent_key, body, time.time())
+                if not await registry.set_decision_attempt(scope, token, stored):
+                    return hold_previous(
+                        body, "decision_lease_lost", None, changed=body != decision
+                    )
+            changed = stored.body != decision
+            if replay and time.time() - stored.started_at >= _DECISION_REPLAY_WINDOW_SEC:
+                # The service may no longer recognize the idempotency key.
+                return hold_previous(stored.body, "decision_key_expired", None, changed=changed)
+            try:
+                outcome = await send(stored.body, stored.key)
+            except FasError as exc:
+                proved_refusal = exc.status in _PROVEN_REFUSALS or (
+                    exc.status == 409 and exc.code == "binding_conflict"
+                )
+                if replay or not proved_refusal:
+                    return hold_previous(
+                        stored.body, f"error_{exc.status}", exc.code, changed=changed
+                    )
+                await registry.set_decision_attempt(scope, token, None)
+                return on_send_error(exc)
+
+            if outcome.status in {"accepted", "recorded_pending", "apply_failed"}:
+                await registry.set_decision_attempt(scope, token, None)
+                settled_other = changed
+                if replay:
+                    logger.info(
+                        "fas decision previous attempt settled job_id=%s status=%s code=%s",
+                        job_id,
+                        outcome.status,
+                        outcome.code or "-",
+                    )
+            elif replay:
+                return hold_previous(stored.body, outcome.status, outcome.code, changed=changed)
+            elif outcome.status in {"not_written", "busy", "rejected", "not_loaded"}:
+                await registry.set_decision_attempt(scope, token, None)
+        finally:
+            await registry.unlock_decision(scope, token)
 
         def note_settled(text: str) -> str:
             if not settled_other:
                 return text
             return f"Предыдущий выбор уже записан, новый не отправлен. {text}"
 
-        if outcome.status == "unknown" and outcome.code == "older_record":
-            # Журнал уже содержит это решение: меню не крутим, считаем метрику.
-            outcome = replace(outcome, status="accepted")
         if outcome.status == "rejected":
             if outcome.code in _AGENT_FAULT_CODES:
                 logger.error(
@@ -11323,6 +11324,8 @@ def _named_ask(slot: str) -> str:
 _ACTOR_LIMIT = 128
 # Статусы, которыми сервис доказанно отказал до записи: только они закрывают паузу.
 _PROVEN_REFUSALS = frozenset({400, 404, 422})
+# FAS retains idempotency results for 24h by default.
+_DECISION_REPLAY_WINDOW_SEC = 23 * 60 * 60
 # Коды отказа, которые значат ошибку самого агента, а не обстоятельства: про них — ERROR в лог.
 _AGENT_FAULT_CODES = frozenset(
     {

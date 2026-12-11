@@ -9,8 +9,10 @@ import pytest
 import redis.asyncio as aioredis
 
 from finance_context_agent.clients.registry import (
+    DecisionAttempt,
     MemoryBookRegistry,
     RedisBookRegistry,
+    decision_scope,
     owner_key,
 )
 from tests.test_redis_checkpoint import redis_url  # noqa: F401
@@ -183,3 +185,33 @@ async def test_redis_claim_owner_never_returns_none_as_a_string(
         with pytest.raises(RuntimeError):
             await registry.claim_owner("job-1", "o:1")
     assert "registry owner missing job_id=job-1" in [r.getMessage() for r in caplog.records]
+
+async def test_decision_reservation_is_independent_of_lock_lifetime(redis_url: str) -> None:  # noqa: F811
+    async with aioredis.from_url(redis_url, decode_responses=True) as client:
+        before = RedisBookRegistry(client)
+        owner = owner_key("local", "alice")
+        scope = decision_scope(owner, "job-for-decision-test", "cash_flow")
+        token = await before.lock_decision(scope, ttl=30)
+        assert token is not None
+        attempt = DecisionAttempt("same-key", {"target": "cash-flow-row"}, 1.0)
+        try:
+            assert await before.set_decision_attempt(scope, token, attempt)
+            assert await before.lock_decision(scope, ttl=30) is None
+            assert await client.ttl(f"reg:decision:{scope}:attempt") == -1
+        finally:
+            await before.unlock_decision(scope, token)
+
+        after = RedisBookRegistry(client)
+        renewed = await after.lock_decision(scope, ttl=30)
+        assert renewed is not None and renewed != token
+        try:
+            assert await after.decision_attempt(scope) == attempt
+            assert not await after.set_decision_attempt(scope, token, None)
+            assert await after.decision_attempt(scope) == attempt
+            foreign = decision_scope(
+                owner_key("local", "bob"), "job-for-decision-test", "cash_flow"
+            )
+            assert await after.decision_attempt(foreign) is None
+        finally:
+            await after.set_decision_attempt(scope, renewed, None)
+            await after.unlock_decision(scope, renewed)

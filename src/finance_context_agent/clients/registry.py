@@ -9,12 +9,46 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
+from dataclasses import dataclass
+from hashlib import sha256
+from uuid import uuid4
 
 import redis.asyncio as aioredis
 
 logger = logging.getLogger(__name__)
+
+_UPDATE_DECISION = """
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then
+    return 0
+end
+if ARGV[2] == "" then
+    redis.call("DEL", KEYS[2])
+else
+    redis.call("SET", KEYS[2], ARGV[2])
+end
+return 1
+"""
+_RELEASE_DECISION = """
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("DEL", KEYS[1])
+end
+return 0
+"""
+
+
+@dataclass(frozen=True)
+class DecisionAttempt:
+    key: str
+    body: dict[str, str]
+    started_at: float
+
+
+def decision_scope(owner: str, job_id: str, subject: str) -> str:
+    fields = json.dumps([owner, job_id, subject], ensure_ascii=True)
+    return sha256(fields.encode()).hexdigest()
 
 
 def _log_owner(job_id: str, owner: str, claimed: bool) -> None:
@@ -35,6 +69,8 @@ class MemoryBookRegistry:
         self._used: dict[str, dict[str, float]] = {}
         self._owners: dict[str, str] = {}
         self._tick = 0.0
+        self._decision_locks: dict[str, str] = {}
+        self._decisions: dict[str, DecisionAttempt] = {}
         for owner, job_ids in (initial or {}).items():
             for job_id in reversed(job_ids):
                 self._record(owner, job_id)
@@ -63,6 +99,31 @@ class MemoryBookRegistry:
         used = self._used.get(owner, {})
         logger.info("registry jobs owner=%s count=%d", owner, len(used))
         return sorted(used, key=lambda job_id: used[job_id], reverse=True)
+
+    async def lock_decision(self, scope: str, *, ttl: int) -> str | None:
+        if scope in self._decision_locks:
+            return None
+        token = uuid4().hex
+        self._decision_locks[scope] = token
+        return token
+
+    async def decision_attempt(self, scope: str) -> DecisionAttempt | None:
+        return self._decisions.get(scope)
+
+    async def set_decision_attempt(
+        self, scope: str, token: str, attempt: DecisionAttempt | None
+    ) -> bool:
+        if self._decision_locks.get(scope) != token:
+            return False
+        if attempt is None:
+            self._decisions.pop(scope, None)
+        else:
+            self._decisions[scope] = attempt
+        return True
+
+    async def unlock_decision(self, scope: str, token: str) -> None:
+        if self._decision_locks.get(scope) == token:
+            del self._decision_locks[scope]
 
 
 class RedisBookRegistry:
@@ -107,6 +168,37 @@ class RedisBookRegistry:
         found = await self._redis.zrevrange(self._user_key(owner), 0, -1)
         logger.info("registry jobs owner=%s count=%d", owner, len(found))
         return [str(item) for item in found]
+
+    async def lock_decision(self, scope: str, *, ttl: int) -> str | None:
+        token = uuid4().hex
+        ok = await self._redis.set(f"reg:decision:{scope}:lock", token, nx=True, ex=ttl)
+        return token if ok else None
+
+    async def decision_attempt(self, scope: str) -> DecisionAttempt | None:
+        raw = await self._redis.get(f"reg:decision:{scope}:attempt")
+        return DecisionAttempt(*json.loads(raw)) if raw is not None else None
+
+    async def set_decision_attempt(
+        self, scope: str, token: str, attempt: DecisionAttempt | None
+    ) -> bool:
+        encoded = (
+            json.dumps([attempt.key, attempt.body, attempt.started_at])
+            if attempt is not None
+            else ""
+        )
+        return bool(
+            await self._redis.eval(
+                _UPDATE_DECISION,
+                2,
+                f"reg:decision:{scope}:lock",
+                f"reg:decision:{scope}:attempt",
+                token,
+                encoded,
+            )
+        )
+
+    async def unlock_decision(self, scope: str, token: str) -> None:
+        await self._redis.eval(_RELEASE_DECISION, 1, f"reg:decision:{scope}:lock", token)
 
     @staticmethod
     def _user_key(owner: str) -> str:
