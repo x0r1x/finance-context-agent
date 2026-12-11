@@ -746,6 +746,32 @@ def _describe_reference_value(item: dict[str, Any]) -> str:
     return f"{location} = {item['value']} {unit}".rstrip()
 
 
+def _elliptic_quarter(phrase: str, previous: tuple[str, ...]) -> tuple[str, ...] | None:
+    """A temporal ordinal without its noun cannot license carrying the old slot."""
+    previous = tuple(value.upper().replace("-Q", "Q") for value in previous)
+    if not previous or not all(re.fullmatch(r"\d{4}Q[1-4]", value) for value in previous):
+        return None
+    words = list(re.finditer(r"\w+", phrase.casefold()))
+    candidates = [
+        (word, ordinal)
+        for before, word in zip(words, words[1:], strict=False)
+        if re.fullmatch(_PERIOD_PREPOSITIONS, before[0])
+        and not phrase[before.end():word.start()].strip()
+        and (ordinal := _ORDINAL_WORD.fullmatch(word[0]))
+    ]
+    if not candidates:
+        return None
+    years = _years_of_periods(list(previous))
+    word, ordinal = candidates[0]
+    tail = phrase[word.end():].lstrip()
+    if len(candidates) != 1 or len(years) != 1 or (tail and tail[0] not in ",.;?!"):
+        # An adjoining noun or modifier could make the ordinal refer to something else.
+        logger.info("prior context period ambiguous reason=unbound_temporal_ordinal")
+        return ()
+    logger.info("prior context period resolved via=elliptic_quarter")
+    return (f"{next(iter(years))}Q{_ORDINALS[ordinal[1]]}",)
+
+
 def reference_period_targets(
     question: str, labels: Any, previous: tuple[str, ...],
     calendar_year: str, axis: tuple[str, ...], crosscheck: bool,
@@ -753,6 +779,10 @@ def reference_period_targets(
     """An explicit period wins. A bare subyear phrase has possible years, not a fixed one."""
     phrase = operator_text(question, labels)
     formal = resolve_subyear_periods(phrase, previous)
+    if crosscheck and formal is None and not period_spans(phrase):
+        ordinal = _elliptic_quarter(phrase, previous)
+        if ordinal is not None:
+            return ordinal, previous, (), not ordinal
     if not crosscheck:
         return formal or tuple(periods_of(question, labels)), previous, (), formal == ()
     bare = resolve_subyear_periods(phrase) == () and not period_spans(phrase)
@@ -845,6 +875,7 @@ def reference_demand(
         _reference_periods(ctx) and (
             formal == () or period_phrase_spans(text) or _TEMPORAL_NOUN.search(text)
             or _DEICTIC_TIME.search(text)
+            or _elliptic_quarter(text, _reference_periods(ctx)) is not None
         )
     )
     pairs = _reference_pairs(ctx)

@@ -217,3 +217,23 @@ async def test_singleton_external_subject_or_failure_blocks_cache_even_when_menu
     )
     assert selected.status == status
     assert not selected.operands
+
+
+@pytest.mark.parametrize(
+    ("question", "previous", "target", "ambiguous"),
+    [
+        ("За третий тоже, год не меняй.", ("2027Q1",), (), True),
+        ("А за второй, год тот же?", ("2028Q4",), ("2028Q2",), False),
+        ("За третий?", ("2028Q1", "2029Q1"), (), True),
+    ],
+)
+def test_a_temporal_ordinal_does_not_inherit_the_wrong_quarter(
+    question, previous, target, ambiguous,
+):
+    from finance_context_agent.prior_context import reference_period_targets
+
+    explicit, _, _, invalid = reference_period_targets(
+        question, (), previous, "", ("2027Q3", "2028Q2"), True
+    )
+    assert explicit == target
+    assert invalid is ambiguous

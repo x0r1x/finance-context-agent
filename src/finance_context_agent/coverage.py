@@ -124,7 +124,7 @@ GAP_KINDS: dict[str, str] = {
         no_contribution_ranking what_if_unsupported ranking_rows_unsupported
         why_variant_ambiguous why_variant_skipped metric_definitions_unavailable findings_stale
         bad_response unknown_mode older_record
-        decision_in_progress decision_key_expired decision_lease_lost
+        decision_in_progress decision_key_expired decision_lease_lost requested_rows
         answer_generic_refusal scope_unresolved clm_unavailable
         metric_kind period_anchor row_aspect row_choice row_phrase row_verify
         plan_unmet ask catalog error gaps inputs label metric reason subject row_key needs_input

@@ -3871,6 +3871,7 @@ def build_graph(
         row_parts: dict[str, str] | None = None,
         read_failures: list[tuple[str, list[str], str]] | None = None,
         continuation_periods: list[str] | None = None,
+        scoped_row_periods: dict[str, list[str]] | None = None,
     ) -> PathResult:
         question, ref_reply, ref_gaps = (
             (question, "", []) if continuation_periods else reference_periods(
@@ -3953,7 +3954,11 @@ def build_graph(
                 dropped.append(row_label)
                 continue
             if _own_axis(row):
-                keys, missed = await _period_keys(period_text, [row], job_id, scope.keys)
+                expected = (scoped_row_periods or {}).get(row_key)
+                keys, missed = await _period_keys(
+                    " ".join(expected) if expected else period_text,
+                    [row], job_id, None if expected else scope.keys,
+                )
                 if scope.excluded_keys and not missed:
                     keys = [key for key in keys if key not in set(scope.excluded_keys)]
                     missed = not keys
@@ -4010,6 +4015,14 @@ def build_graph(
                 step["resolved_scope"] = {"row_key": row_key, "periods": list(keys)}
             steps = [*steps, step]
             stamped = [_stamp(item, row) for item in items]
+            if scoped_row_periods and row_key in scoped_row_periods:
+                on_scope = [item for item in stamped if item.get("period_id") in keys]
+                if len(on_scope) != len(stamped):
+                    logger.warning(
+                        "row request filtered unexpected periods count=%d",
+                        len(stamped) - len(on_scope),
+                    )
+                stamped = on_scope
             raw.extend(stamped)
             row_periods = keys if _own_axis(row) else [
                 str(item.get('period_id') or '') for item in stamped
@@ -5211,6 +5224,42 @@ def build_graph(
         wants_total = combined_inputs or wants_value_and_formula(
             question, op_labels
         ) or wants_value_and_cells(question, op_labels)
+        # Determine explicit compound obligations from the request and catalog, not the
+        # selected rows. A preselected row cannot silently erase its neighbor from the plan.
+        original = without_resolved_book_title(
+            str(state.get("question") or question), book_name,
+        )
+        request = plan_ask(original, [], _route_operation(state))
+        straightforward = not (
+            request.operations or request.aggregates or request.condition or request.reply
+        )
+        named = labels_named(original, catalog) if straightforward and not planned_row_parts else []
+        named_keys: dict[str, set[str]] = {}
+        for row in named:
+            if row.get("row_key") and _own_axis(row):
+                named_keys.setdefault(book_key(str(row["label"])), set()).add(str(row["row_key"]))
+        bound = prepare_row_parts(original, catalog) if len(named_keys) >= 2 else None
+        scoped = {
+            str(part.row["row_key"]): list(part.periods) for part in (bound or ())
+        }
+        request_items: list[dict[str, Any]] = []
+        if len(named_keys) >= 2:
+            axes = scoped or {
+                next(iter(keys)): ["*"] for keys in named_keys.values() if len(keys) == 1
+            }
+            request_items = require(
+                (
+                    entry for key, periods in axes.items()
+                    for entry in TurnPlan.resolved_items(
+                        "*", f"{job_id}/{key}", _row_aspects(aspect, wants_total), periods
+                    )
+                ),
+                "requested_rows",
+            )
+            logger.info(
+                "row request coverage required=%d bound=%d",
+                len(request_items), len(scoped),
+            )
         plan_required = [
             entry
             for row in matched
@@ -5220,6 +5269,14 @@ def build_graph(
                 f"{job_id}/{row['row_key']}", _row_aspects(aspect, wants_total), ["*"],
             ), "row")
         ]
+        scoped_matches = [row for row in matched if str(row.get("row_key")) in scoped]
+        if scoped_matches and len(scoped_matches) < len(matched):
+            logger.warning(
+                "row request filtered unexpected rows count=%d", len(matched) - len(scoped_matches)
+            )
+            matched = scoped_matches
+            kept_keys = {f"{job_id}/{row['row_key']}" for row in matched}
+            plan_required = [entry for entry in plan_required if entry["item"][1] in kept_keys]
         read_failures: list[tuple[str, list[str], str]] = []
         read = await _read_row(
             matched,
@@ -5237,6 +5294,7 @@ def build_graph(
             wants_total=wants_total,
             read_failures=read_failures,
             continuation_periods=state.get("_continuation_periods"),
+            scoped_row_periods=scoped,
         )
         for label, periods, reason in read_failures:
             if found_via == "mixed":
@@ -5247,7 +5305,7 @@ def build_graph(
                 labels = [label, *periods]
             read = first_with_note(read, messages, note, f"rows_read_failed:{label}", labels=labels)
         read["plan_items"] = plan_items
-        read["plan_required"] = plan_required or [
+        read["plan_required"] = [*request_items, *plan_required] or [
             {"path": "scalar" if aspect == "values" else "early"}
         ]
         # Явный признак для прошлого хода (``model_node`` его забирает): подпись первой строки.

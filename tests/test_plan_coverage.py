@@ -524,3 +524,32 @@ def test_a_read_attempt_without_observations_cannot_prove_its_period():
     )
     steps = [tool_step("read_cells", part="Техника", asked_period=True, periods=["2028Q1"])]
     assert "plan_unmet:Техника:period" in _gaps(question, steps, plan=plan)
+
+
+async def test_two_requested_rows_cannot_be_substituted_by_a_cross_product():
+    from finance_context_agent.clients.ranker import Choice
+    from finance_context_agent.settings import Settings
+    from tests.fakes import FakeRanker
+    from tests.test_operations import VALUES, _book, _obs, _row
+
+    class Ranker(FakeRanker):
+        async def choose(self, question, criteria, *args, **kwargs):
+            if set(criteria) == set(VALUES):
+                return Choice("values", VALUES)
+            return await super().choose(question, criteria, *args, **kwargs)
+
+    ranker = Ranker().push("books", {"books": 0.9, "other": 0.05})
+    parser = _book(
+        [_row("p", "Расходы склада"), _row("q", "Спецодежда")],
+        {
+            "p": _obs("p", [("2023", "150"), ("2024", "160")]),
+            "q": _obs("q", [("2023", "230"), ("2024", "240")]),
+        },
+    )
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker, Settings(_env_file=None)),
+        "Расходы склада за 2023, а спецодежда за 2024",
+    )
+    actual = {(item["row_key"], item["period_id"]) for item in snap.values["citations"]}
+    assert actual == {("p", "2023"), ("q", "2024")}
+    assert snap.values["satisfactory"]
