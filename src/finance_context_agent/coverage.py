@@ -27,6 +27,7 @@ import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from typing import Any
 
 from finance_context_agent.anchors import period_phrases
@@ -39,7 +40,7 @@ from finance_context_agent.operations import (
 from finance_context_agent.parts import FIRST_PART, operator_text
 from finance_context_agent.path_result import NUMBERS_FACTS
 from finance_context_agent.period_ask import period_question
-from finance_context_agent.periods import calendar_years_in_question
+from finance_context_agent.periods import PERIOD_TOKEN, calendar_years_in_question, period_mentions
 from finance_context_agent.routing import SLOT_OPERATION, SLOT_PERIOD
 from finance_context_agent.select import book_key
 from finance_context_agent.sheets import quoted_sheets
@@ -113,7 +114,8 @@ GAP_KINDS: dict[str, str] = {
         condition_threshold_book_unavailable condition_threshold_invalid
         condition_threshold_missing condition_threshold_unit"""),
     **_kinds(NOT_REQUIREMENT, """
-        analysis_start_pending book_build fas_load pending_other_parts pending_result_missing
+        analysis_start_pending analysis_result_pending book_build fas_load pending_other_parts
+        pending_result_missing
         pending_result_other_book pending_result_unavailable period_anchor_failed
         period_anchor_unavailable period_retry result_reference_missing
         result_requires_other_book result_unavailable retryable_http
@@ -494,6 +496,31 @@ def _belongs(item: dict[str, Any], part: PartPlan, extras: set[str]) -> bool:
     return not part.kind and label not in extras
 
 
+def _exact_calendar_slot(raw: Any) -> str:
+    """Ключ одиночного периода, не списка и не якоря."""
+    text = str(raw or "").strip()
+    if not PERIOD_TOKEN.fullmatch(text):
+        mentions = period_mentions(text)
+        if len(mentions) != 1:
+            return ""
+        item = mentions[0]
+        if (item.start, item.end) != (0, len(text)):
+            return ""
+        if item.kind not in {"year", "quarter", "month"}:
+            return ""
+        text = item.key
+    canonical = text.upper().replace("-Q", "Q")
+    if "-" in canonical:
+        # PERIOD_TOKEN лексический: диапазон месяца и день проверяет календарь.
+        iso_day = f"{canonical}-01" if len(canonical) == 7 else canonical
+        try:
+            date.fromisoformat(iso_day)
+        except ValueError:
+            logger.info("plan period key rejected reason=invalid_calendar_date")
+            return ""
+    return canonical
+
+
 def _period_missed(
     expected: set[str],
     part: PartPlan,
@@ -501,17 +528,40 @@ def _period_missed(
     evidence: list[dict[str, Any]],
     extras: set[str],
 ) -> bool:
-    """Ни один названный год части не вернулся: её шаги и наблюдения принесли только другие годы.
-    Часть названных лет без значения называет свой gap (пустая ячейка, ``period_absent``), поэтому
-    неполное покрытие здесь не требование. Периодов части нет или это не годы — сверять нечем."""
-    if not expected:
-        return False
-    seen = _years_of(p for step in owned for p in step.get("periods") or [])
-    seen |= _years_of(
+    """Сверяем точные слоты отдельно от общей оси, разрешённой только до года."""
+    observed = [
         item.get("period_id")
         for item in evidence
         if isinstance(item, dict) and _belongs(item, part, extras)
-    )
+    ]
+    step_periods = [p for step in owned for p in step.get("periods") or []]
+    exact = {_exact_calendar_slot(value) for value in part.periods}
+    has_unresolved = "" in exact
+    exact.discard("")
+    if any(len(key) > 4 for key in exact):
+        # Шаги могут назвать период, который нельзя подтвердить результатом. Для строк
+        # сначала проверяем непосредственно наблюдения; у метрики ключи несёт сам шаг.
+        result_steps = [step for step in owned if step.get("kind") == "metric"]
+        actual = observed if observed else [
+            period for step in result_steps for period in step.get("periods") or []
+        ]
+        seen_keys = {_exact_calendar_slot(value) for value in actual}
+        # На месячной оси к концу месяца отсылает ключ месяца, не отдельного дня.
+        # Если подтверждён именно день, оставляем его, а не превращаем всю дневную ось в месяц.
+        for key in list(exact - seen_keys):
+            if len(key) == 10 and key[:7] in seen_keys:
+                day = date.fromisoformat(key)
+                if (day + timedelta(days=1)).month != day.month:
+                    exact.remove(key)
+                    exact.add(key[:7])
+        if not has_unresolved:
+            return exact != seen_keys
+        # Неразрешённый диапазон не должен отменять уже известный точный слот.
+        if not exact <= seen_keys:
+            return True
+    if not expected:
+        return False
+    seen = _years_of([*step_periods, *observed])
     return bool(seen) and not expected & seen
 
 

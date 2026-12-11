@@ -474,3 +474,53 @@ def test_the_state_form_of_the_plan_round_trips():
     plan.route_operation = "share"
     again = TurnPlan.from_state(plan.to_state())
     assert again == plan
+
+
+@pytest.mark.parametrize(
+    ("requested", "actual", "gaps"),
+    [
+        (["2028Q1", "2028Q3"], ["2028Q1"], ["plan_unmet:Техника:period"]),
+        (["2028Q1"], ["2028Q2"], ["plan_unmet:Техника:period"]),
+        (["2028-04"], ["2028-04", "2028-05"], ["plan_unmet:Техника:period"]),
+        (["2028Q1", "2028Q3"], ["2028Q3", "2028Q1"], []),
+        (["2028-04"], ["2028-04", "2028-04"], []),
+        (["2028Q1", "2029"], ["2028Q2"], ["plan_unmet:Техника:period"]),
+        (["2028Q1", "2029"], ["2028Q1", "2029"], []),
+        (["2028Q1", "2028"], ["2028Q1"], ["plan_unmet:Техника:period"]),
+        (["2028-04-30"], ["2028-04"], []),
+        (["2028-04-15"], ["2028-04"], ["plan_unmet:Техника:period"]),
+        (["2028Q1", "2029-2030"], ["2028Q2"], ["plan_unmet:Техника:period"]),
+        (["2028Q1", "2029-2030"], ["2028Q1", "2029", "2030"], []),
+    ],
+)
+def test_a_resolved_part_must_supply_all_and_only_its_formal_periods(requested, actual, gaps):
+    question = "Склад и Техника"
+    plan = TurnPlan.build(question).add_parts(
+        rows=["Техника"], slots={"row:Техника": {"period": requested}}
+    )
+    steps = [
+        tool_step("read_cells", part="Склад", asked_period=True),
+        tool_step("read_cells", part="Техника", asked_period=True),
+    ]
+    evidence = [
+        {"label": "Склад", "period_id": "2027Q4"},
+        *({"label": "Техника", "period_id": period} for period in actual),
+    ]
+    assert _gaps(question, steps, evidence, plan=plan) == gaps
+
+
+def test_calendar_contract_does_not_accept_an_invalid_date_key():
+    from finance_context_agent.coverage import _exact_calendar_slot
+
+    assert _exact_calendar_slot("2028-02-29") == "2028-02-29"
+    assert _exact_calendar_slot("2028-02-31") == ""
+    assert _exact_calendar_slot("2028-13") == ""
+
+
+def test_a_read_attempt_without_observations_cannot_prove_its_period():
+    question = "Склад и Техника"
+    plan = TurnPlan.build(question).add_parts(
+        rows=["Техника"], slots={"row:Техника": {"period": ["2028Q1"]}}
+    )
+    steps = [tool_step("read_cells", part="Техника", asked_period=True, periods=["2028Q1"])]
+    assert "plan_unmet:Техника:period" in _gaps(question, steps, plan=plan)

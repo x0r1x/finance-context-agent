@@ -9012,6 +9012,7 @@ def build_graph(
                         kind="analysis",
                     ),
                     clear=False,
+                    gaps=["analysis_result_pending"],
                 )
             if pending_line is not None and pending_line.line:
                 # Строка допишется к ответу хода. Пока роутер включён, вид pending решает сам.
