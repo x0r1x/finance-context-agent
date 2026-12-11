@@ -33,6 +33,11 @@ TOOL_NUMBERS: dict[str, Literal["facts", "rendered"]] = {
 NO_NUMBERS_TOOLS = frozenset({"open_book", "search_rows", "data_quality"})
 
 
+class ResolvedReadScope(TypedDict):
+    row_key: str
+    periods: list[str]
+
+
 class PathStep(TypedDict, total=False):
     kind: str
     name: str
@@ -42,6 +47,7 @@ class PathStep(TypedDict, total=False):
     rendered: bool
     # Путь отобрал названные в вопросе периоды, а не показал весь ряд (``coverage``).
     asked_period: bool
+    resolved_scope: ResolvedReadScope
     # Шаг метрики и сравнения.
     metric: str
     periods: list[str]

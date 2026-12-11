@@ -3989,7 +3989,13 @@ def build_graph(
                     continue
                 items, cut = await _stored_periods(job_id, row_key)
                 partial = partial or cut
-            steps = [*steps, tool_step("read_cells", asked_period=asks_period, part=row_label)]
+            step = tool_step("read_cells", asked_period=asks_period, part=row_label)
+            if (
+                aspect == "values" and asks_period and _own_axis(row) and keys and not cut
+                and not (plan.aggregates or plan.condition is not None or plan.operations)
+            ):
+                step["resolved_scope"] = {"row_key": row_key, "periods": list(keys)}
+            steps = [*steps, step]
             stamped = [_stamp(item, row) for item in items]
             raw.extend(stamped)
             row_periods = keys if _own_axis(row) else [

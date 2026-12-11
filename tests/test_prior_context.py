@@ -728,3 +728,51 @@ def test_an_ordinal_quarter_logs_the_borrowed_year_and_the_ambiguous_one(caplog)
     lines = [r.getMessage() for r in caplog.records]
     assert any("year borrowed via=ordinal_period" in line for line in lines)
     assert any("reason=ambiguous_year" in line for line in lines)
+
+
+def test_reference_uses_the_cited_period_not_the_written_selector():
+    from finance_context_agent.prior_context import _reference_periods
+
+    requested = "Ведомость за предыдущий месяц"
+    cited = {"row_key": "k", "period_id": "2028-03", "cell": "D4"}
+    observation = {**cited, "source": {"cell": "D4"}, "value": "23"}
+    unrelated = {**observation, "period_id": "2028-04"}
+    result = context_of(
+        job_id=JOB,
+        question=requested,
+        asked=requested,
+        plan=None,
+        steps=[{
+            "kind": "tool", "name": "read_cells", "part": "k", "asked_period": True,
+            "resolved_scope": {"row_key": "k", "periods": ["2028-03"]},
+        }],
+        evidence=[observation, unrelated],
+        citations=[cited],
+        satisfactory=True,
+        labels=[],
+    )
+    assert _reference_periods(result) == ("2028-03",)
+    result["status"] = "open"
+    assert _reference_periods(result) == ()
+
+
+def test_a_winning_month_cannot_replace_the_scope_of_an_aggregate():
+    from finance_context_agent.prior_context import _reference_periods
+
+    requested = "Минимум платежа за 2028"
+    cited = {"row_key": "k", "period_id": "2028-03", "cell": "D4"}
+    result = context_of(
+        job_id=JOB,
+        question=requested,
+        asked=requested,
+        plan=None,
+        steps=[
+            {"kind": "tool", "name": "read_cells", "part": "k", "asked_period": True},
+            {"kind": "tool", "name": "calculate", "operation": "min"},
+        ],
+        evidence=[{**cited, "source": {"cell": "D4"}, "value": "23"}],
+        citations=[cited],
+        satisfactory=True,
+        labels=[],
+    )
+    assert _reference_periods(result) == ("2028",)

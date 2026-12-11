@@ -173,6 +173,7 @@ def context_of(
         # Разговорный ход («Привет»): продолжать его нечем, контекст прошлых ходов он не трогает.
         return {}
     confirmed = satisfactory
+    resolved_periods = _confirmed_read_periods(steps, values) if confirmed and not cut else []
     return {
         "job_id": job_id,
         "status": CONFIRMED if confirmed else OPEN,
@@ -181,6 +182,7 @@ def context_of(
         "asked": asked,
         "subjects": subjects,
         "periods": periods_of(question, labels),
+        **({"resolved_periods": resolved_periods} if resolved_periods else {}),
         "operations": operations,
         "sheets": _sheets_of(question),
         "labels": list(labels),
@@ -189,6 +191,34 @@ def context_of(
         **({"calculation": calculation} if calculation else {}),
         **({"calculated": True} if calculated else {}),
     }
+
+
+def _confirmed_read_periods(
+    steps: list[dict[str, Any]], values: list[dict[str, Any]],
+) -> list[str]:
+    """Область одиночного чтения; победитель агрегата не заменяет диапазон вопроса."""
+    reads = [
+        step for step in steps if isinstance(step, dict) and step.get("kind") == "tool"
+        and step.get("name") in {"read_cells", "calculate"}
+    ]
+    if len(reads) != 1 or reads[0]["name"] != "read_cells":
+        return []
+    scope = reads[0].get("resolved_scope")
+    if not isinstance(scope, dict) or not scope.get("row_key"):
+        return []
+    requested = scope.get("periods")
+    if not isinstance(requested, list) or not all(isinstance(p, str) and p for p in requested):
+        logger.warning("prior period scope rejected reason=invalid_scope")
+        return []
+    observed = {
+        str(item.get("period_id") or "") for item in values
+        if item.get("row_key") == scope["row_key"]
+    }
+    if not observed or observed != set(requested):
+        logger.info("prior period scope skipped reason=unproven_scope")
+        return []
+    logger.info("prior period keys saved count=%d source=cited_rows", len(observed))
+    return list(dict.fromkeys(requested))
 
 
 def _asked(values: list[dict[str, Any]], read: set[str]) -> list[dict[str, Any]]:
@@ -671,7 +701,9 @@ class ReferenceChoice:
 def _reference_periods(ctx: dict[str, Any]) -> tuple[str, ...]:
     if ctx.get("status") != CONFIRMED:
         return ()
-    return tuple(dict.fromkeys(str(p) for p in (ctx.get("periods") or []) if p))
+    # Старые чекпоинты не хранят ключи оси; их прежнее чтение оставляем.
+    stored = ctx.get("resolved_periods") or ctx.get("periods") or []
+    return tuple(dict.fromkeys(str(p) for p in stored if p))
 
 
 def _reference_values(ctx: dict[str, Any]) -> list[Any]:
