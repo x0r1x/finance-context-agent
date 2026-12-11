@@ -5185,8 +5185,12 @@ def build_graph(
                 f"{job_id}/{row['row_key']}", _row_aspects(aspect, wants_total), ["*"],
             ), "row")
         ]
-        scoped_matches = [row for row in matched if str(row.get("row_key")) in scoped]
-        if scoped_matches and len(scoped_matches) < len(matched):
+        # A requested scalar row has no observation axis, but the reply still needs
+        # to name it and explain why it cannot satisfy a period-scoped request.
+        scoped_matches = [
+            row for row in matched if str(row.get("row_key")) in scoped or not _own_axis(row)
+        ]
+        if scoped and scoped_matches and len(scoped_matches) < len(matched):
             logger.warning(
                 "row request filtered unexpected rows count=%d", len(matched) - len(scoped_matches)
             )
