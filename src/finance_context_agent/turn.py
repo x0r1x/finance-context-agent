@@ -15,6 +15,8 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
         "pending_tools": [],
         "evidence": [],
         "calculations": [],
+        "plan_items": [],
+        "plan_required": [],
         "shown_labels": [],
         "brief_values": [],
         "steps": [],
@@ -40,13 +42,19 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
         # Гипотеза «если ставка 12%» вырезана из вопроса этого хода (``AgentState.what_if``).
         "what_if": False,
         "what_if_clauses": [],
+        # Слоты, взятые из прошлого хода (``TurnPlan.carried``): едут через паузу, пока план
+        # хода не построен заново (``graph._turn_plan``).
+        "carried_slots": {},
         # Подписи предметов вопроса для слов-операторов: ``None`` — в этом ходе ещё не искали.
         "operator_labels": None,
         "operator_metrics": [],
+        # План хода (``coverage.TurnPlan``): ``None`` — в этом ходе его ещё не строили.
+        "plan": None,
         # Выбор пути из меню роутера действует один ход (ask_user ставит его после этого вызова).
         "route": {},
         # Прошлый ход, одобренный в этом ходе (``AgentState.turn_prior``): новый ход без него.
         "turn_prior": "",
+        "_continuation_periods": [],
     }
     if job_id:
         payload["job_id"] = job_id

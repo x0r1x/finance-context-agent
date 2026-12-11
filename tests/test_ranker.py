@@ -255,3 +255,44 @@ def test_a_huge_integer_is_a_model_error_not_an_overflow(caplog: pytest.LogCaptu
     messages = [r.getMessage() for r in caplog.records]
     assert "ranker bad probability reason=out_of_range name=billing" in messages
     assert "ranker bad probability reason=out_of_range name=sheets" in messages
+
+
+async def test_a_refusal_logs_one_line_without_the_echoed_question(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import json
+    import logging
+
+    import httpx
+
+    from finance_context_agent.clients.ranker import RankerClient
+
+    echo = "СЕКРЕТНЫЙ ВОПРОС ПОЛЬЗОВАТЕЛЯ про чистую прибыль"
+    cases = [
+        json.dumps(
+            {
+                "detail": [
+                    {"type": "missing", "loc": ["body", "questions"], "input": echo, "msg": echo}
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        echo * 3,
+        json.dumps({"error": echo}),
+    ]
+    for body in cases:
+        caplog.clear()
+        http = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request, b=body: httpx.Response(422, text=b))
+        )
+        ranker = RankerClient("http://clm/v1/systemone", "", "clm", http, margins=_MARGINS)
+        with caplog.at_level(logging.INFO), pytest.raises(ModelError):
+            await ranker.choose_many("в", {"more": ("?", {"a": "a"})})
+        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(warnings) == 1
+        assert "СЕКРЕТНЫЙ" not in caplog.text and "status=422" in warnings[0]
+        assert "options=1" in warnings[0]
+        if body is cases[0]:
+            assert "detail=missing@body.questions" in warnings[0]
+        if body is cases[1]:
+            assert "non_json len=" in warnings[0]

@@ -91,6 +91,7 @@ from finance_context_agent.clients.ranker import Margins, RankerClient
 from finance_context_agent.graph import load_metrics, metrics_limit, prior_follows, route_question
 from finance_context_agent.routing import (
     KIND_CRITERIA,
+    OPERATION_CRITERIA,
     THEN_CRITERIA,
     RouteChoice,
     effective_act,
@@ -122,6 +123,8 @@ GROUPS = (
 )
 _TEXT_FIELDS = ("id", "part", "question", "book", "kind", "then", "metric", "metric2")
 _TEXT_FIELDS += ("paraphrase_of", "period", "prior", "group")
+# Ожидаемая операция (``routing.OPERATION_CRITERIA``); пусто — не размечена, в оценку не входит.
+_TEXT_FIELDS += ("operation",)
 # Фаза 6б: ожидаемая строка и прошлый ход (прошлый ход уходит роутеру, строку оценивает
 # сквозной прогон).
 _TEXT_FIELDS += ("row", "prior_kind", "prior_metric", "prior_row")
@@ -208,6 +211,8 @@ def _parse_line(number: int, line: str) -> dict[str, Any]:
     _check_choice(number, record, "part", PARTS)
     _check_choice(number, record, "kind", tuple(KIND_CRITERIA))
     _check_choice(number, record, "then", tuple(THEN_CRITERIA))
+    if record["operation"]:
+        _check_choice(number, record, "operation", tuple(OPERATION_CRITERIA))
     _check_choice(number, record, "group", GROUPS)
     return record
 
@@ -403,6 +408,8 @@ def _count(records: list[dict[str, Any]], views: dict[str, _View]) -> dict[str, 
             "more_ok",
             "metric_unscored",
             "then_ok",
+            "operation_n",
+            "operation_ok",
             "continuations",
         ),
         0,
@@ -453,6 +460,12 @@ def _count(records: list[dict[str, Any]], views: dict[str, _View]) -> dict[str, 
         else:
             row["then_ok"] += effective_then(view.taken, route.then) == effective_then(
                 record["kind"], record["then"]
+            )
+        if record.get("operation"):
+            # Операция верна, если CLM взял именно её; «не уверен» (меню) верной не считается.
+            row["operation_n"] += 1
+            row["operation_ok"] += route.operation == record.get("operation") and (
+                route.operation_act == "take"
             )
     return row
 
@@ -578,6 +591,8 @@ def answers_by_id(
             "kind_top": route.kind_top,
             "kind_second": route.kind_second,
             "then": route.then,
+            "operation": route.operation,
+            "operation_act": route.operation_act,
             "metric": route.metric,
             "metric_act": route.metric_decision.get("act"),
             "metric_top": route.metric_top,
@@ -605,6 +620,7 @@ _COLUMNS = (
     "остальные показатели",
     "метрика не оценена",
     "then",
+    "операция",
     "ошибки CLM",
     "сбои",
 )
@@ -627,6 +643,7 @@ def _table(title: str, rows: dict[str, dict[str, int]], total: dict[str, int]) -
             _ratio(row["more_ok"], row["more_n"]),
             str(row["metric_unscored"]),
             _ratio(row["then_ok"], row["routed"]),
+            _ratio(row["operation_ok"], row["operation_n"]),
             str(row["clm_errors"]),
             str(row["crashes"]),
         )

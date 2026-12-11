@@ -16,9 +16,11 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from finance_context_agent.aggregates import (
+    KIND_SUM,
     SOURCE_BOOK,
     aggregate_mentions,
     condition_value,
+    detect_aggregates,
     detect_conditions,
     strip_aggregate_words,
     threshold_spans,
@@ -26,12 +28,27 @@ from finance_context_agent.aggregates import (
     with_conditions,
 )
 from finance_context_agent.anchors import period_phrases
+from finance_context_agent.intake import EXCEL_EXTENSIONS
+from finance_context_agent.operations import (
+    OP_CHANGE,
+    OP_CHANGE_NOUN,
+    OP_CHANGE_PERCENT,
+    OP_DIFF,
+    OP_FIRST,
+    OP_RATIO,
+    OP_SHARE,
+    detect_operations,
+    operation_mentions,
+    strip_operation_words,
+    with_operation,
+)
 from finance_context_agent.periods import period_spans, question_with_periods
 from finance_context_agent.routing import (
     SLOT_AGGREGATE,
     SLOT_BOOK,
     SLOT_BOOK_OVER,
     SLOT_CONDITION,
+    SLOT_OPERATION,
     SLOT_PERIOD,
     SLOT_REFERENCE,
     VIA_ASKED,
@@ -45,7 +62,7 @@ from finance_context_agent.routing import (
     label_spans,
 )
 from finance_context_agent.select import book_key, xlsx_names
-from finance_context_agent.text_numbers import NUMBER
+from finance_context_agent.sheets import named_sheet_spans
 from finance_context_agent.tools import book_name_matches
 
 logger = logging.getLogger(__name__)
@@ -70,7 +87,7 @@ _UNKNOWN_AFTER_MARKER = re.compile(
 # названием после него (число и токен периода названием не бывают). Нет признака — список книг
 # не читается.
 _BOOK_SIGN = re.compile(
-    r"\.xlsx|(?<!\w)(?i:книга|книге|книги|файл|файле|модель|модели|book|file|model)(?!\w)|"
+    r"\.xlsx\b|(?<!\w)(?i:книга|книге|книги|файл|файле|модель|модели|book|file|model)(?!\w)|"
     r"(?<!\w)(?i:по|из|в|во|для|с|со|for|from|in|with|vs)\s+[^\W\d]",
     re.IGNORECASE,
 )
@@ -168,11 +185,11 @@ def union(*groups: Any) -> list[Any]:
 
 
 def literals_calculation(labels: Iterable[Any]) -> dict[str, Any]:
-    """Названия периодов и книг, которые код показал сам: их цифры сверка принимает как данные."""
-    literals: list[str] = []
-    for label in labels:
-        literals.append(str(label))
-        literals.extend(NUMBER.findall(str(label)))
+    """Названия, которые код показал сам, целиком: сверка принимает такую строку как данные.
+
+    Цифры внутри названия («Участок 42», «Факт_2023») отдельными числами не разрешаются: они не
+    подтверждают сумму в другом месте ответа."""
+    literals: list[str] = [str(label) for label in labels]
     return {"ok": True, "result": "", "literals": list(dict.fromkeys(literals))}
 
 
@@ -309,6 +326,60 @@ def file_spans(question: str) -> list[tuple[int, int]]:
     return [span for name in names for span in bounded_spans(haystack, _words(name))]
 
 
+_BOOK_TITLE_SEPARATOR = r"[\s_\-‐‑–—]+"
+
+
+def _title_words(value: str) -> list[str]:
+    return [word for word in re.split(_BOOK_TITLE_SEPARATOR, value.casefold()) if word]
+
+
+def resolved_book_spans(
+    question: str, book_name: str, *, row_labels: Iterable[str] = (),
+) -> list[tuple[int, int]]:
+    """Точное вхождение названия уже открытой книги; координаты исходного текста.
+
+    Без расширения принимаем полное название из нескольких слов или название после явного
+    маркера книги. Второе, явно названное вхождение листа не относится к этой ссылке.
+    """
+    filename = book_name.strip()
+    suffix = next((ext for ext in EXCEL_EXTENSIONS if filename.casefold().endswith(ext)), "")
+    if not filename:
+        return []
+    title = filename[:-len(suffix)] if suffix else filename
+    words = _title_words(title)
+    if not words:
+        return []
+    token = _BOOK_TITLE_SEPARATOR.join(re.escape(word) for word in words)
+    extension = rf"(?:{re.escape(suffix)})?" if suffix else ""
+    explicit = {match.start(1) for match in _UNKNOWN_AFTER_MARKER.finditer(question)}
+    sheets = named_sheet_spans(question, [title, filename])
+    candidates = []
+    for match in re.finditer(rf"(?<!\w){token}{extension}(?!\w)", question, re.IGNORECASE):
+        if _overlaps(*match.span(), sheets):
+            continue
+        file_named = bool(suffix and match.group().casefold().endswith(suffix))
+        if file_named or match.start() in explicit or len(words) > 1:
+            candidates.append((match.span(), file_named or match.start() in explicit))
+    # При нескольких одинаковых безымянных ссылках нельзя угадывать их владельца.
+    marked = [span for span, certain in candidates if certain]
+    if marked or len(candidates) != 1:
+        return marked
+    if any(_title_words(label) == words for label in row_labels):
+        logger.info("book title not masked reason=row_name_collision")
+        return []
+    return [candidates[0][0]]
+
+
+def without_resolved_book_title(
+    question: str, book_name: str, *, row_labels: Iterable[str] = (),
+) -> str:
+    """Сохраняет длину и остальной текст; выбор книги, история и меню получают исходник."""
+    spans = resolved_book_spans(question, book_name, row_labels=row_labels)
+    if spans:
+        logger.info("book title masked spans=%d", len(spans))
+    return blank_spans(question, spans)
+
+
 def operator_text(question: str, labels: Iterable[str] = ()) -> str:
     """Вопрос (в ``_words``), где подписи предметов и имена файлов заменены пробелами.
 
@@ -417,6 +488,61 @@ def slots_of(rest: MetricRest, subject: str) -> dict[str, list[str]]:
     return {}
 
 
+# Виды операции CLM → виды слов вопроса, с которыми он согласен. ``sum`` — агрегат, не операция.
+_CLM_AGREES = {
+    "change": {OP_CHANGE, OP_CHANGE_NOUN, OP_DIFF},
+    "change_percent": {OP_CHANGE_PERCENT},
+    "ratio": {OP_RATIO},
+    "share": {OP_SHARE},
+    "first": {OP_FIRST},
+}
+def model_operation(
+    question: str, labels: Iterable[str], choice: str, act: str, parts: int = 1
+) -> str:
+    """Вид операции CLM для плана вопроса: слова главнее, текст вопроса не меняется.
+
+    ``choice`` и ``act`` — ``RouteChoice.operation`` и ``operation_act``. Возвращается вид
+    (``change``, ``share``, ``sum``…), если CLM уверен (``take``), ответил не ``none`` и слов
+    операции в вопросе нет; иначе пусто. Вид идёт в план структурным полем
+    (``state["route"]``, затем аргумент ``plan_ask``), а не словами в тексте: текст читают выбор
+    строки и другие вопросы CLM. Слова есть и не согласны с CLM — берутся слова
+    (``source=conflict``). Одна строка лога на вызов: ``router operation choice=… outcome=take|
+    menu|none|absent|miss source=words|clm|both|conflict|none``.
+    """
+    text = operator_text(question, labels)
+    words = set(detect_operations(text))
+    aggregates = set(detect_aggregates(text))
+    taken = act == "take" and choice in _CLM_AGREES | {"sum": set()}
+    if not taken:
+        outcome = act if act in ("menu", "absent", "miss") else "none"
+        logger.info(
+            "router operation choice=%s outcome=%s source=%s",
+            choice,
+            outcome,
+            "words" if words else "none",
+        )
+        return ""
+    if parts > 1:
+        # Вид CLM один на весь вопрос, а частей несколько: какой части он принадлежит, неизвестно.
+        logger.info("router operation scope=multi_part ignored choice=%s parts=%d", choice, parts)
+        return ""
+    if choice == "sum":
+        agrees = KIND_SUM in aggregates and not words
+        clashes = bool(words or aggregates - {KIND_SUM})
+    else:
+        agrees = bool(words & _CLM_AGREES[choice])
+        clashes = bool(words)
+    if agrees or clashes:
+        logger.info(
+            "router operation choice=%s outcome=take source=%s",
+            choice,
+            "both" if agrees else "conflict",
+        )
+        return ""
+    logger.info("router operation choice=%s outcome=take source=clm", choice)
+    return choice
+
+
 def part_question(rest: MetricRest, subject: str, question: str) -> str:
     """Вопрос для части: периоды заменены её собственными (слот ``period``), если они есть.
 
@@ -444,6 +570,12 @@ def part_question(rest: MetricRest, subject: str, question: str) -> str:
     elif SLOT_AGGREGATE in owned:
         folded = _words(text)
         text = strip_aggregate_words(folded, operator_text(folded, labels))
+    if slots.get(SLOT_OPERATION):
+        folded = _words(text)
+        text = with_operation(folded, list(slots[SLOT_OPERATION]), operator_text(folded, labels))
+    elif SLOT_OPERATION in owned:
+        folded = _words(text)
+        text = strip_operation_words(folded, operator_text(folded, labels))
     return text
 
 
@@ -454,6 +586,40 @@ def part_subjects(rest: MetricRest, first: str) -> list[str]:
 
 def subject_name(subject: str) -> str:
     return subject[4:] if subject.startswith("row:") else subject
+
+
+def reference_clauses(
+    question: str, rows: list[tuple[str, int, int]],
+) -> tuple[tuple[str, str], ...]:
+    """Two distinct, explicitly separated row clauses. Ambiguous boundaries are not guessed."""
+    ordered = sorted(rows, key=lambda row: row[1])
+    if len(ordered) != 2 or ordered[0][0] == ordered[1][0]:
+        return ()
+    left, right = ordered
+    between = question[left[2]:right[1]]
+    separators = list(_CONTRAST.finditer(between))
+    if not separators:
+        separators = list(re.finditer(r"[;.!?]|(?<!\w)(?:и|and)(?!\w)", between, re.I))
+    if len(separators) != 1:
+        return ()
+    separator = separators[0]
+    return (
+        (left[0], question[:left[2] + separator.start()].strip(" ,;")),
+        (right[0], question[left[2] + separator.end():].strip(" ,;")),
+    )
+
+
+def operation_slot_values(question: str, taken: list[tuple[int, int]]) -> list[SlotValue]:
+    """Слова операции вопроса как значения слота ``operation``: вид (``change``, ``share``…).
+
+    Слово внутри отрезка предмета или имени файла операцией не считается (как у агрегата).
+    """
+    haystack = blank_spans(_words(question), [*taken, *file_spans(question)])
+    return [
+        SlotValue(item.kind, item.start, item.end)
+        for item in operation_mentions(haystack)
+        if item.end > item.start and not _overlaps(item.start, item.end, taken)
+    ]
 
 
 def bind_parts(
@@ -471,6 +637,7 @@ def bind_parts(
     menu_first: bool,
     aggregates: list[SlotValue] | None = None,
     conditions: list[SlotValue] | None = None,
+    operations: list[SlotValue] | None = None,
 ) -> MetricRest:
     """Слоты частей вопроса (период, книга): одно правило привязки ``bind_slot``.
 
@@ -511,6 +678,9 @@ def bind_parts(
         (SLOT_AGGREGATE, aggregates or [], True),
         # Условие не бывает общим: «DSCR ниже 1,2 и какая выручка» — условие у одной части.
         (SLOT_CONDITION, conditions or [], False),
+        # Операция общая, пока части не названы своими: «изменение и доля» у разных частей —
+        # каждой своя.
+        (SLOT_OPERATION, operations or [], True),
     ):
         bound, lacking = bind_slot(name, subjects, values, breaks=breaks, share_default=share)
         everything = list(dict.fromkeys(item.text for item in values))
@@ -522,7 +692,7 @@ def bind_parts(
                 ",".join(slot.values),
                 slot.via,
             )
-            if name in (SLOT_AGGREGATE, SLOT_CONDITION) and len(subjects) < 2:
+            if name in (SLOT_AGGREGATE, SLOT_CONDITION, SLOT_OPERATION) and len(subjects) < 2:
                 continue
             if name == SLOT_BOOK:
                 # Книга сверх потолка бюджета не читается: часть называется с gap (``_part_books``).
@@ -560,6 +730,7 @@ _SLOT_NAMES = {
     SLOT_BOOK: "книги",
     SLOT_AGGREGATE: "агрегаты",
     SLOT_CONDITION: "условия",
+    SLOT_OPERATION: "операции",
 }
 
 
@@ -824,6 +995,8 @@ def merge_row_reply(
     literals = [] if first.get("calculations") else [literals_calculation([first["draft"]])]
     merged["calculations"] = union(first.get("calculations"), row.get("calculations"), literals)
     merged["brief_values"] = union(first.get("brief_values"), row.get("brief_values"))
+    merged["plan_items"] = union(first.get("plan_items"), row.get("plan_items"))
+    merged["plan_required"] = union(first.get("plan_required"), row.get("plan_required"))
     merged["warnings"] = union(first.get("warnings"), row.get("warnings"))
     merged["assumptions"] = union(first.get("assumptions"), row.get("assumptions"))
     appendix = "\n".join(item for item in (first.get("appendix"), row.get("appendix")) if item)
@@ -835,7 +1008,8 @@ def merge_row_reply(
 
 
 _CARRIED_KEYS = (
-    "draft", "calculations", "gaps", "warnings", "assumptions", "brief_values", "appendix"
+    "draft", "calculations", "plan_items", "plan_required", "gaps", "warnings", "assumptions",
+    "brief_values", "appendix",
 )
 # Определения показанных показателей несутся с паузой, пока их немного; иначе ответ идёт без них.
 _APPENDIX_CAP = 4000

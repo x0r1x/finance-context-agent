@@ -218,7 +218,9 @@ async def test_a_formula_on_one_of_two_rows_keeps_the_formula_table() -> None:
     assert "=B1*C1" in text
     assert "У строки нет" not in text
     assert "введённое значение" not in text
-    assert _gaps(snap) == []
+    # Формула одной строки не закрывает другую: строка без формулы названа (круг 6, зонд 20).
+    assert "Формулы нет у строк: Interest beta" in text
+    assert _gaps(snap) == ["row_formula_missing:Interest beta"]
 
 
 # --- аспект пуст и значений нет ----------------------------------------------------------------

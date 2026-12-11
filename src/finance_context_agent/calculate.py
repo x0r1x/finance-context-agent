@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import ast
 from decimal import Decimal, DivisionByZero, InvalidOperation
-from typing import Any
+from typing import Any, Literal, TypedDict
 
-from finance_context_agent.text_numbers import fold_decimal
+from finance_context_agent.text_numbers import fold_decimal, observation_unit_text
 
 _EMPTY = frozenset({"empty", "not_applicable"})
 _OPS = {
@@ -39,6 +39,79 @@ def calculate(expression: str, bindings: dict[str, dict[str, Any]]) -> dict[str,
         "result": format(value.normalize(), "f"),
         "inputs": inputs,
         "literals": literals,
+        "operation_proof": _operation_proof(tree.body, bindings),
+    }
+
+
+class OperationProof(TypedDict):
+    kind: Literal["diff", "ratio", "change_percent", "sum"]
+    operands: list[dict[str, Any]]
+    factor: int
+
+
+def _names_in_sum(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _names_in_sum(node.left)
+        right = _names_in_sum(node.right)
+        return [*left, *right] if left and right else []
+    return []
+
+
+def _operation_proof(
+    node: ast.AST, bindings: dict[str, dict[str, Any]]
+) -> OperationProof | None:
+    factor = 1
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        for literal, body in ((node.left, node.right), (node.right, node.left)):
+            if isinstance(literal, ast.Constant) and type(literal.value) is int:
+                factor, node = literal.value, body
+                break
+    if not isinstance(node, ast.BinOp):
+        return None
+    left, right = node.left, node.right
+    kind: Literal["diff", "ratio", "change_percent", "sum"]
+    if isinstance(node.op, ast.Add) and (names := _names_in_sum(node)):
+        kind = "sum"
+    elif (
+        isinstance(node.op, ast.Sub) and isinstance(left, ast.Name) and isinstance(right, ast.Name)
+    ):
+        kind, names = "diff", [left.id, right.id]
+    elif isinstance(node.op, ast.Div) and isinstance(right, ast.Name):
+        if isinstance(left, ast.Name):
+            kind, names = "ratio", [left.id, right.id]
+        elif (
+            isinstance(left, ast.BinOp) and isinstance(left.op, ast.Sub)
+            and isinstance(left.left, ast.Name) and isinstance(left.right, ast.Name)
+            and left.right.id == right.id
+        ):
+            kind, names = "change_percent", [left.left.id, right.id]
+        else:
+            return None
+    else:
+        return None
+
+    allowed = {
+        "diff": {1, 1000, 1000000, 1000000000},
+        "sum": {1, 1000, 1000000, 1000000000},
+        "ratio": {1},
+        "change_percent": {1, 100},
+    }
+    cells = [bindings[name] for name in names]
+    units = {observation_unit_text(cell) for cell in cells}
+    if factor not in allowed[kind] or len(units) > 1:
+        return None
+    return {
+        "kind": kind, "factor": factor,
+        "operands": [
+            {
+                **_input(name, cell), "label": cell.get("label") or "",
+                "unit": observation_unit_text(cell),
+                "cell": _source_cell(cell),
+            }
+            for name, cell in zip(names, cells, strict=True)
+        ],
     }
 
 
@@ -88,6 +161,11 @@ def _cell(cell: dict[str, Any]) -> Decimal:
     if folded is None:
         raise CalculateError("пустой вход")
     return Decimal(folded)
+
+
+def _source_cell(cell: dict[str, Any]) -> Any:
+    source = cell.get("source")
+    return source.get("cell") if isinstance(source, dict) else None
 
 
 def _input(name: str, cell: dict[str, Any]) -> dict[str, Any]:

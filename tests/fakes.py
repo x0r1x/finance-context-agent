@@ -384,6 +384,15 @@ class _More:
         self.fail = fail
 
 
+class _Plan:
+    """Запланированный верный план ролей по подписям строк (не по их порядку в запросе)."""
+
+    def __init__(self, roles: dict[str, str], together: str, top: float) -> None:
+        self.roles = roles
+        self.together = together
+        self.top = top
+
+
 class FakeRanker:
     # Все ``FakeRanker`` текущего теста: ``conftest`` проверяет в конце, что цикл «какой ещё»
     # спросил ровно столько, сколько тест запланировал.
@@ -472,6 +481,8 @@ class FakeRanker:
         kind_top: float = 0.90,
         kind_probabilities: dict[str, float] | None = None,
         then: str = "none",
+        operation: str = "none",
+        operation_probabilities: dict[str, float] | None = None,
         metric: str | None = None,
         metric_probabilities: dict[str, float] | None = None,
         metric2: str | None = None,
@@ -479,7 +490,9 @@ class FakeRanker:
         more: list[str] | None = None,
         loop: bool | None = None,
     ) -> FakeRanker:
-        """Ответ роутера (один запрос ``kind`` + ``then`` + ``metric``) и цикла «какой ещё».
+        """Ответ роутера (один запрос ``kind`` + ``then`` + ``operation`` + ``metric``) и цикла.
+
+        ``operation``: вид операции (по умолчанию ``none``, как у обычного чтения значений).
 
         ``loop``: может ли быть цикл. По умолчанию — когда вид показательный, меню видов или
         заданы шаги. После шагов ставится «больше нет» (``auto``): цикл, который спросил больше,
@@ -493,9 +506,14 @@ class FakeRanker:
         """
         kinds = ["metric", "why", "compare", "row", "overview", "books", "other"]
         thens = ["none", "metric", "why", "compare"]
+        operations = ["none", "change", "change_percent", "ratio", "share", "first", "sum"]
         answers: dict[str, tuple[str, dict[str, float]]] = {
             "kind": (kind, kind_probabilities or _spread(kind, kinds, kind_top)),
             "then": (then, _spread(then, thens, 0.90)),
+            "operation": (
+                operation,
+                operation_probabilities or _spread(operation, operations, 0.90),
+            ),
         }
         if metric is not None:
             answers["metric"] = (metric, metric_probabilities or {metric: 0.90})
@@ -512,6 +530,54 @@ class FakeRanker:
             for number, key in enumerate(steps):
                 self.push_more(key, metric2_probabilities if number == 0 and metric2 else None)
             self._auto_none += 1
+        return self
+
+    def push_plan(
+        self, roles: dict[str, str], *, together: str = "separate", top: float = 0.90
+    ) -> FakeRanker:
+        """План ролей от CLM по подписям: ``{"Аренда": "compared", "Итого": "base"}``.
+
+        Ключ — подпись строки из состояния запроса (``routing.roles_state``), при одинаковых
+        подписях ``"подпись|лист"``; строка, которой нет в плане, получает ``mention``."""
+        self._put(_Plan(dict(roles), together, top))
+        return self
+
+    def _answer_plan(
+        self, state: str, questions: dict[str, tuple[str, dict[str, str]]]
+    ) -> dict[str, Choice]:
+        item = self._queue.pop(0)
+        assert isinstance(item, _Plan)
+        rows: list[tuple[str, str]] = []
+        for line in state.split("Строки:\n", 1)[1].splitlines():
+            label = line.split("«", 1)[1].split("»", 1)[0]
+            sheet = line.split("лист «", 1)[1].split("»", 1)[0] if "лист «" in line else ""
+            rows.append((label, sheet))
+        answers: dict[str, Choice] = {}
+        for number, (label, sheet) in enumerate(rows, start=1):
+            role = item.roles.get(f"{label}|{sheet}") or item.roles.get(label) or "mention"
+            answers[f"role_{number}"] = Choice(
+                role, _spread(role, ["base", "compared", "mention"], item.top)
+            )
+        if "together" in questions:
+            answers["together"] = Choice(
+                item.together, _spread(item.together, ["separate", "together"], item.top)
+            )
+        return answers
+
+    def push_roles(
+        self, roles: list[str], *, together: str = "separate", top: float = 0.90
+    ) -> FakeRanker:
+        """Ответ на запрос плана ролей: роль каждой строки в порядке кандидатов
+        (``base``, ``compared``, ``mention``) и, от трёх строк, «вместе или по отдельности».
+
+        ``top`` — вероятность лидера: ниже порога (0.4) план неуверен, и код уточняет."""
+        answers: dict[str, tuple[str, dict[str, float]]] = {
+            f"role_{number}": (role, _spread(role, ["base", "compared", "mention"], top))
+            for number, role in enumerate(roles, start=1)
+        }
+        if len(roles) >= 3:
+            answers["together"] = (together, _spread(together, ["separate", "together"], top))
+        self._put(answers)
         return self
 
     def push_more(
@@ -559,6 +625,30 @@ class FakeRanker:
             if len(criteria) > MAX_OPTIONS:
                 # Как настоящий клиент: больше вариантов в вопросе протокол не принимает.
                 raise TooManyOptionsError("too_many_options")
+        if (
+            questions
+            and all(name.startswith("role_") or name == "together" for name in questions)
+            and self._queue
+            and isinstance(self._queue[0], _Plan)
+        ):
+            self.calls.append(
+                {
+                    "state": state,
+                    "questions": {name: dict(item[1]) for name, item in questions.items()},
+                    "criteria": {},
+                }
+            )
+            return self._answer_plan(state, questions)
+        if (
+            questions and set(questions) <= {"different_period", "outside_pair"}
+            and not (
+                self._queue and isinstance(self._queue[0], dict)
+                and set(questions) & self._queue[0].keys()
+            )
+        ):
+            # Existing scripted routing tests model a confirmed continuation with no explicit
+            # change. Dedicated reference tests supply yes/no/unclear/transport explicitly.
+            return {name: Choice("no", {"no": 0.99, "yes": 0.01}) for name in questions}
         if _is_row_meaning(questions) and not _scripted_for_rows(self._queue, questions):
             # Строка по смыслу (фаза 6б): ответ на неё тест задаёт явно (``push_answers``).
             # Не задал — CLM «недоступна», и ход идёт прежним путём перевода. Очередь не тронута:
@@ -581,7 +671,7 @@ class FakeRanker:
                 "criteria": dict(questions.get("metric", ("", {}))[1]),
             }
         )
-        if not self._queue:
+        if not self._queue or isinstance(self._queue[0], _Plan):
             return {
                 name: Choice(next(iter(criteria), ""), {key: 0.01 for key in criteria})
                 for name, (_text, criteria) in questions.items()
@@ -590,6 +680,13 @@ class FakeRanker:
         if item == "boom":
             raise ModelError("boom")
         assert isinstance(item, dict), "в очереди ответ на choose, а вызван choose_many"
+        if "operation" in questions and "operation" not in item and {"kind", "then"} <= set(item):
+            # Тест, не знающий про операцию, отвечает на неё «нет»: старые тесты правки не просят.
+            keys = list(questions["operation"][1])
+            item = {**item, "operation": ("none", _spread("none", keys, 0.90))}
+        assert "operation" in questions or "operation" not in item, (
+            "в очереди ответ на вопрос ``operation``, которого код не задал"
+        )
         return {name: Choice(key, dict(probs)) for name, (key, probs) in item.items()}
 
     async def choose(
@@ -608,7 +705,7 @@ class FakeRanker:
                 "ask_hold": ask_hold,
             }
         )
-        if not self._queue:
+        if not self._queue or isinstance(self._queue[0], _Plan):
             probs = {name: 0.01 for name in criteria}
             first = next(iter(criteria), "intro")
             return Choice(
@@ -660,6 +757,8 @@ class FakeFas:
         self.error: FasError | None = None
         self.decision_error: FasError | None = None
         self.decision_outcome: DecisionOutcome | None = None
+        # Очередь исходов на следующие вызовы. ``None`` в очереди — обычное ``accepted``.
+        self.decision_script: list[DecisionOutcome | None] = []
         self.ratio_error_after_decision: FasError | None = None
         self.decision_keys: list[str] = []
         self.metric_ids_calls: list[str] = []
@@ -818,14 +917,24 @@ class FakeFas:
             raise self.titles_error
         return dict(self.titles)
 
+    async def review_expired_decision(self, user, job_id, body, *, started_at, after_seq):
+        return False
+
     async def submit_decisions(
-        self, user: str, job_id: str, decisions: list[dict[str, Any]], *, key: str
+        self, user: str, job_id: str, decisions: list[dict[str, Any]], *,
+        key: str, retain_snapshot=None,
     ) -> DecisionOutcome:
+        if retain_snapshot is not None:
+            await retain_snapshot(0)
         if self.decision_error is not None:
             raise self.decision_error
         self.decisions.append({"user": user, "job_id": job_id, "decisions": list(decisions)})
         self.decision_keys.append(key)
-        if self.decision_outcome is not None:
+        if self.decision_script:
+            scripted = self.decision_script.pop(0)
+            if scripted is not None:
+                return scripted
+        elif self.decision_outcome is not None:
             return self.decision_outcome
         self._decided = True
         self.analyses.update(self.after_decision)

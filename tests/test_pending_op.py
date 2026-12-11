@@ -150,13 +150,15 @@ async def test_the_same_question_does_not_post_a_second_analysis() -> None:
     fas.hold_op = True
     graph = _graph(fas, _ranker())
     await _turn(graph, QUESTION)
-    await graph.ainvoke(
+    response = await graph.ainvoke(
         new_turn_input(QUESTION, JOB),
         __import__("finance_context_agent.turn", fromlist=["run_config"]).run_config("t"),
         durability="sync",
     )
     assert len(fas.ratio_calls) == 1
     assert fas.operation_gets
+    assert response["satisfactory"] is False
+    assert "analysis_result_pending" in response["gaps"]
 
 
 @pytest.mark.asyncio

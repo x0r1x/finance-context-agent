@@ -100,6 +100,10 @@ _SOURCE = (
         r"(?:вводных|вводов|допущений|входных\s+данных|исходных|первичных)(?!\w)"
     ),
     re.compile(r"(?<!\w)из\s+каких\s+(?:(?:исходных|первичных)\s+)*(?:допущени\w+|вводн\w+)"),
+    re.compile(
+        r"(?<!\w)из\s+(?:каких\s+(?:(?:исходных|первичных)\s+)?ячеек"
+        r"|какой\s+(?:(?:исходной|первичной)\s+)?ячейки)(?!\w)"
+    ),
 )
 
 
@@ -107,6 +111,35 @@ def wants_source_chain(question: str, labels: Iterable[str] = ()) -> bool:
     """Вопрос просит цепочку входов до введённых значений («откуда», «до вводных»)."""
     text = " ".join(operator_text(question, labels).split())
     return any(pattern.search(text) for pattern in _SOURCE)
+
+
+# “Show the value and the formula” asks for two fields of the same workbook row.
+_VALUE_AND_FORMULA = re.compile(
+    r"(?<!\w)(?:покажи(?:те)?|назови(?:те)?|выведи(?:те)?|дай(?:те)?)\s+"
+    r"значени[ея](?!\w)[^.!?;]{0,160}?(?:\bи\s+|,\s*)"
+    r"(?:(?:покажи(?:те)?|укажи(?:те)?|приведи(?:те)?)\s+)?"
+    r"(?:(?:его|её|ее|саму)\s+)?(?:excel[-\s]+)?формул[уы](?!\w)"
+)
+
+
+_VALUE_AND_CELLS = re.compile(
+    r"(?<!\w)(?:покажи(?:те)?|назови(?:те)?|выведи(?:те)?|дай(?:те)?)\s+"
+    r"значени[ея](?!\w)[^.!?;]{0,160}?\bи\b[^.!?;]{0,45}?"
+    r"\bиз\s+(?:каких\s+ячеек|какой\s+ячейки)(?!\w)"
+)
+
+
+def wants_value_and_cells(question: str, labels: Iterable[str] = ()) -> bool:
+    """Value plus direct cells, not a request for the entire dependency chain."""
+    text = " ".join(operator_text(question, labels).split())
+    return bool(_VALUE_AND_CELLS.search(text)) and not any(
+        operator.search(text) for operator in _SOURCE[:-1]
+    )
+
+
+def wants_value_and_formula(question: str, labels: Iterable[str] = ()) -> bool:
+    """Both the value and the Excel formula, explicitly requested in one row lookup."""
+    return bool(_VALUE_AND_FORMULA.search(" ".join(operator_text(question, labels).split())))
 
 
 # --- шаг 9: «как связан», «что сильнее всего повлияло», «почему A меньше B», без предмета -----
@@ -381,6 +414,7 @@ def has_operator_candidate(question: str, *, opened: bool = False) -> bool:
         return True
     return bool(
         any(pattern.search(text) for pattern in _SOURCE)
+        or _VALUE_AND_FORMULA.search(text)
         or _LINK.search(text)
         or _RANKING.search(text)
         or (_WHY_WORD.search(text) and (_LESS.search(text) or _MORE.search(text)))

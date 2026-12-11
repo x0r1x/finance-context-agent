@@ -491,7 +491,7 @@ async def test_a_new_question_instead_of_a_choice_is_a_new_question(
 ) -> None:
     graph, ranker, parser, _snap = await _menu()
     ranker.push_answers(_words("new"))
-    ranker.push("books", BOOKS).push_route("other")
+    ranker.push("books", BOOKS).push_answers({"follow": ("no", {"no": 0.9})}).push_route("other")
     snap = await _reply(graph, "Что в книге вообще?")
     assert parser.trace_calls == []
     assert snap.values["question"] == "Что в книге вообще?"
@@ -503,7 +503,7 @@ async def test_a_number_outside_the_menu_is_a_new_question(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     graph, ranker, parser, _snap = await _menu()
-    ranker.push("books", BOOKS).push_route("other")
+    ranker.push("books", BOOKS).push_answers({"follow": ("no", {"no": 0.9})}).push_route("other")
     snap = await _reply(graph, "7")
     assert parser.trace_calls == []
     assert snap.values["question"] == "7"
@@ -695,3 +695,25 @@ def test_the_direction_floor_is_a_setting(monkeypatch: pytest.MonkeyPatch) -> No
     assert Settings(_env_file=None).why_direction_floor == 0.8
     assert Settings(_env_file=None, why_direction_floor="").why_direction_floor == 0.8
     assert Settings(_env_file=None, why_direction_floor=0.7).why_direction_floor == 0.7
+
+
+async def test_explicit_cell_sources_walk_the_row_to_inputs() -> None:
+    settings = Settings(_env_file=None)
+    parser = _parser(precedents=_trace("precedents", depth=settings.trace_deep_depth))
+    ranker = _why()
+    snap = await _ask(
+        _graph(ranker, parser),
+        "Покажи Cash available for sweep и укажи, из каких ячеек он получился",
+    )
+
+    assert parser.trace_calls == [
+        {
+            "job_id": JOB,
+            "origin": ORIGIN,
+            "direction": "precedents",
+            "depth": settings.trace_deep_depth,
+        }
+    ]
+    assert _direction_calls(ranker) == []
+    assert INPUT_MARK in snap.values["draft"]
+    assert snap.values["satisfactory"] is True

@@ -83,6 +83,11 @@ def _fas(rows: list[dict[str, Any]] | None = None, *, drop_citations_of: str = "
     return fas
 
 
+def _fas2() -> FakeFas:
+    """Каталог из двух показателей: вопрос ``metric`` с двумя вариантами уходит в CLM."""
+    return _fas().add_metric("icr", "Покрытие процентов")
+
+
 def _graph(
     ranker: FakeRanker,
     fas: FakeFas,
@@ -322,7 +327,7 @@ async def test_the_compare_kind_with_a_taken_metric_goes_the_compare_way(
 async def test_the_compare_kind_without_a_metric_goes_to_the_rules(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    fas = _fas()
+    fas = _fas2()
     model = ScriptedModel().push_text("перевод")
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(fas, "Сравни всё", _kind_compare(), model)
@@ -682,7 +687,7 @@ async def test_a_compare_that_ends_in_the_rules_says_it_did_not_compare(
 ) -> None:
     model = ScriptedModel().push_text("перевод")
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
-        snap = await _ask(_fas(), "Сравни всё", _kind_compare(), model)
+        snap = await _ask(_fas2(), "Сравни всё", _kind_compare(), model)
     assert snap.values["draft"].startswith("Не понял, какую строку")
     assert snap.values["draft"].endswith(NOT_COMPARED)
     assert "then_unanswered:compare" in snap.values["gaps"]
@@ -776,7 +781,7 @@ async def test_a_compare_without_the_analysis_service_says_it_is_unavailable() -
 
 async def test_a_compare_with_a_second_part_names_both_in_the_rules_answer() -> None:
     model = ScriptedModel().push_text("перевод")
-    snap = await _ask(_fas(), "Сравни всё и скажи почему", _kind_compare(then="why"), model)
+    snap = await _ask(_fas2(), "Сравни всё и скажи почему", _kind_compare(then="why"), model)
     assert NOT_COMPARED in snap.values["draft"]
     assert "Вторую часть вопроса спросите отдельно." in snap.values["draft"]
     assert "then_unanswered:compare" in snap.values["gaps"]

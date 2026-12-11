@@ -112,7 +112,9 @@ async def test_an_unsure_zero_by_words_is_a_new_question(caplog: pytest.LogCaptu
     graph = _graph(ranker, fas=_fas(), parser=_book(DSCR_ROW))
     await _ask(graph, ASK_ROW)
     _says(ranker, "0", 0.885, "1", "2", "new")
-    ranker.push("books", BOOKS).push_route("metric", metric="icr")
+    # Меню пути осталось открытым ходом: новый вопрос сначала проходит «продолжает ли».
+    ranker.push("books", BOOKS).push_answers({"follow": ("no", {"no": 0.9})})
+    ranker.push_route("metric", metric="icr")
     ranker.push_answers({"named": ("yes", {"yes": 0.7, "no": 0.3})})
     snap = await _reply(graph, "показатель")
     assert snap.values["question"] == "показатель"
@@ -200,7 +202,8 @@ async def test_a_new_question_in_reply_to_the_menu_is_not_a_choice(
     graph = _graph(ranker, fas=_fas(), parser=_book(DSCR_ROW))
     await _ask(graph, ASK_ROW)
     _says(ranker, "new", 0.85, "1", "2", "0")
-    ranker.push("books", BOOKS).push_route("metric", metric="icr")
+    ranker.push("books", BOOKS).push_answers({"follow": ("no", {"no": 0.9})})
+    ranker.push_route("metric", metric="icr")
     snap = await _reply(graph, "а ICR за 2030?")
     assert snap.values["question"] == "а ICR за 2030?"
     assert snap.values["route"] == {}

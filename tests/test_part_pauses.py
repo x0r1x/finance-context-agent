@@ -228,8 +228,11 @@ async def test_rows_carried_in_a_pause_are_named_after_the_place_is_chosen() -> 
     graph = _graph(_ranker("dscr"), _fas(), _two_places_book())
     snap = await _ask(graph, "DSCR и Total Revenue за 2030")
     ask = snap.values["ask"]
-    assert set(ask["done"]) <= {"draft", "calculations", "gaps", "warnings", "assumptions",
-                                 "brief_values", "question", "appendix"}
+    assert set(ask["done"]) <= {
+        "draft", "calculations", "plan_items", "plan_required", "gaps", "warnings", "assumptions",
+        "brief_values", "question", "appendix",
+    }
+    assert any(item["item"][0] == "dscr" for item in ask["done"]["plan_items"])
     # Определения показанных показателей едут с готовым ответом (небольшие, с потолком размера).
     assert "dscr — " in ask["done"]["appendix"]
 

@@ -219,14 +219,21 @@ async def test_row_lines_carry_no_user_text(caplog: pytest.LogCaptureFixture) ->
 
 class _StatusRanker(FakeRanker):
     async def choose(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        criteria = args[1]
+        if set(criteria) != {"sheet", "label"}:
+            return await super().choose(*args, **kwargs)
         raise ModelError("busy", status=503) from ValueError("down")
 
 
 async def test_a_failed_phrase_choice_logs_the_numeric_status(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    ranker = _StatusRanker()
-    await _turn(_graph(_phrase_parser(), ScriptedModel().push_text("x"), ranker), "выведи Ratios")
+    ranker = _StatusRanker().push("books", BOOKS)
+    snap = await _turn(
+        _graph(_phrase_parser(), ScriptedModel().push_text("x"), ranker), "выведи Ratios"
+    )
+    assert snap.values["satisfactory"] is False
+    assert "clm_unavailable:row_phrase" in snap.values["gaps"]
     assert "row phrase choice failed cause=ValueError status=503 fallback=unresolved" in _lines(
         caplog
     )
@@ -367,7 +374,7 @@ async def test_a_formula_aspect_without_data_is_logged(caplog: pytest.LogCapture
 async def test_a_failed_aspect_choice_is_a_warning(caplog: pytest.LogCaptureFixture) -> None:
     await _read(_scalar_parser(context=None), ranker=_ranker().fail())
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert "row aspect choice failed cause=none status=None fallback=values" in warnings
+    assert "row aspect choice failed cause=none status=None fallback=words" in warnings
 
 
 # --- второй круг ревью --------------------------------------------------------------------------

@@ -117,6 +117,11 @@ def _fas(
     return fas
 
 
+def _fas2() -> FakeFas:
+    """Каталог из двух показателей: вопрос ``metric`` с двумя вариантами уходит в CLM."""
+    return _fas().add_metric("icr", "Покрытие процентов")
+
+
 def _graph(ranker: FakeRanker, fas: FakeFas, model: ScriptedModel | None = None):
     parser = FakeParser()
     parser.rows[JOB] = [catalog_row("traffic", "Traffic Evolution")]
@@ -637,8 +642,8 @@ async def test_findings_that_failed_are_a_line_and_a_warning(
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(fas, NAMED)
     assert "Замечания сервиса анализа получить не удалось." in snap.values["draft"]
-    assert not _gaps_with_colon(snap)
-    assert snap.values["satisfactory"] is True
+    assert _gaps_with_colon(snap) == [f"why_findings_failed:{METRIC}"]
+    assert snap.values["satisfactory"] is False
     assert f"why findings failed status={error.status} code={error.code}" in _warnings(caplog)
     assert f"why metric={METRIC} periods=1 inputs=2 findings=0 audit=failed" in _infos(caplog)
 
@@ -749,7 +754,9 @@ async def test_findings_of_a_book_that_is_loading_are_their_own_line(
         in snap.values["draft"]
     )
     assert "why findings pending status=202 code=load_not_finished" in _warnings(caplog)
-    assert not _gaps_with_colon(snap)
+    # Ожидание сервиса — не полный ответ: «замечаний нет» тут не доказано.
+    assert _gaps_with_colon(snap) == [f"why_findings_pending:{METRIC}"]
+    assert snap.values["satisfactory"] is False
 
 
 async def test_a_finding_in_an_input_cell_matches_without_a_binding_key() -> None:
@@ -908,7 +915,7 @@ async def test_a_why_kind_with_a_second_part_says_it_is_not_answered(
 async def test_a_why_kind_without_a_metric_keeps_the_dependents_path(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    fas = _fas()
+    fas = _fas2()
     ranker = FakeRanker().push("books", BOOKS).push_route("why")
     model = ScriptedModel().push_text("перевод")
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
@@ -1317,7 +1324,7 @@ async def test_a_metric_kind_with_a_why_second_part_and_no_leader_says_so() -> N
     ranker = FakeRanker().push("books", BOOKS).push_route("metric", then="why")
     # Показатель в вопросе по имени не назван (иначе его взял бы код): лидера нет.
     snap = await _ask(
-        _fas(), "Почему такой долг в 2027?", ranker, ScriptedModel().push_text("перевод")
+        _fas2(), "Почему такой долг в 2027?", ranker, ScriptedModel().push_text("перевод")
     )
     assert "Почему — не разобрал: назовите показатель." in snap.values["draft"]
     assert "then_unanswered:why" in snap.values["gaps"]

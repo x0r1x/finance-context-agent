@@ -9,7 +9,9 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from finance_context_agent.clients.ranker import Choice, Margins, decide_margin
+from finance_context_agent.operations import ROLE_BASE, ROLE_COMPARED, ROLE_MENTION, ROLES, RolePlan
 from finance_context_agent.periods import period_spans
+from finance_context_agent.reference_check import ReferenceCheck, confirm_reference
 from finance_context_agent.select import book_key
 
 logger = logging.getLogger(__name__)
@@ -30,7 +32,7 @@ KIND_CRITERIA = {
     ),
     "overview": "что вообще в книге: краткий обзор модели, её листы и структура",
     "books": "мои книги и файлы: какие загружены, открыть или загрузить другую",
-    "other": "не про книгу: приветствие, благодарность, общие вопросы, просьбы не по теме",
+    "other": "вне области книги или неясно, какие действия с данными нужны",
 }
 THEN_INSTRUCTIONS = "Есть ли в вопросе вторая просьба, и какая?"
 THEN_CRITERIA = {
@@ -42,6 +44,141 @@ THEN_CRITERIA = {
     ),
     "compare": "вторая часть просит сравнить с другим периодом или значением",
 }
+# Вид операции над найденными значениями (четвёртый вопрос того же запроса): слова вопроса
+# распознают закрытый список форм, а «во сколько мы выросли» или «сколько прибавили» понимает CLM.
+# Тексты не прогнаны на живой модели: перед включением роутера обязателен прогон
+# ``scripts/router_eval.py`` (docs/roadmap.md).
+OPERATION_INSTRUCTIONS = "Какое действие над найденными значениями просит вопрос?"
+OPERATION_NONE = "none"
+OPERATION_CRITERIA = {
+    "none": "просто показать значение или значения, никакого действия над ними нет",
+    "change": "на сколько значение изменилось между двумя периодами: разница в единицах",
+    "change_percent": "на сколько процентов или во сколько раз в процентах значение изменилось",
+    "ratio": "во сколько раз одно значение больше или меньше другого, отношение значений",
+    "share": "какую долю или какой процент одно значение составляет от другого или от итога",
+    "first": "когда значение впервые стало выше или ниже порога, в каком периоде",
+    "sum": "сложить значения за несколько периодов, общая сумма за период",
+}
+# План части: роли строк в доле, отношении и разности (docs/architecture.md §8, «Операция над
+# найденными значениями»). Кандидатов (строки, названные в вопросе) нашёл код, CLM выбирает роль
+# каждой и «вместе или по отдельности»; связки и падежи речи код для ролей не разбирает. Тексты не
+# прогнаны на живой CLM: перед включением нужен прогон ``scripts/roles_eval.py``.
+ROLE_ASK_PREFIX = "role"
+TOGETHER_ASK = "together"
+ROLE_INSTRUCTIONS = "Какую роль играет эта строка в расчёте, о котором спрашивает вопрос?"
+ROLE_CRITERIA = {
+    ROLE_BASE: (
+        "база: то, от чего или к чему считают (целое для доли, знаменатель отношения, "
+        "точка отсчёта разности)"
+    ),
+    ROLE_COMPARED: (
+        "сравниваемая: то, что сравнивают с базой (часть доли, числитель отношения, "
+        "уменьшаемое разности)"
+    ),
+    ROLE_MENTION: "упомянута в вопросе, но в расчёт не входит",
+}
+TOGETHER_INSTRUCTIONS = "Как считать несколько сравниваемых строк?"
+TOGETHER_CRITERIA = {
+    "separate": "каждую строку отдельно против базы, отдельным результатом",
+    "together": "сложить сравниваемые строки и считать их сумму против базы одним результатом",
+}
+_ROLE_KIND_WORDS = {
+    "share": "доля: какую часть составляют строки от целого",
+    "ratio": "отношение: во сколько раз одно значение больше другого",
+    "diff": "разность: на сколько одно значение отличается от другого",
+}
+
+
+def roles_state(question: str, kinds: list[str], rows: list[tuple[str, str]]) -> str:
+    """Состояние для CLM: вопрос, действия и пронумерованные строки ``(подпись, лист)``."""
+    actions = "; ".join(_ROLE_KIND_WORDS[kind] for kind in kinds if kind in _ROLE_KIND_WORDS)
+    lines = "\n".join(
+        f"{number}. «{label}»" + (f", лист «{sheet}»" if sheet else "")
+        for number, (label, sheet) in enumerate(rows, start=1)
+    )
+    return f"Вопрос: {question}\nДействие: {actions}\nСтроки:\n{lines}"
+
+
+def roles_questions(count: int) -> dict[str, tuple[str, dict[str, str]]]:
+    """Вопросы одного запроса ``choose_many``: роль каждой строки и (от трёх) «вместе или нет»."""
+    asked = {
+        f"{ROLE_ASK_PREFIX}_{number}": (ROLE_INSTRUCTIONS, ROLE_CRITERIA)
+        for number in range(1, count + 1)
+    }
+    if count >= _ROLES_TOGETHER_FROM:
+        asked[TOGETHER_ASK] = (TOGETHER_INSTRUCTIONS, TOGETHER_CRITERIA)
+    return asked
+
+
+_ROLES_TOGETHER_FROM = 3
+
+
+def build_roles(answers: dict[str, Choice], names: list[str], margins: Margins) -> RolePlan:
+    """План по ответам CLM: роль принимается по тем же порогам, что и остальные выборы
+    (``decide_margin``); не принятая роль — в ``unsure``, а не угаданная."""
+    roles: dict[str, str] = {}
+    unsure: list[str] = []
+    for number, name in enumerate(names, start=1):
+        choice = answers.get(f"{ROLE_ASK_PREFIX}_{number}")
+        decision = (
+            decide_margin(
+                choice.probabilities, set(ROLE_CRITERIA), menu_open=False, margins=margins
+            )
+            if choice is not None
+            else {}
+        )
+        if decision.get("act") == "take" and decision.get("key") in ROLES:
+            roles[name] = str(decision["key"])
+        else:
+            logger.info(
+                "router roles unsure number=%d answered=%s act=%s",
+                number, choice is not None, decision.get("act") or "-",
+            )
+            unsure.append(name)
+    together: bool | None = None
+    pick = answers.get(TOGETHER_ASK)
+    if pick is not None:
+        decision = decide_margin(
+            pick.probabilities, set(TOGETHER_CRITERIA), menu_open=False, margins=margins
+        )
+        if decision.get("act") == "take":
+            together = decision.get("key") == "together"
+    logger.info(
+        "router roles taken=%d unsure=%d together=%s",
+        len(roles), len(unsure), "-" if together is None else ("yes" if together else "no"),
+    )
+    return RolePlan(roles, tuple(unsure), together)
+
+
+async def check_roles(
+    ranker: Any, question: str, kinds: list[str], names: dict[str, str], sheets: dict[str, str],
+    plan: RolePlan, margins: Margins, checks: tuple[ReferenceCheck, ...] = (),
+) -> RolePlan:
+    bases = [key for key, role in plan.roles.items() if role == ROLE_BASE]
+    compared = [key for key, role in plan.roles.items() if role == ROLE_COMPARED]
+    if plan.unsure or set(plan.roles) != set(names) or len(bases) != 1 or not compared:
+        return plan
+    if len(compared) > 1 and plan.together is None:
+        return plan
+
+    def described(key: str) -> str:
+        return f"«{names[key]}»" + (f" на листе «{sheets[key]}»" if sheets.get(key) else "")
+
+    group = "; ".join(described(key) for key in compared)
+    actions = "; ".join(_ROLE_KIND_WORDS[kind] for kind in kinds if kind in _ROLE_KIND_WORDS)
+    arrangement = "суммой перед операцией" if plan.together else "по отдельности"
+    hypothesis = (
+        f"Действие: {actions}. Сравниваемые значения (числители или уменьшаемые): "
+        f"{group}, {arrangement}. База (знаменатель или вычитаемое): {described(bases[0])}."
+    )
+    verified = await confirm_reference(
+        ranker, question, (*checks, ReferenceCheck("roles", "roles", hypothesis)), margins,
+    )
+    if verified == "yes":
+        return plan
+    return RolePlan(unsure=tuple(names), verification=verified)
+
+
 # Подписи путей в меню, когда CLM не уверен (ответ человека разбирает код).
 PATH_LABELS = {
     "metric": "значение показателя",
@@ -50,7 +187,7 @@ PATH_LABELS = {
     "row": "значение строки",
     "overview": "что в книге",
     "books": "список книг",
-    "other": "разговор или другое",
+    "other": "другое или неясно",
     "pending": "незаконченная операция",
 }
 ROUTE_PICK = "route_pick"
@@ -420,6 +557,11 @@ class RouteChoice:
     # получен: ``ready_failed``). Книги частей берут его отсюда, а не читают ещё раз.
     ready_books: list[dict[str, Any]] | None = None
     ready_failed: str = ""
+    # Вид операции, названный CLM (``OPERATION_CRITERIA``), и исход решения: ``take`` (ключ взят,
+    # в том числе ``none``), ``menu`` (не уверен), ``miss``, ``absent`` (вопроса не было).
+    # Не взят — ``none``: операции нет.
+    operation: str = OPERATION_NONE
+    operation_act: str = "absent"
 
 
 def _top_two(choice: Choice) -> tuple[float, float]:
@@ -443,6 +585,19 @@ def build_route(
     then = decide_margin(
         answers["then"].probabilities, set(THEN_CRITERIA), menu_open=False, margins=margins
     )
+    operation = OPERATION_NONE
+    operation_act = "absent"
+    operation_answer = answers.get("operation")
+    if operation_answer is not None:
+        decided = decide_margin(
+            operation_answer.probabilities,
+            set(OPERATION_CRITERIA),
+            menu_open=False,
+            margins=margins,
+        )
+        operation_act = str(decided["act"])
+        if operation_act == "take" and decided["key"] in OPERATION_CRITERIA:
+            operation = str(decided["key"])
     metric_answer = answers.get("metric")
     metric_decision: dict[str, Any] = {"act": "miss"}
     metric_key = ""
@@ -475,6 +630,8 @@ def build_route(
         definitions=definitions,
         metrics_skipped=metrics_skipped,
         metric_runner_up=runner_up,
+        operation=operation,
+        operation_act=operation_act,
     )
 
 
@@ -507,12 +664,13 @@ def second_part(then: str) -> str:
 
 
 def path_menu_ask(
-    keys: list[str], *, then: str = "", rest: MetricRest | None = None
+    keys: list[str], *, then: str = "", rest: MetricRest | None = None, operation: str = ""
 ) -> dict[str, Any]:
     """Вопрос человеку, когда CLM не выбрал путь: ``keys`` — варианты не ниже порога меню.
 
     ``then`` и ``rest`` — что роутер понял в вопросе («и ICR»): пауза хранит это, чтобы
-    выбранный путь «показатель» посчитал и остальные показатели.
+    выбранный путь «показатель» посчитал и остальные показатели. ``operation`` — вид операции,
+    который CLM взял уверенно: без него ответ после меню потерял бы «во сколько мы выросли».
     """
     rest = rest or MetricRest()
     ask: dict[str, Any] = {
@@ -526,6 +684,8 @@ def path_menu_ask(
     }
     if second_part(then):
         ask["then"] = then
+    if operation in OPERATION_CRITERIA and operation != OPERATION_NONE:
+        ask["operation"] = operation
     ask.update(rest.to_ask())
     return ask
 
@@ -645,6 +805,8 @@ SLOT_BOOK = "book"
 # Агрегат (минимум, среднее…) и условие (ниже 1.2) части: слова грамматики в ``aggregates``.
 SLOT_AGGREGATE = "aggregate"
 SLOT_CONDITION = "condition"
+# Операция части (изменение, доля, разность, «впервые»): слова грамматики в ``operations``.
+SLOT_OPERATION = "operation"
 # Ссылка части на периоды условной части («в эти годы»): значение одно — ``same``.
 SLOT_REFERENCE = "reference"
 # Книги части сверх потолка бюджета (``Settings.part_books_limit``): не читаются, ответ называет.
@@ -903,6 +1065,46 @@ def metric_or_row_labels(
     if not labels:
         return [], "name_not_in_label"
     return labels, ""
+
+
+# Вопрос просит расчёт по методике каталога: готовая строка книги его не заменяет.
+_METHODOLOGY = re.compile(
+    r"(?<!\w)(?:посчита\w*|рассчита\w*|расчёт\w*|расчет\w*|вычисл\w*|методик\w*|"
+    r"по\s+формуле|calculate|compute|methodolog\w*)(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def asks_methodology(question: str) -> bool:
+    """В вопросе слово расчёта по методике (закрытый список): готовой строкой не отвечаем."""
+    return bool(_METHODOLOGY.search(question))
+
+
+def ready_row_label(
+    criteria: dict[str, str],
+    metric: str,
+    named: list[dict[str, Any]],
+    known: Iterable[str] = (),
+    *,
+    on_sheet: bool = False,
+) -> str:
+    """Подпись готовой строки книги, если она одна и равна имени показателя целиком, иначе ``""``.
+
+    Равенство, а не вхождение («DSCR covenant minimum» — другая строка): подпись совпадает с
+    именем показателя каталога (``metric_names``, тот же ``_words``, что у меню «показатель или
+    строка»). Строка одна — одна пара (лист, ключ): несколько мест — меню, а не выбор за человека.
+    ``on_sheet``: ``named`` — все строки названного листа, а не названные в вопросе: чужие подписи
+    листа готовой строке не мешают, берутся только равные имени показателя.
+    """
+    names = set(metric_names(criteria, metric, known))
+    exact = [row for row in named if _words(str(row.get("label") or "")) in names]
+    if not exact:
+        return ""
+    labels = {_words(str(row.get("label") or "")) for row in exact}
+    places = {(str(row.get("sheet") or ""), str(row.get("row_key") or "")) for row in exact}
+    if len(labels) != 1 or len(places) != 1 or (not on_sheet and len(named) != len(exact)):
+        return ""
+    return str(exact[0].get("label") or "").strip()
 
 
 def metric_or_row_ask(

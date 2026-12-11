@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
+import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.memory import InMemorySaver
@@ -12,9 +14,15 @@ from langgraph.types import Command
 
 from finance_context_agent.app import create_app
 from finance_context_agent.clients.fas import DecisionOutcome, FasError, FasPending
+from finance_context_agent.clients.fas import FasClient as RealFasClient
 from finance_context_agent.clients.lock import MemoryThreadLock
-from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
-from finance_context_agent.graph import _action_key, build_graph
+from finance_context_agent.clients.registry import (
+    DecisionAttempt,
+    MemoryBookRegistry,
+    decision_scope,
+    owner_key,
+)
+from finance_context_agent.graph import _action_key, _decision_key, build_graph
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
 from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel, catalog_row
@@ -507,14 +515,6 @@ _NOT_RECORDED = [
         "Сервис анализа занят, выбор не записан. Ответьте ещё раз чуть позже.",
     ),
     (DecisionOutcome("not_written", "timeout"), "Выбор не записан. Ответьте ещё раз."),
-    (
-        DecisionOutcome("unknown", "down"),
-        "Не удалось проверить, записан ли выбор. Ответьте ещё раз: повтор не задвоит решение.",
-    ),
-    (
-        DecisionOutcome("unknown", "older_record"),
-        "Не удалось проверить, записан ли выбор. Ответьте ещё раз: повтор не задвоит решение.",
-    ),
 ]
 
 
@@ -549,6 +549,121 @@ async def test_a_decision_that_is_not_recorded_keeps_the_question_open(
     assert "| 2015 | 1.88 |" in snap.values["draft"]
 
 
+_UNKNOWN_OPEN = "Не удалось проверить, записан ли выбор."
+
+
+async def test_an_unknown_decision_reuses_the_key_when_the_same_choice_is_repeated() -> None:
+    """После ``unknown`` тот же выбор уходит с тем же ключом: новый ключ задвоил бы запись."""
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("unknown", "down")
+    snap = await _reply(graph, "1")
+    assert snap.next == ("ask_user",)
+    assert snap.values["user_question"].startswith(_UNKNOWN_OPEN)
+    assert "не задвоит" not in snap.values["user_question"]
+    assert snap.values["ask"]["pending_decision"]["target"] == "bk1"
+    assert "pending_key" not in snap.values["ask"]
+    fas.decision_outcome = None
+    snap = await _reply(graph, "1")
+    assert fas.decision_keys[0] == fas.decision_keys[1]
+    assert [item["decisions"][0]["target"] for item in fas.decisions] == ["bk1", "bk1"]
+    assert snap.next == ()
+
+
+async def test_a_different_choice_is_not_sent_while_the_previous_attempt_is_unknown() -> None:
+    """Другое тело под тем же ключом не уходит, пока исход первой попытки неизвестен."""
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("unknown", "down")
+    await _reply(graph, "1")
+    snap = await _reply(graph, "2")
+    assert snap.next == ("ask_user",)
+    assert [item["decisions"][0]["target"] for item in fas.decisions] == ["bk1", "bk1"]
+    assert fas.decision_keys[0] == fas.decision_keys[1]
+    assert "Новый выбор не отправлен" in snap.values["user_question"]
+    assert snap.values["ask"]["pending_decision"]["target"] == "bk1"
+
+
+@pytest.mark.parametrize("retry_choice", ["1", "2"])
+@pytest.mark.parametrize("status", ["not_written", "busy", "rejected", "not_loaded"])
+async def test_inconclusive_retry_preserves_previous_decision(
+    retry_choice: str, status: str
+) -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("unknown", "uncertain")
+    await _reply(graph, "1")
+    fas.decision_script = [DecisionOutcome(status, "retry_failed")]
+    snap = await _reply(graph, retry_choice)
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["pending_decision"]["target"] == "bk1"
+    assert len(fas.decision_keys) == 2
+    assert len(set(fas.decision_keys)) == 1
+    assert "не записан" not in snap.values["user_question"].casefold()
+    assert [entry["decisions"][0]["target"] for entry in fas.decisions] == ["bk1", "bk1"]
+
+
+async def test_a_first_attempt_proven_absent_allows_a_different_choice() -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("not_written", "connect_failed")
+    await _reply(graph, "1")
+    fas.decision_outcome = None
+    snap = await _reply(graph, "2")
+    assert [item["decisions"][0]["target"] for item in fas.decisions] == ["bk1", "bk2"]
+    assert fas.decision_keys[0] != fas.decision_keys[1]
+    assert snap.next == ()
+
+async def test_a_different_choice_is_not_sent_when_the_unknown_attempt_was_recorded() -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("unknown", "down")
+    await _reply(graph, "1")
+    fas.decision_outcome = None
+    snap = await _reply(graph, "2")
+    assert [item["decisions"][0]["target"] for item in fas.decisions] == ["bk1", "bk1"]
+    assert fas.decision_keys[0] == fas.decision_keys[1]
+    assert snap.next == ()
+    assert "новый не отправлен" in snap.values["draft"]
+
+
+_OLDER = DecisionOutcome("unknown", "older_record", states=("older_unconfirmed",))
+
+
+@pytest.mark.parametrize("reply", ["1", "2"])
+async def test_an_older_journal_row_does_not_settle_the_unconfirmed_attempt(reply: str) -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("unknown", "down")
+    await _reply(graph, "1")
+    fas.decision_outcome = _OLDER
+    snap = await _reply(graph, reply)
+    assert fas.decision_keys[0] == fas.decision_keys[1]
+    assert [item["decisions"][0]["target"] for item in fas.decisions] == ["bk1", "bk1"]
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["pending_decision"]["target"] == "bk1"
+    assert "Не удалось проверить" in snap.values["user_question"]
+
+
+async def test_a_conflict_on_the_saved_body_does_not_prove_the_previous_write() -> None:
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    fas.decision_outcome = DecisionOutcome("unknown", "down")
+    await _reply(graph, "1")
+    fas.decision_error = FasError(409, "binding_conflict")
+    snap = await _reply(graph, "2")
+    assert [item["decisions"][0]["target"] for item in fas.decisions] == ["bk1"]
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["pending_decision"]["target"] == "bk1"
+    assert "Новый выбор не отправлен" in snap.values["user_question"]
+
 async def test_two_failed_answers_do_not_stack_the_reasons() -> None:
     fas = _fas()
     graph = _graph(fas, _ranker())
@@ -560,7 +675,7 @@ async def test_two_failed_answers_do_not_stack_the_reasons() -> None:
     assert snap.values["user_question"] == (
         f"Выбор не записан. Ответьте ещё раз.\n\n{first.values['user_question']}"
     )
-    assert len(set(fas.decision_keys)) == 2
+    assert len(set(fas.decision_keys)) == 1  # тот же выбор: ключ от содержания
 
 
 async def test_a_kept_open_question_is_logged_without_the_text(
@@ -824,7 +939,7 @@ async def test_an_error_that_is_not_a_proven_refusal_keeps_the_question_open(
     snap = await _reply(graph, "1")
     assert snap.next == ("ask_user",)
     assert snap.values["user_question"] == (
-        f"Не удалось записать выбор ({error.code}). Ответьте ещё раз.\n\n"
+        "Не удалось проверить, записан ли выбор.\n\n"
         f"{first.values['user_question']}"
     )
     assert snap.values["ask"]["question_id"] == "q1"
@@ -1052,3 +1167,314 @@ async def test_a_refused_decision_is_never_satisfactory(case: str, gap: str) -> 
     assert fas.decisions == []
     assert snap.values["gaps"] == [gap]
     assert snap.values["satisfactory"] is False
+
+
+class _WireFas(FakeFas):
+    """FakeFas, чей ``submit_decisions`` идёт через настоящий ``FasClient`` и скрипт ответов."""
+
+    def __init__(self, handler: Any) -> None:
+        super().__init__()
+        self.posts: list[str] = []
+
+        def routed(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                self.posts.append(request.headers["idempotency-key"])
+            return handler(request)
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(routed))
+        self.wire = RealFasClient("http://fas", client=http, wait=5.0)
+
+    async def submit_decisions(self, user, job_id, decisions, *, key, retain_snapshot=None):
+        outcome = await self.wire.submit_decisions(
+            user, job_id, decisions, key=key, retain_snapshot=retain_snapshot,
+        )
+        self.decision_outcome = None if outcome.status == "accepted" else outcome
+        return await super().submit_decisions(user, job_id, decisions, key=key)
+
+
+@pytest.mark.parametrize("choices", [("2",), ("1", "2")])
+async def test_chat_retry_preserves_original_decision_on_connection_failure(
+    choices: tuple[str, ...],
+) -> None:
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            assert request.url.path.endswith("/decisions")
+            return httpx.Response(200, json={"items": []})
+        sent.append((request.headers["idempotency-key"], json.loads(request.content)))
+        if len(sent) == 1:
+            return httpx.Response(504, json={"code": "gateway_timeout", "retryable": False})
+        raise httpx.ConnectError("unavailable", request=request)
+
+    fas = _WireFas(transport)
+    fas.add_metric("dscr", "Коэффициент покрытия обслуживания долга")
+    fas.analyses["dscr"] = _missing()
+    fas.question_list = [_question()]
+    settings = Settings(_env_file=None, auth_disabled=True)
+    registry = MemoryBookRegistry({owner_key("local", "local"): [JOB]})
+    graph = build_graph(
+        FakeParser(), ScriptedModel(), InMemorySaver(), settings,
+        registry=registry, ranker=_ranker(), fas=fas,
+    )
+    app = create_app(
+        settings, graph=graph, lock=MemoryThreadLock(), registry=registry, parser=FakeParser()
+    )
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+            for question in (QUESTION, "1", *choices):
+                response = await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "finance-context-agent",
+                        "messages": [{"role": "user", "content": question}],
+                        "job_id": JOB,
+                        "thread_id": "test-decision-retry",
+                    },
+                )
+                assert response.status_code == 200
+                assert response.json()["awaiting_user"] is True
+    finally:
+        await fas.wire.aclose()
+    assert len(sent) == 1 + len(choices)
+    assert all(request == sent[0] for request in sent)
+    assert sent[0][1]["decisions"][0]["target"] == "bk1"
+
+
+def _wire_fas(*, kind: bool, poll: list[dict[str, Any]]) -> _WireFas:
+    polls = list(poll)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST":
+            body: dict[str, Any] = {"id": "op-d", "status": "running"}
+            if kind:
+                body["kind"] = "book.decisions"
+            return httpx.Response(202, json=body)
+        if path.endswith("/decisions"):
+            return httpx.Response(200, json={"items": [], "next_page_token": None})
+        item = polls.pop(0) if len(polls) > 1 else polls[0]
+        return httpx.Response(200, json={"id": "op-d", **item})
+
+    fas = _WireFas(handler)
+    fas.add_metric("dscr", "Коэффициент покрытия обслуживания долга")
+    fas.analyses["dscr"] = _missing()
+    fas.after_decision["dscr"] = _computed()
+    fas.question_list = [_question()]
+    return fas
+
+
+_REJECTED = {"index": 0, "status": "rejected", "errors": [{"code": "supersede_required"}]}
+_RECORD = {"stage": "decisions.apply", "recorded_state_seq": 1}
+
+
+@pytest.mark.parametrize("kind", [True, False])
+async def test_a_confirmed_record_closes_the_pause_without_a_second_post(kind: bool) -> None:
+    # Подтверждённая запись и противоречивый результат: вопрос не открывается заново.
+    fas = _wire_fas(
+        kind=kind,
+        poll=[
+            {"kind": "book.decisions", "status": "running", "payload": _RECORD},
+            {"kind": "book.decisions", "status": "succeeded", "result": {"results": [_REJECTED]}},
+        ],
+    )
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    ratio_calls = len(fas.ratio_calls)
+    snap = await _reply(graph, "1")
+    assert len(fas.posts) == 1
+    assert snap.next == ()
+    assert snap.values["draft"].startswith("Выбор записан")
+    assert snap.values["gaps"] == ["recompute_pending:dscr"]
+    assert snap.values["satisfactory"] is False
+    assert len(fas.ratio_calls) == ratio_calls
+
+
+async def test_a_decision_operation_without_kind_in_202_is_not_posted_again() -> None:
+    fas = _wire_fas(
+        kind=False,
+        poll=[
+            {
+                "kind": "book.decisions",
+                "status": "succeeded",
+                "result": {"results": [{"index": 0, "status": "accepted", "errors": []}]},
+            }
+        ],
+    )
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    snap = await _reply(graph, "1")
+    assert len(fas.posts) == 1
+    assert snap.next == ()
+    assert snap.values["satisfactory"] is True
+
+
+async def test_a_rejection_without_a_record_keeps_the_pause_open() -> None:
+    fas = _wire_fas(
+        kind=True,
+        poll=[
+            {"kind": "book.decisions", "status": "succeeded", "result": {"results": [_REJECTED]}},
+        ],
+    )
+    graph = _graph(fas, _ranker())
+    await _ask(graph)
+    snap = await _reply(graph, "1")
+    assert len(fas.posts) == 1
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["question_id"] == "q1"
+
+
+async def test_the_same_choice_gets_the_same_key_in_a_new_chat_after_a_lost_pause() -> None:
+    """Пауза и чекпоинт потеряны (другой чат), вопрос задан заново: тот же выбор, тот же ключ."""
+    fas = _fas()
+    for thread in ("t1", "t2"):
+        graph = _graph(fas, _ranker())
+        config = _config(thread=thread)
+        await _ask(graph, config)
+        fas.decision_outcome = DecisionOutcome("unknown", "down")
+        await _reply(graph, "1", config)
+    assert len(fas.decision_keys) == 2
+    assert fas.decision_keys[0] == fas.decision_keys[1]
+
+
+async def test_another_choice_after_a_lost_pause_reuses_the_unconfirmed_reservation() -> None:
+    fas = _fas()
+    registry = MemoryBookRegistry({owner_key("librechat", "alice"): [JOB]})
+    graph = _graph(fas, _ranker(), registry=registry)
+    await _ask(graph, _config(thread="t1"))
+    fas.decision_outcome = DecisionOutcome("unknown", "down")
+    await _reply(graph, "1", _config(thread="t1"))
+    graph = _graph(fas, _ranker(), registry=registry)
+    await _ask(graph, _config(thread="t2"))
+    fas.decision_outcome = DecisionOutcome("not_written", "connect_failed")
+    held = await _reply(graph, "2", _config(thread="t2"))
+    assert [d["decisions"][0]["target"] for d in fas.decisions] == ["bk1", "bk1"]
+    assert fas.decision_keys[0] == fas.decision_keys[1]
+    assert held.next == ("ask_user",)
+    fas.decision_outcome = None
+    settled = await _reply(graph, "2", _config(thread="t2"))
+    assert [d["decisions"][0]["target"] for d in fas.decisions] == ["bk1", "bk1", "bk1"]
+    assert len(set(fas.decision_keys)) == 1
+    assert settled.next == ()
+
+
+async def test_an_expired_idempotency_window_does_not_send_a_new_or_old_write() -> None:
+    fas = _fas()
+    owner = owner_key("librechat", "alice")
+    registry = MemoryBookRegistry({owner: [JOB]})
+    graph = _graph(fas, _ranker(), registry=registry)
+    await _ask(graph)
+    scope = decision_scope(owner, JOB, "cfads")
+    token = await registry.lock_decision(scope, ttl=30)
+    assert token is not None
+    old_body = {"kind": "concept.set", "target": "bk1", "value": "cfads", "question_id": "q1"}
+    assert await registry.set_decision_attempt(scope, token, DecisionAttempt("old", old_body, 1))
+    await registry.unlock_decision(scope, token)
+    snap = await _reply(graph, "2")
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["pending_decision"] == old_body
+    assert fas.decisions == []
+
+
+@pytest.mark.parametrize("journal", ["recorded", "empty", "unavailable", "recovers"])
+async def test_expired_decision_reconciles_without_a_post(journal: str) -> None:
+    fas = _fas()
+    owner = owner_key("librechat", "alice")
+    registry = MemoryBookRegistry({owner: [JOB]})
+    graph = _graph(fas, _ranker(), registry=registry)
+    calls = []
+
+    async def review(user, job_id, body, *, started_at, after_seq):
+        calls.append((user, job_id, body, started_at, after_seq))
+        if journal == "unavailable" or (journal == "recovers" and len(calls) == 1):
+            raise FasError(503, "journal_unavailable")
+        return journal == "recorded"
+
+    fas.review_expired_decision = review
+    await _ask(graph)
+    scope = decision_scope(owner, JOB, "cfads")
+    token = await registry.lock_decision(scope, ttl=30)
+    assert token is not None
+    body = {"kind": "concept.set", "target": "bk1", "value": "cfads", "question_id": "q1"}
+    assert await registry.set_decision_attempt(scope, token, DecisionAttempt("expired", body, 1))
+    await registry.unlock_decision(scope, token)
+    result = await _reply(graph, "2")
+    assert calls == [(owner, JOB, body, 1, None)]
+    assert fas.decisions == []
+
+    if journal == "recorded":
+        assert result.next == ()
+        assert await registry.decision_attempt(scope) is None
+        assert "был записан" in result.values["draft"]
+        return
+    assert result.next == ("ask_user",)
+    assert await registry.decision_attempt(scope) is not None
+    result = await _reply(graph, "1")
+    assert len(calls) == 2
+    assert fas.decisions == []
+    if journal == "recovers":
+        assert result.next == ("ask_user",)
+        assert await registry.decision_attempt(scope) is not None
+        assert "снять блокировку без отправки" in result.values["user_question"]
+        result = await _reply(graph, "1")
+        assert len(calls) == 3
+        assert fas.decisions == []
+    if journal in {"empty", "recovers"}:
+        assert result.next == ()
+        assert await registry.decision_attempt(scope) is None
+        assert "Ничего не отправлено" in result.values["draft"]
+    else:
+        assert result.next == ("ask_user",)
+        assert await registry.decision_attempt(scope) is not None
+        assert "Журнал недоступен" in result.values["user_question"]
+
+
+async def test_another_chat_does_not_send_while_decision_scope_is_locked() -> None:
+    fas = _fas()
+    owner = owner_key("librechat", "alice")
+    registry = MemoryBookRegistry({owner: [JOB]})
+    graph = _graph(fas, _ranker(), registry=registry)
+    await _ask(graph)
+    scope = decision_scope(owner, JOB, "cfads")
+    token = await registry.lock_decision(scope, ttl=30)
+    assert token is not None
+    try:
+        snap = await _reply(graph, "2")
+        assert snap.next == ("ask_user",)
+        assert "Другая запись ещё проверяется" in snap.values["user_question"]
+        assert fas.decisions == []
+    finally:
+        await registry.unlock_decision(scope, token)
+
+
+def test_the_decision_key_depends_on_user_book_question_and_body_only() -> None:
+    body = {"kind": "concept.set", "target": "bk1", "value": "cfads", "question_id": "q1"}
+    base = _decision_key("alice", JOB, "q1", body)
+    assert len(base) == 64
+    assert base == _decision_key("alice", JOB, "q1", dict(reversed(list(body.items()))))
+    assert base != _decision_key("bob", JOB, "q1", body)
+    assert base != _decision_key("alice", "job-2", "q1", body)
+    assert base != _decision_key("alice", JOB, "q2", body)
+    assert base != _decision_key("alice", JOB, "q1", {**body, "target": "bk2"})
+    assert base != _decision_key("alice", JOB, "q1", {**body, "value": "ebitda"})
+    assert base != _decision_key("alice", JOB, "q1", {**body, "kind": "concept.absent"})
+
+
+async def test_a_pause_in_the_old_format_repeats_the_body_with_its_own_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Пауза 06c6233 хранит ``pending_key``: повтор идёт с ним, а не с ключом от содержания."""
+    fas = _fas()
+    graph = _graph(fas, _ranker())
+    config = _config()
+    await _ask(graph, config)
+    snap = await graph.aget_state(config)
+    body = {"kind": "concept.set", "target": "bk1", "value": "cfads", "question_id": "q1"}
+    old = {**snap.values["ask"], "pending_key": "legacy-key", "pending_decision": body}
+    await graph.aupdate_state(config, {"ask": old})  # через сериализатор чекпоинта
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
+        done = await _reply(graph, "1", config)
+    assert fas.decision_keys == ["legacy-key"]
+    assert fas.decisions[0]["decisions"][0]["target"] == "bk1"
+    assert "decision key legacy" in caplog.text
+    assert done.next == ()

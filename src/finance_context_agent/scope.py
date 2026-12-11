@@ -1,11 +1,16 @@
-"""Topic gate. CLM chooses books or other; word lists do not."""
+"""Граница области: CLM выбирает задачу с книгой, этикет или запрос вне темы."""
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
+from enum import StrEnum
 from typing import Any
 
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.ranker import Margins, decide_margin
+
+logger = logging.getLogger(__name__)
 
 SCOPE_REPLY = (
     "Я разбираю только готовые книги: открыть файл, саммари, подписи строк, "
@@ -28,28 +33,73 @@ def topic_query(question: str, book_name: str, prior: str) -> str:
     return f"{question.strip()}\n{book}{previous}"
 
 
-_BOOKS = (
-    "Открыть файл, список файлов, саммари, подпись строки, ячейка, "
-    "расчёт по кэшу, продолжение этой работы или короткое приветствие."
+SCOPE_SOCIAL_REPLY = (
+    "Здравствуйте! Я работаю с готовыми книгами: могу показать строки, значения и формулы "
+    "или выполнить расчёт по данным книги."
 )
-_OTHER = "Арифметика, погода и посторонний разговор."
+SCOPE_CLARIFY = (
+    "Не понял, что нужно сделать с книгой. Уточните, какие данные показать или сравнить."
+)
+
+
+class ScopeChoice(StrEnum):
+    BOOKS = "books"
+    SOCIAL = "social"
+    OTHER = "other"
+    UNDECIDED = "undecided"
+
+
+_SCOPE_CRITERIA = {
+    ScopeChoice.BOOKS.value: (
+        "Работа с готовой книгой: открытие, список книг, обзор фактического содержания, "
+        "строки, ячейки, расчёт по данным или продолжение такой работы."
+    ),
+    ScopeChoice.SOCIAL.value: (
+        "Только короткий этикет: приветствие, благодарность, прощание или справка о возможностях "
+        "этого помощника. Нет отдельного действия, которое нужно выполнить."
+    ),
+    ScopeChoice.OTHER.value: (
+        "Действие вне работы с готовой книгой: придумать новое содержание, вести посторонний "
+        "разговор, ответить о внешнем мире или считать вне книги. Ссылка на книгу не делает такое "
+        "действие анализом её данных."
+    ),
+}
+
+
+async def classify_scope(
+    ranker: Any, question: str, book_name: str, prior: str, *, margins: Margins,
+    on_error: Callable[[ModelError], None] | None = None,
+) -> ScopeChoice:
+    """Решение одного вызова CLM; отсутствие уверенного выбора не определяет область."""
+    if ranker is None:
+        return ScopeChoice.UNDECIDED
+    try:
+        choice = await ranker.choose(topic_query(question, book_name, prior), _SCOPE_CRITERIA)
+    except ModelError as exc:
+        if on_error is not None:
+            on_error(exc)
+        return ScopeChoice.UNDECIDED
+    decision = decide_margin(
+        choice.probabilities, set(_SCOPE_CRITERIA), menu_open=False, margins=margins
+    )
+    if decision.get("act") != "take":
+        return ScopeChoice.UNDECIDED
+    key = decision.get("key")
+    if key not in _SCOPE_CRITERIA:
+        logger.warning("topic scope choice ignored reason=unknown_key")
+        return ScopeChoice.UNDECIDED
+    return ScopeChoice(key)
 
 
 async def outside(
-    ranker: Any, question: str, book_name: str, prior: str, *, margins: Margins
+    ranker: Any, question: str, book_name: str, prior: str, *, margins: Margins,
+    on_error: Callable[[ModelError], None] | None = None,
 ) -> bool:
-    """True only when CLM takes ``other``. A miss or a failure stays inside."""
-    if ranker is None:
-        return False
-    criteria = {"books": _BOOKS, "other": _OTHER}
-    try:
-        choice = await ranker.choose(topic_query(question, book_name, prior), criteria)
-    except ModelError:
-        return False
-    decision = decide_margin(
-        choice.probabilities, set(criteria), menu_open=False, margins=margins
+    """Без уверенного выбора вне темы проверка не объявляет отказ."""
+    decision = await classify_scope(
+        ranker, question, book_name, prior, margins=margins, on_error=on_error,
     )
-    return decision.get("act") == "take" and decision.get("key") == "other"
+    return decision is ScopeChoice.OTHER
 
 
 _PROMISES = (

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,6 +19,10 @@ LIST_FLOOR = 0.75
 MAX_OPTIONS = 26
 
 logger = logging.getLogger(__name__)
+
+
+class RankerSchemaError(ModelError):
+    """Ответ CLM пришёл, но не соответствует контракту выбора."""
 
 
 @dataclass(frozen=True)
@@ -161,7 +167,14 @@ class RankerClient:
             }
         except ModelError as exc:
             logger.warning(
-                "ranker choose_many failed questions=%s error=%s", "+".join(questions), exc
+                "ranker choose_many failed questions=%s options=%s type=%s status=%s "
+                "error=%s detail=%s",
+                "+".join(questions),
+                ",".join(str(len(criteria)) for _text, criteria in questions.values()),
+                type(exc).__name__,
+                getattr(exc, "status", None),
+                exc,
+                _detail(exc),
             )
             raise
         logger.info("ranker post %s %s", self._url, "+".join(questions))
@@ -187,6 +200,38 @@ class RankerClient:
             raise ModelError(
                 "ranker bad json", status=response.status_code, body=response.text[:300]
             ) from exc
+
+
+_SAFE = re.compile(r"[\w.\-]{1,40}")
+
+
+def _safe(value: Any) -> str:
+    """Короткий структурный токен (имя типа, кода, поля); свободный текст не пропускаем."""
+    text = str(value)
+    return text if _SAFE.fullmatch(text) else "?"
+
+
+def _detail(exc: ModelError) -> str:
+    """Структура тела отказа для лога: ``type``, ``code``, ``detail[].type`` и ``loc``.
+
+    Тело 422 у pydantic и vLLM может повторять запрос, а в нём вопрос пользователя, поэтому
+    свободный текст не логируем. Не JSON (или обрезанный) — только длина.
+    """
+    body = str(getattr(exc, "body", "") or "")
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return f"non_json len={len(body)}"
+    if not isinstance(data, dict):
+        return f"json_{type(data).__name__} len={len(body)}"
+    parts = [f"{key}={_safe(data[key])}" for key in ("type", "code") if key in data]
+    items = data.get("detail")
+    for item in (items if isinstance(items, list) else [])[:5]:
+        if isinstance(item, dict):
+            loc = item.get("loc")
+            where = ".".join(_safe(x) for x in loc[:6]) if isinstance(loc, list) else "-"
+            parts.append(f"detail={_safe(item.get('type', '-'))}@{where}")
+    return " ".join(parts) or f"json_keys={','.join(_safe(k) for k in list(data)[:8])}"
 
 
 def decide_margin(
@@ -228,7 +273,7 @@ def _probability(score: Any, name: str) -> float:
     оценки, а не распределение.
     """
     if isinstance(score, bool) or not isinstance(score, (int, float)):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     try:
         value = float(score)
     except OverflowError:
@@ -237,7 +282,7 @@ def _probability(score: Any, name: str) -> float:
     # NaN и inf не проходят это сравнение, отдельная проверка не нужна.
     if not 0.0 <= value <= 1.0:
         logger.warning("ranker bad probability reason=out_of_range name=%s", name)
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     return value
 
 
@@ -246,51 +291,51 @@ def _choice(body: Any, criteria: dict[str, str], name: str = "pick") -> Choice:
     key = pick.get("choice")
     raw = pick.get("probabilities")
     if not isinstance(key, str) or key not in criteria or not isinstance(raw, dict):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     probabilities: dict[str, float] = {}
     for name, score in raw.items():
         if name not in criteria:
-            raise ModelError("ranker schema")
+            raise RankerSchemaError("ranker schema")
         probabilities[str(name)] = _probability(score, str(name))
     if key not in probabilities:
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     return Choice(key, probabilities)
 
 
 def _scored(body: Any) -> dict[str, Any]:
     if not isinstance(body, dict):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     scored = body.get("questions")
     if not isinstance(scored, dict):
         scored = body.get("answers")
     if not isinstance(scored, dict):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     return scored
 
 
 def _pick(body: Any, name: str = "pick") -> dict[str, Any]:
     pick = _scored(body).get(name)
     if not isinstance(pick, dict):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     return pick
 
 
 def _sheets(body: Any) -> float:
     act = _scored(body).get("act")
     if not isinstance(act, dict):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     return _named_score(act, "sheets")
 
 
 def _hold(body: Any) -> float:
     hold = _scored(body).get("hold")
     if not isinstance(hold, dict):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     return _named_score(hold, "hold")
 
 
 def _named_score(question: dict[str, Any], name: str) -> float:
     raw = question.get("probabilities")
     if not isinstance(raw, dict):
-        raise ModelError("ranker schema")
+        raise RankerSchemaError("ranker schema")
     return _probability(raw.get(name), name)
