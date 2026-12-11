@@ -6855,17 +6855,37 @@ def build_graph(
         которой есть имя показателя целым словом: считать показатель или показать строку, решает
         человек. Строки ищет ``labels_named`` с ролями по словам (``explicit_roles``), как путь
         строки, но без вопросов CLM: меню не должно стоить лишних запросов. Каталог строк
-        возвращается, чтобы ход строки не читал его второй раз. Не вышло — ``(None, каталог или
+        возвращается, чтобы ход строки не читал его второй раз. Если показатель не выбран,
+        явный календарный период и единственная дословно названная строка без запроса метрики
+        возвращают обычный ход строки. Не вышло — ``(None, каталог или
         None)`` и обычный путь показателя; причина в логе, со счётчиками каталога и названных строк.
         Для ``why`` и ``compare`` вторая часть меню — сам вид (``then``): выбор показателя идёт в
         режим, выбор строки его не выполнит (``_path_gap``). Лишняя вторая часть сверх вида меню не
         несёт: тогда обычный путь, который её отвечает.
         """
         metric = str(route.metric_decision.get("key") or "")
-        if route.metric_decision.get("act") != "take":
-            logger.info("router metric_or_row skipped reason=metric_not_taken catalog=0 named=0")
-            return None, None
-        if metric not in route.definitions:
+        metric_taken = route.metric_decision.get("act") == "take"
+        if not metric_taken:
+            scoped_periods = period_spans(period_question(
+                without_resolved_book_title(question, book_name), _op_labels(state),
+            ))
+            metric_ids = {key: key for key in route.definitions}
+            if (
+                kind != "metric"
+                or not route.definitions
+                or route.then not in ("", "none")
+                or route.rest.rows or route.rest.more or route.rest.same_rows
+                or route.operation not in ("", "none")
+                or route.operation_act == "menu"
+                or not scoped_periods
+                or asks_methodology(question)
+                or verbatim_metrics(metric_ids, question)
+            ):
+                logger.info(
+                    "router metric_or_row skipped reason=metric_not_taken catalog=0 named=0"
+                )
+                return None, None
+        elif metric not in route.definitions:
             # Решение «взять» названо ключом, которого нет в каталоге этого хода: это сбой роутера.
             logger.warning(
                 "router metric_or_row skipped reason=metric_not_in_definitions catalog=0 named=0"
@@ -6911,6 +6931,16 @@ def build_graph(
             question, book_name, row_labels=(str(row.get("label") or "") for row in catalog),
         )
         sheets_named = sheet_filter(sheet_text, catalog) if catalog else SheetFilter()
+        if not metric_taken:
+            scoped = only_sheets(catalog, sheets_named)
+            row_text = without_named_sheets(without_file_names(sheet_text), sheets_named.sheets)
+            named = labels_named(row_text, scoped, explicit_roles(row_text, scoped))
+            label = str(named[0].get("label") or "") if len(named) == 1 else ""
+            if label and not sheets_named.missing and label_spans(row_text, label):
+                logger.info("router metric_or_row ready row=yes reason=unique_named_row")
+                return {"ready_row": label}, catalog
+            logger.info("router metric_or_row skipped reason=row_unresolved named=%d", len(named))
+            return None, catalog
         criteria = {metric: _named_definition(metric, route.definitions[metric])}
         if (
             kind == "metric"

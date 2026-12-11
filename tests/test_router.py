@@ -472,6 +472,61 @@ async def test_a_metric_that_is_not_taken_opens_the_menu_at_once() -> None:
     assert fas.ratio_calls == []
 
 
+@pytest.mark.parametrize("with_named_sheet", [False, True])
+async def test_a_unique_dated_catalog_row_beats_an_unresolved_metric(with_named_sheet) -> None:
+    fas = _fas()
+    ranker = (
+        _ranker("metric", metric="dscr", metric_probabilities={"dscr": 0.40, "icr": 0.30})
+        .push("values", {"values": 0.95})
+    )
+    parser = FakeParser()
+    parser.axes = [{"id": "forecast", "periods": [{"period_key": "2016"}]}]
+    parser.rows[JOB] = [catalog_row("fees", "Custody fee", sheet="Trust", concept=None)]
+    if with_named_sheet:
+        parser.rows[JOB].append(
+            catalog_row("other", "Custody fee", sheet="Retail", concept=None),
+        )
+    parser.observations[JOB, "fees"] = [
+        observation("fees", "2016", "137", "Trust!C12", label="Custody fee")
+    ]
+    text = "Покажи Custody fee за 2016"
+    if with_named_sheet:
+        text += " на листе «Trust»"
+    snap = await _ask(_graph(ranker, fas=fas, parser=parser), text)
+    assert not snap.next
+    assert "137" in snap.values["draft"]
+    assert snap.values["satisfactory"] is True
+    assert parser.list_row_calls == [JOB]
+    assert fas.ratio_calls == []
+
+
+async def test_duplicate_catalog_rows_do_not_bypass_the_metric_menu() -> None:
+    fas = _fas()
+    ranker = _ranker("metric", metric="dscr", metric_probabilities={"dscr": 0.40, "icr": 0.30})
+    parser = FakeParser()
+    parser.rows[JOB] = [
+        catalog_row("fees", "Custody fee", sheet="Trust", concept=None),
+        catalog_row("other", "Custody fee", sheet="Retail", concept=None),
+    ]
+    snap = await _ask(_graph(ranker, fas=fas, parser=parser), "Покажи Custody fee за 2016")
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["kind"] == "metric_pick"
+    assert fas.ratio_calls == []
+
+
+async def test_explicit_metric_id_still_owns_an_unresolved_metric_request() -> None:
+    fas = _fas()
+    ranker = _ranker("metric", metric="dscr", metric_probabilities={"dscr": 0.40, "icr": 0.30})
+    parser = FakeParser()
+    parser.rows[JOB] = [catalog_row("fees", "DSCR", sheet="Trust", concept=None)]
+    snap = await _ask(_graph(ranker, fas=fas, parser=parser), "Покажи DSCR за 2016")
+    assert snap.next == ("ask_user",)
+    assert snap.values["ask"]["kind"] == "metric_pick"
+    # Каталог уже прочитан смешанным маршрутом, второй раз его не читаем.
+    assert parser.list_row_calls == [JOB]
+    assert fas.ratio_calls == []
+
+
 async def test_a_metric_answer_from_the_menu_gives_the_table() -> None:
     fas = _fas()
     ranker = _ranker("metric", metric="dscr", metric_probabilities={"dscr": 0.40, "icr": 0.30})
