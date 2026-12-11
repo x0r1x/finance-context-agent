@@ -203,6 +203,39 @@ async def test_a_period_without_one_operand_names_it_and_keeps_old_numbers_out()
     assert not again["satisfactory"]
 
 
+@pytest.mark.parametrize("question", [
+    "А за 2023Q1?", "А за I квартал 2023?", "А за март 2023?", "А за 1 полугодие 2023?",
+    "А за 2023-03?", "А за 31.03.2023?", "А за 2023 год без четвёртого квартала?",
+    "А за 2023 и за 1 квартал 2023?", "А за 9 месяцев 2023?",
+])
+async def test_a_period_the_book_does_not_have_is_not_replaced_by_the_year(question):
+    talk = _Dialogue()
+    await talk.ratio(tail=".")
+    again = await talk.say(question)
+    assert not again["satisfactory"] and again["gaps"], again["draft"]
+    assert "в 1.25 раз" not in again["draft"]
+
+
+@pytest.mark.parametrize("period", ["2023Q1", "2023-03", "2023-03-31"])
+async def test_a_plain_row_is_not_read_for_the_year_instead_of_the_named_key(period):
+    again = await _Dialogue().say(f"Покажи Отгрузки за {period}")
+    assert not again["satisfactory"] and "| 50 |" not in again["draft"]
+
+
+@pytest.mark.parametrize("question", ["А за 2023Q1?", "А за I квартал 2023?"])
+async def test_a_quarter_the_book_has_is_read_as_that_quarter(question):
+    talk = _Dialogue()
+    await talk.ratio(tail=".")
+    talk.parser.axes[0]["periods"] = [
+        *talk.parser.axes[0]["periods"], {"period_key": "2023Q1", "year": "2023"},
+    ]
+    for key, value in (("p", "12"), ("f", "24")):
+        talk.parser.observations[("job-1", key)] += _obs(key, [("2023Q1", value)], cells="K")
+    again = await talk.say(question)
+    assert "в 0.5 раз" in again["draft"] and "1.25" not in again["draft"]
+    assert again["satisfactory"]
+
+
 async def test_a_named_row_or_a_new_topic_is_not_a_repeat():
     talk = _Dialogue()
     await talk.ratio()

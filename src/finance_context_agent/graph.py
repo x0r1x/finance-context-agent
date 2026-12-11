@@ -4476,6 +4476,13 @@ def build_graph(
             if item["period_key"].casefold() not in own_keys
             and not re.fullmatch(YEAR, item["period_key"])
         ]
+        # Квартал, месяц или дата ключом («2023Q1», «2023-03»), которых нет и на осях книги.
+        foreign += [
+            match.group(0)
+            for match in PERIOD_TOKEN.finditer(without_file_names(question))
+            if not re.fullmatch(YEAR, match.group(0))
+            and match.group(0).casefold() not in own_keys
+        ]
         if foreign:
             logger.info("row periods miss reason=key_not_on_row_axis count=%d", len(foreign))
             return [], True
@@ -6198,13 +6205,38 @@ def build_graph(
         catalog = {str(row.get("row_key") or ""): row for row in cache.get("catalog") or []}
         values: list[dict[str, Any]] = []
         lacking: list[str] = []
+        # Период читается тем же разбором, что у строк: квартал и месяц годом не подменяются.
+        scope = await period_scope(
+            question,
+            parser=parser,
+            job_id=job_id,
+            chooser=_anchor_chooser,
+            axis_ids=[
+                str(axis) for operand in operands
+                for axis in (catalog.get(operand["row_key"]) or {}).get("axis_ids") or []
+            ],
+            labels=[str(operand.get("label") or "") for operand in operands],
+            axes_reader=_book_axes,
+        )
+        if scope.reply or scope.gaps:
+            logger.info("prior repeat unmet reason=period gap=%s", ",".join(scope.gaps) or "-")
+            return Continuation(
+                clarify=scope.reply or scope.note, gaps=scope.gaps,
+                labels=NUMBER.findall(scope.reply or scope.note),
+            )
+        period_text = period_question(
+            question, [str(operand.get("label") or "") for operand in operands]
+        )
         try:
+            named = bool(scope.keys) or await _asks_period(period_text, job_id)
             for operand in operands:
                 row_key, label = operand["row_key"], str(operand.get("label") or operand["row_key"])
                 row = catalog.get(row_key)
                 keys, missed = (
-                    await _period_keys(question, [row], job_id) if row else ([], True)
+                    await _period_keys(period_text, [row], job_id, scope.keys)
+                    if row and named else ([], True)
                 )
+                keys = [key for key in keys if key not in scope.excluded_keys]
                 items, cut = ([], False) if missed else await _axis_periods(job_id, row_key, keys)
                 found = [
                     {**_stamp(item, operand), **operand} for item in items
