@@ -6893,10 +6893,11 @@ def build_graph(
         """
         metric = str(route.metric_decision.get("key") or "")
         metric_taken = route.metric_decision.get("act") == "take"
+        original = str(state.get("question") or "")
         if not metric_taken:
-            scoped_periods = period_spans(period_question(
-                without_resolved_book_title(question, book_name), _op_labels(state),
-            ))
+            # Достроенный прошлым ходом текст не доказывает явного выбора строки сейчас.
+            original = without_resolved_book_title(original, book_name)
+            scoped_periods = period_spans(period_question(original, _op_labels(state)))
             metric_ids = {key: key for key in route.definitions}
             if (
                 kind != "metric"
@@ -6964,7 +6965,10 @@ def build_graph(
             row_text = without_named_sheets(without_file_names(sheet_text), sheets_named.sheets)
             named = labels_named(row_text, scoped, explicit_roles(row_text, scoped))
             label = str(named[0].get("label") or "") if len(named) == 1 else ""
-            if label and not sheets_named.missing and label_spans(row_text, label):
+            if (
+                label and not sheets_named.missing and label_spans(row_text, label)
+                and label_spans(original, label)
+            ):
                 logger.info("router metric_or_row ready row=yes reason=unique_named_row")
                 return {"ready_row": label}, catalog
             logger.info("router metric_or_row skipped reason=row_unresolved named=%d", len(named))
