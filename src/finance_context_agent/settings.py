@@ -226,8 +226,6 @@ class Settings(BaseSettings):
     prior_turns: int = Field(default=1, ge=0)
     reference_semantic_menu_enabled: bool = True
     reference_crosscheck_enabled: bool = True
-    # Только после проверки на отложенных книгах.
-    row_parts_enabled: bool = False
     # Сколько замечаний сервиса анализа показано в ответе «почему»; остальные считаются.
     why_findings_shown: int = Field(default=5, ge=1)
     # Путь вопроса выбирает CLM (docs/architecture.md §8). Выключен: работают правила по словам.

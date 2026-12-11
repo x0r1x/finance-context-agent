@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
-from finance_context_agent.clients.llm import ModelError
-from finance_context_agent.clients.ranker import Margins, decide_margin
 from finance_context_agent.parts import blank_spans
 from finance_context_agent.periods import PERIOD_TOKEN, period_spans
 from finance_context_agent.routing import (
@@ -22,7 +20,7 @@ from finance_context_agent.routing import (
 from finance_context_agent.sheets import quoted_sheet_spans
 
 logger = logging.getLogger(__name__)
-# Одно решение CLM, не больше трёх раздельных чтений внутри бюджета хода.
+# Узкая позиционная грамматика: сложные случаи остаются у основного роутера.
 ROW_PARTS_MAX = 3
 
 
@@ -31,12 +29,6 @@ class BoundRowPart:
     ident: str
     row: dict[str, Any]
     periods: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class RowPartsResolution:
-    status: Literal["accepted", "ambiguous", "failed"]
-    parts: tuple[BoundRowPart, ...] = ()
 
 
 def prepare_row_parts(
@@ -96,35 +88,3 @@ def prepare_row_parts(
         parts.append(BoundRowPart(subject.id, matches[0], periods_for_part))
     logger.info("row parts proposed count=%d", len(parts))
     return tuple(parts)
-
-
-async def resolve_row_parts(
-    ranker: Any, question: str, parts: tuple[BoundRowPart, ...], margins: Margins,
-) -> RowPartsResolution:
-    """Подтверждает ровно предложенный план или не читает ни одного его числа."""
-    description = "; ".join(
-        f"{part.row['label']}, лист «{part.row['sheet']}», периоды {', '.join(part.periods)}"
-        for part in parts
-    )
-    choices = {
-        "parts": f"Нужны только независимые значения строк в точности по плану: {description}",
-        "none": (
-            "План неверный или неполный: другой лист/строка/период, нужна операция, "
-            "формула, другая книга или другой ответ."
-        ),
-    }
-    try:
-        replies = await ranker.choose_many(question, {"parts": (
-            "Полностью ли план описывает запрос? Не подтверждай частичное совпадение.", choices,
-        )})
-        decision = decide_margin(
-            dict(replies["parts"].probabilities), set(choices), menu_open=False, margins=margins,
-        )
-    except (ModelError, TimeoutError, KeyError) as exc:
-        logger.warning("row parts choice failed reason=model_error type=%s", type(exc).__name__)
-        return RowPartsResolution("failed")
-    if decision.get("act") == "take" and decision.get("key") == "parts":
-        logger.info("row parts choice accepted count=%d", len(parts))
-        return RowPartsResolution("accepted", parts)
-    logger.info("row parts choice declined reason=not_confirmed")
-    return RowPartsResolution("ambiguous")
