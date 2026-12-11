@@ -222,6 +222,76 @@ async def test_a_plain_row_is_not_read_for_the_year_instead_of_the_named_key(per
     assert not again["satisfactory"] and "| 50 |" not in again["draft"]
 
 
+MARCH = [
+    "за 03.2023", "03.2023", "за 03/2023", "на 31.03.2023", "на 31.03.23", "за мар 2023",
+    "мар. 2023", "за 2023M03", "за 2023.03", "на 31 марта 2023", "март 2023", "за март 2023 года",
+]
+
+
+@pytest.mark.parametrize("period", [*MARCH, "на 15.03.2023", "на 15 марта 2023", "янв и фев 2023"])
+async def test_a_month_or_a_date_is_not_replaced_by_the_year(period):
+    plain = await _Dialogue().say(f"Покажи Отгрузки {period}")
+    assert not plain["satisfactory"] and "| 50 |" not in plain["draft"], plain["draft"]
+    talk = _Dialogue()
+    await talk.ratio(tail=".")
+    again = await talk.say(f"А {period}?")
+    assert not again["satisfactory"] and "в 1.25 раз" not in again["draft"], again["draft"]
+
+
+@pytest.mark.parametrize("period", MARCH)
+async def test_a_monthly_book_reads_the_named_month(period):
+    talk = _Dialogue()
+    talk.parser.axes = [{
+        "id": "A!r1", "grain": "month",
+        "periods": [{"period_key": f"2023-{m:02}", "start_date": f"2023-{m:02}-01"}
+                    for m in (1, 2, 3)],
+    }]
+    talk.parser.observations[("job-1", "p")] = _obs(
+        "p", [("2023-01", "11"), ("2023-02", "22"), ("2023-03", "33")], cells="CDE")
+    plain = await talk.say(f"Покажи Отгрузки {period}")
+    assert "| 33 |" in plain["draft"] and "| 22 |" not in plain["draft"], plain["draft"]
+    assert plain["satisfactory"]
+
+
+@pytest.mark.parametrize(("period", "shown"), [
+    ("за 02.2023 и 03.2023", "22 33"), ("за февраль и март 2023", "22 33"),
+    ("за янв. 2023, 03.2023", "11 33"), ("с 11.2022 по 01.2023", "9 8 11"),
+    ("за январь-март 2023", "11 22 33"), ("31.01.2023 - 31.03.2023", "11 22 33"),
+])
+async def test_a_monthly_book_reads_every_named_month_and_no_other(period, shown):
+    talk = _Dialogue()
+    months = ["2022-11", "2022-12", "2023-01", "2023-02", "2023-03", "2023-04"]
+    values = ["9", "8", "11", "22", "33", "44"]
+    talk.parser.axes = [{"id": "A!r1", "grain": "month", "periods": [
+        {"period_key": m, "start_date": f"{m}-01"} for m in months]}]
+    talk.parser.observations[("job-1", "p")] = _obs(
+        "p", list(zip(months, values, strict=True)), cells="CDEFGH")
+    plain = await talk.say(f"Покажи Отгрузки {period}")
+    assert [v for v in values if f"| {v} |" in plain["draft"]] == shown.split(), plain["draft"]
+    assert plain["satisfactory"]
+
+
+@pytest.mark.parametrize(("period", "absent"), [
+    ("за март и июнь 2023", "июнь 2023"), ("с 02.2023 по 04.2023", "апрель 2023"),
+])
+async def test_a_month_the_book_lacks_is_named_and_not_dropped(period, absent):
+    talk = _Dialogue()
+    months = ["2023-02", "2023-03"]
+    talk.parser.axes = [{"id": "A!r1", "grain": "month", "periods": [
+        {"period_key": m, "start_date": f"{m}-01"} for m in months]}]
+    talk.parser.observations[("job-1", "p")] = _obs(
+        "p", [("2023-02", "22"), ("2023-03", "33")], cells="DE")
+    plain = await talk.say(f"Покажи Отгрузки {period}")
+    assert f"period_month_absent:{absent}" in plain["gaps"] and not plain["satisfactory"]
+
+
+@pytest.mark.parametrize("period", ["за 2023", "на 31.12.2023", "на 31.12.23", "на 2023-12-31",
+                                    "на 31 декабря 2023", "за 2023 г."])
+async def test_the_year_and_its_last_day_still_read_the_year(period):
+    plain = await _Dialogue().say(f"Покажи Отгрузки {period}")
+    assert plain["satisfactory"] and "| 50 |" in plain["draft"], plain["draft"]
+
+
 @pytest.mark.parametrize("question", ["А за 2023Q1?", "А за I квартал 2023?"])
 async def test_a_quarter_the_book_has_is_read_as_that_quarter(question):
     talk = _Dialogue()

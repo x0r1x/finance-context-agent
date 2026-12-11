@@ -11967,7 +11967,8 @@ def _periods_in_question(question: str, rows: list[dict[str, Any]]) -> list[tupl
         if found:
             add(found[0], found)
     all_mentions = period_mentions(question)
-    mentions = [m for m in all_mentions if m.kind != "exclusion"]
+    # Месяц словами и цифрами разбирает ``period_scope``.
+    mentions = [m for m in all_mentions if m.kind not in ("exclusion", "month")]
     if len(mentions) != len(all_mentions):
         logger.info("period tokens exclusion skipped count=%d", len(all_mentions) - len(mentions))
     for mention in mentions:

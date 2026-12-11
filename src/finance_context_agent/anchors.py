@@ -22,7 +22,7 @@ from typing import Any
 
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.ranker import MAX_OPTIONS, Margins, decide_margin
-from finance_context_agent.periods import YEAR
+from finance_context_agent.periods import MONTH_NAMES, YEAR
 from finance_context_agent.select import without_file_names
 
 logger = logging.getLogger(__name__)
@@ -441,11 +441,15 @@ _MONTHS = (
     ("ма", "may"), ("июн", "june"), ("июл", "july"), ("август", "august"),
     ("сентябр", "september"), ("октябр", "october"), ("ноябр", "november"), ("декабр", "december"),
 )
+_MONTH_WORD = (
+    r"(?:январ\w+|феврал\w+|март\w*|апрел\w+|ма[йеяю]|июн\w+|июл\w+|август\w*|сентябр\w+|"
+    r"октябр\w+|ноябр\w+|декабр\w+|january|february|march|april|may|june|july|august|september|"
+    r"october|november|december)"
+)
 _MONTH_RE = re.compile(
-    r"(?<!\w)(?:в|за|на|на\s+конец|in|for|at)\s+(?:(январ\w+|феврал\w+|март\w*|апрел\w+|ма[йеяю]|"
-    r"июн\w+|июл\w+|август\w*|сентябр\w+|октябр\w+|ноябр\w+|декабр\w+)|"
-    r"(january|february|march|april|may|june|july|august|september|october|november|december))"
-    r"(?!\w)",
+    # Без предлога («март 2023») месяц узнаётся по году после него.
+    rf"(?<!\w)(?:(?:в|за|на|на\s+конец|in|for|at)\s+{_MONTH_WORD}(?!\w)"
+    rf"|{_MONTH_WORD}(?=\s+{YEAR}(?!\d)))",
     re.IGNORECASE,
 )
 _YEAR_TOKEN = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
@@ -473,18 +477,53 @@ def _month_number(question: str) -> int | None:
     match = _MONTH_RE.search(question)
     if match is None:
         return None
-    word = (match.group(1) or match.group(2)).casefold()
+    return _month_word_number(match.group(0).split()[-1])
+
+
+def _month_word_number(word: str) -> int | None:
+    word = word.casefold()
     for number, (ru, en) in enumerate(_MONTHS, start=1):
         if word.startswith(ru) or word == en:
             return number
     return None
 
 
-_MONTH_KEY = re.compile(r"^((?:19|20)\d{2})-(\d{2})$")
-MONTH_NAMES = (
-    "январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь",
-    "октябрь", "ноябрь", "декабрь",
+_MONTH_ITEM = re.compile(
+    rf"(?<!\w)(?P<word>{_MONTH_WORD})(?!\w)(?:\s+(?P<year>{YEAR})(?!\d)(?:\s*(?:года|году|год|г\.?)"
+    r"(?!\w))?)?",
+    re.IGNORECASE,
 )
+_MONTH_RANGE = re.compile(r"\s*[-–—]\s*|\s+(?:по|до)\s+", re.IGNORECASE)
+
+
+def _months_asked(question: str) -> list[tuple[str, int]]:
+    """Все названные месяцы: ``(год или пусто, номер)``; отрезок «с января по март» — целиком.
+
+    Год после перечня общий: «февраль и март 2023» — оба месяца 2023-го.
+    """
+    items = list(_MONTH_ITEM.finditer(question))
+    years = [m["year"] or "" for m in items]
+    for index in range(len(years) - 2, -1, -1):
+        years[index] = years[index] or years[index + 1]
+    if items and not any(years):
+        only = {m.group(0) for m in _YEAR_TOKEN.finditer(question)}
+        years = [only.pop()] * len(items) if len(only) == 1 else years
+    months: list[tuple[str, int]] = []
+    for index, item in enumerate(items):
+        year, number = years[index], _month_word_number(item["word"]) or 0
+        if index and _MONTH_RANGE.fullmatch(question[items[index - 1].end() : item.start()]):
+            last_year, last = months[-1]
+            while last_year and year and (last_year, last + 1) < (year, number):
+                last_year, last = (
+                    (last_year, last + 1) if last < len(MONTH_NAMES)
+                    else (str(int(last_year) + 1), 1)
+                )
+                months.append((last_year, last))
+        months.append((year, number))
+    return list(dict.fromkeys(months))
+
+
+_MONTH_KEY = re.compile(r"^((?:19|20)\d{2})-(\d{2})$")
 
 
 def _month_of(period: dict[str, Any]) -> tuple[str, int] | None:
@@ -496,19 +535,9 @@ def _month_of(period: dict[str, Any]) -> tuple[str, int] | None:
     return (found.group(1), int(found.group(2))) if found else None
 
 
-_MONTH_YEAR = re.compile(
-    rf"(?:\s+(?:{_YEAR_TOKEN.pattern})(?:\s*(?:года|году|г\.?))?)?", re.IGNORECASE
-)
-
-
 def strip_month_phrase(question: str) -> str:
     """Вопрос без «в октябре 2027»: год месяца не второй, отдельный запрос «весь 2027»."""
-    match = _MONTH_RE.search(question)
-    if match is None:
-        return question
-    tail = _MONTH_YEAR.match(question, match.end())
-    end = tail.end() if tail else match.end()
-    return question[: match.start()] + " " + question[end:]
+    return _MONTH_ITEM.sub(" ", question) if month_named(question) else question
 
 
 def month_label(question: str) -> str:
@@ -523,20 +552,29 @@ def month_label(question: str) -> str:
 def calendar_month_keys(
     question: str, axes: list[dict[str, Any]], axis_ids: list[str] | tuple[str, ...] = ()
 ) -> list[str]:
-    """Периоды месячной оси, на которые указывает названный месяц (и год, если назван)."""
-    number = _month_number(question)
-    if number is None:
-        return []
-    years = {m.group(0) for m in _YEAR_TOKEN.finditer(question)}
+    """Периоды месячной оси, на которые указывают названные месяцы (и год, если назван)."""
+    return month_hits(question, axes, axis_ids)[0]
+
+
+def month_hits(
+    question: str, axes: list[dict[str, Any]], axis_ids: list[str] | tuple[str, ...] = ()
+) -> tuple[list[str], list[str]]:
+    """Периоды названных месяцев и подписи месяцев, которых на оси нет."""
+    asked = _months_asked(question) if month_named(question) else []
     keys: list[str] = []
+    seen: set[tuple[str, int]] = set()
     for axis in _selected(axes, axis_ids):
         for period in _periods(axis):
             month = _month_of(period)
-            if month is not None and month[1] == number and (not years or month[0] in years):
+            if month is not None and (month in asked or ("", month[1]) in asked):
                 keys.append(str(period["period_key"]))
+                seen |= {month, ("", month[1])}
         if keys:
             break
-    return keys
+    return keys, [
+        f"{MONTH_NAMES[number - 1]} {year}".strip() for year, number in asked
+        if (year, number) not in seen
+    ]
 
 
 def grain_problem(
@@ -567,7 +605,7 @@ def grain_problem(
     if grain == "month":
         hits = calendar_month_keys(question, axes, axis_ids)
         years = sorted({k[:4] for k in hits})
-        if len(hits) > 1 and not _YEAR_TOKEN.search(question):
+        if len(years) > 1 and not _YEAR_TOKEN.search(question):
             logger.info("period grain problem grain=month asked=year")
             return GrainProblem(
                 f"Такой месяц есть в нескольких годах ({', '.join(years)}): какой год?",

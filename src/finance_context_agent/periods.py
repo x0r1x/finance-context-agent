@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import logging
 import re
 from collections.abc import Iterable
@@ -61,6 +62,21 @@ _MONTH_LIST = re.compile(
     rf"(?P<list>{_MONTH_TOKEN}(?:{_QUARTER_SEP}{_MONTH_TOKEN}){{0,11}})"
     rf"(?![\w–—-])(?:\s+(?P<year>{YEAR})(?:-(?:го|му|м|ом|й))?(?![\w–—-]))?",
     re.IGNORECASE,
+)
+MONTH_NAMES = (
+    "январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь",
+    "октябрь", "ноябрь", "декабрь",
+)
+# Месяц и дата цифрами: «31.03.2023», «31.03.23», «03.2023», «2023.03», «2023M03».
+_NUMERIC_MONTHS = tuple(
+    re.compile(rf"(?<![\w.,/–—-]){form}(?![\w/–—-]|\.\d)", re.IGNORECASE)
+    for form in (
+        rf"(?P<day>0?[1-9]|[12]\d|3[01])(?P<sep>[./-])(?P<m>0?[1-9]|1[0-2])(?P=sep)(?P<y>{YEAR})",
+        r"(?P<day>0[1-9]|[12]\d|3[01])(?P<sep>[./-])(?P<m>0[1-9]|1[0-2])(?P=sep)(?P<y>\d{2})",
+        rf"(?P<m>0[1-9]|1[0-2])[./-](?P<y>{YEAR})",
+        rf"(?P<y>{YEAR})[./](?P<m>0[1-9]|1[0-2])",
+        rf"(?P<y>{YEAR})\s?[mм](?P<m>0?[1-9]|1[0-2])",
+    )
 )
 _EXACT_MONTH = re.compile(rf"{YEAR}-(?:0[1-9]|1[0-2])(?:-\d{{2}})?")
 _CONTEXT_YEAR = re.compile(rf"(?P<year>{YEAR})(?:Q[1-4]|H[12]|-(?:0[1-9]|1[0-2])(?:-\d{{2}})?)?",
@@ -174,6 +190,7 @@ _YEAR_END_FORMS = [
         rf"(?<!\w)(?:(?:на|в)\s+)?окончани\w+\s+(?P<y>{YEAR})(?!\d)",
         rf"(?<![\w.])(?:на\s+)?31\s*(?:[./]\s*12\s*[./]|\s+декабря\s+)\s*(?P<y>{YEAR})(?!\d)",
         rf"(?<![\w.])(?P<y>{YEAR})\s*(?:года|году|год|г\.?)?\s+на\s+конец(?!\w)",
+        rf"(?<![\w.–—-])(?:на\s+)?(?P<y>{YEAR})-12-31(?![\w–—-])",
     )
 ]
 _EXCLUSION_WORDS = re.compile(
@@ -213,6 +230,31 @@ def _number_of(raw: str) -> int:
     return _ROMAN_NUMBER[re.match(r"[ivx]+", word)[0]]  # type: ignore[index]
 
 
+def _numeric_months(text: str) -> list[Mention]:
+    """Месяцы и даты цифрами. Канон — месяц словами с годом: дальше работает общий разбор месяца."""
+    found: list[Mention] = []
+    for pattern in _NUMERIC_MONTHS:
+        for m in pattern.finditer(text):
+            if any(item.start < m.end() and m.start() < item.end for item in found):
+                continue
+            year, month = f"20{m['y']}"[-4:], int(m["m"])
+            day = int(m.groupdict().get("day") or 0)
+            key = f"{year}-{month:02}" + (f"-{day:02}" if day else "")
+            if (month, day) == (12, 31):
+                found.append(Mention(*m.span(), f"{year}-end", "year_end", f"конец {year}"))
+            else:
+                found.append(Mention(*m.span(), key, "month", _month_canon(key)))
+    return found
+
+
+def _month_canon(key: str) -> str:
+    """«2023-03» и последний день месяца — «март 2023»; другой день остаётся ключом даты."""
+    year, month, *day = (int(part) for part in key.split("-"))
+    if day and day[0] != calendar.monthrange(year, month)[1]:
+        return key
+    return f"{MONTH_NAMES[month - 1]} {year}"
+
+
 def _raw_mentions(text: str) -> list[Mention]:
     found: list[Mention] = []
 
@@ -242,6 +284,13 @@ def _raw_mentions(text: str) -> list[Mention]:
                 add(m, f"{year}{letter}{number}", kind, f"{number} {word} {year}")
     for m in _EXCLUSION_WORDS.finditer(text):
         add(m, "excl", "exclusion", "без")
+    found.extend(_numeric_months(text))
+    for m in _MONTH_LIST.finditer(text):
+        keys = [m["year"] + suffix for suffix in _month_suffixes(m)] if m["year"] else []
+        if keys:
+            names = [_month_canon(key) for key in keys]
+            canon = " и ".join([*(name.split()[0] for name in names[:-1]), names[-1]])
+            add(m, keys[0], "month", canon)
     return found
 
 
@@ -560,6 +609,9 @@ def period_spans(folded: str) -> list[tuple[str, int, int]]:
                 (match["year"] + suffix, *match.span()) for suffix in _month_suffixes(match)
             )
             text = _blanked(text, *match.span())
+    for mention in _numeric_months(text):
+        found.append((mention.key, mention.start, mention.end))
+        text = _blanked(text, mention.start, mention.end)
     tokens = list(PERIOD_TOKEN.finditer(text))
     for match in tokens:
         token = match.group(0)

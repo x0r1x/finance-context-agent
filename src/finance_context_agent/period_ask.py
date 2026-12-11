@@ -36,9 +36,9 @@ from finance_context_agent.anchors import (
     axis_grain,
     axis_keys,
     build_anchors,
-    calendar_month_keys,
     grain_problem,
     menu_text,
+    month_hits,
     month_label,
     month_named,
     parse_offset,
@@ -316,9 +316,9 @@ async def period_scope(
             gaps.append("period_exclusion_not_applied")
             logger.warning("period exclusion not applied count=%d", len(excluded))
     if month_named(question):
-        found_months = calendar_month_keys(question, axes, ids)
-        if not found_months:
-            named = month_label(question)
+        found_months, missing_months = month_hits(question, axes, ids)
+        if missing_months or not found_months:
+            named = ", ".join(missing_months) or month_label(question)
             logger.info("period scope none reason=month_absent grain=%s", axis_grain(axes, ids))
             return Scope(
                 reply=f"В ряду нет месяца «{named}»: есть периоды "
