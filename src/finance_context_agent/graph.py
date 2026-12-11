@@ -285,7 +285,14 @@ from finance_context_agent.routing import (
     why_direction_text,
     without_nested_labels,
 )
-from finance_context_agent.scope import SCOPE_REPLY, needs_tool_reminder, outside
+from finance_context_agent.scope import (
+    SCOPE_CLARIFY,
+    SCOPE_REPLY,
+    SCOPE_SOCIAL_REPLY,
+    ScopeChoice,
+    classify_scope,
+    needs_tool_reminder,
+)
 from finance_context_agent.select import (
     ambiguous_phrases,
     book_key,
@@ -8619,6 +8626,14 @@ def build_graph(
                     ("compare", compare_gap, _unanswered_then("compare", router_then))
                 )
             return _RULES
+        if kind == "other":
+            logger.info("router path=other via=clarify reason=unresolved_scope")
+            used("other")
+            return _spoken(
+                messages, SCOPE_CLARIFY, steps=list(state.get("steps") or []),
+                job_id=job_id, book_name=book_name, evidence=list(state.get("evidence") or []),
+                gaps=["scope_unresolved"],
+            )
         if kind != "row":
             logger.info("router path=%s via=llm", kind)
             used(kind)
@@ -9609,7 +9624,7 @@ def build_graph(
                     if done is not None:
                         return done
                 scope_failures: list[ModelError] = []
-                rejected = await outside(
+                scope_choice = await classify_scope(
                     ranker, question, book_name, prior_answer, margins=margins,
                     on_error=scope_failures.append,
                 )
@@ -9620,7 +9635,13 @@ def build_graph(
                         steps=list(state.get("steps") or []), job_id=job_id, book_name=book_name,
                         gaps=["clm_unavailable:scope"],
                     )
-                if rejected:
+                logger.info("topic scope choice=%s", scope_choice.value)
+                if scope_choice is ScopeChoice.SOCIAL:
+                    return _spoken(
+                        messages, SCOPE_SOCIAL_REPLY, steps=list(state.get("steps") or []),
+                        job_id=job_id, book_name=book_name,
+                    )
+                if scope_choice is ScopeChoice.OTHER:
                     routed_ops = [plan.route_operation] if plan.route_operation else []
                     operations = list(dict.fromkeys(
                         [*plan.operations, *routed_ops]

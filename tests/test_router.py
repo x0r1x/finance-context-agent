@@ -317,12 +317,13 @@ async def test_the_compare_kind_without_a_router_metric_takes_the_one_named_by_i
     assert "router path=compare via=code" in _lines(caplog)
 
 
-async def test_the_other_kind_goes_to_the_model() -> None:
+async def test_other_without_a_confirmed_scope_asks_about_the_book() -> None:
     ranker = _ranker("other")
     model = ScriptedModel().push_text("Здравствуйте.")
-    snap = await _ask(_graph(ranker, model=model), "Приветствую вас")
-    assert snap.values["draft"] == "Здравствуйте."
-    assert len(model.seen) == 1
+    snap = await _ask(_graph(ranker, model=model), "Нужна ещё помощь")
+    assert snap.values["gaps"] == ["scope_unresolved"]
+    assert snap.values["satisfactory"] is False
+    assert not model.seen
 
 
 def _value_row(key: str, label: str) -> dict[str, Any]:
@@ -637,14 +638,15 @@ async def test_a_label_from_the_path_menu_is_a_choice() -> None:
 
 
 async def test_other_text_from_the_path_menu_is_a_new_question() -> None:
-    ranker = _ranker("metric", kind_probabilities=_UNSURE).push("books", BOOKS)
-    ranker.push_answers({"follow": ("no", {"no": 0.9})}).push_route("other")
-    model = ScriptedModel().push_text("Здравствуйте.")
+    ranker = _ranker("metric", kind_probabilities=_UNSURE)
+    ranker.push("social", {"social": 0.95, "books": 0.03, "other": 0.01})
+    model = ScriptedModel()
     graph = _graph(ranker, model=model)
     await _ask(graph, "Странный вопрос")
     snap = await _reply(graph, "Здравствуйте, коллеги")
     assert snap.values["question"] == "Здравствуйте, коллеги"
-    assert snap.values["draft"] == "Здравствуйте."
+    assert snap.values["draft"].startswith("Здравствуйте!")
+    assert not model.seen
     assert snap.values["ask"] == {}
 
 
@@ -968,7 +970,8 @@ async def test_a_path_chosen_from_the_menu_does_not_outlive_a_failed_turn() -> N
         await _reply(graph, "1")
     ranker.push("books", BOOKS).push_answers({"follow": ("no", {"no": 0.9})}).push_route("other")
     snap = await _ask(graph, "Покажи Traffic Evolution")
-    assert snap.values["draft"] == "Здравствуйте."
+    assert "scope_unresolved" in snap.values["gaps"]
+    assert not model.seen
     # Запросы роутера (с вопросом «then»): первый ход и новый ход. Принудительный путь
     # спрашивает CLM без «then», поэтому третий запрос сюда не входит.
     assert len([c for c in _router_calls(ranker) if "then" in c["questions"]]) == 2
@@ -2084,3 +2087,31 @@ def test_a_take_without_a_key_is_a_warned_miss(
     with caplog.at_level(logging.WARNING, logger="finance_context_agent.routing"):
         assert effective_act(decision) == ("miss", "")
     assert "router take without key" in _lines(caplog)
+
+
+@pytest.mark.parametrize("question", [
+    "По этому балансу напиши рекламный слоган для пекарни",
+    "Посмотри эту таблицу и придумай биографию космонавта",
+])
+async def test_other_is_not_permission_to_generate_unrelated_content(question: str) -> None:
+    ranker = _ranker("other")
+    model = ScriptedModel().push_text("Мои вымышленные подробности.")
+    snap = await _ask(_graph(ranker, model=model), question)
+
+    assert not model.seen
+    assert snap.values["satisfactory"] is False
+    assert not snap.values["citations"]
+    assert "scope_unresolved" in snap.values["gaps"]
+    assert len(ranker.calls) == 2
+
+
+async def test_explicit_social_scope_has_a_bounded_reply_without_tools() -> None:
+    ranker = FakeRanker().push("social", {"social": 0.96, "books": 0.02, "other": 0.01})
+    model = ScriptedModel().push_text("Обширная произвольная болтовня.")
+    snap = await _ask(_graph(ranker, model=model), "Доброе утро! Что умеет этот помощник?")
+
+    assert not model.seen
+    assert snap.values["satisfactory"] is True
+    assert "книг" in snap.values["draft"]
+    assert not snap.values["citations"]
+    assert len(ranker.calls) == 1

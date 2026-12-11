@@ -895,7 +895,7 @@ async def test_a_yes_greeting_reaches_the_model() -> None:
     )
     assert model.seen
     assert "Привет" in snap.values["draft"]
-    assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
+    assert set(ranker.calls[0]["criteria"]) == {"books", "social", "other"}
 
 
 @pytest.mark.asyncio
@@ -913,7 +913,7 @@ async def test_a_named_summary_follows_the_score() -> None:
     assert model.seen
     assert model.seen[0]["tools"] == []
     assert "2" in snap.values["draft"]
-    assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
+    assert set(ranker.calls[0]["criteria"]) == {"books", "social", "other"}
 
 
 @pytest.mark.asyncio
@@ -954,7 +954,7 @@ async def test_a_book_list_does_not_rank_before_the_tool() -> None:
         job=None,
     )
     assert "packt-project-finance.xlsx" in snap.values["draft"]
-    assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
+    assert set(ranker.calls[0]["criteria"]) == {"books", "social", "other"}
 
 
 @pytest.mark.asyncio
@@ -1038,7 +1038,7 @@ async def test_a_leading_row_is_read_without_the_ranker() -> None:
     assert "value_status" not in draft
     assert "cached" not in draft
     assert model.seen == []
-    assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
+    assert set(ranker.calls[0]["criteria"]) == {"books", "social", "other"}
     assert len(ranker.calls) == 3
 
 
@@ -1053,7 +1053,7 @@ async def test_a_question_without_a_catalog_label_stays_with_the_model() -> None
     )
     assert parser.observation_calls == []
     assert parser.catalog_calls == []
-    assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
+    assert set(ranker.calls[0]["criteria"]) == {"books", "social", "other"}
     assert len(ranker.calls) == 1
     assert snap.values["draft"] == _UNCLEAR
 
@@ -1137,7 +1137,7 @@ async def test_a_named_label_reads_every_period_without_the_model() -> None:
     assert model.seen == []
     assert snap.values["draft"] != "Не удалось получить ответ."
     assert "Подтверждённого числа" not in snap.values["draft"]
-    assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
+    assert set(ranker.calls[0]["criteria"]) == {"books", "social", "other"}
 
 
 @pytest.mark.asyncio
@@ -1650,7 +1650,7 @@ async def test_capex_on_every_sheet_is_one_long_table() -> None:
     assert "Uses" not in draft
     assert "Я выведу тебе" not in draft
     assert model.seen == []
-    assert set(ranker.calls[0]["criteria"]) == {"books", "other"}
+    assert set(ranker.calls[0]["criteria"]) == {"books", "social", "other"}
     assert all(set(call["criteria"]) != {"header", "label"} for call in ranker.calls)
     assert "Подтверждённого числа" not in draft
 
