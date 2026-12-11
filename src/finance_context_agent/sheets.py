@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -206,23 +207,29 @@ def without_sheet_names(question: str) -> str:
     )
 
 
-def without_named_sheets(question: str, sheets: frozenset[str]) -> str:
-    """Вопрос без ссылок на выбранные листы: из текста убирается только сама ссылка, то есть слово
-    «лист» и имя после него («на листе «Covenants_Summary»»). Те же слова вне ссылки («Свод
-    комиссий» при листе «Свод») принадлежат подписи строки и остаются: из подписи ничего не
-    вырезается, лист определяется отдельно. Имя ищется так же, как фильтр: ``_`` — как пробел."""
-    text = question
-    for sheet in sorted(sheets, key=len, reverse=True):
+def named_sheet_spans(question: str, sheets: Iterable[str]) -> list[tuple[int, int]]:
+    """Координаты явно названных листов вместе с маркером «лист», для общего приоритета ссылок."""
+    spans = []
+    for sheet in sorted(set(sheets), key=lambda name: (-len(name), name)):
         words = _tokens(sheet)
         if not words:
             logger.info("sheet name without tokens length=%d", len(sheet))
             continue
         name = r"[\s_]+".join(re.escape(word) for word in words)
         pattern = (
-            r"(?<!\w)(?:лист\w*|вкладк\w*|sheet\w*)\s*[«\"“]?\s*" + name + r"\s*[»\"”]?(?!\w)"
+            r"(?<!\w)(?:лист\w*|вкладк\w*|sheet\w*)\s*[«\"“]?\s*"
+            + name + r"(?!\w)\s*[»\"”]?"
         )
-        text = re.sub(pattern, " ", text, flags=re.IGNORECASE)
-    return " ".join(text.split())
+        spans.extend(match.span() for match in re.finditer(pattern, question, re.IGNORECASE))
+    return spans
+
+
+def without_named_sheets(question: str, sheets: frozenset[str]) -> str:
+    """Убирает явную ссылку, сохраняя похожие слова вне неё."""
+    chars = list(question)
+    for start, end in named_sheet_spans(question, sheets):
+        chars[start:end] = " " * (end - start)
+    return " ".join("".join(chars).split())
 
 
 def only_sheets(catalog: list[dict[str, Any]], found: SheetFilter) -> list[dict[str, Any]]:

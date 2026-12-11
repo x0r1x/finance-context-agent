@@ -28,6 +28,7 @@ from finance_context_agent.aggregates import (
     with_conditions,
 )
 from finance_context_agent.anchors import period_phrases
+from finance_context_agent.intake import EXCEL_EXTENSIONS
 from finance_context_agent.operations import (
     OP_CHANGE,
     OP_CHANGE_NOUN,
@@ -61,6 +62,7 @@ from finance_context_agent.routing import (
     label_spans,
 )
 from finance_context_agent.select import book_key, xlsx_names
+from finance_context_agent.sheets import named_sheet_spans
 from finance_context_agent.tools import book_name_matches
 
 logger = logging.getLogger(__name__)
@@ -322,6 +324,60 @@ def file_spans(question: str) -> list[tuple[int, int]]:
     haystack = _words(question)
     names = [*xlsx_names(question), *(m.group(1) for m in _SPACED_XLSX.finditer(question))]
     return [span for name in names for span in bounded_spans(haystack, _words(name))]
+
+
+_BOOK_TITLE_SEPARATOR = r"[\s_\-‐‑–—]+"
+
+
+def _title_words(value: str) -> list[str]:
+    return [word for word in re.split(_BOOK_TITLE_SEPARATOR, value.casefold()) if word]
+
+
+def resolved_book_spans(
+    question: str, book_name: str, *, row_labels: Iterable[str] = (),
+) -> list[tuple[int, int]]:
+    """Точное вхождение названия уже открытой книги; координаты исходного текста.
+
+    Без расширения принимаем полное название из нескольких слов или название после явного
+    маркера книги. Второе, явно названное вхождение листа не относится к этой ссылке.
+    """
+    filename = book_name.strip()
+    suffix = next((ext for ext in EXCEL_EXTENSIONS if filename.casefold().endswith(ext)), "")
+    if not filename:
+        return []
+    title = filename[:-len(suffix)] if suffix else filename
+    words = _title_words(title)
+    if not words:
+        return []
+    token = _BOOK_TITLE_SEPARATOR.join(re.escape(word) for word in words)
+    extension = rf"(?:{re.escape(suffix)})?" if suffix else ""
+    explicit = {match.start(1) for match in _UNKNOWN_AFTER_MARKER.finditer(question)}
+    sheets = named_sheet_spans(question, [title, filename])
+    candidates = []
+    for match in re.finditer(rf"(?<!\w){token}{extension}(?!\w)", question, re.IGNORECASE):
+        if _overlaps(*match.span(), sheets):
+            continue
+        file_named = bool(suffix and match.group().casefold().endswith(suffix))
+        if file_named or match.start() in explicit or len(words) > 1:
+            candidates.append((match.span(), file_named or match.start() in explicit))
+    # При нескольких одинаковых безымянных ссылках нельзя угадывать их владельца.
+    marked = [span for span, certain in candidates if certain]
+    if marked or len(candidates) != 1:
+        return marked
+    if any(_title_words(label) == words for label in row_labels):
+        logger.info("book title not masked reason=row_name_collision")
+        return []
+    return [candidates[0][0]]
+
+
+def without_resolved_book_title(
+    question: str, book_name: str, *, row_labels: Iterable[str] = (),
+) -> str:
+    """Сохраняет длину и остальной текст; выбор книги, история и меню получают исходник."""
+    spans = resolved_book_spans(question, book_name, row_labels=row_labels)
+    if spans:
+        logger.info("book title masked spans=%d", len(spans))
+    return blank_spans(question, spans)
 
 
 def operator_text(question: str, labels: Iterable[str] = ()) -> str:

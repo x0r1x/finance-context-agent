@@ -165,3 +165,38 @@ async def test_a_sheet_without_candidates_for_the_search_does_say_the_row_is_not
         "Какая чистая прибыль за 2024 по факту?",
     )
     assert any(g.startswith("row_sheet_miss") for g in snap.values["gaps"]), snap.values["gaps"]
+
+
+@pytest.mark.parametrize(
+    ("question", "expected_sheet", "expected_value"),
+    [
+        ("Снова Лазурь бюджет 2022 минимум: оборот фонда за 2024", "Данные", 50),
+        ("Лазурь бюджет 2022 минимум: оборот фонда за 2024, по бюджету", "Бюджет", 60),
+        ("Лазурь бюджет 2022 минимум: оборот фонда за 2024 на листе «Бюджет»", "Бюджет", 60),
+        (
+            "Лазурь бюджет 2022 минимум: оборот фонда за 2024 "
+            "на листе «Лазурь бюджет 2022 минимум»",
+            "Лазурь бюджет 2022 минимум",
+            60,
+        ),
+    ],
+)
+async def test_resolved_workbook_title_does_not_consume_a_separate_sheet_or_period(
+    question, expected_sheet, expected_value,
+):
+    from finance_context_agent.turn import new_turn_input, run_config
+
+    rows = [("a", "Оборот фонда", "Данные")]
+    if expected_sheet != "Данные":
+        rows.append(("b", "Оборот фонда", expected_sheet))
+    graph = _graph(_book(rows), ScriptedModel(), _ranker(("values", VALUES)))
+    config = run_config("title-ownership")
+    state = new_turn_input(question, "job-1")
+    state["book_name"] = "Лазурь-бюджет 2022_минимум.xlsx"
+    await graph.ainvoke(state, config, durability="sync")
+    snap = await graph.aget_state(config)
+    assert "| 2024 |" in snap.values["draft"]
+    assert f"| {expected_value} |" in snap.values["draft"]
+    assert expected_sheet in snap.values["draft"]
+    assert not any(step.get("name") == "calculate" for step in snap.values["steps"])
+    assert snap.values["satisfactory"] is True

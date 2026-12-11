@@ -129,6 +129,7 @@ from finance_context_agent.parts import (
     soft_book_notes,
     source_of,
     union,
+    without_resolved_book_title,
 )
 from finance_context_agent.path_result import (
     NUMBERS_RENDERED,
@@ -877,8 +878,9 @@ def build_graph(
         # «Откуда / до вводных» (шаг 8): значения и разложение, затем цепочка входов до вводных.
         # У каждого показателя списка в пределах потолка секций (``trace_ok``, ``_after_metrics``).
         op_labels = _op_labels(state)
-        chain = trace_ok and wants_source_chain(question, op_labels)
-        ranking = trace_ok and wants_ranking(question, op_labels)
+        meaning = without_resolved_book_title(question, book_name)
+        chain = trace_ok and wants_source_chain(meaning, op_labels)
+        ranking = trace_ok and wants_ranking(meaning, op_labels)
         if (chain or ranking) and not why:
             logger.info("metric why via=trace_words metric=%s", metric)
             why = True
@@ -1154,15 +1156,16 @@ def build_graph(
                     calculations=[literals_calculation([ref_reply])],
                 ),
             )
+        meaning = without_resolved_book_title(question, book_name)
         subjects = [metric, definition]
         plan = (
-            plan_ask(question, subjects, _route_operation(state))
+            plan_ask(meaning, subjects, _route_operation(state))
             if not (why or compare)
             else plan_ask("")
         )
         plan = await _with_book_threshold(plan, job_id)
         scope = Scope(keys=continued, asked=True) if continued else await period_scope(
-            question,
+            meaning,
             parser=parser,
             job_id=job_id,
             chooser=_anchor_chooser,
@@ -1180,7 +1183,7 @@ def build_graph(
                     "period_ask", spoken(reply, NUMBER.findall(reply), gaps=reply_gaps)
                 )
         # Месяц с годом («в октябре 2027») — один период, а не «весь 2027» плюс месяц.
-        period_text = period_question(question, subjects)
+        period_text = period_question(meaning, subjects)
         targets = _periods_in_question(
             strip_month_phrase(period_text) if scope.keys and month_named(period_text)
             else period_text,
@@ -1331,7 +1334,7 @@ def build_graph(
             else:
                 pair = _compare_section(
                     metric,
-                    question,
+                    meaning,
                     targets=targets,
                     computed=computed,
                     shown=shown,
@@ -4618,6 +4621,9 @@ def build_graph(
                     gaps=gaps,
                 )
             catalog = _plain_rows(loaded)
+        question = without_resolved_book_title(
+            question, book_name, row_labels=(str(row.get("label") or "") for row in catalog),
+        )
         if row_label:
             chosen_rows = rows_labeled(catalog, row_label)
             named_filter = sheet_filter(question, catalog)
@@ -6815,7 +6821,10 @@ def build_graph(
                 type(exc).__name__,
             )
             return None, None
-        sheets_named = sheet_filter(question, catalog) if catalog else SheetFilter()
+        sheet_text = without_resolved_book_title(
+            question, book_name, row_labels=(str(row.get("label") or "") for row in catalog),
+        )
+        sheets_named = sheet_filter(sheet_text, catalog) if catalog else SheetFilter()
         criteria = {metric: _named_definition(metric, route.definitions[metric])}
         if (
             kind == "metric"
@@ -7027,7 +7036,7 @@ def build_graph(
             question = cont.question
             known = list(dict.fromkeys([*_op_labels(state), *cont.labels]))
             state = {**state, "operator_labels": known}
-            plan.adopt(TurnPlan.build(question, known))
+            plan.adopt(TurnPlan.build(without_resolved_book_title(question, book_name), known))
             plan.question = question
             plan.carried = dict(cont.carried)
         if cont.reference_periods:
@@ -7036,7 +7045,7 @@ def build_graph(
         # Вид операции CLM: слова главнее, CLM решает, только когда слов операции нет и часть
         # одна. Вид едет в ``state["route"]["operation"]`` (чекпоинт: доживает до паузы и ответа).
         operation = model_operation(
-            question,
+            without_resolved_book_title(question, book_name),
             _op_labels(state),
             route.operation,
             route.operation_act,
@@ -8581,7 +8590,10 @@ def build_graph(
         asked = str(state.get("question") or "")
         # Меню пути помнит вопрос, достроенный из контекста: ход после него исполняет его же.
         routed = str(route.get("question") or "") if isinstance(route, dict) else ""
-        built = TurnPlan.build(routed or asked, _op_labels(state))
+        meaning = without_resolved_book_title(
+            routed or asked, str(state.get("book_name") or ""), row_labels=_op_labels(state),
+        )
+        built = TurnPlan.build(meaning, _op_labels(state))
         if routed and routed != asked:
             built.question = routed
         built.carried = carried_of(state.get("carried_slots"))
@@ -9393,7 +9405,7 @@ def build_graph(
                     )
                     pending_kind = ""
                 operation = model_operation(
-                    question,
+                    without_resolved_book_title(question, book_name),
                     _op_labels(state),
                     pending_kind or "none",
                     "take" if pending_kind else "absent",
@@ -9816,7 +9828,10 @@ def build_graph(
                 state.get("plan"),
                 required=list(state.get("plan_required") or []),
                 reports=list(state.get("plan_items") or []),
-                question=turn_question,
+                question=without_resolved_book_title(
+                    turn_question, str(state.get("book_name") or ""),
+                    row_labels=state.get("shown_labels") or [],
+                ),
                 steps=steps,
                 evidence=list(state.get("evidence") or []),
                 gaps=gaps,
@@ -10869,6 +10884,7 @@ async def check_metrics_named(
         question, filenames, [(start, end) for start, end, _key in hits], beside
     )
     taken_spans = [(start, end) for start, end, _key in hits] + [(a, b) for _l, a, b in beside]
+    taken_spans.extend((value.start, value.end) for value in book_vals)
     agg_vals, cond_vals = ask_slot_values(question, taken_spans)
     op_vals = operation_slot_values(question, taken_spans)
     others = other_books([*book_vals, *unknown_vals], open_name)
@@ -10879,7 +10895,7 @@ async def check_metrics_named(
         )
     phrases = phrase_count(
         question,
-        spans=[(start, end) for start, end, _key in hits] + [(a, b) for _l, a, b in beside],
+        spans=taken_spans,
     )
     cap = (
         max(row_cap(len(others) - len(book_over), phrases), 0) if row_cap is not None else 0
