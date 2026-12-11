@@ -553,3 +553,64 @@ async def test_two_requested_rows_cannot_be_substituted_by_a_cross_product():
     actual = {(item["row_key"], item["period_id"]) for item in snap.values["citations"]}
     assert actual == {("p", "2023"), ("q", "2024")}
     assert snap.values["satisfactory"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "operands", "expected_gap"),
+    [
+        ("diff", ["2024Q1", "2024Q2"], False),
+        ("diff", ["2024Q2", "2024Q1"], True),
+        ("ratio", ["2024Q1", "2024Q2"], True),
+    ],
+)
+def test_typed_model_calc_proves_the_requested_operator_and_operand_order(
+    kind, operands, expected_gap,
+):
+    question = "Разница запасов 2024Q1 и 2024Q2"
+    evidence = [
+        {"row_key": "stocks", "label": "Запасы", "period_id": period}
+        for period in ("2024Q1", "2024Q2")
+    ]
+    calc = tool_step("calculate", ok=True, operation=kind, operands=["Запасы", "Запасы"])
+    calc["operation_inputs"] = [
+        {"row_key": "stocks", "label": "Запасы", "period_id": period}
+        for period in operands
+    ]
+    assert ("plan_unmet:1:operation" in _gaps(question, [NARROWED, calc], evidence)) is expected_gap
+
+
+@pytest.mark.parametrize(
+    ("expr", "answer", "satisfactory"),
+    [("(a-b)*1000", "-12000", True), ("(b-a)*1000", "12000", False), ("a+b", "46", False)],
+)
+async def test_chat_calculator_only_credits_the_requested_difference(expr, answer, satisfactory):
+    parser = FakeParser()
+    parser.axes = [
+        {"id": "quarters", "periods": [{"period_key": p} for p in ("2024Q1", "2024Q2")]}
+    ]
+    parser.observations[("job-1", "stock")] = [
+        observation("stock", "2024Q1", "17", "C5", label="Запасы"),
+        observation("stock", "2024Q2", "29", "D5", label="Запасы"),
+    ]
+    model = (
+        ScriptedModel()
+        .push_tools([{
+            "name": "read_cells",
+            "arguments": {"row_keys": ["stock"], "periods": ["2024Q1", "2024Q2"]},
+        }])
+        .push_tools([{
+            "name": "calculate",
+            "arguments": {
+                "expression": expr,
+                "bindings": {
+                    "a": {"row_key": "stock", "period_id": "2024Q1"},
+                    "b": {"row_key": "stock", "period_id": "2024Q2"},
+                },
+            },
+        }])
+        .push_text(f"Запасы: 2024Q1 — 17, 2024Q2 — 29. Получилось {answer}.")
+    )
+    snap = await _turn(_graph(parser, model), "Разница запасов 2024Q1 и 2024Q2")
+    assert any(step.get("name") == "calculate" for step in snap.values["steps"])
+    assert ("plan_unmet:1:operation" not in snap.values["gaps"]) is satisfactory
+    assert snap.values["satisfactory"] is satisfactory, snap.values["gaps"]

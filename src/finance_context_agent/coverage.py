@@ -34,13 +34,19 @@ from finance_context_agent.anchors import period_phrases
 from finance_context_agent.operations import (
     OP_CHANGE,
     OP_DIFF,
+    OP_RATIO,
     STEPPED_OPERATIONS,
     detect_operations,
 )
 from finance_context_agent.parts import FIRST_PART, operator_text
 from finance_context_agent.path_result import NUMBERS_FACTS
 from finance_context_agent.period_ask import period_question
-from finance_context_agent.periods import PERIOD_TOKEN, calendar_years_in_question, period_mentions
+from finance_context_agent.periods import (
+    PERIOD_TOKEN,
+    calendar_years_in_question,
+    period_mentions,
+    period_spans,
+)
 from finance_context_agent.routing import SLOT_OPERATION, SLOT_PERIOD
 from finance_context_agent.select import book_key
 from finance_context_agent.sheets import quoted_sheets
@@ -435,6 +441,42 @@ def _calc_touches(step: dict[str, Any], part: PartPlan, extras: set[str]) -> boo
     return any(item not in extras for item in operands)
 
 
+def _model_operands_prove_scope(
+    step: dict[str, Any], part: PartPlan, question: str, known: list[str],
+    evidence: list[dict[str, Any]],
+) -> bool:
+    inputs = step.get("operation_inputs")
+    if inputs is None:
+        return True  # Deterministic paths have their own operation validation.
+    if not isinstance(inputs, list) or not all(isinstance(item, dict) for item in inputs):
+        return False
+
+    def key(item: dict[str, Any]) -> tuple[str, str]:
+        period = str(item.get("period_id") or "")
+        return str(item.get("row_key") or ""), _exact_calendar_slot(period) or period
+
+    pairs = [key(item) for item in inputs]
+    observed = {key(item) for item in evidence if isinstance(item, dict)}
+    if not pairs or any(not row or (row, period) not in observed for row, period in pairs):
+        logger.info("plan operation unproved reason=operand_not_observed")
+        return False
+    asked = part.periods or [
+        value for value, _, _ in period_spans(period_question(question, known))
+    ]
+    expected = list(dict.fromkeys(_exact_calendar_slot(value) for value in asked))
+    if expected and all(expected) and not set(expected) <= {period for _, period in pairs}:
+        logger.info("plan operation unproved reason=operand_period_mismatch")
+        return False
+    if (
+        step.get("operation") in {OP_DIFF, OP_RATIO} and len(expected) == 2
+        and all(expected) and len({row for row, _ in pairs}) == 1
+        and [period for _, period in pairs] != expected
+    ):
+        logger.info("plan operation unproved reason=operand_order_mismatch")
+        return False
+    return True
+
+
 def plan_gaps(
     plan: TurnPlan | dict[str, Any] | None,
     *,
@@ -586,14 +628,14 @@ def _query_unmet(
         else {item["year"] for item in calendar_years_in_question(period_question(question, known))}
     )
     for part in parts:
-        # Расчёт закрывает операцию, только если он удался и назвал её вид: шаг инструмента
-        # ``calculate`` модели вида не называет.
+        # Расчёт закрывает операцию только после проверки вида и операндов.
         calcs = [
             step
             for step in steps
             if _is_calculation(step)
             and step.get("ok") is not False
             and _calc_touches(step, part, extras)
+            and _model_operands_prove_scope(step, part, question, known, evidence)
         ]
         done = {
             kind for step in calcs for kind in str(step.get("operation") or "").split(",") if kind

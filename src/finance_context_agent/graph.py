@@ -9915,8 +9915,16 @@ def build_graph(
                 brief_values.extend(outcome.get("brief_values") or [])
             args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
             if name == "calculate":
-                # Расчёт модели вида операции не называет; удался ли он, план хода узнаёт отсюда.
-                steps.append(tool_step(name, ok=bool((outcome_calc or {}).get("ok"))))
+                proof = (outcome_calc or {}).get("operation_proof")
+                step = tool_step(name, ok=bool((outcome_calc or {}).get("ok")))
+                if proof:
+                    step["operation"] = proof["kind"]
+                    step["operands"] = [
+                        item["label"] or item["row_key"] for item in proof["operands"]
+                    ]
+                    step["operation_inputs"] = proof["operands"]
+                    step["operation_factor"] = proof["factor"]
+                steps.append(step)
             else:
                 steps.append(
                     tool_step(name, asked_period=True)
