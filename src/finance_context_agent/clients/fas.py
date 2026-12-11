@@ -15,6 +15,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -740,7 +741,13 @@ class FasClient:
         return dict(self._rule_titles)
 
     async def submit_decisions(
-        self, user: str, job_id: str, decisions: list[dict[str, Any]], *, key: str
+        self,
+        user: str,
+        job_id: str,
+        decisions: list[dict[str, Any]],
+        *,
+        key: str,
+        retain_snapshot: Callable[[int | None], Awaitable[None]] | None = None,
     ) -> DecisionOutcome:
         """Решения по книге: исход отправки, а не тело ответа. Решения общие на всю книгу.
 
@@ -751,9 +758,46 @@ class FasClient:
         deadline = time.monotonic() + self._wait
         reserve = min(_JOURNAL_RESERVE_SEC, self._wait / 4)
         snapshot = await self._journal_snapshot(user, job_id, deadline)
+        if retain_snapshot is not None:
+            await retain_snapshot(snapshot)
         return await self._decide(
             user, job_id, decisions, key, deadline, reserve, snapshot, after_load=False
         )
+
+    async def review_expired_decision(
+        self, user: str, job_id: str, decision: dict[str, Any], *,
+        started_at: float, after_seq: int | None,
+    ) -> bool:
+        """Сверка истёкшего ключа только чтением; старая или чужая запись не доказательство."""
+        items = await self._journal_items(user, job_id, time.monotonic() + self._wait)
+        for event in items:
+            if not _is_decision(event, decision):
+                continue
+            actor = event.get("actor")
+            if not isinstance(actor, dict):
+                continue
+            if (actor.get("user_id"), actor.get("client_id")) != (user, CLIENT_ID):
+                continue
+            if decision.get("question_id") and event.get("question_id") != decision["question_id"]:
+                continue
+            if after_seq is not None:
+                seq = event.get("seq")
+                if type(seq) is not int:
+                    raise FasError(502, "bad_journal")
+                if seq > after_seq:
+                    return True
+                continue
+            # У старого резерва нет seq: журнал FAS хранит UTC с точностью до секунды.
+            raw = event.get("at_utc")
+            try:
+                at = datetime.fromisoformat(raw) if isinstance(raw, str) else None
+            except ValueError as exc:
+                raise FasError(502, "bad_journal") from exc
+            if at is None or at.utcoffset() is None:
+                raise FasError(502, "bad_journal")
+            if at.timestamp() >= int(started_at):
+                return True
+        return False
 
     async def decision_recorded(
         self,

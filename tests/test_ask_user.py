@@ -1184,8 +1184,10 @@ class _WireFas(FakeFas):
         http = httpx.AsyncClient(transport=httpx.MockTransport(routed))
         self.wire = RealFasClient("http://fas", client=http, wait=5.0)
 
-    async def submit_decisions(self, user, job_id, decisions, *, key):
-        outcome = await self.wire.submit_decisions(user, job_id, decisions, key=key)
+    async def submit_decisions(self, user, job_id, decisions, *, key, retain_snapshot=None):
+        outcome = await self.wire.submit_decisions(
+            user, job_id, decisions, key=key, retain_snapshot=retain_snapshot,
+        )
         self.decision_outcome = None if outcome.status == "accepted" else outcome
         return await super().submit_decisions(user, job_id, decisions, key=key)
 
@@ -1372,6 +1374,59 @@ async def test_an_expired_idempotency_window_does_not_send_a_new_or_old_write() 
     assert snap.next == ("ask_user",)
     assert snap.values["ask"]["pending_decision"] == old_body
     assert fas.decisions == []
+
+
+@pytest.mark.parametrize("journal", ["recorded", "empty", "unavailable", "recovers"])
+async def test_expired_decision_reconciles_without_a_post(journal: str) -> None:
+    fas = _fas()
+    owner = owner_key("librechat", "alice")
+    registry = MemoryBookRegistry({owner: [JOB]})
+    graph = _graph(fas, _ranker(), registry=registry)
+    calls = []
+
+    async def review(user, job_id, body, *, started_at, after_seq):
+        calls.append((user, job_id, body, started_at, after_seq))
+        if journal == "unavailable" or (journal == "recovers" and len(calls) == 1):
+            raise FasError(503, "journal_unavailable")
+        return journal == "recorded"
+
+    fas.review_expired_decision = review
+    await _ask(graph)
+    scope = decision_scope(owner, JOB, "cfads")
+    token = await registry.lock_decision(scope, ttl=30)
+    assert token is not None
+    body = {"kind": "concept.set", "target": "bk1", "value": "cfads", "question_id": "q1"}
+    assert await registry.set_decision_attempt(scope, token, DecisionAttempt("expired", body, 1))
+    await registry.unlock_decision(scope, token)
+    result = await _reply(graph, "2")
+    assert calls == [(owner, JOB, body, 1, None)]
+    assert fas.decisions == []
+
+    if journal == "recorded":
+        assert result.next == ()
+        assert await registry.decision_attempt(scope) is None
+        assert "был записан" in result.values["draft"]
+        return
+    assert result.next == ("ask_user",)
+    assert await registry.decision_attempt(scope) is not None
+    result = await _reply(graph, "1")
+    assert len(calls) == 2
+    assert fas.decisions == []
+    if journal == "recovers":
+        assert result.next == ("ask_user",)
+        assert await registry.decision_attempt(scope) is not None
+        assert "снять блокировку без отправки" in result.values["user_question"]
+        result = await _reply(graph, "1")
+        assert len(calls) == 3
+        assert fas.decisions == []
+    if journal in {"empty", "recovers"}:
+        assert result.next == ()
+        assert await registry.decision_attempt(scope) is None
+        assert "Ничего не отправлено" in result.values["draft"]
+    else:
+        assert result.next == ("ask_user",)
+        assert await registry.decision_attempt(scope) is not None
+        assert "Журнал недоступен" in result.values["user_question"]
 
 
 async def test_another_chat_does_not_send_while_decision_scope_is_locked() -> None:

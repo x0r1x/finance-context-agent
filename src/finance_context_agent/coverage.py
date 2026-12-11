@@ -106,7 +106,8 @@ GAP_KINDS: dict[str, str] = {
         row_not_found row_choice_capacity row_absent row_needs_input row_places
         row_place_missing row_formula_missing row_aspect_unmet
         row_observation_missing row_fallback metric_failed metric_needs_input missing_input
-        not_computed recompute_failed recompute_pending apply_failed apply_pending
+        not_computed recompute_failed recompute_pending recompute_unchecked
+        apply_failed apply_pending
         decision_refused fas_pending fas_error fas_bad_response fas_shape_rejected
         unsupported_builder_shape why_trace_pending why_trace_failed why_findings_pending
         why_findings_failed why_influence why_period_without_trace missing_trace_cells trace
@@ -131,6 +132,8 @@ GAP_KINDS: dict[str, str] = {
         why_variant_ambiguous why_variant_skipped metric_definitions_unavailable findings_stale
         bad_response unknown_mode older_record
         decision_in_progress decision_key_expired decision_lease_lost requested_rows
+        decision_reservation_changed decision_reconciliation_released decision_reconciled
+        decision_reconcile
         answer_generic_refusal scope_unresolved clm_unavailable
         metric_kind period_anchor row_aspect row_choice row_phrase row_verify
         plan_unmet ask catalog error gaps inputs label metric reason subject row_key needs_input

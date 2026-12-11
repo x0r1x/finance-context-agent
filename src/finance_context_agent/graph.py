@@ -2758,7 +2758,12 @@ def build_graph(
         if ask.get("kind") in (ROW_VERIFY_ASK, ROW_PLACE_ASK):
             # «Вы про строку X?» и выбор места не зависят от сервиса анализа и флага роутера.
             return await _row_verify_reply(state, ask, text, messages, owner)
-        picked = await _pick_reply(text, ask, state) if fas is not None else None
+        reconcile = ask.get("decision_reconciliation")
+        reconcile_pick = isinstance(reconcile, dict) and text.strip() in {"1", "2"}
+        if reconcile_pick and fas is not None:
+            picked = {"kind": "decision_reconcile"}
+        else:
+            picked = await _pick_reply(text, ask, state) if fas is not None else None
         ask_kind = str(ask.get("kind") or "-")
         if picked is not None:
             logger.info("ask answered kind=%s choice=%s", ask_kind, picked["kind"])
@@ -2976,6 +2981,7 @@ def build_graph(
             decision["target"] if picked["kind"] == "set" else "-",
         )
         pending_decision = ask.pop("pending_decision", None)
+        had_reservation = ask.pop("pending_decision_persisted", False)
         # Пауза старого формата (06c6233) хранит ключ первой отправки: повтор идёт с ним.
         legacy_key = ask.pop("pending_key", None)
         if not (isinstance(legacy_key, str) and legacy_key and isinstance(pending_decision, dict)):
@@ -2990,8 +2996,8 @@ def build_graph(
         settled_other = False
         key = legacy_key if legacy_key and pending_decision == decision else fresh_key
 
-        async def send(body: dict[str, Any], idem_key: str) -> Any:
-            return await fas.submit_decisions(owner, job_id, [body], key=idem_key)
+        async def send(body: dict[str, Any], idem_key: str, **kwargs: Any) -> Any:
+            return await fas.submit_decisions(owner, job_id, [body], key=idem_key, **kwargs)
 
         def on_send_error(exc: FasError) -> dict[str, Any]:
             if exc.status == 409 and exc.code == "binding_conflict":
@@ -3028,9 +3034,11 @@ def build_graph(
             )
 
         def hold_previous(
-            body: dict[str, Any], status: str, code: str | None, *, changed: bool
+            body: dict[str, Any], status: str, code: str | None, *, changed: bool,
+            persisted: bool = True,
         ) -> dict[str, Any]:
             ask["pending_decision"] = body
+            ask["pending_decision_persisted"] = persisted
             if legacy_key:
                 ask["pending_key"] = legacy_key
             message = "Не удалось проверить, записан ли выбор."
@@ -3046,11 +3054,21 @@ def build_graph(
         token = await registry.lock_decision(scope, ttl=lock_ttl)
         if token is None:
             if isinstance(pending_decision, dict):
-                return hold_previous(pending_decision, "decision_in_progress", None, changed=True)
+                return hold_previous(
+                    pending_decision, "decision_in_progress", None, changed=True,
+                    persisted=had_reservation,
+                )
             return kept_open("Другая запись ещё проверяется.", "decision_in_progress", None)
 
         try:
             stored = await registry.decision_attempt(scope)
+            if stored is None and (had_reservation or reconcile_pick):
+                logger.info("fas decision reconcile job_id=%s reason=reservation_changed", job_id)
+                return closed(
+                    "Состояние предыдущего выбора уже изменилось. Ничего не отправлено. "
+                    "Задайте вопрос заново, чтобы увидеть доступные варианты.",
+                    gaps=["decision_reservation_changed"], reason="decision_reservation_changed",
+                )
             # Migrate an old checkpoint only when there is no canonical reservation.
             replay = stored is not None or isinstance(pending_decision, dict)
             if stored is None:
@@ -3059,14 +3077,78 @@ def build_graph(
                 stored = DecisionAttempt(sent_key, body, time.time())
                 if not await registry.set_decision_attempt(scope, token, stored):
                     return hold_previous(
-                        body, "decision_lease_lost", None, changed=body != decision
+                        body, "decision_lease_lost", None, changed=body != decision,
+                        persisted=False,
                     )
             changed = stored.body != decision
-            if replay and time.time() - stored.started_at >= _DECISION_REPLAY_WINDOW_SEC:
-                # The service may no longer recognize the idempotency key.
-                return hold_previous(stored.body, "decision_key_expired", None, changed=changed)
+            expired = replay and time.time() - stored.started_at >= _DECISION_REPLAY_WINDOW_SEC
+            if reconcile_pick and not expired:
+                logger.info("fas decision reconcile job_id=%s reason=stale_menu", job_id)
+                return closed(
+                    "Это подтверждение устарело. Ничего не отправлено. Задайте вопрос заново.",
+                    gaps=["decision_reservation_changed"], reason="decision_reservation_changed",
+                )
+            if expired:
+                # После окна ключа разрешено только чтение, не повтор исходного POST.
+                proof = {"key": stored.key, "started_at": stored.started_at, "release": True}
+                release = reconcile_pick and reconcile == proof and text.strip() == "1"
+                try:
+                    recorded = await fas.review_expired_decision(
+                        owner, job_id, stored.body, started_at=stored.started_at,
+                        after_seq=stored.after_seq,
+                    )
+                except FasError as exc:
+                    logger.warning(
+                        "fas decision reconcile job_id=%s status=journal_unavailable code=%s",
+                        job_id, exc.code or "-",
+                    )
+                    ask["decision_reconciliation"] = {**proof, "release": False}
+                    message = "Журнал недоступен. Исход выбора неизвестен. 1 — повторить сверку."
+                else:
+                    if recorded or release:
+                        if not await registry.set_decision_attempt(scope, token, None):
+                            return hold_previous(
+                                stored.body, "decision_lease_lost", None, changed=changed,
+                            )
+                        logger.info(
+                            "fas decision reconcile job_id=%s recorded=%s released=%s",
+                            job_id, recorded, release,
+                        )
+                        if recorded:
+                            return closed(
+                                "Журнал подтвердил: предыдущий выбор был записан. "
+                                "Новый выбор не отправлен. Пересчёт не проверен.",
+                                gaps=["recompute_unchecked"], reason="decision_reconciled",
+                            )
+                        return closed(
+                            "Блокировка снята по вашему подтверждению. Ничего не отправлено. "
+                            "Чтобы записать новый выбор, задайте вопрос заново.",
+                            gaps=["decision_reconciliation_released"],
+                            reason="decision_reconciliation_released",
+                        )
+                    logger.info("fas decision reconcile job_id=%s status=not_found", job_id)
+                    ask["decision_reconciliation"] = proof
+                    message = (
+                        "В журнале нет подтверждения прежнего выбора. Это не доказывает, "
+                        "что записи не было. 1 — снять блокировку без отправки; "
+                        "2 — оставить блокировку и повторить сверку."
+                    )
+                ask["pending_decision"] = stored.body
+                ask["pending_decision_persisted"] = True
+                return {"ask": ask, "user_question": message, "messages": messages}
+
+            async def retain_snapshot(seq: int | None) -> None:
+                nonlocal stored
+                if seq is not None:
+                    stored = replace(stored, after_seq=seq)
+                if not await registry.set_decision_attempt(scope, token, stored):
+                    raise FasError(503, "decision_lease_lost")
+
             try:
-                outcome = await send(stored.body, stored.key)
+                if replay:
+                    outcome = await send(stored.body, stored.key)
+                else:
+                    outcome = await send(stored.body, stored.key, retain_snapshot=retain_snapshot)
             except FasError as exc:
                 proved_refusal = exc.status in _PROVEN_REFUSALS or (
                     exc.status == 409 and exc.code == "binding_conflict"
@@ -3159,6 +3241,7 @@ def build_graph(
             )
         if outcome.status == "unknown":
             ask["pending_decision"] = decision
+            ask["pending_decision_persisted"] = True
             if key != fresh_key:
                 ask["pending_key"] = key
             return kept_open(

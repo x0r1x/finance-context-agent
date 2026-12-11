@@ -3272,3 +3272,53 @@ async def test_an_unreadable_journal_does_not_change_a_successful_duplicate(
         outcome = await fas.submit_decisions("u", "job-1", [_evidence_decision()], key="k-1")
     assert (outcome.status, outcome.code) == ("accepted", None)
     assert "fas decision evidence unchecked job_id=job-1" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("changes", "after_seq", "found"),
+    [
+        ({}, 5, True),
+        ({"seq": 5}, 5, False),
+        ({"actor": {"user_id": "someone", "client_id": "finance-context-agent"}}, 5, False),
+        ({"actor": {"user_id": "owner", "client_id": "other"}}, 5, False),
+        ({"question_id": "another"}, 5, False),
+        ({}, None, True),
+        ({"at_utc": "1970-01-01T00:00:01Z"}, None, False),
+    ],
+)
+async def test_expired_decision_uses_only_read_only_matching_evidence(changes, after_seq, found):
+    event = {
+        "type": "concept.set", "target": "bk1", "value": "cfads", "question_id": "q",
+        "seq": 6, "at_utc": "1970-01-01T00:00:10Z",
+        "actor": {"user_id": "owner", "client_id": "finance-context-agent"},
+        **changes,
+    }
+    script = _Script().push("GET", _DECISIONS, _journal(event))
+    fas, _ = _client(script)
+    decision = {"kind": "concept.set", "target": "bk1", "value": "cfads", "question_id": "q"}
+    try:
+        assert await fas.review_expired_decision(
+            "owner", "job-1", decision, started_at=4.5, after_seq=after_seq,
+        ) is found
+    finally:
+        await fas.aclose()
+    assert [request.method for request in script.calls] == ["GET"]
+    assert "idempotency-key" not in script.calls[0].headers
+
+
+async def test_a_failed_snapshot_write_never_starts_the_first_post():
+    script = _Script().push("GET", _DECISIONS, _journal({"seq": 4}))
+    fas, _ = _client(script)
+
+    async def retain(seq):
+        assert seq == 4
+        raise FasError(503, "decision_lease_lost")
+
+    try:
+        with pytest.raises(FasError, match="decision_lease_lost"):
+            await fas.submit_decisions(
+                "owner", "job-1", [{"kind": "concept.set"}], key="one", retain_snapshot=retain,
+            )
+    finally:
+        await fas.aclose()
+    assert [request.method for request in script.calls] == ["GET"]

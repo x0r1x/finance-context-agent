@@ -917,9 +917,15 @@ class FakeFas:
             raise self.titles_error
         return dict(self.titles)
 
+    async def review_expired_decision(self, user, job_id, body, *, started_at, after_seq):
+        return False
+
     async def submit_decisions(
-        self, user: str, job_id: str, decisions: list[dict[str, Any]], *, key: str
+        self, user: str, job_id: str, decisions: list[dict[str, Any]], *,
+        key: str, retain_snapshot=None,
     ) -> DecisionOutcome:
+        if retain_snapshot is not None:
+            await retain_snapshot(0)
         if self.decision_error is not None:
             raise self.decision_error
         self.decisions.append({"user": user, "job_id": job_id, "decisions": list(decisions)})

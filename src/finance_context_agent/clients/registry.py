@@ -44,6 +44,7 @@ class DecisionAttempt:
     key: str
     body: dict[str, str]
     started_at: float
+    after_seq: int | None = None
 
 
 def decision_scope(owner: str, job_id: str, subject: str) -> str:
@@ -182,7 +183,7 @@ class RedisBookRegistry:
         self, scope: str, token: str, attempt: DecisionAttempt | None
     ) -> bool:
         encoded = (
-            json.dumps([attempt.key, attempt.body, attempt.started_at])
+            json.dumps([attempt.key, attempt.body, attempt.started_at, attempt.after_seq])
             if attempt is not None
             else ""
         )
