@@ -64,6 +64,7 @@ from finance_context_agent.clients.ranker import (
     decide_margin,
 )
 from finance_context_agent.clients.registry import owner_key
+from finance_context_agent.compound_rows import prepare_row_parts, resolve_row_parts
 from finance_context_agent.coverage import (
     MAIN_PART,
     PlanItem,
@@ -4539,6 +4540,76 @@ def build_graph(
         )
         return str(result.get("content") or "").strip()
 
+    async def _explicit_row_parts(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+        catalog: list[dict[str, Any]],
+        steps: list[dict[str, Any]],
+        evidence: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Читает только подтверждённые частные области, не вопрос целиком."""
+        prepared = prepare_row_parts(question, catalog)
+        if prepared is None:
+            return None
+        try:
+            async with asyncio.timeout(settings.reference_part_timeout()):
+                outcome = await resolve_row_parts(ranker, question, prepared, margins)
+        except TimeoutError:
+            logger.warning("row parts choice failed reason=timeout")
+            return _spoken(
+                messages, "Сервис выбора недоступен, повторите позже.",
+                steps=steps, evidence=evidence, job_id=job_id, book_name=book_name,
+                gaps=["clm_unavailable:row_parts"],
+            )
+        if outcome.status != "accepted":
+            unavailable = outcome.status == "failed"
+            return _spoken(
+                messages,
+                "Сервис выбора недоступен, повторите позже." if unavailable else
+                "Уточните для каждой строки её лист и период или нужный расчёт.",
+                steps=steps, evidence=evidence, job_id=job_id, book_name=book_name,
+                gaps=[
+                    "clm_unavailable:row_parts" if unavailable else "part_slot_ambiguous:row_parts"
+                ],
+            )
+        out: dict[str, Any] | None = None
+        for part in outcome.parts:
+            label = str(part.row["label"])
+            key = str(part.row["row_key"])
+            required = require(
+                [PlanItem(part.ident, f"{job_id}/{key}", "value", period)
+                 for period in part.periods],
+                "row",
+            )
+            previous_steps = list((out or {}).get("steps") or steps)
+            previous_evidence = list((out or {}).get("evidence") or evidence)
+            try:
+                async with asyncio.timeout(settings.reference_part_timeout()):
+                    read = await _read_matched(
+                        [part.row], messages, question=label, steps=previous_steps,
+                        job_id=job_id, book_name=book_name, evidence=previous_evidence,
+                        found_via="compound", catalog=catalog,
+                        state={**state, "route": {}, "_continuation_periods": list(part.periods)},
+                        planned_row_parts={book_key(label): part.ident}, selected_aspect="values",
+                    )
+            except (TimeoutError, ParserError, httpx.HTTPError) as exc:
+                logger.warning(
+                    "row part read failed part=%s type=%s", part.ident, type(exc).__name__,
+                )
+                read = _spoken(
+                    messages, f"Строку «{label}» не удалось прочитать.",
+                    steps=previous_steps, evidence=previous_evidence, job_id=job_id,
+                    book_name=book_name, gaps=[f"rows_read_failed:{part.ident}"], labels=[label],
+                )
+            read["plan_required"] = union(required, read.get("plan_required"))
+            out = merge_row_reply(out, read, messages) if out is not None else read
+        logger.info("row parts finished count=%d", len(outcome.parts))
+        return out
+
     async def _row_turn(
         state: dict[str, Any],
         messages: list[dict[str, Any]],
@@ -4695,6 +4766,20 @@ def build_graph(
                 )
             # Для подтверждения подписи, а не места, допустимо повторить поиск по словам.
             logger.warning("row chosen from menu missing fallback=search")
+        if (
+            settings.row_parts_enabled and catalog and ranker is not None and not row_label
+            and not row_place and not filename and not state.get("_continuation_periods")
+            and not _route_operation(state)
+        ):
+            if settings.reference_parts_worst() < settings.lock_ttl_sec:
+                compound = await _explicit_row_parts(
+                    state, messages, question=question, job_id=job_id, book_name=book_name,
+                    catalog=catalog, steps=steps, evidence=evidence,
+                )
+                if compound is not None:
+                    return compound
+            else:
+                logger.info("row parts skipped reason=time_budget")
         all_rows = catalog
         sheets_asked = sheet_filter(question, catalog) if catalog else SheetFilter()
         if sheets_asked.missing:
@@ -5062,11 +5147,12 @@ def build_graph(
         catalog: list[dict[str, Any]],
         state: dict[str, Any],
         planned_row_parts: dict[str, str] | None = None,
+        selected_aspect: str = "",
     ) -> dict[str, Any]:
         """Читает найденные строки: общий конец поиска по словам и выбора из меню."""
         logger.info("row matched count=%d via=%s", len(matched), found_via)
         op_labels = _op_labels(state)
-        aspect = await _aspect(question, op_labels)
+        aspect = selected_aspect or await _aspect(question, op_labels)
         combined_inputs = aspect == "value_and_input_values"
         if combined_inputs:
             aspect = "input_values"

@@ -190,14 +190,18 @@ def _sheets_of_name(name: str, sheets: list[str], by_key: dict[str, str]) -> lis
     return [found] if found else []
 
 
-def quoted_sheets(question: str) -> list[str]:
-    """Листы, названные в вопросе явно («на листе «X»», «на листах «X» и «Y»»): имена как в тексте,
-    без каталога."""
+def quoted_sheet_spans(question: str) -> list[tuple[str, int, int]]:
+    """Явные имена листов и их позиции в переданном тексте."""
     return [
-        name.group(1).strip()
+        (name.group(1), run.start(1) + name.start(1), run.start(1) + name.end(1))
         for run in _QUOTED_RUN.finditer(question)
         for name in _QUOTE_RE.finditer(run.group(1))
     ]
+
+
+def quoted_sheets(question: str) -> list[str]:
+    """Листы, названные в вопросе явно, без поиска по каталогу."""
+    return [name.strip() for name, _, _ in quoted_sheet_spans(question)]
 
 
 def without_sheet_names(question: str) -> str:
