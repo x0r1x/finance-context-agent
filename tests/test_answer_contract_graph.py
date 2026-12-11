@@ -267,3 +267,52 @@ async def test_an_absent_metric_period_remains_part_of_the_plan():
     assert any(report.get("value") and report["item"][3] == "2025"
                for report in state["plan_items"])
     assert state["satisfactory"] is False
+async def test_value_rows_keep_their_own_confirmed_workbook_currency():
+    parser = _fixture(("2024", "2025"))
+    items = parser.observations[JOB, "Model|20|forecast"]
+    items[0]["unit"] = {"kind": "money", "scale": "k", "currency": "USD"}
+    items[1]["unit"] = {"kind": "money", "scale": "m", "currency": "EUR"}
+    state = (
+        await _ask(
+            _graph(_ranker("values"), parser=parser, model=ScriptedModel()),
+            "Покажи Final total за 2024 и 2025",
+        )
+    ).values
+    lines = state["draft"].splitlines()
+    assert any("| 2024 |" in line and "тыс. USD" in line for line in lines)
+    assert any("| 2025 |" in line and "млн. EUR" in line for line in lines)
+    assert state["satisfactory"] is True
+
+
+async def test_value_without_currency_metadata_does_not_inherit_the_next_periods_currency():
+    parser = _fixture(("2024", "2025"))
+    items = parser.observations[JOB, "Model|20|forecast"]
+    items[0]["unit"] = {"kind": "money", "scale": "k"}
+    items[1]["unit"] = {"kind": "money", "scale": "unit", "currency": "CHF"}
+    state = (
+        await _ask(
+            _graph(_ranker("values"), parser=parser, model=ScriptedModel()),
+            "Покажи Final total за 2024 и 2025",
+        )
+    ).values
+    lines = state["draft"].splitlines()
+    assert any("| 2024 |" in line and "CHF" not in line for line in lines)
+    assert any("| 2025 |" in line and "CHF" in line for line in lines)
+    assert state["satisfactory"] is True
+
+
+async def test_a_known_blank_cell_is_explained_instead_of_reporting_a_missing_row():
+    parser = _fixture(("2025",))
+    item = parser.observations[JOB, "Model|20|forecast"][0]
+    item.update(value=None, value_status="empty")
+    item.pop("formula", None)
+    state = (
+        await _ask(
+            _graph(_ranker("values"), parser=parser, model=ScriptedModel()),
+            "Покажи Final total за 2025",
+        )
+    ).values
+    assert "ячейки пусты" in state["draft"].casefold()
+    assert "это не ноль" in state["draft"]
+    assert "row_empty" in state["gaps"]
+    assert state["satisfactory"] is False

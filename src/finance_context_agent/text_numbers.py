@@ -21,6 +21,18 @@ def scale_display(scale: str) -> str:
     return f"{words[1]}."
 
 
+def observation_unit_text(item: dict[str, Any], *, require_currency: bool = False) -> str:
+    """Название шкалы и валюты из наблюдения; не угадываем валюту по подписи."""
+    unit = item.get("unit")
+    if not isinstance(unit, dict):
+        return ""
+    currency = str(unit.get("currency") or "").strip()
+    if require_currency and not currency:
+        return ""
+    money = "руб." if currency.casefold() in {"rub", "rur"} else currency.upper()
+    return f"{scale_display(str(unit.get('scale') or ''))} {money}".strip()
+
+
 _SCALE_DIVISOR = {"тыс": 1_000, "млн": 1_000_000, "млрд": 1_000_000_000}
 
 

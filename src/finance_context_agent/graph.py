@@ -311,7 +311,12 @@ from finance_context_agent.sheets import (
     sheet_filter,
     without_named_sheets,
 )
-from finance_context_agent.text_numbers import NUMBER, fold_decimal, scale_display
+from finance_context_agent.text_numbers import (
+    NUMBER,
+    fold_decimal,
+    observation_unit_text,
+    scale_display,
+)
 from finance_context_agent.tools import (
     _periods,
     _scalar_figures,
@@ -4105,9 +4110,19 @@ def build_graph(
                         gaps=["row_empty", f"row_period_miss:{lost}"],
                         calculations=[literals_calculation(period_miss)],
                     )
+                empty_kinds = {obs.get("value_status") for obs in raw} & _BLANK_STATUS
+                notes = []
+                if "empty" in empty_kinds:
+                    notes.append("Некоторые ячейки пусты: это не ноль." if len(empty_kinds) > 1
+                                 else "Ячейки пусты: это не ноль.")
+                if "not_applicable" in empty_kinds:
+                    notes.append("Для части ячеек значение неприменимо." if len(empty_kinds) > 1
+                                 else "Значение неприменимо.")
+                if notes:
+                    logger.info("row empty explained kinds=%d", len(empty_kinds))
                 return _spoken(
                     messages,
-                    "не нашёл",
+                    "Строка найдена. " + " ".join(notes) if notes else "не нашёл",
                     steps=steps,
                     job_id=job_id,
                     book_name=book_name,
@@ -13386,12 +13401,19 @@ def _value_records(
             "section": item.get("section") or "",
             "label": item.get("label") or "",
             "period_id": item.get("period_id") or "",
-            "value": _shown_value(item),
+            "value": _table_display_value(item),
             "formula": _linked_formula(item),
             "sources": ", ".join(_row_source_addresses(item)) if exact_sources else _sources(item),
         }
         for item in observations
     ]
+
+
+def _table_display_value(item: dict[str, Any]) -> Any:
+    """Валюта относится к значению конкретного наблюдения, а не ко всей таблице."""
+    value = _shown_value(item)
+    unit = observation_unit_text(item, require_currency=True)
+    return f"{value} {unit}" if unit and fold_decimal(value) is not None else value
 
 
 def _row_source_addresses(item: dict[str, Any]) -> list[str]:

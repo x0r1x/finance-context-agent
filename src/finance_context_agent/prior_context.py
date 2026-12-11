@@ -50,7 +50,7 @@ from finance_context_agent.reference_check import ReferenceCheck, confirm_refere
 from finance_context_agent.routing import label_spans
 from finance_context_agent.select import book_key
 from finance_context_agent.sheets import quoted_sheets
-from finance_context_agent.text_numbers import fold_decimal, scale_display
+from finance_context_agent.text_numbers import fold_decimal, observation_unit_text
 
 logger = logging.getLogger(__name__)
 
@@ -742,7 +742,7 @@ def _describe_reference_value(item: dict[str, Any]) -> str:
     location = " / ".join(
         str(item[key]) for key in ("label", "sheet", "section", "period_id") if item.get(key)
     )
-    unit = _unit_text(item)
+    unit = observation_unit_text(item)
     return f"{location} = {item['value']} {unit}".rstrip()
 
 
@@ -1400,15 +1400,6 @@ def _norm(value: Any) -> str:
     return " ".join(str(value or "").casefold().split())
 
 
-def _unit_text(item: dict[str, Any]) -> str:
-    unit = item.get("unit") if isinstance(item.get("unit"), dict) else {}
-    scale = str(unit.get("scale") or "").casefold()
-    shown = scale_display(scale) if scale and scale != "unit" else ""
-    currency = str(unit.get("currency") or "")
-    money = "руб." if currency.casefold() in {"rub", "rur"} else currency.upper()
-    return f"{shown} {money}".strip()
-
-
 def _plain(full: str) -> str:
     return format(Decimal(full).normalize(), "f")
 
@@ -1496,7 +1487,7 @@ def _series_of(
         seen.add((ident, period))
         # Значение берётся в шкале ячейки, как его показал прошлый ответ; шкалы сверяет единица.
         series.setdefault(ident, []).append((period, raw))
-        units[ident] = _unit_text(item)
+        units[ident] = observation_unit_text(item)
     return series, units
 
 

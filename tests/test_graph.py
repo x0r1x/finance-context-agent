@@ -1678,7 +1678,8 @@ async def test_an_empty_series_does_not_read_unrelated_children() -> None:
         "maint",
         "growth",
     ]
-    assert draft == "не нашёл"
+    assert "ячейки пусты: это не ноль" in draft
+    assert "значение неприменимо" in draft
     # Значений не дали: ответ не удовлетворительный, причина названа.
     assert snap.values["gaps"] == ["row_empty"]
     assert snap.values["satisfactory"] is False
