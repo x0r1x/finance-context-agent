@@ -5518,7 +5518,7 @@ def build_graph(
 
         verification = verdict["verify"]
         p_yes = verification.probabilities.get("yes", 0.0)
-        if narrowed and verification.key != "yes" and p_yes >= settings.row_verify_sure:
+        if verification.key != "yes" and p_yes >= settings.row_verify_sure:
             logger.warning(
                 "row meaning unresolved labels=%d candidates=%d source=%s "
                 "reason=inconsistent_verdict",
