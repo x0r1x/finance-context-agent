@@ -1,4 +1,4 @@
-"""Строка по смыслу (фаза 6б, шаги 1–2): слова → выбор CLM частями → проверка ``p(yes)``."""
+"""Строка по смыслу (фаза 6б, шаги 1–2): слова → выбор CLM → проверка ``p(yes)``."""
 
 from __future__ import annotations
 
@@ -90,7 +90,7 @@ async def test_a_paraphrase_finds_the_row_by_meaning(caplog: pytest.LogCaptureFi
     # Раздела нет — «раздел» в тексте варианта не пишется.
     assert options["Payment term, дн"] == "Payment term, дн (лист Model)"
     lines = _infos(caplog)
-    assert "row meaning candidates=4 parts=1" in lines
+    assert "row meaning shortlist labels=4 candidates=4 source=catalog reason=within_limit" in lines
     assert any(line.startswith("row meaning pick p=0.900 gap=") for line in lines)
     assert "row verify outcome=sure p=0.90" in lines
     assert "row matched count=1 via=meaning" in lines
@@ -144,33 +144,16 @@ async def test_every_row_with_the_chosen_label_is_found(caplog: pytest.LogCaptur
     assert "row matched count=2 via=meaning" in _infos(caplog)
 
 
-async def test_a_long_catalog_is_chosen_in_two_requests(caplog: pytest.LogCaptureFixture) -> None:
+async def test_unrelated_large_catalog_does_not_send_an_arbitrary_prefix(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     parser = FakeParser()
-    rows = [_fact(f"k{i}", f"Line item {i} total") for i in range(30)]
-    rows.append(_fact("occ", "Occupancy rate"))
-    parser.rows["job-1"] = rows
-    parser.context = _context("occ", "Occupancy rate", "71")
-    ranker = FakeRanker().push("books", BOOKS)
-    ranker.push_answers(
-        {
-            "row_1": ("Line item 0 total", {"Line item 0 total": 0.6}),
-            "row_2": ("Occupancy rate", {"Occupancy rate": 0.7}),
-        }
-    )
-    ranker.push_answers(_pick("Occupancy rate"))
-    ranker.push_answers(_verify(0.9))
-    ranker.push("values", _VALUES)
+    parser.rows["job-1"] = [_fact(f"k{i}", f"Line item {i} total") for i in range(31)]
+    ranker = _ranker(None)
     snap = await _turn(_graph(parser, ScriptedModel(), ranker), "загрузка отеля")
-    first, second, check = _row_calls(ranker)
-    assert sorted(first["questions"]) == ["row_1", "row_2"]
-    assert list(second["questions"]) == ["row"]
-    assert set(second["questions"]["row"]) == {"Line item 0 total", "Occupancy rate"}
-    assert list(check["questions"]) == ["verify"]
-    assert "row meaning candidates=31 parts=2" in _infos(caplog)
-    # Выбор строки не называет себя выбором показателя в логе.
-    assert "row parts count=2 rows=31" in _infos(caplog)
-    assert not [line for line in _infos(caplog) if line.startswith("metric parts")]
-    assert "71" in snap.values["draft"]
+    assert _row_calls(ranker) == []
+    assert _gaps(snap) == ["row_candidates_empty"]
+    assert "labels=31 candidates=0 source=phrase reason=no_candidates" in caplog.text
 
 
 # --- строки нет ----------------------------------------------------------------------------------
@@ -237,35 +220,15 @@ async def test_the_absent_reply_says_it_looked_among_rows_with_values() -> None:
 # --- выбрать нечем -------------------------------------------------------------------------------
 
 
-async def test_a_failed_clm_falls_back_to_translation_with_a_warning(
+async def test_small_catalog_still_translates_when_clm_is_unavailable(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # Ответа на «строку по смыслу» тест не задал: для ``FakeRanker`` это сбой CLM.
     ranker = FakeRanker().push("books", BOOKS)
     model = ScriptedModel().push_text("Occupancy rate")
-    snap = await _turn(_graph(_hotel(), model, ranker), "загрузка номерного фонда")
+    snap = await _turn(_graph(_hotel(), model, ranker), "загрузка отеля")
     assert "71" in snap.values["draft"]
-    assert "row meaning failed stage=pick error=ModelError fallback=translate" in _warnings(caplog)
-    assert "row matched count=1 via=translated_labels" in _infos(caplog)
-
-
-async def test_a_failed_verify_falls_back_to_translation(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    ranker = FakeRanker().push("books", BOOKS).push_answers(_pick("Occupancy rate")).fail()
-    model = ScriptedModel().push_text("Occupancy rate")
-    snap = await _turn(_graph(_hotel(), model, ranker), "загрузка номерного фонда")
-    assert "71" in snap.values["draft"]
-    failed = "row meaning failed stage=verify error=ModelError fallback=translate"
-    assert failed in _warnings(caplog)
-
-
-async def test_a_failed_clm_and_an_unreadable_translation_stay_unclear() -> None:
-    ranker = FakeRanker().push("books", BOOKS)
-    model = ScriptedModel().push_text("zzz")
-    snap = await _turn(_graph(_hotel(), model, ranker), "абракадабра")
-    assert snap.values["draft"].startswith("Не понял, какую строку")
-    assert _gaps(snap) == ["row_not_found"]
+    assert "error=ModelError fallback=translate" in caplog.text
+    assert "row matched count=1 via=translated_labels" in caplog.text
 
 
 async def test_without_a_ranker_the_old_translation_path_works(
@@ -281,37 +244,6 @@ async def test_without_a_ranker_the_old_translation_path_works(
     )
     assert unclear.values["draft"].startswith("Не понял, какую строку")
     assert _gaps(unclear) == ["row_not_found"]
-
-
-async def test_too_many_labels_skip_the_step_with_a_warning(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    parser = FakeParser()
-    parser.rows["job-1"] = [_fact(f"k{i}", f"Statement {i} entry") for i in range(651)]
-    ranker = FakeRanker().push("books", BOOKS)
-    model = ScriptedModel().push_text("zzz")
-    snap = await _turn(_graph(parser, model, ranker), "абракадабра")
-    assert "row meaning skipped reason=too_many_options count=651" in _warnings(caplog)
-    assert _row_calls(ranker) == []
-    assert _gaps(snap) == ["row_choice_capacity"]
-    assert snap.values["satisfactory"] is False
-
-
-async def test_the_limit_itself_is_still_chosen_by_meaning(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    parser = FakeParser()
-    parser.rows["job-1"] = [_fact(f"k{i}", f"Statement {i} entry") for i in range(650)]
-    ranker = FakeRanker().push("books", BOOKS)
-    leaders = {f"Statement {(n - 1) * 25} entry" for n in range(1, 27)}
-    ranker.push_answers(
-        {f"row_{n}": (label, {label: 0.5}) for n, label in enumerate(sorted(leaders), start=1)}
-    )
-    ranker.push_answers(_pick("Statement 0 entry"))
-    ranker.push_answers(_verify(0.05))
-    snap = await _turn(_graph(parser, ScriptedModel(), ranker), "абракадабра")
-    assert "row meaning candidates=650 parts=26" in _infos(caplog)
-    assert _gaps(snap) == ["row_absent"]
 
 
 # --- слова нашли строку: CLM по смыслу молчит ----------------------------------------------------

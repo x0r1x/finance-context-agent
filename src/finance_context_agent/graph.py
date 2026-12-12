@@ -4869,11 +4869,19 @@ def build_graph(
             found_via = "section"
         translated = ""
         meaning_failed = False
-        meaning_capacity = False
         if not matched and catalog:
-            meaning = await _row_by_meaning(question, catalog, prior)
-            meaning_capacity = meaning == _MEANING_CAPACITY
-            meaning_failed = meaning_capacity or meaning == _MEANING_FAILED
+            meaning = await _row_by_meaning(question, catalog, prior, find_text=find_text)
+            if isinstance(meaning, str) and meaning in _ROW_MEANING_REPLIES:
+                text, gap = _ROW_MEANING_REPLIES[meaning]
+                unresolved = _spoken(
+                    messages, text, steps=steps, job_id=job_id, book_name=book_name,
+                    evidence=evidence, gaps=[gap],
+                )
+                # Техническая ошибка не означает, что строки нет и её можно заменить метрикой.
+                if meaning != _MEANING_CLM_FAILURE:
+                    unresolved["row_not_found"] = True
+                return unresolved
+            meaning_failed = meaning == _MEANING_FAILED
             if isinstance(meaning, tuple):
                 outcome, by_meaning, nearest = meaning
                 if outcome == "sure" and len(_row_places(by_meaning)) > 1:
@@ -4966,19 +4974,6 @@ def build_graph(
                     )
                 if missed is not None:
                     return missed
-                if meaning_capacity:
-                    capacity = _spoken(
-                        messages,
-                        "Слишком много строк для поиска. "
-                        "Уточните лист или название строки.",
-                        steps=steps,
-                        job_id=job_id,
-                        book_name=book_name,
-                        evidence=evidence,
-                        gaps=["row_choice_capacity"],
-                    )
-                    capacity["row_not_found"] = True
-                    return capacity
                 logger.info(
                     "row not_found catalog=%d roles=%d translated=%s",
                     len(catalog),
@@ -5401,73 +5396,130 @@ def build_graph(
         )
 
     async def _row_by_meaning(
-        question: str, catalog: list[dict[str, Any]], prior: str = ""
+        question: str, catalog: list[dict[str, Any]], prior: str = "", *, find_text: str
     ) -> tuple[str, list[dict[str, Any]], str] | str | None:
-        """Строка по смыслу: выбор CLM среди подписей каталога и проверка выбора.
-
-        ``prior``: текст прошлого хода, который продолжает вопрос; CLM видит его и в выборе,
-        и в проверке («А специальная?» после «базовая ставка»). Пусто — состояние это вопрос.
-
-        ``(исход, строки, подпись)``. Исход решает ``p(yes)`` проверки по двум порогам (одно
-        правило для любого выбора по смыслу): не ниже ``row_verify_sure`` — ``sure`` (строка
-        читается как ответ), от ``row_verify_floor`` до него — ``ask`` (человека спрашивают,
-        цитировать строку нельзя), ниже ``row_verify_floor`` — ``absent`` (строки нет; подпись —
-        ближайшая). Строки — все строки каталога с выбранной подписью.
-        ``None``: кандидатов нет, выбирать не из чего (сбоя нет). ``_MEANING_FAILED``: поиск не
-        состоялся (нет CLM, слишком много вариантов, сбой CLM): отсутствия он не доказал.
-        Причина в логе, дальше идёт прежний путь перевода.
-        """
+        """Предложить один набор подписей, затем независимо проверить ответ CLM."""
         if ranker is None:
             logger.warning("row meaning failed reason=no_ranker fallback=translate")
             return _MEANING_FAILED
         options, by_label = _row_options(catalog)
-        if not options:
-            logger.info("row meaning skipped reason=no_candidates")
+        total = len(options)
+        if not total:
+            logger.info("row meaning skipped labels=0 candidates=0 source=catalog reason=no_rows")
             return None
-        parts = _row_parts(len(options))
-        if parts > MAX_OPTIONS:
-            logger.warning(
-                "row meaning skipped reason=too_many_options count=%d", len(options)
+        narrowed = total >= MAX_OPTIONS
+        source = "phrase" if narrowed else "catalog"
+        if narrowed:
+            # Отбор видит все строки, но оставляет листы и разделы исходной подписи.
+            eligible = [row for rows in by_label.values() for row in rows]
+            hits = rows_for_phrase(find_text, eligible, candidate_mode="all")
+            labels = {str(row.get("label") or "").strip() for row in hits}
+            if len(labels) >= MAX_OPTIONS:
+                # Только при избытке частичных совпадений оставляем все целые, не «первые N».
+                complete = rows_for_phrase(find_text, hits, candidate_mode="complete")
+                if complete:
+                    logger.info(
+                        "row meaning narrowed labels=%d candidates=%d source=phrase "
+                        "reason=complete_forms",
+                        total, len(labels),
+                    )
+                    labels = {str(row.get("label") or "").strip() for row in complete}
+                    source = _reason("phrase", "complete")
+            options = {label: options[label] for label in sorted(labels)}
+        count = len(options)
+        if not count or count >= MAX_OPTIONS:
+            reason = (_reason("no", "candidates") if not count
+                      else _reason("too", "many", "candidates"))
+            logger.info(
+                "row meaning skipped labels=%d candidates=%d source=%s reason=%s",
+                total, count, source, reason,
             )
-            return _MEANING_CAPACITY
-        logger.info("row meaning candidates=%d parts=%d", len(options), parts)
+            return _MEANING_EMPTY if not count else _MEANING_CAPACITY
+
+        logger.info(
+            "row meaning shortlist labels=%d candidates=%d source=%s reason=within_limit",
+            total, count, source,
+        )
         stage = "pick"
         state = router_state(question, {}, prior)
         try:
-            answers = await _choose_with_metrics(
-                ranker, state, {}, options, {"row": _ROW_INSTRUCTIONS}, subject="row"
-            )
-            # Лидер — выбор CLM; клиент гарантирует его ключ среди вариантов и в вероятностях.
-            pick = answers["row"]
-            leader = pick.key
-            top = pick.probabilities[leader]
-            runner_up = max(
-                (p for label, p in pick.probabilities.items() if label != leader), default=0.0
-            )
-            logger.info("row meaning pick p=%.3f gap=%.3f", top, top - runner_up)
+            if count == 1:
+                # Один вариант не исполняется автоматически: его всё равно видит проверка.
+                leader = next(iter(options))
+                logger.info("row meaning pick skipped reason=singleton_verify")
+            else:
+                none = "__row_none__"
+                while none in options:
+                    none += "_"
+                if narrowed:
+                    menu = {**options, none: _ROW_NONE}
+                    instructions = _ROW_BOUNDED_INSTRUCTIONS
+                else:
+                    # В малом каталоге отрицательным исходом уже служит отдельная проверка.
+                    menu, instructions = options, _ROW_INSTRUCTIONS
+                answers = await ranker.choose_many(state, {"row": (instructions, menu)})
+                pick = answers["row"]
+                leader = pick.key
+                if leader == none:
+                    logger.info(
+                        "row meaning unresolved labels=%d candidates=%d source=%s reason=none",
+                        total, count, source,
+                    )
+                    return _MEANING_UNCONFIRMED
+                top = pick.probabilities[leader]
+                runner_up = max(
+                    (p for label, p in pick.probabilities.items() if label != leader),
+                    default=0.0,
+                )
+                logger.info("row meaning pick p=%.3f gap=%.3f", top, top - runner_up)
+                if narrowed and (
+                    top < settings.ranker_pick_floor or top - runner_up < settings.ranker_pick_gap
+                ):
+                    logger.info(
+                        "row meaning unresolved labels=%d candidates=%d source=%s reason=margin",
+                        total, count, source,
+                    )
+                    return _MEANING_UNCONFIRMED
             stage = "verify"
             verdict = await ranker.choose_many(
                 state,
                 {
                     "verify": (
-                        _ROW_VERIFY_INSTRUCTIONS,
-                        {"yes": _ROW_YES.format(label=leader), "no": _ROW_NO},
+                        _ROW_BOUNDED_VERIFY if narrowed else _ROW_VERIFY_INSTRUCTIONS,
+                        {
+                            "yes": _ROW_YES.format(label=options[leader] if narrowed else leader),
+                            "no": _ROW_NONE if narrowed else _ROW_NO,
+                        },
                     )
                 },
             )
         except TooManyOptionsError:
-            logger.warning("row meaning skipped reason=too_many_options stage=%s", stage)
-            return _MEANING_CAPACITY
+            logger.warning(
+                "row meaning failed labels=%d candidates=%d source=%s "
+                "reason=protocol_limit stage=%s",
+                total, count, source, stage,
+            )
+            return _MEANING_CLM_FAILURE
         except ModelError as exc:
             _note_clm_unavailable("row_verify" if stage == "verify" else "row_choice", exc)
             logger.warning(
-                "row meaning failed stage=%s error=%s fallback=translate",
-                stage,
-                type(exc.__cause__ or exc).__name__,
+                "row meaning failed stage=%s labels=%d candidates=%d source=%s "
+                "error=%s fallback=%s",
+                stage, total, count, source, type(exc.__cause__ or exc).__name__,
+                "none" if narrowed else "translate",
             )
-            return _MEANING_FAILED
-        # Клиент присылает вероятность выбранного варианта; нет «да» — значит, CLM выбрала «нет».
-        p_yes = verdict["verify"].probabilities.get("yes", 0.0)
+            # Малые каталоги сохраняют прежний путь перевода; новый отбор не подменяем им.
+            return _MEANING_CLM_FAILURE if narrowed else _MEANING_FAILED
+
+        verification = verdict["verify"]
+        p_yes = verification.probabilities.get("yes", 0.0)
+        if narrowed and verification.key != "yes" and p_yes >= settings.row_verify_sure:
+            logger.warning(
+                "row meaning unresolved labels=%d candidates=%d source=%s "
+                "reason=inconsistent_verdict",
+                total, count, source,
+            )
+            return _MEANING_UNCONFIRMED
         if p_yes >= settings.row_verify_sure:
             outcome = "sure"
         elif p_yes >= settings.row_verify_floor:
@@ -5475,6 +5527,8 @@ def build_graph(
         else:
             outcome = "absent"
         logger.info("row verify outcome=%s p=%.2f", outcome, p_yes)
+        if narrowed and outcome == "absent":
+            return _MEANING_UNCONFIRMED
         return outcome, by_label[leader], leader
 
     async def _phrase_choices(
@@ -10220,6 +10274,15 @@ _UNCLEAR = (
 )
 # Строка по смыслу (фаза 6б): вопросы CLM и ответ «строки нет» (docs/architecture.md §8).
 _ROW_INSTRUCTIONS = "Какая строка книги отвечает на вопрос?"
+_ROW_BOUNDED_INSTRUCTIONS = (
+    "Какая одна строка отвечает на весь вопрос с учётом листа и раздела? "
+    "Если ни одна не подходит или нужны несколько разных строк, выбери последний вариант."
+)
+_ROW_BOUNDED_VERIFY = (
+    "Отвечает ли эта строка на весь вопрос с учётом листа и раздела? "
+    "Не подтверждай строку, если она отвечает только на часть вопроса или похожа по названию."
+)
+_ROW_NONE = "Ни одна из предложенных строк не отвечает на весь вопрос."
 _ROW_VERIFY_INSTRUCTIONS = "Есть ли в книге строка, о которой вопрос?"
 _ROW_YES = "Ответ — строка «{label}»."
 _ROW_NO = "Такой строки в книге нет."
@@ -10527,21 +10590,35 @@ async def _choose_with_metrics(
     return {**{name: first[name] for name in fixed}, **second}
 
 
-def _row_parts(options: int) -> int:
-    """Сколько частей даст выбор среди ``options`` вариантов (как в ``_choose_with_metrics``)."""
-    if options <= MAX_OPTIONS:
-        return 1
-    return -(-options // _METRIC_PART_SIZE)
-
-
 def _reason(*words: str) -> str:
     """Причина в логе из слов: имя причины не литерал, а не вид gap."""
     return "_".join(words)
 
 
-# Поиск строки по смыслу не состоялся (сбой CLM, нет CLM, слишком много вариантов).
+# Отсутствие кандидатов не доказывает, что в книге нет строки.
 _MEANING_FAILED = "failed"
 _MEANING_CAPACITY = "capacity"
+_MEANING_EMPTY = "empty"
+_MEANING_UNCONFIRMED = "unconfirmed"
+_MEANING_CLM_FAILURE = "clm_failure"
+_ROW_MEANING_REPLIES = {
+    _MEANING_CAPACITY: (
+        "Слишком много подходящих подписей. Уточните лист, раздел или название строки.",
+        "row_choice_capacity",
+    ),
+    _MEANING_EMPTY: (
+        "Не нашёл кандидатов для поиска строки. Уточните лист или название строки.",
+        "row_candidates_empty",
+    ),
+    _MEANING_UNCONFIRMED: (
+        "Не удалось подтвердить строку для всего вопроса. Уточните подпись или спросите по одной.",
+        "row_candidates_unconfirmed",
+    ),
+    _MEANING_CLM_FAILURE: (
+        "Сервис выбора строки недоступен. Попробуйте ещё раз.",
+        "clm_unavailable:row",
+    ),
+}
 
 
 def _row_options(
