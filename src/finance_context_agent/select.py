@@ -161,7 +161,9 @@ def _form_hit(word: str, words: set[str], ru_prefixes: set[str], short_ru: set[s
         return True
     if len(word) < 3 or not all("а" <= c <= "я" for c in word):
         return False
-    # Общая основа допускает разные окончания, но не считается подтверждением строки.
+    # shortcut: общий префикс из 3–4 букв допускает разные окончания, но не подтверждает
+    # строку и не ловит нерегулярные формы вроде «человек/люди». Если замер покажет
+    # системные пропуски таких форм, заменяем эвристику проверенной лемматизацией.
     if len(word) <= 4:
         return word[:3] in ru_prefixes
     return word[:4] in ru_prefixes or word[:3] in short_ru
