@@ -148,12 +148,12 @@ async def test_unrelated_large_catalog_does_not_send_an_arbitrary_prefix(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     parser = FakeParser()
-    parser.rows["job-1"] = [_fact(f"k{i}", f"Line item {i} total") for i in range(31)]
+    parser.rows["job-1"] = [_fact(f"k{i}", f"Line item {i} total") for i in range(651)]
     ranker = _ranker(None)
     snap = await _turn(_graph(parser, ScriptedModel(), ranker), "загрузка отеля")
     assert _row_calls(ranker) == []
     assert _gaps(snap) == ["row_candidates_empty"]
-    assert "labels=31 candidates=0 source=phrase reason=no_candidates" in caplog.text
+    assert "labels=651 candidates=0 source=phrase reason=no_candidates" in caplog.text
 
 
 # --- строки нет ----------------------------------------------------------------------------------

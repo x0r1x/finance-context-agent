@@ -29,7 +29,7 @@ def _catalog(count: int, *, duplicate: bool = False) -> FakeParser:
     return parser
 
 
-@pytest.mark.parametrize("count", [650, 651, 732])
+@pytest.mark.parametrize("count", [651, 732])
 @pytest.mark.parametrize(
     "question",
     ["У начисленных сервисных сборов какая величина?", "По сборам сервисным начисленным что есть?"],
@@ -80,20 +80,27 @@ async def test_matching_labels_at_the_protocol_boundary(count: int) -> None:
     parser.observations[("job-1", target)] = [
         observation(target, "2030", "412", "C10", label=labels[-1])
     ]
-    ranker = _ranker(labels[-1], 0.9) if count <= MAX_OPTIONS else _ranker(None)
+    if count <= MAX_OPTIONS:
+        ranker = _ranker(labels[-1], 0.9)
+    else:
+        ranker = FakeRanker().push("books", BOOKS)
+        ranker.push_answers(
+            {"row_1": (labels[0], {labels[0]: 0.9}), "row_2": (labels[-1], {labels[-1]: 0.9})}
+        )
+        ranker.push_answers(_pick(labels[-1]))
+        ranker.push_answers({"verify": ("yes", {"yes": 0.9})}).push("values", {"values": 0.9})
     snap = await _turn(
         _graph(parser, ScriptedModel(), ranker), "Сколько страховых взносов за 2030 год?"
     )
+    calls = _row_calls(ranker)
     if count <= MAX_OPTIONS:
-        pick, verify = _row_calls(ranker)
-        assert set(pick["questions"]["row"]) == set(labels)
-        assert list(verify["questions"]) == ["verify"]
-        assert "412" in snap.values["draft"]
-        assert "row_choice_capacity" not in _gaps(snap)
+        assert set(calls[0]["questions"]["row"]) == set(labels)
     else:
-        assert _row_calls(ranker) == []
-        assert _gaps(snap) == ["row_choice_capacity"]
-        assert snap.values["satisfactory"] is False
+        assert set().union(*calls[0]["questions"].values()) == set(labels)
+        assert set(calls[1]["questions"]["row"]) == {labels[0], labels[-1]}
+    assert list(calls[-1]["questions"]) == ["verify"]
+    assert "412" in snap.values["draft"]
+    assert "row_choice_capacity" not in _gaps(snap)
 
 
 async def test_only_candidate_can_be_rejected_by_clm() -> None:
