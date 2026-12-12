@@ -5492,7 +5492,7 @@ def build_graph(
                     "verify": (
                         _ROW_BOUNDED_VERIFY if narrowed else _ROW_VERIFY_INSTRUCTIONS,
                         {
-                            "yes": _ROW_YES.format(label=options[leader] if narrowed else leader),
+                            "yes": _ROW_YES.format(label=options[leader]),
                             "no": _ROW_NONE if narrowed else _ROW_NO,
                         },
                     )
