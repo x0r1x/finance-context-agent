@@ -5398,7 +5398,7 @@ def build_graph(
     async def _row_by_meaning(
         question: str, catalog: list[dict[str, Any]], prior: str = "", *, find_text: str
     ) -> tuple[str, list[dict[str, Any]], str] | str | None:
-        """Предложить один набор подписей, затем независимо проверить ответ CLM."""
+        """Выбрать подпись турниром или из суженного меню и перепроверить результат."""
         if ranker is None:
             logger.warning("row meaning failed reason=no_ranker fallback=translate")
             return _MEANING_FAILED
@@ -5407,8 +5407,7 @@ def build_graph(
         if not total:
             logger.info("row meaning skipped labels=0 candidates=0 source=catalog reason=no_rows")
             return None
-        # Полный каталог из 26 подписей помещается: отказ доступен на перепроверке.
-        narrowed = total > MAX_OPTIONS
+        narrowed = total > _ROW_TOURNAMENT_CAPACITY
         source = "phrase" if narrowed else "catalog"
         if narrowed:
             # Отбор видит все строки, но оставляет листы и разделы исходной подписи.
@@ -5444,7 +5443,14 @@ def build_graph(
         stage = "pick"
         state = router_state(question, {}, prior)
         try:
-            if count == 1:
+            pick: Choice | None = None
+            if not narrowed:
+                answers = await _choose_with_metrics(
+                    ranker, state, {}, options, {"row": _ROW_INSTRUCTIONS}, subject="row"
+                )
+                pick = answers["row"]
+                leader = pick.key
+            elif count == 1:
                 # Один вариант не исполняется автоматически: его всё равно видит проверка.
                 leader = next(iter(options))
                 logger.info("row meaning pick skipped reason=singleton_verify")
@@ -5452,13 +5458,10 @@ def build_graph(
                 none = "__row_none__"
                 while none in options:
                     none += "_"
-                if narrowed:
-                    menu = {**options, none: _ROW_NONE}
-                    instructions = _ROW_BOUNDED_INSTRUCTIONS
-                else:
-                    # В малом каталоге отрицательным исходом уже служит отдельная проверка.
-                    menu, instructions = options, _ROW_INSTRUCTIONS
-                answers = await ranker.choose_many(state, {"row": (instructions, menu)})
+                menu = {**options, none: _ROW_NONE}
+                answers = await ranker.choose_many(
+                    state, {"row": (_ROW_BOUNDED_INSTRUCTIONS, menu)}
+                )
                 pick = answers["row"]
                 leader = pick.key
                 if leader == none:
@@ -5467,6 +5470,7 @@ def build_graph(
                         total, count, source,
                     )
                     return _MEANING_UNCONFIRMED
+            if pick is not None:
                 top = pick.probabilities[leader]
                 runner_up = max(
                     (p for label, p in pick.probabilities.items() if label != leader),
@@ -10471,6 +10475,7 @@ _WHY_SKIPPED = {"gap": "not_computed", "concept_ask": "ask", "foreign_ask": "ask
 _RULES = object()
 # Вариантов в одной части списка метрик; частей из них набирается не больше MAX_OPTIONS.
 _METRIC_PART_SIZE = 25
+_ROW_TOURNAMENT_CAPACITY = _METRIC_PART_SIZE * MAX_OPTIONS
 
 
 async def _ask_choices(
