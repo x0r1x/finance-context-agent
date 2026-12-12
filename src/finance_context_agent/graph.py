@@ -5407,7 +5407,8 @@ def build_graph(
         if not total:
             logger.info("row meaning skipped labels=0 candidates=0 source=catalog reason=no_rows")
             return None
-        narrowed = total >= MAX_OPTIONS
+        # Полный каталог из 26 подписей помещается: отказ доступен на перепроверке.
+        narrowed = total > MAX_OPTIONS
         source = "phrase" if narrowed else "catalog"
         if narrowed:
             # Отбор видит все строки, но оставляет листы и разделы исходной подписи.
@@ -5427,7 +5428,7 @@ def build_graph(
                     source = _reason("phrase", "complete")
             options = {label: options[label] for label in sorted(labels)}
         count = len(options)
-        if not count or count >= MAX_OPTIONS:
+        if not count or (narrowed and count >= MAX_OPTIONS):
             reason = (_reason("no", "candidates") if not count
                       else _reason("too", "many", "candidates"))
             logger.info(

@@ -8,7 +8,7 @@ from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.ranker import MAX_OPTIONS
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.turn import new_turn_input, run_config
-from tests.fakes import FakeParser, FakeRanker, ScriptedModel
+from tests.fakes import FakeParser, FakeRanker, ScriptedModel, observation, year_axes
 from tests.test_graph import _graph, _turn
 from tests.test_row_aspect_empty import BOOKS, _context, _fact, _gaps
 from tests.test_row_meaning import _pick, _ranker, _row_calls
@@ -70,18 +70,30 @@ async def test_large_catalog_without_lexical_candidates_has_its_own_gap() -> Non
     assert snap.values["satisfactory"] is False
 
 
-async def test_capacity_is_for_too_many_matches_not_for_total_catalog() -> None:
+@pytest.mark.parametrize("count", [MAX_OPTIONS - 1, MAX_OPTIONS, MAX_OPTIONS + 1])
+async def test_matching_labels_at_the_protocol_boundary(count: int) -> None:
     parser = FakeParser()
-    parser.rows["job-1"] = [
-        _fact(f"k{i}", f"Страховые взносы {i+100}") for i in range(MAX_OPTIONS)
+    labels = [f"Страховые взносы {i + 100}" for i in range(count)]
+    parser.rows["job-1"] = [_fact(f"k{i}", label, ["forecast"]) for i, label in enumerate(labels)]
+    target = f"k{count - 1}"
+    parser.axes = year_axes()
+    parser.observations[("job-1", target)] = [
+        observation(target, "2030", "412", "C10", label=labels[-1])
     ]
-    ranker = _ranker(None)
+    ranker = _ranker(labels[-1], 0.9) if count <= MAX_OPTIONS else _ranker(None)
     snap = await _turn(
-        _graph(parser, ScriptedModel(), ranker), "Что известно о страховых взносах?"
+        _graph(parser, ScriptedModel(), ranker), "Сколько страховых взносов за 2030 год?"
     )
-    assert _row_calls(ranker) == []
-    assert _gaps(snap) == ["row_choice_capacity"]
-    assert snap.values["satisfactory"] is False
+    if count <= MAX_OPTIONS:
+        pick, verify = _row_calls(ranker)
+        assert set(pick["questions"]["row"]) == set(labels)
+        assert list(verify["questions"]) == ["verify"]
+        assert "412" in snap.values["draft"]
+        assert "row_choice_capacity" not in _gaps(snap)
+    else:
+        assert _row_calls(ranker) == []
+        assert _gaps(snap) == ["row_choice_capacity"]
+        assert snap.values["satisfactory"] is False
 
 
 async def test_only_candidate_can_be_rejected_by_clm() -> None:
