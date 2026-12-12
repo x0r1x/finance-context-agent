@@ -194,10 +194,15 @@ def rows_for_phrase(
         for row in rows:
             if not isinstance(row, dict) or row.get("hidden") is True or not _value_row(row):
                 continue
-            own = {w for w in _candidate_words(str(row.get("label") or "")) if len(w) >= 2}
-            hits = sum(_form_hit(w, words, ru_prefixes, short_ru) for w in own)
-            required = len(own) if candidate_mode == "complete" else min(2, len(own))
-            if own and hits >= required:
+            own = _candidate_words(str(row.get("label") or ""))
+            # Цифры и короткие коды различают полные подписи (1/10, A/B).
+            # Для первичного отбора достаточно общих слов семейства, без угадывания кода.
+            checked = own
+            if candidate_mode == "all":
+                checked = {w for w in own if len(w) >= 2 and not w.isdecimal()} or own
+            hits = sum(_form_hit(w, words, ru_prefixes, short_ru) for w in checked)
+            required = len(checked) if candidate_mode == "complete" else min(2, len(checked))
+            if checked and hits >= required:
                 matches.append(row)
         return matches
     wanted = _stems(phrase)
