@@ -105,3 +105,27 @@ async def test_fas_sse_resumes_and_forwards_real_stage_without_polling():
         ("/v1/operations/calc/events", "1"),
         ("/v1/books/job/analyses/result", None),
     ]
+
+
+async def test_accepted_operation_logs_actual_wait_without_inventing_http_status(
+    monkeypatch, caplog,
+):
+    from types import SimpleNamespace
+
+    from finance_context_agent.clients import fas as fas_module
+
+    now = 42.0
+    monkeypatch.setattr(fas_module, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: 1))
+
+    async def events(user, path, deadline):
+        nonlocal now
+        yield {"status": "running"}
+        now += 1.25
+
+    async with httpx.AsyncClient() as client:
+        fas = FasClient("http://fas", client=client, wait=240, op_wait=1)
+        monkeypatch.setattr(fas, "_operation_events", events)
+        with pytest.raises(FasOperationHeld):
+            await fas._wait_operation("u", "op", 282.0)
+    assert "waited_ms=1250 last=running" in caplog.text
+    assert "last=504" not in caplog.text
