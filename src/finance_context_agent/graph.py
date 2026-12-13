@@ -145,6 +145,7 @@ from finance_context_agent.pending_op import (
     advance_pending,
     book_label,
     decide_pending,
+    fas_waiting_subject,
     load_pending_view,
     log_pending,
     make_op,
@@ -866,8 +867,8 @@ def build_graph(
         ``prefetched``: анализ этой метрики из общего вызова ``ratios`` по списку
         (``_rest_analyses``); без него метрика считается своим вызовом.
 
-        ``defer``: любой исход, кроме посчитанных значений, помечается ``deferred_kind``.
-        Его покажет ``model_node``, если ход строки строку не найдёт.
+        ``defer``: запасные исходы получают ``deferred_kind``; принятое ожидание — нет.
+        Запасной исход виден, если ход строки строку не найдёт.
         ``why``: к посчитанным значениям добавляется разложение по входам (``_metric_why``).
         ``compare``: к посчитанным значениям добавляется разница двух названных периодов
         (``_compare_section``): единственное место сравнения периодов, откуда его зовут оба
@@ -917,7 +918,9 @@ def build_graph(
             if why or compare:
                 skipped = _WHY_SKIPPED.get(kind, kind)
                 logger.info("%s skipped reason=%s", "why" if why else "compare", skipped)
-            if defer:
+            if kind == "pending":
+                logger.info("metric reply kept kind=pending reason=unfinished_obligation")
+            elif defer:
                 logger.info("metric reply deferred kind=%s", kind)
                 payload["deferred_kind"] = kind
             else:
@@ -960,6 +963,7 @@ def build_graph(
                             kind="analysis",
                         ),
                         clear=False,
+                        pending_metric=metric,
                     ),
                 )
             analysis = (
@@ -997,12 +1001,19 @@ def build_graph(
             if exc.book_load and exc.request_key:
                 created["load_request_key"] = exc.request_key
             log_pending("created", created, status=exc.op_status)
-            spoken_hold = _pending_spoken(
-                state,
-                messages,
-                still_working_text(exc.op_status, exc.started_at, kind="analysis"),
-                clear=False,
-            )
+            if _held_result_unavailable(exc):
+                spoken_hold = spoken(
+                    "Расчёт готов, но его результат пока недоступен. Спросите позже.",
+                    gaps=["pending_result_unavailable"],
+                )
+            else:
+                spoken_hold = _pending_spoken(
+                    state,
+                    messages,
+                    still_working_text(exc.op_status, exc.started_at, kind="analysis"),
+                    clear=False,
+                    pending_metric=metric,
+                )
             spoken_hold["pending_op"] = merge_pending(created, previous)
             return deferrable("pending", spoken_hold)
         except FasPending as exc:
@@ -1013,7 +1024,7 @@ def build_graph(
             waiting = spoken(
                 _ratios_failure(exc, metric) or "",
                 [metric],
-                gaps=[f"fas_pending:{metric}"],
+                gaps=[_fas_pending_gap(metric)],
             )
             if same_calc and held_op.get("kind") == "fas_load":
                 log_pending("checked", held_op, reason="analysis_start_pending")
@@ -1764,7 +1775,11 @@ def build_graph(
                     _ratios_failure(exc, metric, col)
                     or f"Посчитать {metric} по книге {col} не удалось: сервис ответил ошибкой."
                 )
-                gaps.append(f"compare_failed:{metric}")
+                gaps.append(
+                    _fas_pending_gap(metric)
+                    if isinstance(exc, FasPending) and not _held_result_unavailable(exc)
+                    else f"compare_failed:{metric}"
+                )
                 continue
             rows_b, broken = _metric_rows(analysis_b, metric)
             if broken:
@@ -7402,6 +7417,9 @@ def build_graph(
                     warnings=decision.warnings,
                     job_id=job_id,
                     book_name=book_name,
+                    pending_metric=fas_waiting_subject(
+                        state.get("pending_op") or {}, state.get("pending_view") or {},
+                    ),
                 )
             if answered_pending is not None:
                 answered_pending["_pending_done"] = True
@@ -8992,8 +9010,12 @@ def build_graph(
         gaps: list[str] | None = None,
         job_id: str = "",
         book_name: str = "",
+        pending_metric: str | None = None,
     ) -> dict[str, Any]:
         """Строка про операцию. Цифры минут кладём в ``unmet_note``: сверка чисел их не ест."""
+        if pending_metric is not None:
+            gaps = union(gaps, [_fas_pending_gap(pending_metric)])
+            logger.info("fas pending reply subject=%s", pending_metric)
         visible = line if not any(ch.isdigit() for ch in line) else "ещё считаю."
         payload = _spoken(
             messages,
@@ -9143,6 +9165,7 @@ def build_graph(
             decision.line,
             clear=decision.clear,
             warnings=decision.warnings,
+            pending_metric=fas_waiting_subject(op, state.get("pending_view") or {}),
         )
         if decision.clear and str((state.get("pending_view") or {}).get("status") or "") in {
             "succeeded",
@@ -9162,6 +9185,10 @@ def build_graph(
         payload: dict[str, Any], decision: Any, op: dict[str, Any],
     ) -> dict[str, Any]:
         if decision is None or decision.stop or not decision.line:
+            return payload
+        if decision.log_verb == "expired" and decision.clear:
+            # Старый результат не относится к новому вопросу. Хвост не переупорядочиваем.
+            payload.setdefault("pending_op", advance_pending(op))
             return payload
         if decision.line in str(payload.get("draft") or ""):
             return payload
@@ -9242,7 +9269,7 @@ def build_graph(
                         kind="analysis",
                     ),
                     clear=False,
-                    gaps=["analysis_result_pending"],
+                    pending_metric=str(op.get("metric") or op["kind"]),
                 )
             if pending_line is not None and pending_line.line:
                 # Строка допишется к ответу хода. Пока роутер включён, вид pending решает сам.
@@ -12587,6 +12614,15 @@ def _book_unavailable_text(name: str, reason: str) -> str:
     """Книгу проверить не удалось: «парсер ответил ошибкой» (``error``) или «недоступен»."""
     why = "парсер ответил ошибкой" if reason == "error" else "парсер недоступен"
     return f"Книгу «{name}» проверить не удалось: {why}"
+
+
+def _fas_pending_gap(subject: str) -> str:
+    """Незавершённое обязательство сервиса анализа не подтверждает полноту ответа."""
+    return f"fas_pending:{subject}"
+
+
+def _held_result_unavailable(exc: FasError) -> bool:
+    return isinstance(exc, FasOperationHeld) and exc.op_status == "succeeded" and not exc.book_load
 
 
 def _ratios_failure(exc: FasError, metric: str, book: str = "") -> str | None:

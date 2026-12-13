@@ -158,7 +158,7 @@ async def test_the_same_question_does_not_post_a_second_analysis() -> None:
     assert len(fas.ratio_calls) == 1
     assert fas.operation_gets
     assert response["satisfactory"] is False
-    assert "analysis_result_pending" in response["gaps"]
+    assert "fas_pending:dscr" in response["gaps"]
 
 
 @pytest.mark.asyncio

@@ -549,12 +549,15 @@ async def test_a_service_question_without_a_row_pauses(caplog: pytest.LogCapture
     assert "metric reply deferred kind=concept_ask" in [r.getMessage() for r in caplog.records]
 
 
-async def test_a_loading_book_gives_way_to_a_row_that_exists() -> None:
+async def test_waiting_without_an_operation_id_does_not_give_way_to_a_row() -> None:
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
     fas.pending = 1
     graph = _graph(fas, _ranker().push_answers(NAMED_YES), ScriptedModel(), _row_book())
     snap = await _turn(graph, "Какой EBITDA?")
-    assert "10" in snap.values["draft"]
+    assert not snap.values["citations"]
+    assert snap.values["gaps"] == ["fas_pending:dscr"]
+    assert snap.values["satisfactory"] is False
+    assert not snap.values.get("pending_op")
 
 
 async def test_a_rejected_shape_gives_way_to_a_row_that_exists() -> None:

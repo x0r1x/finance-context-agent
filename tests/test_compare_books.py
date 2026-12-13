@@ -472,7 +472,9 @@ async def test_a_failed_ratios_of_book_b_keeps_the_values_of_a(
     text = snap.values["draft"]
     assert "| 2026 | 1.80 |" in text
     assert said in text
-    assert f"compare_failed:{METRIC}" in snap.values["gaps"]
+    gap = "fas_pending" if isinstance(error, FasPending) else "compare_failed"
+    assert f"{gap}:{METRIC}" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
     assert (
         f"compare other failed status={error.status} code={error.code}" in _warnings(caplog)
     )
