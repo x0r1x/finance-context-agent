@@ -1000,7 +1000,6 @@ def build_graph(
                         created[field] = held_op[field]
             if exc.book_load and exc.request_key:
                 created["load_request_key"] = exc.request_key
-            log_pending("created", created, status=exc.op_status)
             if _held_result_unavailable(exc):
                 spoken_hold = spoken(
                     "Расчёт готов, но его результат пока недоступен. Спросите позже.",
@@ -1014,18 +1013,42 @@ def build_graph(
                     clear=False,
                     pending_metric=metric,
                 )
-            spoken_hold["pending_op"] = merge_pending(created, previous)
+            if exc.book_load and exc.operation_id and any(
+                isinstance(saved, dict)
+                and saved.get("kind") == "fas_load"
+                and saved.get("job_id") == job_id
+                and saved.get("op_id") == exc.operation_id
+                and saved.get("metric")
+                and saved["metric"] != metric
+                for saved in (previous, *(previous.get("queue") or []))
+            ):
+                log_pending(
+                    "skipped", created, reason=_SHARED_LOAD_OTHER_METRIC, metric=metric,
+                )
+                spoken_hold["pending_op"] = previous
+            else:
+                log_pending("created", created, status=exc.op_status)
+                spoken_hold["pending_op"] = merge_pending(created, previous)
             return deferrable("pending", spoken_hold)
         except FasPending as exc:
             if after_decision:
                 raise
             logger.warning("metric ratios pending code=%s", exc.code or "-")
-            # Текст — из общего правила «код сервиса → строка»; метрика вписана в него один раз.
-            waiting = spoken(
-                _ratios_failure(exc, metric) or "",
-                [metric],
-                gaps=[_fas_pending_gap(metric)],
-            )
+            if exc.status == 429 and exc.code in {_FAS_RATE_LIMITED, _FAS_BOOK_BUSY}:
+                waiting = spoken(
+                    "Сервис анализа занят, повторите позже.",
+                    [metric],
+                    gaps=[
+                        f"fas_rate_limited:{metric}" if exc.code == _FAS_RATE_LIMITED
+                        else f"fas_book_busy:{metric}"
+                    ],
+                )
+            else:
+                waiting = spoken(
+                    _ratios_failure(exc, metric) or "",
+                    [metric],
+                    gaps=[_fas_pending_gap(metric)],
+                )
             if same_calc and held_op.get("kind") == "fas_load":
                 log_pending("checked", held_op, reason="analysis_start_pending")
                 waiting["pending_op"] = held_op
@@ -12608,6 +12631,9 @@ _AXES_MEMO: ContextVar[dict[str, list[dict[str, Any]]] | None] = ContextVar(
     "axes_memo", default=None
 )
 _BOOK_READ_ERRORS = (httpx.HTTPError, ValueError, OSError, RedisError)
+_FAS_RATE_LIMITED = "rate_limited"
+_FAS_BOOK_BUSY = "book_busy"
+_SHARED_LOAD_OTHER_METRIC = "shared_load_other_metric"
 
 
 def _book_unavailable_text(name: str, reason: str) -> str:
