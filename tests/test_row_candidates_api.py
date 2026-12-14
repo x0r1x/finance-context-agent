@@ -49,3 +49,25 @@ async def test_chat_completion_for_a_shortlist_from_a_large_book(choose_none: bo
         assert reply["satisfactory"] is True
         assert "412" in text
         assert [citation["cell"] for citation in reply["citations"]] == ["C701"]
+
+async def test_chat_completion_after_empty_shortlist_translates_and_verifies_original() -> None:
+    parser = _catalog(651)
+    parser.jobs = [{"job_id": JOB, "source_filename": "service-plan.xlsx"}]
+    parser.axes = year_axes()
+    parser.rows[JOB][-1].update(label="Service revenue", axis_ids=["forecast"])
+    parser.observations[(JOB, "wanted")] = [
+        observation("wanted", "2030", "412", "C701", label="Service revenue")
+    ]
+    question = "Какова выручка от услуг за 2030 год?"
+    ranker = _ranker(None, .94)
+    model = ScriptedModel().push_text("Service revenue")
+    app, _ = _app(parser, model, ranker=ranker)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await client.post("/v1/chat/completions", json=_payload(question))
+    assert response.status_code == 200
+    reply = response.json()
+    assert reply["satisfactory"] is True
+    assert [citation["cell"] for citation in reply["citations"]] == ["C701"]
+    assert "412" in reply["choices"][0]["message"]["content"]
+    assert len(model.seen) == len(_row_calls(ranker)) == 1
+    assert question in _row_calls(ranker)[0]["state"]

@@ -150,7 +150,7 @@ async def test_unrelated_large_catalog_does_not_send_an_arbitrary_prefix(
     parser = FakeParser()
     parser.rows["job-1"] = [_fact(f"k{i}", f"Line item {i} total") for i in range(651)]
     ranker = _ranker(None)
-    snap = await _turn(_graph(parser, ScriptedModel(), ranker), "загрузка отеля")
+    snap = await _turn(_graph(parser, ScriptedModel().push_text(""), ranker), "загрузка отеля")
     assert _row_calls(ranker) == []
     assert _gaps(snap) == ["row_candidates_empty"]
     assert "labels=651 candidates=0 source=phrase reason=no_candidates" in caplog.text

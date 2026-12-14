@@ -80,6 +80,7 @@ GAP_KINDS: dict[str, str] = {
     **_kinds(WHAT_OPERATION, """
         operation_negative_base operation_no_common_period operation_not_computed
         operation_operands_missing operation_periods operation_subjects
+        row_year_duration_unconfirmed
         operation_units_differ operation_value_missing operation_zero_base operation_periods_cut
         operation_first_condition operation_first_unverified operation_base_unclear
         operation_roles_unverified"""),

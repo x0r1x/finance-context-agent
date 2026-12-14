@@ -63,7 +63,7 @@ async def test_duplicate_label_in_two_sheets_is_not_selected_by_order() -> None:
 async def test_large_catalog_without_lexical_candidates_has_its_own_gap() -> None:
     ranker = _ranker(None)
     snap = await _turn(
-        _graph(_catalog(651), ScriptedModel(), ranker), "Какой коэффициент опыления?"
+        _graph(_catalog(651), ScriptedModel().push_text(""), ranker), "Какой коэффициент опыления?"
     )
     assert _row_calls(ranker) == []
     assert _gaps(snap) == ["row_candidates_empty"]

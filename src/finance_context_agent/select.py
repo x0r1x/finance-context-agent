@@ -174,6 +174,7 @@ def rows_for_phrase(
     rows: list[dict[str, Any]],
     *,
     candidate_mode: Literal["all", "complete"] | None = None,
+    confirmed_subject: str = "",
 ) -> list[dict[str, Any]]:
     """Строки, чья подпись целиком названа фразой с любыми падежами («ниже порога полного
     покрытия» — строка «Порог полного покрытия»). Подпись из двух основ и больше (одно слово
@@ -182,14 +183,14 @@ def rows_for_phrase(
     if candidate_mode:
         # Для меню не отбрасываем короткую подпись из-за соседней длинной. Подсказка по
         # одному слову допустима только для однословной подписи; CLM всё равно её проверит.
-        words = _candidate_words(phrase)
-        ru_prefixes: set[str] = set()
-        short_ru: set[str] = set()
-        for word in words:
-            if len(word) >= 3 and all("а" <= c <= "я" for c in word):
-                ru_prefixes.update((word[:3], word[:4]))
-                if len(word) <= 4:
-                    short_ru.add(word[:3])
+        def vocabulary(text: str) -> tuple[set[str], set[str], set[str]]:
+            words = _candidate_words(text)
+            russian = {w for w in words if len(w) >= 3 and all("а" <= c <= "я" for c in w)}
+            prefixes = {word[:n] for word in russian for n in (3, 4)}
+            return words, prefixes, {word[:3] for word in russian if len(word) <= 4}
+
+        current = vocabulary(phrase)
+        combined = vocabulary(f"{phrase} {confirmed_subject}") if confirmed_subject else current
         matches = []
         for row in rows:
             if not isinstance(row, dict) or row.get("hidden") is True or not _value_row(row):
@@ -200,7 +201,10 @@ def rows_for_phrase(
             checked = own
             if candidate_mode == "all":
                 checked = {w for w in own if len(w) >= 2 and not w.isdecimal()} or own
-            hits = sum(_form_hit(w, words, ru_prefixes, short_ru) for w in checked)
+            # Прошлый предмет только дополняет новое совпадение, не заменяет его.
+            if confirmed_subject and not any(_form_hit(w, *current) for w in checked):
+                continue
+            hits = sum(_form_hit(w, *combined) for w in checked)
             required = len(checked) if candidate_mode == "complete" else min(2, len(checked))
             if checked and hits >= required:
                 matches.append(row)
