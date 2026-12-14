@@ -90,3 +90,67 @@ async def test_whole_year_from_quarter_axis_is_not_a_sum_by_default(router, mode
         assert snap.values["satisfactory"] is False
         assert "row_year_duration_unconfirmed" in snap.values["gaps"]
         assert not snap.values["citations"]
+
+
+@pytest.mark.parametrize("router", [False, True])
+@pytest.mark.parametrize("mode", ["cumulative", "flow"])
+@pytest.mark.parametrize("aspect", ["value_and_cells", "value_and_formula"])
+async def test_proven_total_keeps_requested_sources_or_formula_gap(router, mode, aspect):
+    class SourceBasis(YearBasis):
+        async def choose(self, state, criteria, **kwargs):
+            if {"values", "structure", "reading"} <= criteria.keys():
+                return Choice("structure", {"structure": .98})
+            if aspect in criteria:
+                return Choice(aspect, {aspect: .98})
+            return await super().choose(state, criteria, **kwargs)
+
+    p = _parsed(mode, reverse=True)
+    ranker = SourceBasis(mode)
+    if router:
+        ranker.push_route("row")
+    suffix = "и из каких ячеек она получена" if aspect == "value_and_cells" else "и формулу"
+    snap = await _ask(
+        _graph(ranker, parser=p, router=router),
+        f"Покажи значение суммы поступлений за весь 2035 год {suffix} на листе «Склад»?",
+    )
+    s = snap.values
+    assert "64 тыс. руб." in s["draft"]
+    addresses = {"P8"} if mode == "cumulative" else {"M23", "N23", "O23", "P23"}
+    assert {c["cell"].split("!")[-1] for c in s["citations"]} == addresses
+    if aspect == "value_and_cells":
+        assert s["satisfactory"] is True
+        assert all(f"Склад!{cell}" in s["draft"] for cell in addresses)
+    else:
+        assert s["satisfactory"] is False
+        assert "row_formula_unconfirmed" in s["gaps"]
+
+
+@pytest.mark.parametrize("router", [False, True])
+async def test_annual_sum_does_not_replace_requested_condition(router):
+    p = _parsed("flow", reverse=False)
+    ranker = YearBasis("flow")
+    if router:
+        ranker.push_route("row")
+    snap = await _ask(
+        _graph(ranker, parser=p, router=router),
+        "Какая сумма поступлений за весь 2035 год и когда поступления больше 25 тыс. руб. "
+        "на листе «Склад»?",
+    )
+    assert snap.values["satisfactory"] is False
+    assert "row_year_compound_unresolved" in snap.values["gaps"]
+    assert not p.observation_calls
+
+
+@pytest.mark.parametrize("router", [False, True])
+async def test_explicit_quarter_still_reads_its_cell(router):
+    p = _parsed("flow", reverse=False)
+    p.rows["job-1"] = p.rows["job-1"][:1]
+    ranker = YearBasis("none")
+    if router:
+        ranker.push_route("row")
+    snap = await _ask(
+        _graph(ranker, parser=p, router=router),
+        "Покажи поступления за 1 квартал 2035 года на листе «Склад».",
+    )
+    assert snap.values["satisfactory"] is True
+    assert {c["cell"].split("!")[-1] for c in snap.values["citations"]} == {"M23"}

@@ -3964,26 +3964,33 @@ def build_graph(
     def _annual_unresolved(
         messages: list[dict[str, Any]], *, steps: list[dict[str, Any]],
         job_id: str, book_name: str, evidence: list[dict[str, Any]], reason: str,
+        missing: tuple[tuple[str, str], ...] = (),
     ) -> PathResult:
-        logger.info("row year total stopped reason=%s", reason)
-        return _spoken(
-            messages,
+        logger.info("row year total stopped reason=%s obligations=%d", reason, len(missing))
+        text = (
             "Не могу подтвердить итог за год по квартальным точкам. "
-            "Уточните, это отдельные кварталы или накопленные значения.",
+            "Уточните, это отдельные кварталы или накопленные значения."
+        )
+        return _spoken(
+            messages, "\n\n".join([text, *(note for _, note in missing)]),
             steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
-            gaps=["row_year_duration_unconfirmed"],
+            gaps=["row_year_duration_unconfirmed", *(gap for gap, _ in missing)],
         )
 
 
     async def _annual_quarter_total(
         rows: list[dict[str, Any]], catalog: list[dict[str, Any]], messages: list[dict[str, Any]],
         *, year: str, axes: list[dict[str, Any]], question: str, steps: list[dict[str, Any]],
-        job_id: str, book_name: str, evidence: list[dict[str, Any]],
+        job_id: str, book_name: str, evidence: list[dict[str, Any]], exact_cells: bool,
+        missing: tuple[tuple[str, str], ...],
     ) -> PathResult:
         def unresolved(reason: str) -> PathResult:
+            source_gap = (
+                ("row_sources_unconfirmed", "Ячейки, образующие годовой итог, не подтверждены."),
+            ) if exact_cells else ()
             return _annual_unresolved(
                 messages, steps=steps, job_id=job_id, book_name=book_name,
-                evidence=evidence, reason=reason,
+                evidence=evidence, reason=reason, missing=missing + source_gap,
             )
 
         names = {row.get("label") for row in rows}
@@ -4073,10 +4080,21 @@ def build_graph(
             value = str(points[0]["value"])
         text = f"Итог за {year}: {value} {unit.rstrip('.')}."
         rendered = f"{text}\n\n{_values_table(points)}"
-        logger.info("row year total confirmed basis=%s observations=%d", choice.key, len(points))
+        if exact_cells:
+            # Это ячейки подтверждённого итога, не все предшественники квартальной формулы.
+            addresses = [f"{sheet}!{point['source']['cell']}" for point in points]
+            rendered += f"\n\nЯчейки для итога: {', '.join(addresses)}."
+            calculations.append(literals_calculation(addresses))
+        if missing:
+            rendered += "\n\n" + "\n".join(note for _, note in missing)
+        logger.info(
+            "row year total confirmed basis=%s observations=%d sources=%s gaps=%d",
+            choice.key, len(points), exact_cells, len(missing),
+        )
         reply = _spoken(
             messages, rendered, steps=next_steps, job_id=job_id, book_name=book_name,
             evidence=[*evidence, *points], calculations=calculations,
+            gaps=[gap for gap, _ in missing],
         )
         key = str(chosen["row_key"])
         periods = [str(x["period_id"]) for x in points]
@@ -4108,6 +4126,8 @@ def build_graph(
         read_failures: list[tuple[str, list[str], str]] | None = None,
         continuation_periods: list[str] | None = None,
         scoped_row_periods: dict[str, list[str]] | None = None,
+        annual_catalog: list[dict[str, Any]] | None = None,
+        annual_extra_parts: bool = False,
     ) -> PathResult:
         question, ref_reply, ref_gaps = (
             (question, "", []) if continuation_periods else reference_periods(
@@ -4157,11 +4177,55 @@ def build_graph(
                 )
         period_text = period_question(question, subjects)
         asks_period = await _asks_period(period_text, job_id) or bool(scope.keys)
-        year, _ = await _annual_quarter_year(question, rows, job_id, operation)
-        if year and aspect == "values":
+        year, axes = await _annual_quarter_year(question, rows, job_id, operation)
+        if year:
+            logger.info("row year total guard aspect=%s", aspect)
+            # Один шлюз до формирования рядов и вызова answer_ask: вид вывода,
+            # в том числе fallback со структуры на значения, не меняет базу суммы.
+            exact_cells = aspect == "value_and_cells" or wants_value_and_cells(question, subjects)
+            formula = (
+                aspect in {"formula", "value_and_formula"}
+                or wants_value_and_formula(question, subjects)
+            )
+            missing: list[tuple[str, str]] = []
+            if formula:
+                missing.append((
+                    "row_formula_unconfirmed", "Формула самого годового итога не подтверждена.",
+                ))
+            if aspect == "adjustments":
+                missing.append((
+                    "aspect_empty:adjustments", "Изменения формулы итога не подтверждены.",
+                ))
+            compound = (
+                annual_extra_parts or bool(scoped_row_periods or continuation_periods)
+                or bool(plan.operations or plan.condition or scope.gaps)
+                or plan.aggregates != [KIND_SUM]
+            )
+            if compound:
+                missing.extend((gap, "Запрошенное ограничение по периоду не подтверждено.")
+                               for gap in scope.gaps)
+                missing.append((
+                    "row_year_compound_unresolved",
+                    "Не подтверждены дополнительные части, ограничения или операции этого итога.",
+                ))
+            value_requested = aspect in {"values", "value_and_formula", "value_and_cells"}
+            if not compound and annual_catalog is not None and value_requested:
+                return await _annual_quarter_total(
+                    rows, annual_catalog, messages, year=year, axes=axes, question=question,
+                    steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+                    exact_cells=exact_cells, missing=tuple(missing),
+                )
+            if exact_cells:
+                missing.append((
+                    "row_sources_unconfirmed", "Ячейки, образующие годовой итог, не подтверждены.",
+                ))
+            if not value_requested and not missing:
+                missing.append(("row_aspect_unmet", "Запрошенные детали итога не подтверждены."))
             return _annual_unresolved(
-                messages, steps=steps, job_id=job_id, book_name=book_name,
-                evidence=evidence, reason=_reason("no", "bound", "formula", "basis"),
+                messages, steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+                reason=_reason("compound" if compound else "display" if not value_requested
+                               else "basis"),
+                missing=tuple(missing),
             )
         series_by_row: dict[str, list[tuple[str, str | None]]] = {}
         raw: list[dict[str, Any]] = []
@@ -5418,12 +5482,6 @@ def build_graph(
             )
             traced["plan_required"] = [{"path": "trace"}]
             return traced
-        year, axes = await _annual_quarter_year(question, matched, job_id, _route_operation(state))
-        if year and aspect == "values" and not planned_row_parts:
-            return await _annual_quarter_total(
-                matched, catalog, messages, year=year, axes=axes, question=question,
-                steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
-            )
         plan_items: list[dict[str, Any]] = []
         turn_plan = TurnPlan.from_state(state.get("plan"))
         row_parts = {
@@ -5509,6 +5567,8 @@ def build_graph(
             read_failures=read_failures,
             continuation_periods=state.get("_continuation_periods"),
             scoped_row_periods=scoped,
+            annual_catalog=catalog,
+            annual_extra_parts=bool(planned_row_parts or (turn_plan and len(turn_plan.parts) > 1)),
         )
         for label, periods, reason in read_failures:
             if found_via == "mixed":
@@ -5518,13 +5578,13 @@ def build_graph(
                 note = f"Строку «{label}» не удалось прочитать за {', '.join(periods)}: {reason}."
                 labels = [label, *periods]
             read = first_with_note(read, messages, note, f"rows_read_failed:{label}", labels=labels)
-        read["plan_items"] = plan_items
-        read["plan_required"] = [*request_items, *plan_required] or [
+        read.setdefault("plan_items", plan_items)
+        read.setdefault("plan_required", [*request_items, *plan_required] or [
             {"path": "scalar" if aspect == "values" else "early"}
-        ]
+        ])
         # Явный признак для прошлого хода (``model_node`` его забирает): подпись первой строки.
         # Только для прочитанной строки: «не нашёл» (row_empty) для прошлого хода не строка.
-        if "row_empty" not in (read.get("gaps") or []):
+        if not {"row_empty", "row_year_duration_unconfirmed"} & set(read.get("gaps") or []):
             read["row_label"] = str(matched[0].get("label") or "").strip()
         return read
 
