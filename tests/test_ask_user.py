@@ -221,7 +221,7 @@ async def test_the_exact_label_picks_the_option() -> None:
 async def test_another_text_becomes_a_new_question() -> None:
     fas = _fas()
     ranker = _ranker().push("books", BOOKS).push_metric("dscr", DSCR, kind="other")
-    model = _row_miss().push_text("Привет.")
+    model = ScriptedModel().push_text("Привет.")
     graph = _graph(fas, ranker, model)
     await _ask(graph)
     snap = await _reply(graph, "Привет")
