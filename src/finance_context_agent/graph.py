@@ -185,6 +185,7 @@ from finance_context_agent.periods import (
     YEAR,
     bind_short_years,
     calendar_years_in_question,
+    narrow_period_focus,
     period_mentions,
     period_pair_role,
     period_spans,
@@ -10586,6 +10587,10 @@ def build_graph(
                             )
                         question = bound
                         state = {**state, "_period_bound_question": bound}
+                    focused = narrow_period_focus(question)
+                    if focused != question:
+                        question = focused
+                        state = {**state, "_period_bound_question": focused}
 
                 if (
                     not router_on and ranker is not None and job_id

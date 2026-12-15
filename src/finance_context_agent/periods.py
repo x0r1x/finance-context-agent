@@ -756,6 +756,45 @@ def bind_short_years(
     return text
 
 
+
+# «Только» непосредственно относится к формальному перечню периодов, не к показателю.
+_PERIOD_FOCUS = re.compile(r"(?<!\w)только\s+(?:(?:за|в)\s+)?", re.IGNORECASE)
+_FOCUS_LINK = re.compile(r"\s*(?:год(?:а|у|е|ом)?|г\.?)?\s*,?\s*(?:но\s+)?", re.IGNORECASE)
+_FOCUS_LIST = re.compile(r"\s*(?:,\s*(?:и\s+)?|и\s+)", re.IGNORECASE)
+
+
+def narrow_period_focus(text: str) -> str:
+    """Отделить год-контекст от явно ограниченного перечня его кварталов."""
+    masked = _period_input(text)
+    for quote in re.finditer(r'"[^"]*"|«[^»]*»', masked):
+        masked = _blanked(masked, *quote.span())
+    markers = list(_PERIOD_FOCUS.finditer(masked))
+    spans = period_spans(masked)
+    if len(markers) != 1 or len(spans) < 2:
+        return text
+    focus = markers[0]
+    (year, start, end), *limited = spans
+    if not re.fullmatch(YEAR, year) or not _FOCUS_LINK.fullmatch(masked[end:focus.start()]):
+        return text
+    if focus.end() != limited[0][1]:
+        return text
+    previous = None
+    for key, left, right in limited:
+        formal = re.fullmatch(rf"{year}Q[1-4]", key, re.IGNORECASE)
+        if formal is None and not any(
+            mention.kind == "quarter" and mention.key.startswith(year)
+            for mention in period_mentions(masked[left:right])
+        ):
+            return text
+        if previous is not None and left != previous[0] and not _FOCUS_LIST.fullmatch(
+            masked[previous[1]:left]
+        ):
+            return text
+        previous = (left, right)
+    prefix = re.search(r"(?<!\w)(?:за|в)\s+$", masked[:start], re.IGNORECASE)
+    _logger.info("period focus resolved context=year grain=quarter count=%d", len(limited))
+    return _blanked(text, prefix.start() if prefix else start, focus.start())
+
 def period_spans(folded: str) -> list[tuple[str, int, int]]:
     """Годы, кварталы и диапазоны лет в тексте: ``(текст, начало, конец)`` в порядке текста.
 
