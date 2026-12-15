@@ -1441,9 +1441,24 @@ def build_graph(
             # Операция над рядом показателя (изменение между двумя периодами): тот же расчёт, что
             # у строки; доля и разность двух показателей считаются путём строк.
             op_series, _op_reasons = _ask_series(rows, shown, targets, unconfirmed, metric)
-            if OP_CHANGE_POINTS in plan.operations and len(op_series) == len(targets) == 2:
-                if period_pair_role(period_text, period_spans(period_text)) == "compared":
-                    op_series.reverse()
+            if OP_CHANGE_POINTS in plan.operations and len(op_series) == 2:
+                spans = period_spans(period_text)
+                labels = [span[0] for span in spans]
+                if len(spans) == 1:
+                    labels = year_ranges(period_text)[0]
+                by_target = {_period_key(label): ids for label, ids in targets}
+                ids = [by_target.get(_period_key(label), []) for label in labels]
+                series_by_period = dict(op_series)
+                occurrences = Counter(str(row.get("period_id")) for row in shown)
+                if (len(ids) == 2 and all(len(group) == 1 for group in ids)
+                        and {group[0] for group in ids} == set(series_by_period)
+                        and all(occurrences[period] <= 1 for period in series_by_period)):
+                    op_series = [(group[0], series_by_period[group[0]]) for group in ids]
+                    if period_pair_role(period_text, spans) == "compared":
+                        op_series.reverse()
+                else:
+                    logger.info("metric points skipped reason=period_roles metric=%s", metric)
+                    op_series = []
             done_op = operation_outcome(
                 plan.operations, [metric], {metric: op_series}, {}, _rounded_value,
                 points_units={metric: points_unit},

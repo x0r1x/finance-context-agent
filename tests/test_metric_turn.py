@@ -780,3 +780,38 @@ async def test_a_missing_concept_with_digits_in_its_name_is_not_a_number_without
     snap = await _turn(_graph(_fas(analysis), _ranker()), QUESTION)
     assert "CFADS 2024" in snap.values["draft"]
     assert snap.values["gaps"] == ["missing_input:CFADS 2024"]
+
+
+@pytest.mark.parametrize("router", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(("periods", "delta"), [
+    ("2016 к 2015", "+5.00"),
+    ("2015 к 2016", "-5.00"),
+    ("с 2015 по 2016", "+5.00"),
+    ("2017 к 2015", None),
+])
+async def test_metric_points_follow_period_roles_not_wire_order(router, reverse, periods, delta):
+    ratios = [
+        _ratio("2015", 0.51),
+        _ratio("2016", 0.56, cell_ids=["Outputs!V14", "Outputs!V22"]),
+    ]
+    if reverse:
+        ratios.reverse()
+    analysis = _analysis(ratios)
+    analysis["citations"] += [
+        _citation("Outputs!V14", "56", "2016"), _citation("Outputs!V22", "100", "2016"),
+    ]
+    fas = _fas(analysis).add_metric("dscr", unit="ratio")
+    graph = build_graph(
+        _book(), ScriptedModel(), InMemorySaver(), Settings(_env_file=None, router_enabled=router),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
+        ranker=(FakeRanker().push("books", BOOKS).push_route("metric", metric="dscr")
+                if router else _ranker()), fas=fas,
+    )
+    snap = await _turn(graph, f"На сколько процентных пунктов изменился DSCR {periods}?")
+    if delta is None:
+        assert not snap.values["satisfactory"] and snap.values["gaps"]
+        assert "изменение" not in snap.values["draft"]
+    else:
+        assert snap.values["satisfactory"] is True, snap.values["draft"]
+        assert f"{delta} п.п." in snap.values["draft"]
