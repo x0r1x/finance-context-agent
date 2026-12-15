@@ -239,4 +239,3 @@ async def test_whole_label_is_verified_before_calendar_decoys_in_a_large_catalog
     assert ranker.path == (["verify_target", "menu"] if reject else ["verify_target"])
     assert answer["satisfactory"] is not reject
     assert {x["cell"] for x in answer["citations"]} == (set() if reject else {"B3"})
-
