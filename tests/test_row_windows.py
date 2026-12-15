@@ -207,6 +207,8 @@ async def test_whole_label_is_verified_before_calendar_decoys_in_a_large_catalog
     ] + [
         catalog_row("wrong", "Отгрузки на конец периода", sheet="Груз",
                     axis=["periods"], kind="fact"),
+        catalog_row("another", "Резервы на конец периода", sheet="Груз",
+                    axis=["periods"], kind="fact"),
         catalog_row("item", "Расчётные остатки", sheet="Груз",
                     axis=["periods"], kind="fact"),
     ]
@@ -234,8 +236,12 @@ async def test_whole_label_is_verified_before_calendar_decoys_in_a_large_catalog
     ranker = ChoiceLog()
     if router:
         ranker.push_route("row")
-    graph = _graph(parser, ScriptedModel(), ranker, Settings(router_enabled=router))
+    model = ScriptedModel()
+    if reject:
+        model.push_text("")
+    graph = _graph(parser, model, ranker, Settings(router_enabled=router))
     answer = (await _turn(graph, "Расчётн остатки на конец 3 квартала 2028?")).values
+    assert len(model.seen) == int(reject)
     assert ranker.path == (["verify_target", "menu"] if reject else ["verify_target"])
     assert answer["satisfactory"] is not reject
     assert {x["cell"] for x in answer["citations"]} == (set() if reject else {"B3"})
