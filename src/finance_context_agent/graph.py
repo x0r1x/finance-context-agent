@@ -187,6 +187,8 @@ from finance_context_agent.period_ask import (
 from finance_context_agent.periods import (
     PERIOD_TOKEN,
     YEAR,
+    allowed_annual_keys,
+    annual_exclusion_scope,
     bind_short_years,
     calendar_years_in_question,
     exclusion_spans,
@@ -11448,12 +11450,14 @@ def build_graph(
                     "unclear": "Не могу подтвердить, что нужен готовый годовой коэффициент.",
                 }
                 formal = plan_ask(question, [family])
+                period_query, excluded_years, excluded_subyear = annual_exclusion_scope(question)
+                requested_periods = periods_of(period_query)
                 if continuing:
                     operation = previous["operation"]
                 elif (
                     formal.aggregates in ([KIND_ARGMIN], [KIND_MIN]) and not formal.operations
                     and not formal.condition and not formal.reply
-                    and coefficient.annual_keys(periods_of(question), True)
+                    and coefficient.annual_keys(requested_periods, True)
                 ):
                     operation = "minimum"
                     logger.info("coefficient operation outcome=minimum source=formal")
@@ -11471,7 +11475,7 @@ def build_graph(
                         "coefficient_variant_unresolved",
                     )
                 keys = list(previous["keys"]) if continuing else coefficient.annual_keys(
-                    periods_of(question), operation == "minimum",
+                    requested_periods, operation == "minimum",
                 )
                 if not keys:
                     logger.info("coefficient period outcome=unbound")
@@ -11479,6 +11483,20 @@ def build_graph(
                         "Укажите год или полный диапазон лет для этого коэффициента.",
                         "coefficient_series_unproven",
                     )
+                if excluded_years or excluded_subyear:
+                    allowed = (
+                        None if excluded_subyear else allowed_annual_keys(keys, excluded_years)
+                    )
+                    if allowed is None:
+                        logger.info("coefficient period exclusion unresolved grain=%s",
+                                    "subyear" if excluded_subyear else "year")
+                        return incomplete(
+                            "Уточните, какие годы оставить в расчёте.",
+                            "period_exclusion_not_applied",
+                        )
+                    logger.info("coefficient period exclusion applied years=%d excluded=%d",
+                                len(allowed), len(keys) - len(allowed))
+                    keys = allowed
                 stage = "variant"
                 signed = coefficient.signed_conditions(question)
                 if signed:
@@ -11867,8 +11885,13 @@ def build_graph(
         winners = sorted(year for year, value in values.items() if value == val)
         rendered = format(val, "f")
         years_text = ", ".join(winners)
+        window = (
+            f"{keys[0]}–{keys[-1]}"
+            if len(keys) > 1 and int(keys[-1]) - int(keys[0]) + 1 == len(keys)
+            else ", ".join(keys)
+        )
         line = (
-            f"{variant.title}\nМинимум за {keys[0]}–{keys[-1]}: {rendered} раз "
+            f"{variant.title}\nМинимум за {window}: {rendered} раз "
             f"(год: {years_text})."
             if operation == "minimum"
             else f"{variant.title}\nЗа {years_text}: {rendered} раз."

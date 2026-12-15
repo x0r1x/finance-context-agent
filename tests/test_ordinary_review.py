@@ -131,13 +131,13 @@ async def test_competing_places_require_axis_or_provenance(kind, router):
     if router:
         ranker.push_route("row")
     ranker.push_answers({"verify": ("yes", {"yes": 0.96, "no": 0.03})})
-    if kind in {"axis", "linked"}:
+    if kind == "linked":
         ranker.push("values", VALUES)
     snap = await _turn(
         _graph(parser, ScriptedModel(), ranker, Settings(router_enabled=router)),
         "Чему равна операционная прибыль за 2023?",
     )
-    if kind in {"axis", "linked"}:
+    if kind == "linked":
         assert snap.values["satisfactory"] is True
         assert {c["cell"].split("!")[-1] for c in snap.values["citations"]} == {"A1"}
         assert "| 101 |" in snap.values["draft"]

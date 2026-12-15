@@ -541,6 +541,56 @@ def exclusion_spans(text: str) -> list[tuple[int, int]]:
     return merged
 
 
+
+# Привязка исключения делается к уже подтверждённому годовому окну.
+# Именованное ограничение на показатель («без дофинансирования») не год.
+_ANNUAL_EXCLUSION = re.compile(
+    rf"(?:{_EXCLUSION_WORDS.pattern}|(?<!\w)(?:без|не)(?!\w))\s+"
+    rf"(?:(?P<year>{YEAR})(?![\w/.-])(?:\s+(?:год\w*|г\.(?!\w)))?"
+    rf"|(?P<ordinal>[\w-]+(?:\s+и\s+[\w-]+)*)\s+(?:год\w*|лет)(?!\w))",
+    re.IGNORECASE,
+)
+
+
+def annual_exclusion_scope(text: str) -> tuple[str, tuple[str, ...], bool]:
+    """Положительные даты, исключения на годовой оси и конфликт с более мелким зерном."""
+    masked = _period_input(text)
+    for quote in re.finditer(r'"[^"]*"|«[^»]*»', masked):
+        masked = _blanked(masked, *quote.span())
+    conflict = bool(exclusion_spans(masked))
+    positive = text
+    selectors = []
+    for match in _ANNUAL_EXCLUSION.finditer(masked):
+        positive = _blanked(positive, *match.span())
+        if match["year"]:
+            selectors.append(match["year"])
+        else:
+            selectors.extend(re.split(r"\s+и\s+", match["ordinal"].casefold()))
+    return positive, tuple(selectors), conflict
+
+
+def allowed_annual_keys(keys: list[str], selectors: tuple[str, ...]) -> list[str] | None:
+    """Результат не расширяет исходное окно; неизвестное или пустое окно не публикуется."""
+    dropped: set[str] = set()
+    for selector in selectors:
+        if re.fullmatch(YEAR, selector):
+            if selector not in keys:
+                return None
+            dropped.add(selector)
+            continue
+        if selector.startswith("последн"):
+            index = len(keys) - 1
+        elif numeric := re.fullmatch(r"([1-9]\d?)" + _ORDINAL_END, selector):
+            index = int(numeric[1]) - 1
+        elif re.fullmatch(_NUM["quarter"], selector, re.IGNORECASE):
+            index = _number_of(selector) - 1
+        else:
+            return None
+        if not 0 <= index < len(keys):
+            return None
+        dropped.add(keys[index])
+    return [key for key in keys if key not in dropped] or None
+
 def blank_quarter_lists(text: str) -> str:
     """Текст без перечней кварталов и полугодий года (длина та же): их ключи уже взяты."""
     for pattern in (_QUARTER_LIST, _HALF):
