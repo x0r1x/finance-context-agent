@@ -187,3 +187,34 @@ async def test_annual_aliases_and_exclusions_never_sum_unproved_periods(
         assert s["satisfactory"] is True
         assert "64 тыс. руб." in s["draft"]
         assert {c["cell"].split("!")[-1] for c in s["citations"]} == expected
+
+@pytest.mark.parametrize("router", [False, True])
+@pytest.mark.parametrize("window", [
+    "с 2035Q2 по 2035Q4",
+    "с 2034Q4 по 2035Q2",
+    "за 2035 год и 2035Q2",
+])
+async def test_quarter_range_not_supported_cannot_sum_endpoints(router, window):
+    parser = _parsed("flow", reverse=True)
+    ranker = YearBasis("flow")
+    if router:
+        ranker.push_route("row")
+    snap = await _ask(
+        _graph(ranker, parser=parser, router=router),
+        f"Какая сумма поступлений {window} на листе «Склад»?",
+    )
+    s = snap.values
+    assert s["satisfactory"] is False
+    assert "row_year_duration_unconfirmed" in s["gaps"]
+    assert not s["citations"]
+
+
+async def test_two_separately_named_quarters_are_not_a_continuous_range():
+    parser = _parsed("flow", reverse=False)
+    parser.rows["job-1"] = parser.rows["job-1"][:1]
+    snap = await _ask(
+        _graph(YearBasis("none"), parser=parser, router=False),
+        "Какая сумма поступлений за 2035Q2 и 2035Q4 на листе «Склад»?",
+    )
+    assert snap.values["satisfactory"] is True
+    assert {c["cell"].split("!")[-1] for c in snap.values["citations"]} == {"N23", "P23"}

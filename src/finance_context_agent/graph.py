@@ -4161,33 +4161,42 @@ def build_graph(
 
     async def _annual_quarter_year(
         question: str, rows: list[dict[str, Any]], job_id: str, operation: str,
-    ) -> tuple[str, list[dict[str, Any]], bool]:
+    ) -> tuple[str, list[dict[str, Any]], str]:
         labels = [str(row.get("label") or "") for row in rows]
         plan = plan_ask(question, labels, operation)
         written = period_question(question, labels)
         spans = period_spans(written)
         if KIND_SUM not in plan.aggregates or not spans:
-            return "", [], False
+            return "", [], ""
         keys = {key for key, _, _ in spans}
+        annual = sorted(key for key in keys if re.fullmatch(YEAR, key))
         year = ""
-        quarter_range = False
-        if len(keys) == 1 and re.fullmatch(YEAR, next(iter(keys))):
-            year = next(iter(keys))
-        elif len(spans) == 2:
-            (first, _, end), (last, last_start, _) = spans
-            first, last = first.upper(), last.upper()
-            if (
-                re.fullmatch(rf"{YEAR}Q1", first) and last == f"{first[:4]}Q4"
-                and re.fullmatch(r"\s*(?:по|до|[-–—])\s*", written[end:last_start])
-            ):
-                year, quarter_range = first[:4], True
+        window = ""
+        if annual:
+            year = annual[0]
+            if len(keys) != 1:
+                window = "unsupported"
+        else:
+            for (first, _, end), (last, last_start, _) in zip(spans[:-1], spans[1:], strict=True):
+                first, last = first.upper(), last.upper()
+                if not (
+                    re.fullmatch(rf"{YEAR}Q[1-4]", first)
+                    and re.fullmatch(rf"{YEAR}Q[1-4]", last)
+                    and re.fullmatch(r"\s*(?:по|до|[-–—])\s*", written[end:last_start])
+                ):
+                    continue
+                year = first[:4]
+                window = "full_quarters" if (
+                    len(spans) == 2 and first == f"{year}Q1" and last == f"{year}Q4"
+                ) else "unsupported"
+                break
         if not year:
-            return "", [], False
+            return "", [], ""
         axes = await _book_axes(job_id)
         owned = {axis for row in rows for axis in row.get("axis_ids") or ()}
         if not any(a.get("id") in owned and a.get("grain") == "quarter" for a in axes):
-            return "", [], False
-        return year, axes, quarter_range
+            return "", [], ""
+        return year, axes, window
 
 
     def _annual_unresolved(
@@ -4451,7 +4460,7 @@ def build_graph(
                 )
         period_text = period_question(question, subjects)
         asks_period = await _asks_period(period_text, job_id) or bool(scope.keys)
-        year, axes, quarter_range = await _annual_quarter_year(question, rows, job_id, operation)
+        year, axes, annual_window = await _annual_quarter_year(question, rows, job_id, operation)
         if year:
             logger.info("row year total guard aspect=%s", aspect)
             # Один шлюз до формирования рядов и вызова answer_ask: вид вывода,
@@ -4474,6 +4483,7 @@ def build_graph(
                 annual_extra_parts or bool(scoped_row_periods or continuation_periods)
                 or bool(plan.operations or plan.condition or scope.gaps)
                 or bool(scope.excluded_keys or exclusion_spans(operators))
+                or annual_window == "unsupported"
                 or plan.aggregates != [KIND_SUM]
             )
             if compound:
@@ -4488,7 +4498,8 @@ def build_graph(
                 return await _annual_quarter_total(
                     rows, annual_catalog, messages, year=year, axes=axes, question=question,
                     steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
-                    exact_cells=exact_cells, missing=tuple(missing), quarter_range=quarter_range,
+                    exact_cells=exact_cells, missing=tuple(missing),
+                    quarter_range=annual_window == "full_quarters",
                 )
             if exact_cells:
                 missing.append((
@@ -6423,7 +6434,7 @@ def build_graph(
         }) == 1
         annual_year, _, _ = await _annual_quarter_year(
             question, matched, job_id, _route_operation(state),
-        ) if duplicate_places else ("", [], False)
+        ) if duplicate_places else ("", [], "")
         if duplicate_places and not annual_year:
             label = str(matched[0].get("label") or "")
             text = period_question(question, [label])
