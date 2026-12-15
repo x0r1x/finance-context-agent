@@ -55,6 +55,8 @@ def _app(
     settings: Settings | None = None,
     registry: Any = None,
     openwebui: Any = None,
+    *,
+    ranker: Any = None,
 ):
     """Приложение для тестов. По умолчанию авторизация выключена: клиент и пользователь local.
 
@@ -65,7 +67,7 @@ def _app(
         registry = MemoryBookRegistry(
             {owner_key("local", "local"): [job["job_id"] for job in parser.jobs]}
         )
-    graph = build_graph(parser, model, InMemorySaver(), settings, registry=registry)
+    graph = build_graph(parser, model, InMemorySaver(), settings, registry=registry, ranker=ranker)
     app = create_app(
         settings,
         graph=graph,

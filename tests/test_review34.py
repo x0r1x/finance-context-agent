@@ -24,7 +24,7 @@ from tests.test_router import _graph as router_graph
 from tests.test_router import _ranker as router_ranker
 from tests.test_router import _reply as router_reply
 from tests.test_row_aspect_empty import BOOKS, _context, _fact, _gaps
-from tests.test_row_meaning import _hotel, _pick, _ranker, _verify
+from tests.test_row_meaning import _hotel, _ranker, _verify
 
 _VALUES = {"values": 0.95, "structure": 0.03, "reading": 0.02}
 
@@ -139,25 +139,17 @@ async def test_the_review_example_below_the_floor_is_still_absent() -> None:
     assert _gaps(snap) == ["row_absent"]
 
 
-async def test_a_losing_part_of_a_long_catalog_is_asked_too() -> None:
-    # Вторая точка ревью: подпись проиграла свою часть каталога, лидер второго запроса — другая.
+async def test_a_candidate_from_a_large_catalog_still_asks_when_verification_is_unsure() -> None:
     parser = FakeParser()
-    rows = [_fact(f"k{i}", f"Line item {i} total") for i in range(30)]
-    rows.append(_fact("occ", "Occupancy rate"))
+    rows = [_fact(f"k{i}", f"Archive item {i} total") for i in range(650)]
+    rows.append(_fact("occ", "Расчётная загрузка номеров"))
     parser.rows["job-1"] = rows
-    parser.context = _context("occ", "Occupancy rate", "71")
-    ranker = FakeRanker().push("books", BOOKS)
-    ranker.push_answers(
-        {
-            "row_1": ("Line item 0 total", {"Line item 0 total": 0.6}),
-            "row_2": ("Occupancy rate", {"Occupancy rate": 0.7}),
-        }
+    ranker = FakeRanker().push("books", BOOKS).push_answers(_verify(0.3))
+    snap = await _turn(
+        rules_graph(parser, ScriptedModel(), ranker), "Какая величина у расчётной загрузки номеров?"
     )
-    ranker.push_answers(_pick("Line item 0 total"))
-    ranker.push_answers(_verify(0.3))
-    snap = await _turn(rules_graph(parser, ScriptedModel(), ranker), "загрузка отеля")
     assert snap.next == ("ask_user",)
-    assert "Line item 0 total" in snap.values["user_question"]
+    assert "Расчётная загрузка номеров" in snap.values["user_question"]
     assert snap.values["citations"] == []
 
 

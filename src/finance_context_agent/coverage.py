@@ -80,6 +80,7 @@ GAP_KINDS: dict[str, str] = {
     **_kinds(WHAT_OPERATION, """
         operation_negative_base operation_no_common_period operation_not_computed
         operation_operands_missing operation_periods operation_subjects
+        row_year_duration_unconfirmed row_year_compound_unresolved
         operation_units_differ operation_value_missing operation_zero_base operation_periods_cut
         operation_first_condition operation_first_unverified operation_base_unclear
         operation_roles_unverified"""),
@@ -103,7 +104,8 @@ GAP_KINDS: dict[str, str] = {
     **_kinds(SUBJECT, """
         row_empty row_value_uncached
         input_value_missing input_value_ambiguous input_values_incomplete
-        row_not_found row_choice_capacity row_absent row_needs_input row_places
+        row_not_found row_choice_capacity row_candidates_empty row_candidates_unconfirmed
+        row_absent row_needs_input row_places
         row_place_missing row_formula_missing row_aspect_unmet
         row_observation_missing row_fallback metric_failed metric_needs_input missing_input
         not_computed recompute_failed recompute_pending recompute_unchecked

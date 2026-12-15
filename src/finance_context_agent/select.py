@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+import unicodedata
+from typing import Any, Literal
 
 from finance_context_agent.intake import EXCEL_EXTENSIONS
 
@@ -150,10 +151,64 @@ def _stems(text: str) -> set[str]:
     return {word[:_STEM] for word in re.findall(r"[^\W_]+", text.casefold()) if len(word) >= 3}
 
 
-def rows_for_phrase(phrase: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _candidate_words(text: str) -> set[str]:
+    folded = unicodedata.normalize("NFKC", text).casefold().replace("ё", "е")
+    return set(re.findall(r"[^\W_]+", folded))
+
+
+def _form_hit(word: str, words: set[str], ru_prefixes: set[str], short_ru: set[str]) -> bool:
+    if word in words:
+        return True
+    if len(word) < 3 or not all("а" <= c <= "я" for c in word):
+        return False
+    # shortcut: общий префикс из 3–4 букв допускает разные окончания, но не подтверждает
+    # строку и не ловит нерегулярные формы вроде «человек/люди». Если замер покажет
+    # системные пропуски таких форм, заменяем эвристику проверенной лемматизацией.
+    if len(word) <= 4:
+        return word[:3] in ru_prefixes
+    return word[:4] in ru_prefixes or word[:3] in short_ru
+
+
+def rows_for_phrase(
+    phrase: str,
+    rows: list[dict[str, Any]],
+    *,
+    candidate_mode: Literal["all", "complete"] | None = None,
+    confirmed_subject: str = "",
+) -> list[dict[str, Any]]:
     """Строки, чья подпись целиком названа фразой с любыми падежами («ниже порога полного
     покрытия» — строка «Порог полного покрытия»). Подпись из двух основ и больше (одно слово
-    называет что угодно); из совпавших берутся самые длинные подписи."""
+    называет что угодно); из совпавших берутся самые длинные подписи. В режиме кандидатов
+    возвращаются все лексические подсказки для CLM, включая более короткие совпадения."""
+    if candidate_mode:
+        # Для меню не отбрасываем короткую подпись из-за соседней длинной. Подсказка по
+        # одному слову допустима только для однословной подписи; CLM всё равно её проверит.
+        def vocabulary(text: str) -> tuple[set[str], set[str], set[str]]:
+            words = _candidate_words(text)
+            russian = {w for w in words if len(w) >= 3 and all("а" <= c <= "я" for c in w)}
+            prefixes = {word[:n] for word in russian for n in (3, 4)}
+            return words, prefixes, {word[:3] for word in russian if len(word) <= 4}
+
+        current = vocabulary(phrase)
+        combined = vocabulary(f"{phrase} {confirmed_subject}") if confirmed_subject else current
+        matches = []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("hidden") is True or not _value_row(row):
+                continue
+            own = _candidate_words(str(row.get("label") or ""))
+            # Цифры и короткие коды различают полные подписи (1/10, A/B).
+            # Для первичного отбора достаточно общих слов семейства, без угадывания кода.
+            checked = own
+            if candidate_mode == "all":
+                checked = {w for w in own if len(w) >= 2 and not w.isdecimal()} or own
+            # Прошлый предмет только дополняет новое совпадение, не заменяет его.
+            if confirmed_subject and not any(_form_hit(w, *current) for w in checked):
+                continue
+            hits = sum(_form_hit(w, *combined) for w in checked)
+            required = len(checked) if candidate_mode == "complete" else min(2, len(checked))
+            if checked and hits >= required:
+                matches.append(row)
+        return matches
     wanted = _stems(phrase)
     found: list[tuple[int, dict[str, Any]]] = []
     for row in rows:

@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from string import Formatter
 from typing import Any, TypedDict
 
@@ -24,7 +24,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from redis.exceptions import RedisError
 
-from finance_context_agent.aggregates import SOURCE_BOOK
+from finance_context_agent.aggregates import KIND_SUM, SOURCE_BOOK
 from finance_context_agent.anchors import (
     Anchor,
     AnchorChoice,
@@ -33,6 +33,11 @@ from finance_context_agent.anchors import (
     month_named,
     period_phrases,
     strip_month_phrase,
+)
+from finance_context_agent.annual_rows import (
+    covers_quarters,
+    prove_quarter_pair,
+    year_quarter_keys,
 )
 from finance_context_agent.calculate import calculate
 from finance_context_agent.citations import (
@@ -177,6 +182,7 @@ from finance_context_agent.periods import (
     year_ranges,
 )
 from finance_context_agent.prior_context import (
+    CONFIRMED,
     Continuation,
     ReferenceChoice,
     ReferenceDemand,
@@ -3975,6 +3981,171 @@ def build_graph(
             proved[period] = frozenset(found)
         return proved
 
+    async def _annual_quarter_year(
+        question: str, rows: list[dict[str, Any]], job_id: str, operation: str,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        labels = [str(row.get("label") or "") for row in rows]
+        plan = plan_ask(question, labels, operation)
+        spans = period_spans(period_question(question, labels))
+        if (
+            KIND_SUM not in plan.aggregates or len(spans) != 1
+            or not re.fullmatch(YEAR, spans[0][0])
+        ):
+            return "", []
+        axes = await _book_axes(job_id)
+        owned = {axis for row in rows for axis in row.get("axis_ids") or ()}
+        if not any(a.get("id") in owned and a.get("grain") == "quarter" for a in axes):
+            return "", []
+        return spans[0][0], axes
+
+
+    def _annual_unresolved(
+        messages: list[dict[str, Any]], *, steps: list[dict[str, Any]],
+        job_id: str, book_name: str, evidence: list[dict[str, Any]], reason: str,
+        missing: tuple[tuple[str, str], ...] = (),
+    ) -> PathResult:
+        logger.info("row year total stopped reason=%s obligations=%d", reason, len(missing))
+        text = (
+            "Не могу подтвердить итог за год по квартальным точкам. "
+            "Уточните, это отдельные кварталы или накопленные значения."
+        )
+        return _spoken(
+            messages, "\n\n".join([text, *(note for _, note in missing)]),
+            steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+            gaps=["row_year_duration_unconfirmed", *(gap for gap, _ in missing)],
+        )
+
+
+    async def _annual_quarter_total(
+        rows: list[dict[str, Any]], catalog: list[dict[str, Any]], messages: list[dict[str, Any]],
+        *, year: str, axes: list[dict[str, Any]], question: str, steps: list[dict[str, Any]],
+        job_id: str, book_name: str, evidence: list[dict[str, Any]], exact_cells: bool,
+        missing: tuple[tuple[str, str], ...],
+    ) -> PathResult:
+        def unresolved(reason: str) -> PathResult:
+            source_gap = (
+                ("row_sources_unconfirmed", "Ячейки, образующие годовой итог, не подтверждены."),
+            ) if exact_cells else ()
+            return _annual_unresolved(
+                messages, steps=steps, job_id=job_id, book_name=book_name,
+                evidence=evidence, reason=reason, missing=missing + source_gap,
+            )
+
+        names = {row.get("label") for row in rows}
+        sheets = {row.get("sheet") for row in rows}
+        if len(names) != 1 or len(sheets) != 1 or not ranker:
+            return unresolved(_reason("ambiguous", "subject"))
+        related = {
+            str(row["row_key"]): row for row in catalog
+            if row.get("row_key") and row.get("label") in names and row.get("sheet") in sheets
+            and row.get("hidden") is not True and _influence_fact(row)
+        }
+        sources = list(related.values())
+        if len(sources) != 2 or sum(row.get("has_formula") is True for row in sources) != 1:
+            return unresolved(_reason("no", "formula", "pair"))
+        quarter, cumulative = sorted(sources, key=lambda row: row.get("has_formula") is not True)
+        keys = year_quarter_keys(year)
+        boundary = (f"{int(year)-1}Q4", *keys)
+        shared = set(quarter.get("axis_ids") or ()) & set(cumulative.get("axis_ids") or ())
+        owned = [
+            a for a in axes if a.get("id") in shared and a.get("sheet") in sheets | {None, ""}
+            and covers_quarters(a, boundary)
+        ]
+        if len(shared) != 1 or len(owned) != 1:
+            return unresolved("calendar")
+        q_key, c_key = str(quarter["row_key"]), str(cumulative["row_key"])
+        try:
+            async with asyncio.timeout(settings.parser_timeout_sec):
+                (q, q_cut), (c, c_cut) = await asyncio.gather(
+                    _axis_periods(job_id, q_key, list(keys)),
+                    _axis_periods(job_id, c_key, list(boundary)),
+                )
+        except (ParserError, httpx.HTTPError, TimeoutError, ValueError) as exc:
+            logger.warning("row year total evidence failed type=%s", type(exc).__name__)
+            return unresolved(_reason("read", "failed"))
+        axis, sheet = str(owned[0]["id"]), next(iter(sheets))
+        if q_cut or c_cut or not prove_quarter_pair(year, q, c) or any(
+            x.get("row_key") != key or (x.get("timeline") or {}).get("axis_id") != axis
+            or (x.get("source") or {}).get("sheet") != sheet
+            for key, material in ((q_key, q), (c_key, c))
+            for x in material
+        ):
+            return unresolved(_reason("formula", "unproven"))
+        name = str(quarter["label"])
+        options = {
+            "cumulative": "Конечная точка доказанного накопительного ряда: "
+                          + " / ".join([str(sheet), *_row_path(cumulative, name), name]),
+            "flow": "Сумма отдельных непересекающихся кварталов: "
+                    + " / ".join([str(sheet), *_row_path(quarter, name), name]),
+            "none": "Это остаток, доля, другой показатель или не хватает подтверждения.",
+        }
+        try:
+            async with asyncio.timeout(min(20, settings.ranker_timeout_sec)):
+                answer = await ranker.choose_many(question, {"year_basis": (
+                    "Подтверди запрошенный вид годового итога. Формулы связывают ряды, "
+                    "но не доказывают, что показатель аддитивен. Если нужен остаток, "
+                    "или непонятна методика, выбери none.",
+                    options,
+                )})
+        except (ModelError, TimeoutError) as exc:
+            logger.warning("row year total selection failed type=%s", type(exc).__name__)
+            return unresolved("clm_failed")
+        choice = answer.get("year_basis")
+        if (
+            not choice or choice.key not in {"cumulative", "flow"}
+            or choice.probabilities.get(choice.key, 0) < settings.row_verify_sure
+            or decide_margin(choice.probabilities, set(options), menu_open=False,
+                             margins=margins).get("key") != choice.key
+        ):
+            return unresolved(_reason("semantic", "unconfirmed"))
+        chosen, points = (cumulative, [c[-1]]) if choice.key == "cumulative" else (quarter, q)
+        points = [_stamp(x, chosen) for x in points]
+        unit = observation_unit_text(points[0], require_currency=True)
+        calculations = [literals_calculation([year])]
+        next_steps = [*steps, tool_step("read_cells", asked_period=True, part=name)]
+        if choice.key == "flow":
+            bindings = {f"x{i}": value for i, value in enumerate(points)}
+            with localcontext() as ctx:
+                # Хватает для четырёх конечных десятичных чисел из проверенного среза.
+                ctx.prec = 70
+                done = calculate("+".join(bindings), bindings)
+            if not done.get("ok"):
+                return unresolved("arithmetic")
+            calculations.append(done)
+            next_steps.append(tool_step("calculate", operation="sum", operands=list(keys)))
+            value = str(done["result"])
+        else:
+            value = str(points[0]["value"])
+        text = f"Итог за {year}: {value} {unit.rstrip('.')}."
+        rendered = f"{text}\n\n{_values_table(points)}"
+        if exact_cells:
+            # Это ячейки подтверждённого итога, не все предшественники квартальной формулы.
+            addresses = [f"{sheet}!{point['source']['cell']}" for point in points]
+            rendered += f"\n\nЯчейки для итога: {', '.join(addresses)}."
+            calculations.append(literals_calculation(addresses))
+        if missing:
+            rendered += "\n\n" + "\n".join(note for _, note in missing)
+        logger.info(
+            "row year total confirmed basis=%s observations=%d sources=%s gaps=%d",
+            choice.key, len(points), exact_cells, len(missing),
+        )
+        reply = _spoken(
+            messages, rendered, steps=next_steps, job_id=job_id, book_name=book_name,
+            evidence=[*evidence, *points], calculations=calculations,
+            gaps=[gap for gap, _ in missing],
+        )
+        key = str(chosen["row_key"])
+        periods = [str(x["period_id"]) for x in points]
+        reports: list[dict[str, Any]] = []
+        _row_plan_items(reports, job_id, [(MAIN_PART, key, periods, points)], "values", [])
+        reply["plan_items"] = reports
+        reply["plan_required"] = require(
+            TurnPlan.resolved_items(MAIN_PART, f"{job_id}/{key}", ["value"], periods),
+            "row",
+        )
+        return reply
+
+
     async def _read_row(
         rows: list[dict[str, Any]],
         messages: list[dict[str, Any]],
@@ -3993,6 +4164,8 @@ def build_graph(
         read_failures: list[tuple[str, list[str], str]] | None = None,
         continuation_periods: list[str] | None = None,
         scoped_row_periods: dict[str, list[str]] | None = None,
+        annual_catalog: list[dict[str, Any]] | None = None,
+        annual_extra_parts: bool = False,
     ) -> PathResult:
         question, ref_reply, ref_gaps = (
             (question, "", []) if continuation_periods else reference_periods(
@@ -4042,6 +4215,56 @@ def build_graph(
                 )
         period_text = period_question(question, subjects)
         asks_period = await _asks_period(period_text, job_id) or bool(scope.keys)
+        year, axes = await _annual_quarter_year(question, rows, job_id, operation)
+        if year:
+            logger.info("row year total guard aspect=%s", aspect)
+            # Один шлюз до формирования рядов и вызова answer_ask: вид вывода,
+            # в том числе fallback со структуры на значения, не меняет базу суммы.
+            exact_cells = aspect == "value_and_cells" or wants_value_and_cells(question, subjects)
+            formula = (
+                aspect in {"formula", "value_and_formula"}
+                or wants_value_and_formula(question, subjects)
+            )
+            missing: list[tuple[str, str]] = []
+            if formula:
+                missing.append((
+                    "row_formula_unconfirmed", "Формула самого годового итога не подтверждена.",
+                ))
+            if aspect == "adjustments":
+                missing.append((
+                    "aspect_empty:adjustments", "Изменения формулы итога не подтверждены.",
+                ))
+            compound = (
+                annual_extra_parts or bool(scoped_row_periods or continuation_periods)
+                or bool(plan.operations or plan.condition or scope.gaps)
+                or plan.aggregates != [KIND_SUM]
+            )
+            if compound:
+                missing.extend((gap, "Запрошенное ограничение по периоду не подтверждено.")
+                               for gap in scope.gaps)
+                missing.append((
+                    "row_year_compound_unresolved",
+                    "Не подтверждены дополнительные части, ограничения или операции этого итога.",
+                ))
+            value_requested = aspect in {"values", "value_and_formula", "value_and_cells"}
+            if not compound and annual_catalog is not None and value_requested:
+                return await _annual_quarter_total(
+                    rows, annual_catalog, messages, year=year, axes=axes, question=question,
+                    steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+                    exact_cells=exact_cells, missing=tuple(missing),
+                )
+            if exact_cells:
+                missing.append((
+                    "row_sources_unconfirmed", "Ячейки, образующие годовой итог, не подтверждены.",
+                ))
+            if not value_requested and not missing:
+                missing.append(("row_aspect_unmet", "Запрошенные детали итога не подтверждены."))
+            return _annual_unresolved(
+                messages, steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+                reason=_reason("compound" if compound else "display" if not value_requested
+                               else "basis"),
+                missing=tuple(missing),
+            )
         series_by_row: dict[str, list[tuple[str, str | None]]] = {}
         raw: list[dict[str, Any]] = []
         kept: list[dict[str, Any]] = []
@@ -4906,28 +5129,57 @@ def build_graph(
             matched = _named_section_children(find_text, catalog)
             found_via = "section"
         translated = ""
+        meaning = None
         meaning_failed = False
-        meaning_capacity = False
+
+        def row_stop(outcome: str) -> PathResult:
+            text, gap = _ROW_MEANING_REPLIES[outcome]
+            logger.info("row meaning terminal outcome=%s", outcome)
+            reply = _spoken(
+                messages, text, steps=steps, job_id=job_id, book_name=book_name,
+                evidence=evidence, gaps=[gap],
+            )
+            # Меню метрики может заменить только действительно пустой поиск,
+            # но не сомнение, переполнение или технический отказ выбора строки.
+            if outcome == _MEANING_EMPTY:
+                reply["row_not_found"] = True
+            return reply
+
         if not matched and catalog:
-            meaning = await _row_by_meaning(question, catalog, prior)
-            meaning_capacity = meaning == _MEANING_CAPACITY
-            meaning_failed = meaning_capacity or meaning == _MEANING_FAILED
+            base = base_context(state.get("prior_context"), job_id, settings.prior_turns)
+            known = context_prior(base)["row"] if (
+                prior and base and base.get("status") == CONFIRMED
+                and len(base.get("subjects") or []) == 1
+            ) else ""
+            meaning = await _row_by_meaning(
+                question, catalog, prior, find_text=find_text, confirmed_subject=known,
+            )
+            if (
+                isinstance(meaning, str) and meaning in _ROW_MEANING_REPLIES
+                and meaning != _MEANING_EMPTY
+            ):
+                return row_stop(meaning)
+            meaning_failed = meaning == _MEANING_FAILED
             if isinstance(meaning, tuple):
                 outcome, by_meaning, nearest = meaning
                 if outcome == "sure" and len(_row_places(by_meaning)) > 1:
-                    # Одна подпись в нескольких местах: смысл не выбирает между ними, и читать
-                    # все ячейки под видом одной строки нельзя — спрашиваем место. В зоне
-                    # сомнения сначала «Вы про строку X?», места выясняются после «да».
-                    return _places_ask(
-                        by_meaning,
-                        outcome,
-                        state,
-                        messages,
-                        steps=steps,
-                        job_id=job_id,
-                        book_name=book_name,
-                        evidence=evidence,
+                    year, _ = await _annual_quarter_year(
+                        question, by_meaning, job_id, _route_operation(state),
                     )
+                    if not year:
+                        # Одна подпись в нескольких местах: смысл не выбирает между ними, и читать
+                        # все ячейки под видом одной строки нельзя — спрашиваем место. В зоне
+                        # сомнения сначала «Вы про строку X?», места выясняются после «да».
+                        return _places_ask(
+                            by_meaning,
+                            outcome,
+                            state,
+                            messages,
+                            steps=steps,
+                            job_id=job_id,
+                            book_name=book_name,
+                            evidence=evidence,
+                        )
                 if outcome == "sure":
                     matched = by_meaning
                     found_via = "meaning"
@@ -4984,9 +5236,39 @@ def build_graph(
                 roles.update(explicit_roles(translated, catalog))
                 matched = labels_named(translated, catalog, roles)
                 found_via = "translated_labels"
-                if not matched:
+                if not matched and meaning != _MEANING_EMPTY:
                     matched = _named_section_children(translated, catalog)
                     found_via = "translated_section"
+            if meaning == _MEANING_EMPTY:
+                if not matched:
+                    return row_stop(_MEANING_EMPTY)
+                if len(matched) != 1:
+                    logger.info("row translation unresolved reason=multiple candidates=%d",
+                                len(matched))
+                    return row_stop(_MEANING_UNCONFIRMED)
+                # Перевод предлагает подпись; исходный вопрос и ограничения всё равно проверяет CLM.
+                options, _ = _row_options(matched)
+                if len(options) != 1 or ranker is None:
+                    return row_stop(_MEANING_UNCONFIRMED)
+                try:
+                    checked = await ranker.choose_many(
+                        router_state(question, {}, prior),
+                        {"verify": (_ROW_BOUNDED_VERIFY, {
+                            "yes": _ROW_YES.format(label=next(iter(options.values()))),
+                            "no": _ROW_NONE,
+                        })},
+                    )
+                except ModelError as exc:
+                    logger.warning("row translation verify failed status=%s", exc.status)
+                    _note_clm_unavailable("row", exc)
+                    return row_stop(_MEANING_CLM_FAILURE)
+                verdict = checked.get("verify")
+                if (
+                    verdict is None or verdict.key != "yes"
+                    or verdict.probabilities.get("yes", 0) < settings.row_verify_sure
+                ):
+                    return row_stop(_MEANING_UNCONFIRMED)
+                logger.info("row translation confirmed reason=literal_and_verified")
             if not matched:
                 # Поиск по смыслу не ответил: отсутствия на листе он не доказал, «на листе нет»
                 # не говорим (ниже ответ «не понял» и ``named_source_unchecked``).
@@ -5004,19 +5286,6 @@ def build_graph(
                     )
                 if missed is not None:
                     return missed
-                if meaning_capacity:
-                    capacity = _spoken(
-                        messages,
-                        "Слишком много строк для поиска. "
-                        "Уточните лист или название строки.",
-                        steps=steps,
-                        job_id=job_id,
-                        book_name=book_name,
-                        evidence=evidence,
-                        gaps=["row_choice_capacity"],
-                    )
-                    capacity["row_not_found"] = True
-                    return capacity
                 logger.info(
                     "row not_found catalog=%d roles=%d translated=%s",
                     len(catalog),
@@ -5336,6 +5605,8 @@ def build_graph(
             read_failures=read_failures,
             continuation_periods=state.get("_continuation_periods"),
             scoped_row_periods=scoped,
+            annual_catalog=catalog,
+            annual_extra_parts=bool(planned_row_parts or (turn_plan and len(turn_plan.parts) > 1)),
         )
         for label, periods, reason in read_failures:
             if found_via == "mixed":
@@ -5345,13 +5616,13 @@ def build_graph(
                 note = f"Строку «{label}» не удалось прочитать за {', '.join(periods)}: {reason}."
                 labels = [label, *periods]
             read = first_with_note(read, messages, note, f"rows_read_failed:{label}", labels=labels)
-        read["plan_items"] = plan_items
-        read["plan_required"] = [*request_items, *plan_required] or [
+        read.setdefault("plan_items", plan_items)
+        read.setdefault("plan_required", [*request_items, *plan_required] or [
             {"path": "scalar" if aspect == "values" else "early"}
-        ]
+        ])
         # Явный признак для прошлого хода (``model_node`` его забирает): подпись первой строки.
         # Только для прочитанной строки: «не нашёл» (row_empty) для прошлого хода не строка.
-        if "row_empty" not in (read.get("gaps") or []):
+        if not {"row_empty", "row_year_duration_unconfirmed"} & set(read.get("gaps") or []):
             read["row_label"] = str(matched[0].get("label") or "").strip()
         return read
 
@@ -5439,73 +5710,147 @@ def build_graph(
         )
 
     async def _row_by_meaning(
-        question: str, catalog: list[dict[str, Any]], prior: str = ""
+        question: str, catalog: list[dict[str, Any]], prior: str = "", *, find_text: str,
+        confirmed_subject: str = "",
     ) -> tuple[str, list[dict[str, Any]], str] | str | None:
-        """Строка по смыслу: выбор CLM среди подписей каталога и проверка выбора.
-
-        ``prior``: текст прошлого хода, который продолжает вопрос; CLM видит его и в выборе,
-        и в проверке («А специальная?» после «базовая ставка»). Пусто — состояние это вопрос.
-
-        ``(исход, строки, подпись)``. Исход решает ``p(yes)`` проверки по двум порогам (одно
-        правило для любого выбора по смыслу): не ниже ``row_verify_sure`` — ``sure`` (строка
-        читается как ответ), от ``row_verify_floor`` до него — ``ask`` (человека спрашивают,
-        цитировать строку нельзя), ниже ``row_verify_floor`` — ``absent`` (строки нет; подпись —
-        ближайшая). Строки — все строки каталога с выбранной подписью.
-        ``None``: кандидатов нет, выбирать не из чего (сбоя нет). ``_MEANING_FAILED``: поиск не
-        состоялся (нет CLM, слишком много вариантов, сбой CLM): отсутствия он не доказал.
-        Причина в логе, дальше идёт прежний путь перевода.
-        """
+        """Выбрать подпись турниром или из суженного меню и перепроверить результат."""
         if ranker is None:
             logger.warning("row meaning failed reason=no_ranker fallback=translate")
             return _MEANING_FAILED
         options, by_label = _row_options(catalog)
-        if not options:
-            logger.info("row meaning skipped reason=no_candidates")
+        total = len(options)
+        if not total:
+            logger.info("row meaning skipped labels=0 candidates=0 source=catalog reason=no_rows")
             return None
-        parts = _row_parts(len(options))
-        if parts > MAX_OPTIONS:
-            logger.warning(
-                "row meaning skipped reason=too_many_options count=%d", len(options)
+        narrowed = total > _ROW_TOURNAMENT_CAPACITY
+        source = "phrase" if narrowed else "catalog"
+        if narrowed:
+            # Отбор видит все строки, но оставляет листы и разделы исходной подписи.
+            eligible = [row for rows in by_label.values() for row in rows]
+            hits = rows_for_phrase(find_text, eligible, candidate_mode="all")
+            inherited = ""
+            if not hits and confirmed_subject:
+                inherited = confirmed_subject
+                hits = rows_for_phrase(
+                    find_text, eligible, candidate_mode="all", confirmed_subject=inherited,
+                )
+                logger.info("row meaning continuation candidates=%d source=confirmed_subject",
+                            len(hits))
+            labels = {str(row.get("label") or "").strip() for row in hits}
+            if len(labels) >= MAX_OPTIONS:
+                # Только при избытке частичных совпадений оставляем все целые, не «первые N».
+                complete = rows_for_phrase(
+                    find_text, hits, candidate_mode="complete", confirmed_subject=inherited,
+                )
+                if complete:
+                    logger.info(
+                        "row meaning narrowed labels=%d candidates=%d source=phrase "
+                        "reason=complete_forms",
+                        total, len(labels),
+                    )
+                    labels = {str(row.get("label") or "").strip() for row in complete}
+                    source = _reason("phrase", "complete")
+            options = {label: options[label] for label in sorted(labels)}
+        count = len(options)
+        if not count or (narrowed and count >= MAX_OPTIONS):
+            reason = (_reason("no", "candidates") if not count
+                      else _reason("too", "many", "candidates"))
+            logger.info(
+                "row meaning skipped labels=%d candidates=%d source=%s reason=%s",
+                total, count, source, reason,
             )
-            return _MEANING_CAPACITY
-        logger.info("row meaning candidates=%d parts=%d", len(options), parts)
+            return _MEANING_EMPTY if not count else _MEANING_CAPACITY
+
+        logger.info(
+            "row meaning shortlist labels=%d candidates=%d source=%s reason=within_limit",
+            total, count, source,
+        )
         stage = "pick"
         state = router_state(question, {}, prior)
         try:
-            answers = await _choose_with_metrics(
-                ranker, state, {}, options, {"row": _ROW_INSTRUCTIONS}, subject="row"
-            )
-            # Лидер — выбор CLM; клиент гарантирует его ключ среди вариантов и в вероятностях.
-            pick = answers["row"]
-            leader = pick.key
-            top = pick.probabilities[leader]
-            runner_up = max(
-                (p for label, p in pick.probabilities.items() if label != leader), default=0.0
-            )
-            logger.info("row meaning pick p=%.3f gap=%.3f", top, top - runner_up)
+            pick: Choice | None = None
+            if not narrowed:
+                answers = await _choose_with_metrics(
+                    ranker, state, {}, options, {"row": _ROW_INSTRUCTIONS}, subject="row"
+                )
+                pick = answers["row"]
+                leader = pick.key
+            elif count == 1:
+                # Один вариант не исполняется автоматически: его всё равно видит проверка.
+                leader = next(iter(options))
+                logger.info("row meaning pick skipped reason=singleton_verify")
+            else:
+                none = "__row_none__"
+                while none in options:
+                    none += "_"
+                menu = {**options, none: _ROW_NONE}
+                answers = await ranker.choose_many(
+                    state, {"row": (_ROW_BOUNDED_INSTRUCTIONS, menu)}
+                )
+                pick = answers["row"]
+                leader = pick.key
+                if leader == none:
+                    logger.info(
+                        "row meaning unresolved labels=%d candidates=%d source=%s reason=none",
+                        total, count, source,
+                    )
+                    return _MEANING_UNCONFIRMED
+            if pick is not None:
+                top = pick.probabilities[leader]
+                runner_up = max(
+                    (p for label, p in pick.probabilities.items() if label != leader),
+                    default=0.0,
+                )
+                logger.info("row meaning pick p=%.3f gap=%.3f", top, top - runner_up)
+                if narrowed and (
+                    top < settings.ranker_pick_floor or top - runner_up < settings.ranker_pick_gap
+                ):
+                    logger.info(
+                        "row meaning unresolved labels=%d candidates=%d source=%s reason=margin",
+                        total, count, source,
+                    )
+                    return _MEANING_UNCONFIRMED
             stage = "verify"
             verdict = await ranker.choose_many(
                 state,
                 {
                     "verify": (
-                        _ROW_VERIFY_INSTRUCTIONS,
-                        {"yes": _ROW_YES.format(label=leader), "no": _ROW_NO},
+                        _ROW_BOUNDED_VERIFY if narrowed else _ROW_VERIFY_INSTRUCTIONS,
+                        {
+                            "yes": _ROW_YES.format(label=options[leader]),
+                            "no": _ROW_NONE if narrowed else _ROW_NO,
+                        },
                     )
                 },
             )
         except TooManyOptionsError:
-            logger.warning("row meaning skipped reason=too_many_options stage=%s", stage)
-            return _MEANING_CAPACITY
-        except ModelError as exc:
-            _note_clm_unavailable("row_verify" if stage == "verify" else "row_choice", exc)
             logger.warning(
-                "row meaning failed stage=%s error=%s fallback=translate",
-                stage,
-                type(exc.__cause__ or exc).__name__,
+                "row meaning failed labels=%d candidates=%d source=%s "
+                "reason=protocol_limit stage=%s",
+                total, count, source, stage,
             )
-            return _MEANING_FAILED
-        # Клиент присылает вероятность выбранного варианта; нет «да» — значит, CLM выбрала «нет».
-        p_yes = verdict["verify"].probabilities.get("yes", 0.0)
+            return _MEANING_CLM_FAILURE
+        except ModelError as exc:
+            step = "row" if narrowed else "row_verify" if stage == "verify" else "row_choice"
+            _note_clm_unavailable(step, exc)
+            logger.warning(
+                "row meaning failed stage=%s labels=%d candidates=%d source=%s "
+                "error=%s fallback=%s",
+                stage, total, count, source, type(exc.__cause__ or exc).__name__,
+                "none" if narrowed else "translate",
+            )
+            # Малые каталоги сохраняют прежний путь перевода; новый отбор не подменяем им.
+            return _MEANING_CLM_FAILURE if narrowed else _MEANING_FAILED
+
+        verification = verdict["verify"]
+        p_yes = verification.probabilities.get("yes", 0.0)
+        if verification.key != "yes" and p_yes >= settings.row_verify_sure:
+            logger.warning(
+                "row meaning unresolved labels=%d candidates=%d source=%s "
+                "reason=inconsistent_verdict",
+                total, count, source,
+            )
+            return _MEANING_UNCONFIRMED
         if p_yes >= settings.row_verify_sure:
             outcome = "sure"
         elif p_yes >= settings.row_verify_floor:
@@ -5513,6 +5858,8 @@ def build_graph(
         else:
             outcome = "absent"
         logger.info("row verify outcome=%s p=%.2f", outcome, p_yes)
+        if narrowed and outcome == "absent":
+            return _MEANING_UNCONFIRMED
         return outcome, by_label[leader], leader
 
     async def _phrase_choices(
@@ -10100,6 +10447,7 @@ def build_graph(
             gaps.append("answer_generic_refusal")
         if (
             any(gap.startswith("clm_unavailable:") for gap in gaps)
+            and _ROW_CLM_UNAVAILABLE not in gaps
             and "Сервис выбора недоступен" not in draft
         ):
             draft += "\n\nСервис выбора недоступен, повторите позже."
@@ -10270,6 +10618,15 @@ _UNCLEAR = (
 )
 # Строка по смыслу (фаза 6б): вопросы CLM и ответ «строки нет» (docs/architecture.md §8).
 _ROW_INSTRUCTIONS = "Какая строка книги отвечает на вопрос?"
+_ROW_BOUNDED_INSTRUCTIONS = (
+    "Какая одна строка отвечает на весь вопрос с учётом листа и раздела? "
+    "Если ни одна не подходит или нужны несколько разных строк, выбери последний вариант."
+)
+_ROW_BOUNDED_VERIFY = (
+    "Отвечает ли эта строка на весь вопрос с учётом листа и раздела? "
+    "Не подтверждай строку, если она отвечает только на часть вопроса или похожа по названию."
+)
+_ROW_NONE = "Ни одна из предложенных строк не отвечает на весь вопрос."
 _ROW_VERIFY_INSTRUCTIONS = "Есть ли в книге строка, о которой вопрос?"
 _ROW_YES = "Ответ — строка «{label}»."
 _ROW_NO = "Такой строки в книге нет."
@@ -10457,6 +10814,7 @@ _WHY_SKIPPED = {"gap": "not_computed", "concept_ask": "ask", "foreign_ask": "ask
 _RULES = object()
 # Вариантов в одной части списка метрик; частей из них набирается не больше MAX_OPTIONS.
 _METRIC_PART_SIZE = 25
+_ROW_TOURNAMENT_CAPACITY = _METRIC_PART_SIZE * MAX_OPTIONS
 
 
 async def _ask_choices(
@@ -10577,21 +10935,36 @@ async def _choose_with_metrics(
     return {**{name: first[name] for name in fixed}, **second}
 
 
-def _row_parts(options: int) -> int:
-    """Сколько частей даст выбор среди ``options`` вариантов (как в ``_choose_with_metrics``)."""
-    if options <= MAX_OPTIONS:
-        return 1
-    return -(-options // _METRIC_PART_SIZE)
-
-
 def _reason(*words: str) -> str:
     """Причина в логе из слов: имя причины не литерал, а не вид gap."""
     return "_".join(words)
 
 
-# Поиск строки по смыслу не состоялся (сбой CLM, нет CLM, слишком много вариантов).
+# Отсутствие кандидатов не доказывает, что в книге нет строки.
 _MEANING_FAILED = "failed"
 _MEANING_CAPACITY = "capacity"
+_MEANING_EMPTY = "empty"
+_MEANING_UNCONFIRMED = "unconfirmed"
+_MEANING_CLM_FAILURE = "clm_failure"
+_ROW_CLM_UNAVAILABLE = "clm_unavailable:row"
+_ROW_MEANING_REPLIES = {
+    _MEANING_CAPACITY: (
+        "Слишком много подходящих подписей. Уточните лист, раздел или название строки.",
+        "row_choice_capacity",
+    ),
+    _MEANING_EMPTY: (
+        "Не нашёл кандидатов для поиска строки. Уточните лист или название строки.",
+        "row_candidates_empty",
+    ),
+    _MEANING_UNCONFIRMED: (
+        "Не удалось подтвердить строку для всего вопроса. Уточните подпись или спросите по одной.",
+        "row_candidates_unconfirmed",
+    ),
+    _MEANING_CLM_FAILURE: (
+        "Сервис выбора строки недоступен. Попробуйте ещё раз.",
+        _ROW_CLM_UNAVAILABLE,
+    ),
+}
 
 
 def _row_options(
