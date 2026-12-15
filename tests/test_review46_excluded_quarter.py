@@ -1,0 +1,24 @@
+"""Исключённая доля года не возвращается как готовый полный итог."""
+
+import pytest
+
+from tests.test_router import _ask, _graph
+from tests.test_year_rows_42 import YearBasis, _parsed
+
+
+@pytest.mark.parametrize("router", [False, True])
+@pytest.mark.parametrize("mode", ["flow", "cumulative"])
+@pytest.mark.parametrize("restriction", ["кроме Q3", "без 3 кв.", "без 3 квартала"])
+async def test_quarter_exclusion_cannot_publish_full_year(router, mode, restriction):
+    parser = _parsed(mode, reverse=False)
+    ranker = YearBasis(mode)
+    if router:
+        ranker.push_route("row")
+    state = (await _ask(
+        _graph(ranker, parser=parser, router=router),
+        f"Какая сумма поступлений за 2035 год {restriction} на листе «Склад»?",
+    )).values
+    assert "64 тыс. руб." not in state["draft"]
+    assert state["satisfactory"] is False
+    assert state["gaps"]
+    assert not state["citations"]
