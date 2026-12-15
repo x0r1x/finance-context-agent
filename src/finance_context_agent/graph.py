@@ -6808,6 +6808,34 @@ def build_graph(
 
         rejected = ""
         try:
+            window = row_window(question) if narrowed and count > 1 and not acronyms else None
+            if window and window.kind == "point" and not confirmed_subject:
+                # Слова даты могут добавить десятки частичных подписей «на конец».
+                # Одну полную сначала перепроверяем; её отказ не отвергает остальные.
+                exact = rows_for_phrase(
+                    find_text, [row for label in options for row in by_label[label]],
+                    candidate_mode="complete",
+                )
+                exact_labels = {str(row.get("label") or "").strip() for row in exact}
+                if len(exact_labels) == 1:
+                    candidate = next(iter(exact_labels))
+                    stage = "verify"
+                    check = (await ranker.choose_many(state, {"verify": (
+                        _ROW_BOUNDED_VERIFY,
+                        {"yes": _ROW_YES.format(label=options[candidate]), "no": _ROW_NONE},
+                    )}))["verify"]
+                    p_yes = check.probabilities.get("yes", 0.0)
+                    if check.key == "yes" and p_yes >= settings.row_verify_sure:
+                        logger.info("row meaning point_exact outcome=confirmed")
+                        return "sure", by_label[candidate], candidate
+                    if check.key == "no" and p_yes >= settings.row_verify_sure:
+                        logger.warning("row meaning point_exact outcome=inconsistent")
+                        return _MEANING_UNCONFIRMED
+                    if check.key == "no" and p_yes < settings.row_verify_floor:
+                        options.pop(candidate)
+                    logger.info("row meaning point_exact outcome=unconfirmed remaining=%d",
+                                len(options))
+                    stage = "pick"
             if shortlist:
                 # Один ограниченный запрос и прежняя перепроверка отдельно от турнира.
                 narrow_menu = {**{k: options[k] for k in shortlist},

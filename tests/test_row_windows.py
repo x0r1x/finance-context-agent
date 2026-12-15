@@ -191,3 +191,52 @@ async def test_annual_start_to_quarter_endpoint_is_not_router_sum(router, revers
     assert answer["satisfactory"], answer.get("gaps")
     assert "753951" in answer["draft"]
     assert {c["cell"].split("!")[-1] for c in answer["citations"]} == {"D9"}
+
+
+@pytest.mark.parametrize("router", [False, True])
+@pytest.mark.parametrize("reject", [False, True])
+async def test_whole_label_is_verified_before_calendar_decoys_in_a_large_catalog(router, reject):
+    parser = FakeParser()
+    parser.axes = [{
+        "id": "periods", "sheet": "Груз", "grain": "quarter",
+        "periods": [{"period_key": "2028Q3"}],
+    }]
+    parser.rows["job-1"] = [
+        catalog_row(f"n{i}", f"Инвентарная позиция {i}", kind="fact")
+        for i in range(651)
+    ] + [
+        catalog_row("wrong", "Отгрузки на конец периода", sheet="Груз",
+                    axis=["periods"], kind="fact"),
+        catalog_row("item", "Расчётные остатки", sheet="Груз",
+                    axis=["periods"], kind="fact"),
+    ]
+    parser.observations["job-1", "item"] = [item("2028Q3", "7", cell="B3")]
+
+    class ChoiceLog(WindowChoices):
+        def __init__(self):
+            super().__init__("confirmed")
+            self.path = []
+
+        async def choose_many(self, state, questions):
+            if "verify" in questions:
+                _instruction, options = questions["verify"]
+                if "Расчётные остатки" in options["yes"]:
+                    self.path.append("verify_target")
+                    key = "no" if reject else "yes"
+                    return {"verify": Choice(key, {key: .99})}
+            if "row" in questions:
+                self.path.append("menu")
+                _instruction, options = questions["row"]
+                never = next(k for k in options if k.startswith("__row_none__"))
+                return {"row": Choice(never, {never: .99})}
+            return await super().choose_many(state, questions)
+
+    ranker = ChoiceLog()
+    if router:
+        ranker.push_route("row")
+    graph = _graph(parser, ScriptedModel(), ranker, Settings(router_enabled=router))
+    answer = (await _turn(graph, "Расчётн остатки на конец 3 квартала 2028?")).values
+    assert ranker.path == (["verify_target", "menu"] if reject else ["verify_target"])
+    assert answer["satisfactory"] is not reject
+    assert {x["cell"] for x in answer["citations"]} == (set() if reject else {"B3"})
+
