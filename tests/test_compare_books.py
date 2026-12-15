@@ -450,11 +450,11 @@ async def test_the_same_book_is_not_compared_with_itself(
         ),
         (
             FasPending(504, "deadline_exceeded"),
-            f"Сервис анализа ещё загружает книгу old.xlsx, посчитать {METRIC} по ней пока нельзя.",
+            f"Сервис анализа пока не вернул {METRIC} по книге old.xlsx. Повторите запрос позже.",
         ),
         (
             FasPending(504, "timeout"),
-            f"Сервис анализа ещё загружает книгу old.xlsx, посчитать {METRIC} по ней пока нельзя.",
+            f"Сервис анализа пока не вернул {METRIC} по книге old.xlsx. Повторите запрос позже.",
         ),
         (
             FasError(409, "unsupported_builder_shape"),

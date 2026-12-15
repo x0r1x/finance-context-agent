@@ -387,12 +387,22 @@ async def test_a_year_with_an_exclusion_shows_the_rest_through_the_graph():
 
 @pytest.mark.parametrize(
     "question",
-    ["Чистая прибыль 2023Q3", "Чистая прибыль за 2023Q3 и 2022", "Чистая прибыль 2022Q1"],
+    ["Чистая прибыль 2023Q3", "Чистая прибыль 2022Q1"],
 )
 async def test_a_quarter_the_row_axis_lacks_is_a_miss_not_the_year(question):
     snap, _parser, _ranker = await _ask(question, "Years!r4", ["2022", "2023"])
     assert any(g.startswith("row_period_miss") for g in snap.values["gaps"])
     assert "| 2023 |" not in snap.values["draft"] and "| 2022 |" not in snap.values["draft"]
+
+
+async def test_a_missing_exact_quarter_does_not_remove_a_separately_asked_year():
+    snap, parser, _ = await _ask(
+        "Чистая прибыль за 2023Q3 и 2022", "Years!r4", ["2022", "2023"],
+    )
+    assert parser.observation_calls[-1]["period_ids"] == ["2022"]
+    assert "row_period_absent:2023Q3" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert "| 2022 |" in snap.values["draft"] and "| 2023 |" not in snap.values["draft"]
 
 
 @pytest.mark.parametrize(

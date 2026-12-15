@@ -249,10 +249,10 @@ async def test_a_failed_clm_falls_back_to_translation_with_a_warning(
     assert "row matched count=1 via=translated_labels" in _infos(caplog)
 
 
-async def test_a_failed_verify_falls_back_to_translation(
+async def test_a_missing_verify_result_can_enter_legacy_translation(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    ranker = FakeRanker().push("books", BOOKS).push_answers(_pick("Occupancy rate")).fail()
+    ranker = FakeRanker().push("books", BOOKS).push_answers(_pick("Occupancy rate"))
     model = ScriptedModel().push_text("Occupancy rate")
     snap = await _turn(_graph(_hotel(), model, ranker), "загрузка номерного фонда")
     assert "71" in snap.values["draft"]
@@ -291,7 +291,7 @@ async def test_too_many_labels_skip_the_step_with_a_warning(
     ranker = FakeRanker().push("books", BOOKS)
     model = ScriptedModel().push_text("zzz")
     snap = await _turn(_graph(parser, model, ranker), "абракадабра")
-    assert "row meaning skipped reason=too_many_options count=651" in _warnings(caplog)
+    assert "row meaning skipped reason=too_many_options count=651 candidates=0" in _warnings(caplog)
     assert _row_calls(ranker) == []
     assert _gaps(snap) == ["row_choice_capacity"]
     assert snap.values["satisfactory"] is False

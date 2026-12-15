@@ -84,6 +84,7 @@ def ground_reply(
     brief_values: list[str],
     enforce_numbers: bool = True,
     shown_labels: list[str] | None = None,
+    supporting_observations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Keep numbers that this turn proved. A foreign number replaces the sentence."""
     allowed: set[str] = set()
@@ -129,6 +130,9 @@ def ground_reply(
     if asks_how(question) and _explanation_missing(draft, explained):
         gaps.append("precedent")
     citations = [citation for _observation, citation in cited]
+    # Опоры уже проверенного расчёта не разрешают новые числа в тексте.
+    if citations and not gaps and supporting_observations:
+        citations.extend(_citation_from(item) for item in supporting_observations)
     # Подписи, которые код вписал в текст сам, числами без источника не считаются: вырезаем целиком.
     unsourced = NUMBER.findall(_without_labels(draft, shown_labels or []))
     if unsourced and not citations:

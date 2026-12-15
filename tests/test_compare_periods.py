@@ -689,7 +689,7 @@ async def test_a_compare_that_ends_in_the_rules_says_it_did_not_compare(
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(_fas2(), "Сравни всё", _kind_compare(), model)
     assert snap.values["draft"].startswith("Не понял, какую строку")
-    assert snap.values["draft"].endswith(NOT_COMPARED)
+    assert NOT_COMPARED in snap.values["draft"]
     assert "then_unanswered:compare" in snap.values["gaps"]
     assert snap.values["satisfactory"] is False
     assert "router compare unanswered reason=no_leader" in _warnings(caplog)
@@ -707,9 +707,7 @@ async def test_a_fas_error_in_the_compare_kind_says_it_did_not_compare(
     model = ScriptedModel().push_text("перевод")
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(fas, "Сравни DSCR 2026 и 2027", _kind_compare(metric=METRIC), model)
-    assert snap.values["draft"].endswith(
-        "Сравнение не сделал: сервис анализа ответил ошибкой."
-    )
+    assert "Сравнение не сделал: сервис анализа ответил ошибкой." in snap.values["draft"]
     assert "then_unanswered:compare" in snap.values["gaps"]
     assert "router compare unanswered reason=fas_error" in _warnings(caplog)
 

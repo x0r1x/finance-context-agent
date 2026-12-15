@@ -42,7 +42,7 @@ from finance_context_agent.operations import (
     strip_operation_words,
     with_operation,
 )
-from finance_context_agent.periods import period_spans, question_with_periods
+from finance_context_agent.periods import period_spans, quarter_window, question_with_periods
 from finance_context_agent.routing import (
     SLOT_AGGREGATE,
     SLOT_BOOK,
@@ -538,6 +538,10 @@ def model_operation(
             choice,
             "both" if agrees else "conflict",
         )
+        return ""
+    window = quarter_window(text) if choice == "sum" else None
+    if window and window[0] == "ytd":
+        logger.info("router operation choice=sum outcome=ignored source=calendar_endpoint")
         return ""
     logger.info("router operation choice=%s outcome=take source=clm", choice)
     return choice

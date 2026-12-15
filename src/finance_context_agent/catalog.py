@@ -14,4 +14,5 @@ def compact_row(row: dict[str, Any]) -> dict[str, Any]:
         "axis_ids": list(row.get("axis_ids") or []),
         "disposition": row.get("disposition"),
         "kind": row.get("kind"),
+        **{key: row[key] for key in ("hidden", "article_role") if key in row},
     }

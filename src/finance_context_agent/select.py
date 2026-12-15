@@ -150,7 +150,9 @@ def _stems(text: str) -> set[str]:
     return {word[:_STEM] for word in re.findall(r"[^\W_]+", text.casefold()) if len(word) >= 3}
 
 
-def rows_for_phrase(phrase: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def rows_for_phrase(
+    phrase: str, rows: list[dict[str, Any]], *, prefer_longest: bool = True,
+) -> list[dict[str, Any]]:
     """Строки, чья подпись целиком названа фразой с любыми падежами («ниже порога полного
     покрытия» — строка «Порог полного покрытия»). Подпись из двух основ и больше (одно слово
     называет что угодно); из совпавших берутся самые длинные подписи."""
@@ -164,6 +166,8 @@ def rows_for_phrase(phrase: str, rows: list[dict[str, Any]]) -> list[dict[str, A
             found.append((len(own), row))
     if not found:
         return []
+    if not prefer_longest:
+        return _unique(rows, [row for _size, row in found])
     top = max(size for size, _row in found)
     return _unique(rows, [row for size, row in found if size == top])
 

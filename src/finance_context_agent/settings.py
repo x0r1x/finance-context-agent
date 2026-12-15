@@ -331,12 +331,12 @@ class Settings(BaseSettings):
         каталога для меню «показатель или строка» уже в основе); на каждую строку: выбор аспекта
         (RANKER_TIMEOUT_SEC), проверка «не название ли это показателя» (RANKER_TIMEOUT_SEC) и
         три обращения к парсеру (оси периодов, ячейки, контекст книги для одиночных значений:
-        PARSER_TIMEOUT_SEC).
+        PARSER_TIMEOUT_SEC); при нескольких местах ещё одно ограниченное меню применимости.
         """
         if rows <= 0:
             return 0.0
         return self.parser_timeout_sec + rows * (
-            2 * self.ranker_timeout_sec + 3 * self.parser_timeout_sec
+            2 * self.ranker_timeout_sec + 3 * self.parser_timeout_sec + self.row_agreement_timeout()
         )
 
     def books_worst(self, books: int) -> float:
@@ -357,6 +357,10 @@ class Settings(BaseSettings):
             + self.fas_wait_sec
             + self.parser_timeout_sec
         )
+
+    def row_agreement_timeout(self) -> float:
+        """Малое меню применимости: одно пакетное решение на 2–3 места."""
+        return min(20.0, self.ranker_timeout_sec)
 
     def periods_worst(self, phrases: int, parts: int) -> float:
         """Добавка за периоды словами (фаза 6в, шаги 3–5), секунды.

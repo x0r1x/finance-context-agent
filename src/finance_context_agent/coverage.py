@@ -80,15 +80,19 @@ GAP_KINDS: dict[str, str] = {
     **_kinds(WHAT_OPERATION, """
         operation_negative_base operation_no_common_period operation_not_computed
         operation_operands_missing operation_periods operation_subjects
+        row_window_inputs_incompatible row_year_duration_unconfirmed
+        coefficient_variant_unresolved coefficient_series_unproven
         operation_units_differ operation_value_missing operation_zero_base operation_periods_cut
         operation_first_condition operation_first_unverified operation_base_unclear
-        operation_roles_unverified"""),
+        operation_roles_unverified operation_kind_unconfirmed"""),
     **_kinds(WHAT_PERIOD, """
         period_absent period_all period_anchor_none period_axes_none period_axes_unavailable
         period_exclusion_not_applied period_form_unrecognized period_month_absent
         period_offset_out_of_axis period_offset_truncated period_quarter_absent
         period_range_invalid period_reference_empty period_reference_unresolved
-        period_year_absent period_year_missing row_period_miss condition_periods_missing
+        period_year_absent period_year_missing row_period_miss row_period_absent
+        period_century_unresolved condition_periods_missing
+        row_window_axes_unavailable row_window_incomplete
         aggregate_periods_missing no_period"""),
     **_kinds(
         WHAT_SHEET,
@@ -102,14 +106,16 @@ GAP_KINDS: dict[str, str] = {
         rows_catalog_failed compare_rows"""),
     **_kinds(SUBJECT, """
         row_empty row_value_uncached
+        row_window_candidates row_window_unconfirmed row_window_read_failed
+        row_window_value_absent row_window_not_numeric
         input_value_missing input_value_ambiguous input_values_incomplete
         row_not_found row_choice_capacity row_absent row_needs_input row_places
-        row_place_missing row_formula_missing row_aspect_unmet
+        row_place_missing row_formula_missing row_aspect_unmet row_role_unconfirmed
         row_observation_missing row_fallback metric_failed metric_needs_input missing_input
         not_computed recompute_failed recompute_pending recompute_unchecked
         apply_failed apply_pending
-        decision_refused fas_pending fas_rate_limited fas_book_busy fas_error fas_bad_response
-        fas_shape_rejected
+        decision_refused fas_pending fas_rate_limited fas_book_busy fas_unavailable
+        fas_error fas_bad_response fas_shape_rejected
         unsupported_builder_shape why_trace_pending why_trace_failed why_findings_pending
         why_findings_failed why_influence why_period_without_trace missing_trace_cells trace
         trace_chain trace_incomplete link_absent link_metric link_unresolved link_unverified
@@ -136,7 +142,7 @@ GAP_KINDS: dict[str, str] = {
         decision_reservation_changed decision_reconciliation_released decision_reconciled
         decision_reconcile
         answer_generic_refusal scope_unresolved clm_unavailable
-        metric_kind period_anchor row_aspect row_choice row_phrase row_verify
+        metric_kind metric_or_input period_anchor row_aspect row_choice row_phrase row_verify
         plan_unmet ask catalog error gaps inputs label metric reason subject row_key needs_input
         compare already_done as_change binding_conflict book_list books_off cached_metric_count
         chosen_by_user concept_pick decision duplicate_book many_rows many_variants menu_exhausted

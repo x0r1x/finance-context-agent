@@ -298,7 +298,7 @@ async def test_pending_asks_to_come_back() -> None:
     fas.pending = 1
     snap = await _turn(_graph(fas, _ranker()), QUESTION)
     assert snap.values["draft"] == (
-        "Сервис анализа ещё загружает книгу, посчитать dscr пока нельзя. Спросите о нём позже."
+        "Сервис анализа пока не вернул dscr. Повторите запрос позже."
     )
     assert "через минуту" not in snap.values["draft"]
     assert snap.values["satisfactory"] is False
@@ -528,10 +528,18 @@ async def test_an_uncomputed_metric_without_a_row_says_so(caplog: pytest.LogCapt
     assert "metric reply shown reason=row_not_found" in lines
 
 
+def _row_fallback_ranker() -> FakeRanker:
+    return (
+        _ranker().push_answers(NAMED_YES)
+        .push("values", {"values": 0.96, "reading": 0.02})
+        .push("row_value", {"row_value": 0.97, "calculation": 0.02})
+    )
+
+
 async def test_a_service_question_gives_way_to_a_row_that_exists() -> None:
     fas = _fas(_analysis([_ABSENT], needs_input=[{"kind": "concept", "subject": "cfads"}]))
     fas.question_list = [_concept_question()]
-    graph = _graph(fas, _ranker().push_answers(NAMED_YES), ScriptedModel(), _row_book())
+    graph = _graph(fas, _row_fallback_ranker(), ScriptedModel(), _row_book())
     snap = await _turn(graph, "Какой EBITDA?")
     assert snap.next == ()
     assert snap.values["ask"] == {}
@@ -552,7 +560,7 @@ async def test_a_service_question_without_a_row_pauses(caplog: pytest.LogCapture
 async def test_waiting_without_an_operation_id_does_not_give_way_to_a_row() -> None:
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
     fas.pending = 1
-    graph = _graph(fas, _ranker().push_answers(NAMED_YES), ScriptedModel(), _row_book())
+    graph = _graph(fas, _row_fallback_ranker(), ScriptedModel(), _row_book())
     snap = await _turn(graph, "Какой EBITDA?")
     assert not snap.values["citations"]
     assert snap.values["gaps"] == ["fas_pending:dscr"]
@@ -589,7 +597,7 @@ async def test_a_failing_service_gives_way_to_a_row_that_exists(
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
     _failing_ratios(fas)
     with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
-        graph = _graph(fas, _ranker().push_answers(NAMED_YES), ScriptedModel(), _row_book())
+        graph = _graph(fas, _row_fallback_ranker(), ScriptedModel(), _row_book())
         snap = await _turn(graph, "Какой EBITDA?")
     assert snap.next == ()
     assert "10" in snap.values["draft"]
