@@ -14505,7 +14505,7 @@ def _ratios_failure(exc: FasError, metric: str, book: str = "") -> str | None:
     (``book`` пуст) и для другой (с её именем). ``None``: кода с особым текстом нет."""
     if isinstance(exc, FasPending):
         if exc.status == 429 and exc.code in _FAS_THROTTLING:
-            return f"Сервис анализа занят, повторите запрос на {metric} позже."
+            return f"Сервис анализа занят, повторите позже запрос на {metric}."
         target = f" по книге {book}" if book else ""
         if exc.code == "load_not_finished" or isinstance(exc, FasOperationHeld) and exc.book_load:
             return f"Сервис анализа ещё загружает книгу; {metric}{target} пока не посчитан."
