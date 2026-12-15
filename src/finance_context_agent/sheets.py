@@ -66,6 +66,12 @@ def _concepts(tokens: list[str]) -> dict[str, bool]:
     return found
 
 
+def section_scenarios(section: Iterable[str]) -> frozenset[str]:
+    """Положительные признаки из раздела; это подсказка, а не готовый выбор."""
+    concepts = _concepts([word for label in section for word in _tokens(label)])
+    return frozenset(name for name, negated in concepts.items() if not negated)
+
+
 def _sheet_like(name: str) -> bool:
     """Имя листа похоже на идентификатор (``_``, цифра, латиница без пробелов): его названия в
     вопросе достаточно и без слова «лист»."""
