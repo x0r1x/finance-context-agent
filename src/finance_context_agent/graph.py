@@ -6896,10 +6896,16 @@ def build_graph(
                     return _MEANING_UNCONFIRMED
             stage = "verify"
             verify_state, verify_criteria = subject_check(leader)
-            if narrowed:
+            if narrowed and acronyms:
                 instructions, options_verify = verify_criteria
                 verify_criteria = (
                     f"{_ROW_BOUNDED_VERIFY} {instructions}", {**options_verify, "no": _ROW_NONE},
+                )
+            elif narrowed:
+                # Только лексический отбор сохраняет проверку #42 без контекста обозначения.
+                verify_state, verify_criteria = state, (
+                    _ROW_BOUNDED_VERIFY,
+                    {"yes": _ROW_YES.format(label=options[leader]), "no": _ROW_NONE},
                 )
             elif not shortlist:
                 verify_state, verify_criteria = state, (
