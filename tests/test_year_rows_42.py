@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 
+from finance_context_agent.catalog import compact_row
 from finance_context_agent.clients.ranker import Choice
 from tests.fakes import FakeParser, FakeRanker, catalog_row, observation
 from tests.test_router import _ask, _graph
@@ -154,3 +155,35 @@ async def test_explicit_quarter_still_reads_its_cell(router):
     )
     assert snap.values["satisfactory"] is True
     assert {c["cell"].split("!")[-1] for c in snap.values["citations"]} == {"M23"}
+
+@pytest.mark.parametrize("router", [False, True])
+@pytest.mark.parametrize(("window", "mode", "expected"), [
+    ("за 2035 год (весь 2035)", "none", None),
+    ("за 2035 год (весь 2035)", "cumulative", {"P8"}),
+    ("с 2035Q1 по 2035Q4", "none", None),
+    ("с 2035Q1 по 2035Q4", "flow", {"M23", "N23", "O23", "P23"}),
+    ("за 2035 год без 3 квартала", "flow", None),
+])
+async def test_annual_aliases_and_exclusions_never_sum_unproved_periods(
+    router, window, mode, expected,
+):
+    parser = _parsed(mode, reverse=True)
+    parser.rows["job-1"] = [compact_row(row) for row in parser.rows["job-1"]]
+    for point in parser.observations["job-1", "quarter"]:
+        point["formula"]["text"] = point["formula"]["text"].removeprefix("=")
+    ranker = YearBasis(mode)
+    if router:
+        ranker.push_route("row")
+    snap = await _ask(
+        _graph(ranker, parser=parser, router=router),
+        f"Какая сумма поступлений {window} на листе «Склад»?",
+    )
+    s = snap.values
+    if expected is None:
+        assert s["satisfactory"] is False
+        assert "row_year_duration_unconfirmed" in s["gaps"]
+        assert not s["citations"]
+    else:
+        assert s["satisfactory"] is True
+        assert "64 тыс. руб." in s["draft"]
+        assert {c["cell"].split("!")[-1] for c in s["citations"]} == expected

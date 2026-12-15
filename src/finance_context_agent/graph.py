@@ -188,6 +188,7 @@ from finance_context_agent.periods import (
     YEAR,
     bind_short_years,
     calendar_years_in_question,
+    exclusion_spans,
     expand_quarter_series,
     narrow_period_focus,
     period_mentions,
@@ -4160,20 +4161,33 @@ def build_graph(
 
     async def _annual_quarter_year(
         question: str, rows: list[dict[str, Any]], job_id: str, operation: str,
-    ) -> tuple[str, list[dict[str, Any]]]:
+    ) -> tuple[str, list[dict[str, Any]], bool]:
         labels = [str(row.get("label") or "") for row in rows]
         plan = plan_ask(question, labels, operation)
-        spans = period_spans(period_question(question, labels))
-        if (
-            KIND_SUM not in plan.aggregates or len(spans) != 1
-            or not re.fullmatch(YEAR, spans[0][0])
-        ):
-            return "", []
+        written = period_question(question, labels)
+        spans = period_spans(written)
+        if KIND_SUM not in plan.aggregates or not spans:
+            return "", [], False
+        keys = {key for key, _, _ in spans}
+        year = ""
+        quarter_range = False
+        if len(keys) == 1 and re.fullmatch(YEAR, next(iter(keys))):
+            year = next(iter(keys))
+        elif len(spans) == 2:
+            (first, _, end), (last, last_start, _) = spans
+            first, last = first.upper(), last.upper()
+            if (
+                re.fullmatch(rf"{YEAR}Q1", first) and last == f"{first[:4]}Q4"
+                and re.fullmatch(r"\s*(?:по|до|[-–—])\s*", written[end:last_start])
+            ):
+                year, quarter_range = first[:4], True
+        if not year:
+            return "", [], False
         axes = await _book_axes(job_id)
         owned = {axis for row in rows for axis in row.get("axis_ids") or ()}
         if not any(a.get("id") in owned and a.get("grain") == "quarter" for a in axes):
-            return "", []
-        return spans[0][0], axes
+            return "", [], False
+        return year, axes, quarter_range
 
 
     def _annual_unresolved(
@@ -4197,7 +4211,7 @@ def build_graph(
         rows: list[dict[str, Any]], catalog: list[dict[str, Any]], messages: list[dict[str, Any]],
         *, year: str, axes: list[dict[str, Any]], question: str, steps: list[dict[str, Any]],
         job_id: str, book_name: str, evidence: list[dict[str, Any]], exact_cells: bool,
-        missing: tuple[tuple[str, str], ...],
+        missing: tuple[tuple[str, str], ...], quarter_range: bool,
     ) -> PathResult:
         def unresolved(reason: str) -> PathResult:
             source_gap = (
@@ -4256,6 +4270,9 @@ def build_graph(
                     + " / ".join([str(sheet), *_row_path(quarter, name), name]),
             "none": "Это остаток, доля, другой показатель или не хватает подтверждения.",
         }
+        if quarter_range:
+            # Явное окно кварталов подтверждается только четырьмя отдельными точками.
+            options.pop("cumulative")
         try:
             async with asyncio.timeout(min(20, settings.ranker_timeout_sec)):
                 answer = await ranker.choose_many(question, {"year_basis": (
@@ -4269,7 +4286,7 @@ def build_graph(
             return unresolved("clm_failed")
         choice = answer.get("year_basis")
         if (
-            not choice or choice.key not in {"cumulative", "flow"}
+            not choice or choice.key not in options or choice.key == "none"
             or choice.probabilities.get(choice.key, 0) < settings.row_verify_sure
             or decide_margin(choice.probabilities, set(options), menu_open=False,
                              margins=margins).get("key") != choice.key
@@ -4434,7 +4451,7 @@ def build_graph(
                 )
         period_text = period_question(question, subjects)
         asks_period = await _asks_period(period_text, job_id) or bool(scope.keys)
-        year, axes = await _annual_quarter_year(question, rows, job_id, operation)
+        year, axes, quarter_range = await _annual_quarter_year(question, rows, job_id, operation)
         if year:
             logger.info("row year total guard aspect=%s", aspect)
             # Один шлюз до формирования рядов и вызова answer_ask: вид вывода,
@@ -4456,6 +4473,7 @@ def build_graph(
             compound = (
                 annual_extra_parts or bool(scoped_row_periods or continuation_periods)
                 or bool(plan.operations or plan.condition or scope.gaps)
+                or bool(scope.excluded_keys or exclusion_spans(operators))
                 or plan.aggregates != [KIND_SUM]
             )
             if compound:
@@ -4470,7 +4488,7 @@ def build_graph(
                 return await _annual_quarter_total(
                     rows, annual_catalog, messages, year=year, axes=axes, question=question,
                     steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
-                    exact_cells=exact_cells, missing=tuple(missing),
+                    exact_cells=exact_cells, missing=tuple(missing), quarter_range=quarter_range,
                 )
             if exact_cells:
                 missing.append((
@@ -6403,9 +6421,9 @@ def build_graph(
         duplicate_places = len(_row_places(matched)) > 1 and len({
             book_key(str(row.get("label") or "")) for row in matched
         }) == 1
-        annual_year, _ = await _annual_quarter_year(
+        annual_year, _, _ = await _annual_quarter_year(
             question, matched, job_id, _route_operation(state),
-        ) if duplicate_places else ("", [])
+        ) if duplicate_places else ("", [], False)
         if duplicate_places and not annual_year:
             label = str(matched[0].get("label") or "")
             text = period_question(question, [label])
