@@ -4186,7 +4186,7 @@ def build_graph(
                 ):
                     continue
                 year = first[:4]
-                window = "full_quarters" if (
+                window = _ANNUAL_FULL_QUARTERS if (
                     len(spans) == 2 and first == f"{year}Q1" and last == f"{year}Q4"
                 ) else "unsupported"
                 break
@@ -4499,7 +4499,7 @@ def build_graph(
                     rows, annual_catalog, messages, year=year, axes=axes, question=question,
                     steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
                     exact_cells=exact_cells, missing=tuple(missing),
-                    quarter_range=annual_window == "full_quarters",
+                    quarter_range=annual_window == _ANNUAL_FULL_QUARTERS,
                 )
             if exact_cells:
                 missing.append((
@@ -6060,7 +6060,7 @@ def build_graph(
                 if outcome == "sure":
                     matched = by_meaning
                     found_via = "meaning"
-                elif outcome == "translate_rejected":
+                elif outcome == _MEANING_TRANSLATE_REJECTED:
                     rejected_keys = {str(r["row_key"]) for r in by_meaning}
                     rejected_labels = {book_key(str(r.get("label") or "")) for r in by_meaning}
                 elif outcome == "ask":
@@ -6870,7 +6870,8 @@ def build_graph(
             if prior or confirmed_subject:
                 return _MEANING_UNCONFIRMED
             logger.info("row meaning translation reason=all_candidates_rejected")
-            return "translate_rejected", [*excluded, *(r for k in labels for r in by_label[k])], ""
+            rejected_rows = [r for key in labels for r in by_label[key]]
+            return _MEANING_TRANSLATE_REJECTED, [*excluded, *rejected_rows], ""
 
         try:
             window = row_window(question) if narrowed and count > 1 and not acronyms else None
@@ -12424,6 +12425,8 @@ _MEANING_FAILED = "failed"
 _MEANING_PICK_UNAVAILABLE = "pick_unavailable"
 _MEANING_VERIFY_UNAVAILABLE = "verify_failed"
 _MEANING_CAPACITY = "capacity"
+_ANNUAL_FULL_QUARTERS = "full_quarters"
+_MEANING_TRANSLATE_REJECTED = "translate_rejected"
 _MEANING_EMPTY = "empty"
 _MEANING_UNCONFIRMED = "unconfirmed"
 _MEANING_CLM_FAILURE = "clm_failure"
