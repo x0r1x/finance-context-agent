@@ -700,6 +700,23 @@ _FULL_YEAR_LIST_HEAD = re.compile(
 )
 
 
+_SHORT_YEAR_FOLLOWING_WORD = re.compile(r"\s+(?P<word>[^\W\d_]+)", re.IGNORECASE)
+_SHORT_YEAR_CONNECTOR = re.compile(
+    r"(?:г(?:од(?:а|у|ом|е|ы|ов|ам|ами|ах)?)?|и|или|либо|по|к|с)", re.IGNORECASE,
+)
+
+
+def _ordinal_year_boundary(text: str, end: int, ending: str) -> bool:
+    """Без явного «г» не считаем порядковое числительное годом перед следующим словом."""
+    if ending.strip().casefold().rstrip(".") == "г":
+        return True
+    following = _SHORT_YEAR_FOLLOWING_WORD.match(text, end)
+    if following is None or _SHORT_YEAR_CONNECTOR.fullmatch(following["word"]):
+        return True
+    _logger.info("short calendar candidate rejected reason=ordinal_word")
+    return False
+
+
 def short_year_spans(text: str) -> list[tuple[int, int, str, str]]:
     """Начало, конец и цифры короткого года; последний элемент — разделитель."""
     masked = _period_input(text)
@@ -721,12 +738,16 @@ def short_year_spans(text: str) -> list[tuple[int, int, str, str]]:
                 start = match.start("mark")
             if groups.get("ending"):
                 end = match.end("ending")
+                if not _ordinal_year_boundary(masked, end, groups["ending"]):
+                    continue
                 annual_ends.add(end)
             sep = " " if groups.get("glued") and text[start - 1].isalpha() else ""
             found[(start, end)] = (match["short"], sep)
     for tail in sorted(annual_ends):
         while (match := _SHORT_YEAR_TAIL.match(masked, tail)) is not None:
             start, end = match.start("short"), match.end("ending")
+            if not _ordinal_year_boundary(masked, end, match["ending"]):
+                break
             found[(start, end)] = (match["short"], "")
             tail = end
     return [(start, end, year, sep) for (start, end), (year, sep) in sorted(found.items())]

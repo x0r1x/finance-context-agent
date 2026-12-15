@@ -79,3 +79,32 @@ async def test_new_short_period_replaces_old_period_after_confirmed_followup(rou
     assert parser.observation_calls[-1]["period_ids"] == ["2023"]
     assert {citation["cell"] for citation in second.values["citations"]} == {"A1"}
     assert second.values["satisfactory"] is True
+
+@pytest.mark.parametrize("question", [
+    "прибыль за 20-й месяц", "продажи в 22-м квартале",
+    "итого в 20-й строке за 2025 год", "сколько на 21-м листе",
+    "выручка за 2025 и 20-й месяц",
+])
+def test_an_ordinal_with_a_following_noun_is_not_a_short_year(question):
+    axes = [{"periods": [{"period_key": "2025"}]}]
+    assert periods.bind_short_years(question, axes) == question
+
+
+@pytest.mark.parametrize("router", [False, True])
+@pytest.mark.parametrize(("question", "expected"), [
+    ("Чистая прибыль в 20-й строке за 2025 год?", {"A1"}),
+    ("Чистая прибыль за 20-й месяц?", set()),
+])
+async def test_row_ordinal_does_not_add_a_year_to_the_graph(router, question, expected):
+    parser = _book("Years!r4", ["2020", "2025"])
+    parser.axes = [{"id": "Years!r4", "grain": "year", "periods": [
+        {"period_key": period} for period in ("2020", "2025")
+    ]}]
+    ranker = FakeRanker().push("books", {"books": 0.96, "other": 0.01})
+    if router:
+        ranker.push_route("row")
+    ranker.push("values", VALUES)
+    graph = _graph(parser, ScriptedModel(), ranker, Settings(router_enabled=router))
+    snap = await _turn(graph, question)
+    assert {citation["cell"] for citation in snap.values["citations"]} == expected
+    assert snap.values["satisfactory"] is bool(expected)
