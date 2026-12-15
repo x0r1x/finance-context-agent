@@ -108,7 +108,8 @@ GAP_KINDS: dict[str, str] = {
         row_observation_missing row_fallback metric_failed metric_needs_input missing_input
         not_computed recompute_failed recompute_pending recompute_unchecked
         apply_failed apply_pending
-        decision_refused fas_pending fas_error fas_bad_response fas_shape_rejected
+        decision_refused fas_pending fas_rate_limited fas_book_busy fas_error fas_bad_response
+        fas_shape_rejected
         unsupported_builder_shape why_trace_pending why_trace_failed why_findings_pending
         why_findings_failed why_influence why_period_without_trace missing_trace_cells trace
         trace_chain trace_incomplete link_absent link_metric link_unresolved link_unverified

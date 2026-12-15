@@ -272,8 +272,14 @@ def decide_pending(
     running = status in _RUNNING
 
     if status == "expired":
+        original = str(op.get("for_question") or "").strip()
+        independent = (
+            kind in {"analysis", "fas_load"}
+            and bool(asked and original and asked != original)
+            and router_kind != PENDING_KIND
+        )
         return PendingDecision(
-            stop=True,
+            stop=not independent,
             line="Результат устарел.",
             clear=True,
             log_verb="expired",
@@ -442,6 +448,12 @@ async def load_pending_view(
             return {"status": "not_found"}
         logger.warning("pending status unavailable kind=%s error=%s", kind, type(exc).__name__)
         return {"status": "unavailable"}
+
+
+def fas_waiting_subject(op: dict[str, Any], view: dict[str, Any]) -> str | None:
+    if op.get("kind") in {"analysis", "fas_load"} and view.get("status") in _RUNNING:
+        return str(op.get("metric") or op["kind"])
+    return None
 
 
 def same_running_analysis(

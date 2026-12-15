@@ -1725,12 +1725,13 @@ class FasClient:
         """
         path = f"/v1/operations/{quote(operation_id, safe='')}"
         last = "operation_running"
+        started = time.monotonic()
         started_at = 0.0
         op_deadline = deadline
         if self._op_wait is not None:
             # Часы уже принятой операции стартуют здесь, а не от начала POST.
             started_at = time.time()
-            op_deadline = min(deadline, time.monotonic() + self._op_wait)
+            op_deadline = min(deadline, started + self._op_wait)
             updates = self._operation_events(user, path, op_deadline - reserve)
             async with aclosing(updates) as events:
                 async for event in events:
@@ -1759,7 +1760,7 @@ class FasClient:
         while True:
             remaining = op_deadline - reserve - time.monotonic()
             if remaining <= 0:
-                self._log_pending("GET", path, op_deadline, f"504:{last}")
+                self._log_pending("GET", path, started, last)
                 if self._op_wait is not None:
                     raise FasOperationHeld(operation_id, started_at, last)
                 raise FasPending(504, last)
@@ -1784,10 +1785,11 @@ class FasClient:
                 )
                 if self._op_wait is None or not temporary:
                     raise
+                self._log_pending("GET", path, started, last)
                 logger.warning(
-                    "fas accepted operation held id=%s reason=poll_unavailable status=%s",
+                    "fas accepted operation held id=%s reason=poll_unavailable cause=%s",
                     operation_id,
-                    exc.status if isinstance(exc, FasError) else "timeout",
+                    exc.code if isinstance(exc, FasError) else "timeout",
                 )
                 raise FasOperationHeld(operation_id, started_at, last) from exc
             if not isinstance(body, dict):
@@ -1866,7 +1868,8 @@ class FasClient:
         ``retry=False``: одна попытка. Срок для повторов считается уже вышедшим, поэтому
         любой ответ «подождите» (429, 503, 504) и таймаут чтения сразу становятся ошибкой.
         """
-        limit = deadline - reserve if retry else time.monotonic()
+        request_started = time.monotonic()
+        limit = deadline - reserve if retry else request_started
         idem = None if key is None else key[:8]
         headers = {"X-User-Id": user, "X-Client-Id": CLIENT_ID}
         rid = current_request_id()
@@ -1898,7 +1901,7 @@ class FasClient:
                 # Таймаут чтения или записи: запрос мог дойти.
                 maybe_sent = True
                 if time.monotonic() >= limit:
-                    self._log_pending(method, path, deadline, "504:timeout")
+                    self._log_pending(method, path, request_started, "timeout")
                     raise FasPending(504, "timeout") from exc
                 continue
             except httpx.HTTPError as exc:
@@ -1942,7 +1945,8 @@ class FasClient:
             )
             if waiting:
                 if time.monotonic() + delay > limit:
-                    self._log_pending(method, path, deadline, f"{response.status_code}:{code}")
+                    last = f"{response.status_code}:{code}"
+                    self._log_pending(method, path, request_started, last)
                     if response.status_code == 503:
                         raise FasError(503, code, unavailable=True)
                     pending = FasPending(response.status_code, code)
@@ -1970,9 +1974,9 @@ class FasClient:
                     raise problem
             raise FasError(response.status_code, code, unavailable=unavailable)
 
-    def _log_pending(self, method: str, path: str, deadline: float, last: str) -> None:
+    def _log_pending(self, method: str, path: str, started: float, last: str) -> None:
         """Итог ожидания: срок вызова вышел, а сервис ещё занят."""
-        waited = time.monotonic() - (deadline - self._wait)
+        waited = time.monotonic() - started
         logger.warning(
             "fas pending method=%s path=%s waited_ms=%d last=%s",
             method,
