@@ -59,6 +59,7 @@ from finance_context_agent.parts import blank_spans, operator_text
 from finance_context_agent.periods import (
     RANGE_YEARS_CAP,
     Canonical,
+    annual_exclusion_scope,
     blank_end_of_year,
     blank_excluded,
     blank_quarter_lists,
@@ -69,6 +70,7 @@ from finance_context_agent.periods import (
     normalize_quarter_lists,
     period_mentions,
     period_spans,
+    subannual_grain_named,
     unrecognized_year_marker,
     year_keys,
     year_ranges,
@@ -118,18 +120,27 @@ def period_question(question: str, labels: Iterable[str] = ()) -> str:
     return normalize_quarter_lists(blank_end_of_year(blank_excluded(text)))[0]
 
 
+def row_year_exclusions(
+    question: str, labels: Iterable[str] = (),
+) -> tuple[str, tuple[str, ...], bool]:
+    """Рабочий запрос периода без отрицательных дат, не меняет вопрос об операции."""
+    canon, masked = _canonical_question(without_sheet_names(question), labels)
+    text, excluded, conflict = annual_exclusion_scope(masked, grouped_years=True)
+    return (canon.restore(text), excluded, conflict) if excluded else (question, (), conflict)
+
+
 def extremum_window(question: str, labels: Iterable[str] = ()) -> str:
     """Область слота по формальным ключам, не доказательство источника или длительности."""
-    expanded, valid = expand_calendar_quarter_count(operator_text(question, labels))
+    positive, _, _ = row_year_exclusions(question, labels)
+    expanded, valid = expand_calendar_quarter_count(operator_text(positive, labels))
     if not valid:
         return "period_quarter_count_invalid"
     text = period_question(expanded)
     years, invalid = year_ranges(text)
-    quarters = {key.upper() for key, _, _ in period_spans(text)
-                if re.fullmatch(r"\d{4}Q[1-4]", key, re.IGNORECASE)}
-    if len(quarters) > 1:
+    if subannual_grain_named(text):
         return "quarter"
-    return "year" if not invalid and len(years) > 1 else ""
+    years.extend(key for key, _, _ in period_spans(text) if _YEAR_TOKEN.fullmatch(key))
+    return "year" if not invalid and len(set(years)) > 1 else ""
 
 
 def _masked_period_question(question: str, labels: Iterable[str]) -> str:

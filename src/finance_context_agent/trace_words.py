@@ -113,18 +113,20 @@ def wants_source_chain(question: str, labels: Iterable[str] = ()) -> bool:
     return any(pattern.search(text) for pattern in _SOURCE)
 
 
-# “Show the value and the formula” asks for two fields of the same workbook row.
+# «Покажи значение и формулу» запрашивает два поля той же строки книги.
+PRESENTATION_VERB = r"(?:покажи(?:те)?|назови(?:те)?|выведи(?:те)?|дай(?:те)?)"
+VALUE_FIELD = r"значени[ея]"
 _VALUE_AND_FORMULA = re.compile(
-    r"(?<!\w)(?:покажи(?:те)?|назови(?:те)?|выведи(?:те)?|дай(?:те)?)\s+"
-    r"значени[ея](?!\w)[^.!?;]{0,160}?(?:\bи\s+|,\s*)"
+    rf"(?<!\w){PRESENTATION_VERB}\s+"
+    rf"{VALUE_FIELD}(?!\w)[^.!?;]{{0,160}}?(?:\bи\s+|,\s*)"
     r"(?:(?:покажи(?:те)?|укажи(?:те)?|приведи(?:те)?)\s+)?"
     r"(?:(?:его|её|ее|саму)\s+)?(?:excel[-\s]+)?формул[уы](?!\w)"
 )
 
 
 _VALUE_AND_CELLS = re.compile(
-    r"(?<!\w)(?:покажи(?:те)?|назови(?:те)?|выведи(?:те)?|дай(?:те)?)\s+"
-    r"значени[ея](?!\w)[^.!?;]{0,160}?\bи\b[^.!?;]{0,45}?"
+    rf"(?<!\w){PRESENTATION_VERB}\s+"
+    rf"{VALUE_FIELD}(?!\w)[^.!?;]{{0,160}}?\bи\b[^.!?;]{{0,45}}?"
     r"\bиз\s+(?:каких\s+ячеек|какой\s+ячейки)(?!\w)"
 )
 

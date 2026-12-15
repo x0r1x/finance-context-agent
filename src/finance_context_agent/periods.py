@@ -336,6 +336,11 @@ _TOKEN = r"[\w'’/.\-]*"
 _CALENDAR_YEAR_AT = re.compile(rf"(?<!\d){YEAR}(?!\d)")
 
 
+def subannual_grain_named(text: str) -> bool:
+    """Маркер квартала или полугодия в положительной части просит не годовое зерно."""
+    return any(match.lastgroup in {"quarter", "half"} for match in _MARKER.finditer(text))
+
+
 def unrecognized_year_marker(text: str) -> str:
     """Вид маркера (``quarter`` / ``half`` / ``year_end``) рядом с годом, который грамматика не
     разобрала; пусто — такого нет. ``text`` — вопрос, из которого уже убраны разобранные
@@ -346,7 +351,7 @@ def unrecognized_year_marker(text: str) -> str:
         glued = text[year.start() - left : year.end() + right]
         before = text[: year.start() - left].rstrip(" \t([«\"")
         after = text[year.end() + right :].lstrip(" \t)]»\"")
-        if re.fullmatch(rf"{YEAR}(?:-?q[1-4]|-\d{{2}})", glued, re.IGNORECASE):
+        if re.fullmatch(rf"{YEAR}(?:-?q[1-4]|-\d{{2}})", glued.rstrip("."), re.IGNORECASE):
             continue  # ключ периода («2023Q3», «2023-03»): его разбирает PERIOD_TOKEN
         near = [glued, re.search(rf"{_TOKEN}$", before)[0], re.match(_TOKEN, after)[0]]  # type: ignore[index]
         if re.search(r"конц?[ае]|окончани", before[-24:], re.IGNORECASE):
@@ -544,26 +549,55 @@ def exclusion_spans(text: str) -> list[tuple[int, int]]:
 
 # Привязка исключения делается к уже подтверждённому годовому окну.
 # Именованное ограничение на показатель («без дофинансирования») не год.
+_EXCLUDE_YEAR_PREFIX = rf"(?:{_EXCLUSION_WORDS.pattern}|(?<!\w)(?:без|не)(?!\w))\s+"
+_EXCLUDE_YEAR_ENDING = r"(?:\s+(?:год\w*|г\.(?!\w)))?"
+_EXCLUDE_ORDINAL = r"(?P<ordinal>[\w-]+(?:\s+и\s+[\w-]+)*)\s+(?:год\w*|лет)(?!\w)"
 _ANNUAL_EXCLUSION = re.compile(
-    rf"(?:{_EXCLUSION_WORDS.pattern}|(?<!\w)(?:без|не)(?!\w))\s+"
-    rf"(?:(?P<year>{YEAR})(?![\w/.-])(?:\s+(?:год\w*|г\.(?!\w)))?"
-    rf"|(?P<ordinal>[\w-]+(?:\s+и\s+[\w-]+)*)\s+(?:год\w*|лет)(?!\w))",
+    rf"{_EXCLUDE_YEAR_PREFIX}(?:(?P<year>{YEAR})(?![\w/.-]){_EXCLUDE_YEAR_ENDING}"
+    rf"|{_EXCLUDE_ORDINAL})",
+    re.IGNORECASE,
+)
+_EXCLUDE_LIST_YEAR = rf"{YEAR}(?![\w/-]|\.\d)"
+_EXCLUDE_YEAR_ITEM = (
+    rf"(?:{YEAR_RANGE_WORDS.pattern}|{YEAR_RANGE.pattern}|{_EXCLUDE_LIST_YEAR})"
+)
+# Тот же оператор исключения; перечень полных лет не становится положительной частью запроса.
+_ANNUAL_EXCLUSION_GROUPS = re.compile(
+    rf"{_EXCLUDE_YEAR_PREFIX}(?:(?P<year>{_EXCLUDE_YEAR_ITEM}"
+    rf"(?:{_QUARTER_SEP}{_EXCLUDE_YEAR_ITEM})*){_EXCLUDE_YEAR_ENDING}|{_EXCLUDE_ORDINAL})",
+    re.IGNORECASE,
+)
+_EXCLUDE_YEAR_TAIL = re.compile(
+    rf"\s*(?:по\s+{YEAR}|[-–—]\s*{YEAR}|{_QUARTER_SEP}(?:{YEAR}|{_QUARTER_ORDINAL}"
+    rf"\s+(?:квартал\w*|полугоди\w*)))",
     re.IGNORECASE,
 )
 
 
-def annual_exclusion_scope(text: str) -> tuple[str, tuple[str, ...], bool]:
-    """Положительные даты, исключения на годовой оси и конфликт с более мелким зерном."""
+def annual_exclusion_scope(
+    text: str, *, grouped_years: bool = False,
+) -> tuple[str, tuple[str, ...], bool]:
+    """Положительные даты, годовые исключения и неразрешимая или более мелкая часть."""
     masked = _period_input(text)
     for quote in re.finditer(r'"[^"]*"|«[^»]*»', masked):
         masked = _blanked(masked, *quote.span())
     conflict = bool(exclusion_spans(masked))
     positive = text
     selectors = []
-    for match in _ANNUAL_EXCLUSION.finditer(masked):
+    pattern = _ANNUAL_EXCLUSION_GROUPS if grouped_years else _ANNUAL_EXCLUSION
+    for match in pattern.finditer(masked):
         positive = _blanked(positive, *match.span())
         if match["year"]:
-            selectors.append(match["year"])
+            if grouped_years:
+                _, invalid = year_ranges(match["year"])
+                conflict |= bool(
+                    invalid
+                    or re.search(r"(?<!\w)или(?!\w)", match["year"], re.IGNORECASE)
+                    or _EXCLUDE_YEAR_TAIL.match(masked, match.end())
+                )
+                selectors.extend(item["year"] for item in calendar_years_in_question(match["year"]))
+            else:
+                selectors.append(match["year"])
         else:
             selectors.extend(re.split(r"\s+и\s+", match["ordinal"].casefold()))
     return positive, tuple(selectors), conflict

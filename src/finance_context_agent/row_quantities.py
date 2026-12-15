@@ -10,6 +10,7 @@ from typing import Any
 
 from finance_context_agent.aggregates import detect_conditions
 from finance_context_agent.periods import period_spans
+from finance_context_agent.sheets import named_sheet_spans
 from finance_context_agent.text_numbers import SCALE_WORDS, fold_decimal, observation_unit_text
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,9 @@ _DISPLAY = re.compile(r"(?<!\w)(?:в|in)\s+(?=[^\d\s])", re.I)
 # Следующий аргумент может начинаться с календарной даты, но не с произвольного
 # существительного после предлога: «за 2024» и «за баррель» — разные конструкции.
 _CALENDAR_ARGUMENT = re.compile(r"(?:(?:в|за|на|с|по|in|from|for)\s+)?", re.I)
+_COORDINATE = re.compile(r"(?:и|или|а|но|and|or|but)\s+", re.I)
+_MEASURE_LINK = re.compile(r"[/÷]|(?:per|за|на|for)(?!\w)", re.I)
+_SOFT_SEPARATOR = re.compile(r"[,:—–]\s*")
 _NUMBER = re.compile(r"[-+]?(?:[0-9., \u00a0\u202f]+)(?:e(?P<exp>[-+]?\d{1,3}))?%?", re.I)
 _MISSING = {"empty", "not_applicable"}
 _NUMERIC = {None, "", "cached", "zero_explicit"}
@@ -77,15 +81,55 @@ def _money_code(text: str) -> str:
     return "RUB" if code == "RUR" else code
 
 
-def _closed_caption_tail(text: str) -> bool:
-    rest = text.lstrip()
-    if not rest or rest[0] in ".,;:!?)]}»”":
-        return True
+def _starts_other_argument(rest: str, sheets: frozenset[str]) -> bool:
     offset = _CALENDAR_ARGUMENT.match(rest).end()
-    return any(start == 0 for _, start, _ in period_spans(rest[offset:]))
+    suffix = rest[offset:]
+    return any(start == 0 for _, start, _ in period_spans(suffix)) or any(
+        start == 0 and _closed_caption_tail(suffix[end:], frozenset())
+        for start, end in named_sheet_spans(suffix, sheets)
+    )
 
 
-def _caption(text: str, *, loose_currency: bool = False) -> _Caption:
+def _iso_candidate(token: str) -> bool:
+    return _money_code(token) in _ISO or bool(_UPPER_CODE.fullmatch(token))
+
+
+def _starts_measure(rest: str) -> bool:
+    match = _MONEY.match(rest)
+    return bool(
+        _SCALE.match(rest) or _RATE.match(rest)
+        or (match and (not match.group("iso") or _iso_candidate(match.group("iso"))))
+    )
+
+
+def _closed_caption_tail(text: str, sheets: frozenset[str]) -> bool:
+    rest = text.lstrip()
+    if not rest or rest[0] in ".;!?)]}»”":
+        return True
+    separator = _SOFT_SEPARATOR.match(rest)
+    if separator:
+        rest = rest[separator.end():]
+    if not rest or _starts_other_argument(rest, sheets):
+        return True
+    # Союз разделяет части вопроса, но не два члена одной записи единицы.
+    # Вторая явная метка с собственным предлогом попадёт в общий список ограничений вывода.
+    if join := _COORDINATE.match(rest):
+        following = rest[join.end():]
+        if _starts_other_argument(following, sheets):
+            return True
+        if marker := _DISPLAY.match(following):
+            return _starts_measure(following[marker.end():])
+        return (
+            len(following.split(maxsplit=1)) == 2
+            and not _starts_measure(following)
+            and not _MEASURE_LINK.match(following)
+            and not _CALENDAR_ARGUMENT.match(following).end()
+        )
+    # Запятая/тире сами по себе не закрывают продолжение размерности или ещё одну единицу.
+    return bool(separator and not (_MEASURE_LINK.match(rest) or _starts_measure(rest)))
+
+
+def _caption(text: str, *, sheets: frozenset[str]) -> _Caption:
     """Читаем формальную метку в начале отрезка, не смысл указания единицы."""
     rest = text.lstrip()
     scale = ""
@@ -99,13 +143,7 @@ def _caption(text: str, *, loose_currency: bool = False) -> _Caption:
         rate = "percent" if token == "%" else "points" if token.startswith("п") else "multiple"
     else:
         match = _MONEY.match(rest)
-        if match and (
-            not match.group("iso") or _money_code(match.group("iso")) in _ISO
-            or (
-                _UPPER_CODE.fullmatch(match.group("iso"))
-                and (loose_currency or _closed_caption_tail(rest[match.end():]))
-            )
-        ):
+        if match and (not match.group("iso") or _iso_candidate(match.group("iso"))):
             currency = (match.lastgroup or "").upper()
             if currency == "ISO":
                 currency = _money_code(match.group("iso"))
@@ -114,7 +152,7 @@ def _caption(text: str, *, loose_currency: bool = False) -> _Caption:
     # Валюта за физическую единицу и п.п. не сводятся к валюте и процентам.
     following = rest[match.end():] if match else rest
     invalid = (
-        bool(scale or match) and not _closed_caption_tail(following)
+        bool(scale or match) and not _closed_caption_tail(following, sheets)
     ) or bool(scale and rate) or rate == "points"
     return _Caption(scale, currency, rate, invalid)
 
@@ -192,9 +230,11 @@ def _reject(reason: str, *, condition: bool = False) -> RowQuantities:
     return RowQuantities([], gap=gap)
 
 
-def _threshold_caption(question: str, threshold: Decimal) -> _Caption | None:
+def _threshold_caption(
+    question: str, threshold: Decimal, sheets: frozenset[str],
+) -> _Caption | None:
     captions = {
-        _caption(question[cond.number_span[1]:], loose_currency=True)
+        _caption(question[cond.number_span[1]:], sheets=sheets)
         for cond in detect_conditions(question)
         if cond.number_span and _decimal(cond.threshold) == threshold
     }
@@ -283,10 +323,11 @@ def prepare_row_quantities(
     scale_known = present[0].scale_known
     source_scale = present[0].scale if len(scales) == 1 else "unit"
     source_percent = all(p.percent for p in present)
+    sheets = frozenset(point.source[1] for point in present if point.source[1])
     captions = {
         caption
         for match in _DISPLAY.finditer(question)
-        if (caption := _caption(question[match.end():])) != _Caption()
+        if (caption := _caption(question[match.end():], sheets=sheets)) != _Caption()
     }
     if len(captions) > 1:
         return _reject("ambiguous_output_unit")
@@ -307,7 +348,7 @@ def prepare_row_quantities(
         limit = _decimal(threshold)
         if limit is None:
             return _reject("invalid_threshold", condition=True)
-        caption = _threshold_caption(question, limit)
+        caption = _threshold_caption(question, limit, sheets)
         if caption is None or not _satisfies(caption, dimension):
             return _reject("threshold_unit", condition=True)
         if (caption.scale or caption.currency) and not scale_known:

@@ -32,12 +32,14 @@ from finance_context_agent.aggregates import (
     KIND_MIN,
     KIND_SUM,
     SOURCE_BOOK,
+    period_amount_projection,
 )
 from finance_context_agent.anchors import (
     Anchor,
     AnchorChoice,
     axis_keys,
     choose_anchor,
+    expand_calendar_quarter_count,
     month_named,
     period_phrases,
     strip_month_phrase,
@@ -186,6 +188,7 @@ from finance_context_agent.period_ask import (
     period_question,
     period_scope,
     plan_ask,
+    row_year_exclusions,
 )
 from finance_context_agent.periods import (
     PERIOD_TOKEN,
@@ -379,9 +382,11 @@ from finance_context_agent.tools import (
 )
 from finance_context_agent.trace_words import (
     CHANGE_ASK,
+    PRESENTATION_VERB,
     RANKING_GAP,
     RANKING_NOTE,
     SUBJECT_ASK,
+    VALUE_FIELD,
     WHAT_IF_ANSWER,
     WHAT_IF_ASK,
     WHAT_IF_GAP,
@@ -4407,17 +4412,22 @@ def build_graph(
                 steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
                 gaps=["aggregate_operation_unresolved"],
             )
-        if extrema and window_kind in {"quarter", "period_quarter_count_invalid"}:
-            # Календарная ось у отдельного и накопительного ряда может быть одной и той же.
-            invalid = window_kind == "period_quarter_count_invalid"
-            gap = window_kind if invalid else "row_year_duration_unconfirmed"
-            logger.info("row aggregate stopped reason=%s", gap)
+        period_query, excluded_years, exclusion_conflict = row_year_exclusions(question, subjects)
+        if extrema:
+            period_query, valid_count = expand_calendar_quarter_count(period_query)
+            if not valid_count:
+                logger.info("row aggregate stopped reason=period_quarter_count_invalid")
+                return _spoken(
+                    messages, "В календарном году четыре квартала. Уточните границы периода.",
+                    steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+                    gaps=["period_quarter_count_invalid"],
+                )
+        if exclusion_conflict and (excluded_years or extrema):
+            logger.info("row periods exclusion unresolved reason=conflict")
             return _spoken(
-                messages,
-                "В календарном году четыре квартала. Уточните границы периода." if invalid else
-                "Не могу подтвердить, что ряд за кварталы не накопительный. Уточните длительность.",
+                messages, "Уточните, какие годы оставить в расчёте.",
                 steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
-                gaps=[gap],
+                gaps=["period_exclusion_not_applied"],
             )
         if (
             ranker is not None and not operation and plan.operations == [OP_CHANGE_NOUN]
@@ -4460,7 +4470,7 @@ def build_graph(
             scope = Scope(keys=continuation_periods, asked=True)
         else:
             scope = await period_scope(
-                question,
+                period_query,
                 parser=parser,
                 job_id=job_id,
                 chooser=_anchor_chooser,
@@ -4483,8 +4493,8 @@ def build_graph(
                     # Текст про период целиком написал код: его числа — из вопроса и потолка.
                     labels=NUMBER.findall(reply),
                 )
-        period_text = period_question(question, subjects)
-        strict_extremum = bool(extrema and window_kind == "year")
+        period_text = period_question(period_query, subjects)
+        strict_extremum = bool(extrema)
         asks_period = await _asks_period(period_text, job_id) or bool(scope.keys)
         year, axes, annual_window = await _annual_quarter_year(question, rows, job_id, operation)
         if year:
@@ -4508,7 +4518,7 @@ def build_graph(
             compound = (
                 annual_extra_parts or bool(scoped_row_periods or continuation_periods)
                 or bool(plan.operations or plan.condition or scope.gaps)
-                or bool(scope.excluded_keys or exclusion_spans(operators))
+                or bool(excluded_years or scope.excluded_keys or exclusion_spans(operators))
                 or annual_window == "unsupported"
                 or plan.aggregates != [KIND_SUM]
             )
@@ -4567,6 +4577,12 @@ def build_graph(
         blank_labels: list[tuple[str, str]] = []
         # Ячейки с формулой без сохранённого значения: это не «пусто», ответ показывает формулу.
         uncached: list[dict[str, Any]] = []
+        window_failures: list[tuple[str, str]] = []
+
+        def window_failed(gap: str, note: str) -> None:
+            logger.info("row aggregate stopped reason=%s", gap)
+            window_failures.append((gap, note))
+
         for row in rows:
             row_key = str(row.get("row_key") or "")
             row_label = str(row.get("label") or row_key or "-")
@@ -4580,19 +4596,52 @@ def build_graph(
                     " ".join(expected) if expected else period_text,
                     [row], job_id, None if expected else scope.keys,
                 )
+                if excluded_years:
+                    requested = sorted(set(keys) | set(absent))
+                    selectors = tuple(
+                        key for key in excluded_years if not re.fullmatch(YEAR, key)
+                        or key in requested
+                    )
+                    allowed = (
+                        allowed_annual_keys(requested, selectors)
+                        if all(re.fullmatch(YEAR, key) for key in requested) else None
+                    )
+                    if not allowed or not _annual_extremum_axis(
+                        row, keys, await _book_axes(job_id),
+                    ):
+                        window_failed(
+                            "period_exclusion_not_applied",
+                            "Уточните, какие годы оставить в расчёте.",
+                        )
+                        continue
+                    keys = [key for key in keys if key in allowed]
+                    absent = [key for key in absent if key in allowed]
+                    missed = not keys
+                    logger.info(
+                        "row period exclusion applied years=%d excluded=%d",
+                        len(allowed), len(requested) - len(allowed),
+                    )
                 absent_periods.extend(absent)
                 if scope.excluded_keys and not missed:
                     keys = [key for key in keys if key not in set(scope.excluded_keys)]
                     missed = not keys
-                if strict_extremum and not _annual_extremum_axis(
-                    row, keys, await _book_axes(job_id),
+                if strict_extremum and (
+                    window_kind == "quarter"
+                    or not _annual_extremum_axis(row, keys, await _book_axes(job_id))
                 ):
-                    logger.info("row aggregate stopped reason=annual_basis_unproven")
-                    return _spoken(
-                        messages, "Не смог подтвердить годовые значения для этого экстремума.",
-                        steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
-                        gaps=["row_year_duration_unconfirmed"],
+                    window_failed(
+                        "row_year_duration_unconfirmed",
+                        "Не могу подтвердить, что ряд за кварталы не накопительный."
+                        if window_kind == "quarter" else
+                        "Не смог подтвердить годовые значения для этого экстремума.",
                     )
+                    continue
+                if strict_extremum and (absent or scope.gaps or missed or not keys):
+                    window_failed(
+                        "aggregate_window_incomplete",
+                        "Не могу подтвердить экстремум: в запрошенном ряду есть пропуски.",
+                    )
+                    continue
                 if missed or not keys:
                     logger.info(
                         "row read period_miss keys=%d missed=%s",
@@ -4640,6 +4689,13 @@ def build_graph(
                     continue
                 partial = partial or cut
             else:
+                if strict_extremum or excluded_years:
+                    window_failed(
+                        "period_exclusion_not_applied" if excluded_years else
+                        "row_year_duration_unconfirmed",
+                        "Не могу подтвердить годовые значения: у строки нет оси.",
+                    )
+                    continue
                 if asks_period:
                     logger.info("row read skip reason=asks_period_no_axis")
                     dropped.append(row_label)
@@ -4672,12 +4728,11 @@ def build_graph(
                 or not annual_dates_compatible(str(item["period_id"]), timeline)
                 for item in stamped
             )):
-                logger.warning("row aggregate skipped reason=source_mismatch")
-                return _spoken(
-                    messages, "Не смог подтвердить источник всех значений ряда.",
-                    steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
-                    gaps=["aggregate_source_unconfirmed"],
+                window_failed(
+                    "aggregate_source_unconfirmed",
+                    "Не смог подтвердить источник всех значений ряда.",
                 )
+                continue
             if scoped_row_periods and row_key in scoped_row_periods:
                 on_scope = [item for item in stamped if item.get("period_id") in keys]
                 if len(on_scope) != len(stamped):
@@ -4686,6 +4741,27 @@ def build_graph(
                         len(stamped) - len(on_scope),
                     )
                 stamped = on_scope
+            quantities = None
+            if strict_extremum:
+                quantities = prepare_row_quantities(
+                    stamped, keys, operators,
+                    threshold=plan.condition.threshold if plan.condition is not None else None,
+                    raw_question=question,
+                )
+                if quantities.gap:
+                    window_failed(
+                        quantities.gap, "Не подтвердил единицы или совместимость значений ряда.",
+                    )
+                    continue
+                numeric_periods = {
+                    period for period, value in quantities.series if value is not None
+                }
+                if cut or numeric_periods != set(keys):
+                    window_failed(
+                        "aggregate_window_incomplete",
+                        "Не могу подтвердить экстремум: в запрошенном ряду есть пропуски.",
+                    )
+                    continue
             raw.extend(stamped)
             row_periods = keys if _own_axis(row) else [
                 str(item.get('period_id') or '') for item in stamped
@@ -4729,7 +4805,7 @@ def build_graph(
                     )
                     logger.info("row quantities legacy reason=book_threshold")
                 elif plan.aggregates or plan.condition is not None:
-                    quantities_by_row[name] = prepare_row_quantities(
+                    quantities_by_row[name] = quantities or prepare_row_quantities(
                         stamped, [*keys, *absent] if _own_axis(row) else [], operators,
                         threshold=plan.condition.threshold if plan.condition is not None else None,
                         raw_question=question,
@@ -4756,6 +4832,13 @@ def build_graph(
                 empty_rows.append(row)
                 if not no_cache:
                     blank_labels.append((row_key, row_label))
+        failed_window_gaps = list(dict.fromkeys(gap for gap, _ in window_failures))
+        failed_window_note = " ".join(dict.fromkeys(note for _, note in window_failures))
+        if window_failures and not raw:
+            return _spoken(
+                messages, failed_window_note, steps=steps, job_id=job_id, book_name=book_name,
+                evidence=evidence, gaps=failed_window_gaps,
+            )
         if aspect == "input_values":
             input_facts: dict[tuple[str, str], list[dict[str, Any]]] = {}
             read = await _input_values_reply(
@@ -4893,7 +4976,9 @@ def build_graph(
             ask_calcs: list[dict[str, Any]] = (
                 [literals_calculation(quarter_notes)] if quarter_notes else []
             )
-            ask_gaps: list[str] = []
+            ask_gaps = list(failed_window_gaps)
+            if failed_window_note:
+                shown = f"{shown}\n\n{failed_window_note}"
             for label, quantities in quantities_by_row.items():
                 if quantities.gap:
                     logger.warning("row aggregate skipped reason=quantity gap=%s", quantities.gap)
@@ -4901,15 +4986,6 @@ def build_graph(
                     ask_gaps.append(quantities.gap)
                     continue
                 series = quantities.series
-                if strict_extremum and (partial or scope.gaps or any(
-                    value is None for _period, value in series
-                )):
-                    logger.info(
-                        "row aggregate skipped reason=incomplete_window periods=%d", len(series),
-                    )
-                    shown += "\n\nНе могу подтвердить экстремум: в запрошенном ряду есть пропуски."
-                    ask_gaps.append("aggregate_window_incomplete")
-                    continue
                 normalized_plan = plan
                 if plan.condition is not None:
                     normalized_plan = replace(
@@ -4917,7 +4993,8 @@ def build_graph(
                     )
                 outcome = answer_ask(
                     normalized_plan, label, series,
-                    _full_value if strict_extremum else _rounded_value, _row_reasons(series),
+                    _full_value if window_kind == "year" and strict_extremum else _rounded_value,
+                    _row_reasons(series),
                     quantities.unit,
                 )
                 if plan.condition is not None and outcome.checked:
@@ -5581,7 +5658,11 @@ def build_graph(
     ) -> tuple[str, str | None, dict[str, str]]:
         """Контекст перевода меняет поиск, но не вопрос о роли результата."""
         asked = dual_clarification(text, catalog) if catalog else ""
-        aspect = await _aspect_by_clm(original) if asked else None
+        if asked:
+            labels = {book_key(str(row.get("label") or "")) for row in labels_named(text, catalog)}
+            aspect = await _aspect_by_clm(original, allow_extremum=len(labels) == 1)
+        else:
+            aspect = None
         values = aspect in {
             "values", "value_and_cells", "value_and_formula", "range_max", "range_min",
         }
@@ -6312,8 +6393,11 @@ def build_graph(
                 window.kind in {"quarter", "ytd"} and window_plan.aggregates == [KIND_SUM]
             ))
             and not asks_how(question) and not _aspect_by_words(question, _op_labels(state))
+            and not period_amount_projection(operators)
         ):
-            window_aspect = resolved_aspect or await _aspect_by_clm(question)
+            window_aspect = resolved_aspect or await _aspect_by_clm(
+                question, allow_extremum=len(set(labels)) == 1,
+            )
             if window_aspect == "values":
                 reply = await _window_row_reply(
                     window, question, matched, catalog, messages, steps=steps, job_id=job_id,
@@ -6599,8 +6683,13 @@ def build_graph(
                         job_id=job_id, book_name=book_name, evidence=evidence, proof_gap=reason,
                     )
 
-        aspect = selected_aspect or await _aspect(question, op_labels)
-        if aspect in {"operation_unresolved", "unavailable"}:
+        labels = list(dict.fromkeys(str(row.get("label") or "") for row in matched))
+        # Чтение строки из смешанного плана не открывает новую операцию над общим хвостом.
+        aspect = await _aspect(
+            question, op_labels, labels, selected_aspect, _route_operation(state),
+            allow_extremum=not planned_row_parts,
+        )
+        if aspect in {"operation_unresolved", "operation_kind_unconfirmed", "unavailable"}:
             unavailable = aspect == "unavailable"
             logger.info("row aggregate stopped reason=%s", aspect)
             return _spoken(
@@ -7206,17 +7295,70 @@ def build_graph(
                 )
         return decided
 
-    async def _aspect(question: str, op_labels: list[str]) -> str:
-        """Вид показа строки: выбор CLM; слова вопроса — только запасной путь при её сбое."""
-        chosen = await _aspect_by_clm(question)
-        if chosen is not None:
+    def _explicit_series_read(question: str, labels: list[str]) -> bool:
+        """Прямое чтение: после подтверждённой подписи и периода нет другого действия."""
+        if len(labels) != 1 or not labels[0]:
+            return False
+        masked = operator_text(question, labels, confirmed_labels=labels)
+        if masked == question:
+            return False
+        text = masked.casefold()
+        spans = period_spans(text)
+        if not spans:
+            return False
+        rest = blank_spans(text, [(a, b) for _, a, b in spans])
+        # shortcut: только явное прямое чтение, не распознавание произвольной переформулировки.
+        # Неизвестный остаток не разрешает читать ряд вместо запрошенного действия.
+        rest = re.sub(r"[\s,.?!:«»\"']+", " ", rest).strip()
+        links = {"за", "в", "с", "по", "и"}
+        output = " ".join(word for word in rest.split() if word not in links)
+        return not output or bool(
+            re.fullmatch(rf"{PRESENTATION_VERB}(?: (?:{VALUE_FIELD}|ряд))?", output)
+        )
+
+    async def _aspect(
+        question: str, op_labels: list[str], labels: list[str], selected: str, operation: str,
+        *, allow_extremum: bool,
+    ) -> str:
+        """Явное решение CLM не заменяется; недоступный слот не отменяет доказанное действие."""
+        chosen = selected or await _aspect_by_clm(
+            question, allow_extremum=allow_extremum and len(labels) == 1,
+        )
+        if chosen not in (None, "values", "operation_kind_unconfirmed", "unavailable"):
+            return chosen
+        operators = operator_text(
+            question, [*labels, *op_labels], confirmed_labels=labels,
+        )
+        plan = plan_ask(operators, (), operation)
+        if period_amount_projection(operators) and not {
+            KIND_MIN, KIND_MAX, KIND_ARGMIN, KIND_ARGMAX,
+        }.intersection(plan.aggregates):
+            logger.info("row aspect stopped reason=projection_without_operation")
+            return "unavailable" if chosen == "unavailable" else "operation_kind_unconfirmed"
+        if chosen == "values":
             return chosen
         words = _aspect_by_words(question, op_labels)
+        if words:
+            logger.info("row aspect chosen=%s via=words", words)
+        if chosen in ("operation_kind_unconfirmed", "unavailable"):
+            if words:
+                fallback, source = words, "aspect"
+            elif not plan.reply and (
+                len(plan.aggregates) + len(plan.operations) + bool(plan.condition) == 1
+            ):
+                fallback, source = "values", "operation"
+            elif _explicit_series_read(question, labels):
+                fallback, source = "values", "read"
+            else:
+                logger.info("row aspect stopped reason=%s proof=absent", chosen)
+                return chosen
+            logger.info(
+                "row aspect fallback reason=%s proof=%s chosen=%s", chosen, source, fallback,
+            )
+            return fallback
         logger.warning(
             "row aspect fallback reason=clm_undecided stage=words chosen=%s", words or "values"
         )
-        if words:
-            logger.info("row aspect chosen=%s via=words", words)
         return words or "values"
 
     def _aspect_by_words(question: str, op_labels: list[str]) -> str:
@@ -7229,7 +7371,7 @@ def build_graph(
             return "value_and_formula"
         return ""
 
-    async def _aspect_by_clm(question: str) -> str | None:
+    async def _aspect_by_clm(question: str, *, allow_extremum: bool) -> str | None:
         """Вид показа от CLM; ``None`` - CLM нет, не ответила или не уверена."""
         if ranker is None:
             logger.info("row aspect fallback reason=no_ranker stage=coarse")
@@ -7244,7 +7386,9 @@ def build_graph(
                 "reading": "Письменное заключение по названным строкам.",
         }
         # Действие, которое уже разобрал существующий план, не отдаём другому слоту.
-        if extremum_window(question) and not detect_operations(operator_text(question)):
+        if allow_extremum and extremum_window(question) and not detect_operations(
+            operator_text(question)
+        ):
             choices.update({
                 "range_max": "Найти наибольшее значение в ряду и период, когда это значение было.",
                 "range_min": "Найти наименьшее значение в ряду и период, когда это значение было.",
@@ -7288,11 +7432,14 @@ def build_graph(
             if ranker is None or len(menu) < 2:
                 reason = "no_ranker" if ranker is None else "menu_exhausted"
                 logger.info("row aspect fallback reason=%s stage=%s", reason, stage)
-                return "operation_unresolved" if closed_operation else None
+                return "operation_kind_unconfirmed" if closed_operation else None
             try:
                 choice = await ranker.choose(question, menu)
             except ModelError as exc:
-                _note_clm_unavailable("row_aspect", exc)
+                # Новый слот необязателен, если прежний план уже однозначно задаёт действие.
+                # Если доказательства не будет, _read_matched вернёт gap этой операции.
+                if not closed_operation:
+                    _note_clm_unavailable("row_aspect", exc)
                 logger.warning(
                     "row aspect choice failed cause=%s status=%s fallback=%s",
                     type(exc.__cause__).__name__ if exc.__cause__ else "none",
@@ -7313,13 +7460,13 @@ def build_graph(
                 logger.info("row aspect choice ignored reason=unknown_choice stage=%s", stage)
             if shrunk:
                 logger.info("row aspect fallback reason=low_margin stage=%s", stage)
-                return "operation_unresolved" if closed_operation else None
+                return "operation_kind_unconfirmed" if closed_operation else None
             candidates = (name for name in menu if name != "operation_unresolved")
             weakest = min(candidates, key=lambda name: float(choice.probabilities.get(name, 0.0)))
             smaller = {key: text for key, text in menu.items() if key != weakest}
             if len(smaller) < 2:
                 logger.info("row aspect fallback reason=menu_exhausted stage=%s", stage)
-                return "operation_unresolved" if closed_operation else None
+                return "operation_kind_unconfirmed" if closed_operation else None
             logger.info("row aspect narrow options=%d", len(smaller))
             menu = smaller
             shrunk = True

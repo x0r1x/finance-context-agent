@@ -113,16 +113,36 @@ _RANK_JUDGEMENT = re.compile(
 )
 
 
+# В паре полей результата существительное «сумма» обозначает величину, а не действие.
+# Границы нужны, чтобы отдельное «посчитай сумму» не исчезло вместе с таким полем.
+_PERIOD_FIELD = r"(?:(?:год|квартал|месяц|период)(?:а|у|е|ом|ы|ов|ам|ами|ах|и|ев)?|лет)"
+_AMOUNT_FIELD = r"сумм(?:а|у|ы|е|ой|ою)"
+_FIELD_JOIN = r"(?:\s*,\s*(?:и\s+)?|\s+и\s+)"
+_PERIOD_AMOUNT = re.compile(
+    rf"(?<!\w)(?:{_PERIOD_FIELD}{_FIELD_JOIN}{_AMOUNT_FIELD}|"
+    rf"{_AMOUNT_FIELD}{_FIELD_JOIN}{_PERIOD_FIELD})(?!\w)", re.IGNORECASE,
+)
+
+
+def period_amount_projection(question: str) -> bool:
+    """Запрошены период и величина в одном перечне полей, а не вид операции."""
+    return bool(_PERIOD_AMOUNT.search(question))
+
+
 def aggregate_mentions(question: str) -> list[AggregateMention]:
     """Слова агрегата по порядку текста; «в каком году» + минимум/максимум — период экстремума."""
     found: list[AggregateMention] = []
+    projections = [match.span() for match in _PERIOD_AMOUNT.finditer(question)]
     for kind, pattern in _AGGREGATE_WORDS.items():
         for match in pattern.finditer(question):
+            if kind == KIND_SUM and any(a <= match.start() < b for a, b in projections):
+                logger.info("aggregate mention skipped reason=amount_projection")
+                continue
             found.append(AggregateMention(kind, match.start(), match.end()))
     for kind, pattern in _RANK_PERIOD.items():
         found.extend(AggregateMention(kind, m.start(), m.end()) for m in pattern.finditer(question))
     found.sort(key=lambda item: item.start)
-    if _WHICH.search(question):
+    if projections or _WHICH.search(question):
         found = [
             AggregateMention(
                 KIND_ARGMIN if item.kind == KIND_MIN else KIND_ARGMAX, item.start, item.end

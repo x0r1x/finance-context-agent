@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from decimal import Decimal
+
 import pytest
 
 from finance_context_agent.row_quantities import prepare_row_quantities
@@ -303,3 +306,99 @@ def test_an_exact_currency_passes_only_if_proved_by_the_source():
         points, ["2021"], "максимум в uzs", threshold=None, raw_question="Максимум в UZS",
     )
     assert got.gap is None and got.unit == "UZS"
+
+
+@pytest.mark.parametrize("router", [False, True])
+@pytest.mark.parametrize(("ending", "unit", "result"), [
+    ("в млрд руб. и назови год", "млрд. руб.", "1.02"),
+    ("в млн руб. на листе Итоги", "млн. руб.", "1020.00"),
+    ('в тыс. ₽ in sheet «Итоги»', "тыс. руб.", "1020000.00"),
+    ("в млн руб. и укажи период", "млн. руб.", "1020.00"),
+])
+async def test_unit_can_end_before_a_separate_question_argument(router, ending, unit, result):
+    from tests.test_bound_row_commands_api import _chat, _ranker, _series
+
+    parser = _series(["2022", "2023", "2024"])
+    for item in parser.observations[("job-1", "np")]:
+        item["unit"] = {"kind": "money", "scale": "m", "currency": "RUB"}
+        item["scale_factor"] = 1_000_000
+        item["normalized_value"] = str(int(item["value"]) * 10_000_000)
+        item["value"] = str(int(item["value"]) * 10)
+        item["source"]["sheet"] = "Итоги"
+        item["timeline"] = {"axis_id": "Ledger!r4"}
+    body, answer = await _chat(
+        parser, _ranker(router, "range_max"), router,
+        f"Чистая прибыль: покажи максимум за 2022–2024 {ending}.",
+    )
+    assert body["satisfactory"] is True, body
+    matched = re.search(r"максимум — ([\d.]+), период: (\d{4})", answer)
+    assert matched and Decimal(matched.group(1)) == Decimal(result)
+    assert matched.group(2) == "2024" and f"Единицы значений ряда: {unit}" in answer
+    assert {c["cell"].split("!")[-1] for c in body["citations"]} == {"A0", "A1", "A2"}
+
+
+@pytest.mark.parametrize("ending", [
+    "в USD за баррель", "в USD и за баррель", "в USD и EUR",
+    "в USD и в EUR", "в USD и миллионах долларов", "в UZS",
+    "в UZS за тонну", "в XYZ/кг", "в тыс. USD, на кубометр", "в USD, per tonne",
+    "в USD, и за литр", "в USD, EUR",
+])
+def test_coordinated_currencies_and_compound_dimensions_are_not_split_silently(ending):
+    points = [_item("2021", "1700", "B4", scale="unit", factor=1, currency="USD")]
+    got = prepare_row_quantities(points, ["2021"], f"Максимум {ending}?", threshold=None)
+    assert got.gap and not got.series
+
+
+def test_a_sheet_boundary_requires_the_confirmed_source_not_an_arbitrary_suffix():
+    got = prepare_row_quantities(
+        _money(), ["2021", "2022"], "Максимум в млн руб. на листе Отчёт", threshold=None,
+    )
+    assert got.gap and not got.series
+
+
+def test_unit_can_be_followed_by_same_sheet_and_period_despite_a_masked_label():
+    from finance_context_agent.parts import operator_text
+
+    question = "MAX строки NPV в млн руб. на листе Inputs за 2022"
+    masked = operator_text(question, ["NPV"], confirmed_labels=["NPV"])
+    got = prepare_row_quantities(
+        _money(), ["2022"], masked, threshold=None, raw_question=question,
+    )
+    assert got.gap is None
+    assert got.series == [("2022", "2.75")] and got.unit == "млн. руб."
+
+
+def test_threshold_unit_can_end_before_a_confirmed_source_argument():
+    quote = "Где продажи выше 2 млн руб. на листе Inputs за 2022?"
+    got = prepare_row_quantities(_money(), ["2021", "2022"], quote, threshold="2")
+    assert got.gap is None and got.threshold == "2"
+
+
+def test_another_output_constraint_is_not_removed_after_the_first():
+    points = _money()
+    duplicate = prepare_row_quantities(
+        points, ["2021", "2022"], "Максимум в млн руб. и в млн ₽?", threshold=None,
+    )
+    assert duplicate.gap is None and duplicate.unit == "млн. руб."
+    conflicting = prepare_row_quantities(
+        points, ["2021", "2022"], "Максимум в млн руб. и в тыс. ₽?", threshold=None,
+    )
+    assert conflicting.gap and not conflicting.series
+
+
+def test_confirmed_sheet_does_not_close_a_following_unit_denominator():
+    points = [_item("2021", "1700", "B4", scale="unit", factor=1, currency="USD")]
+    given = prepare_row_quantities(
+        points, ["2021"], "Максимум в USD на листе Inputs за баррель", threshold=None,
+    )
+    assert given.gap and not given.series
+
+
+@pytest.mark.parametrize("text", [
+    "Максимум в млн руб., за 2022",
+    "Максимум в млн руб., на листе Inputs",
+    "Максимум в млн руб., и назови год.",
+])
+def test_comma_does_not_hide_an_independent_proved_argument(text):
+    got = prepare_row_quantities(_money(), ["2021", "2022"], text, threshold=None)
+    assert got.gap is None and got.unit == "млн. руб."
