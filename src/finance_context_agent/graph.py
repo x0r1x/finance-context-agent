@@ -28,6 +28,7 @@ from finance_context_agent import coefficient_rows as coefficient
 from finance_context_agent.aggregates import (
     KIND_ARGMAX,
     KIND_ARGMIN,
+    KIND_MAX,
     KIND_MIN,
     KIND_SUM,
     SOURCE_BOOK,
@@ -42,6 +43,7 @@ from finance_context_agent.anchors import (
     strip_month_phrase,
 )
 from finance_context_agent.annual_rows import (
+    annual_dates_compatible,
     covers_quarters,
     prove_quarter_pair,
     year_quarter_keys,
@@ -180,6 +182,7 @@ from finance_context_agent.period_ask import (
     answer_ask,
     axes_failure,
     book_threshold_reply,
+    extremum_window,
     period_question,
     period_scope,
     plan_ask,
@@ -315,6 +318,7 @@ from finance_context_agent.routing import (
     why_direction_text,
     without_nested_labels,
 )
+from finance_context_agent.row_quantities import RowQuantities, prepare_row_quantities
 from finance_context_agent.row_windows import (
     RowWindow,
     complete_sum,
@@ -4393,10 +4397,28 @@ def build_graph(
             )
         subjects = [str(row.get("label") or "") for row in rows]
         operators = operator_text(question, subjects, confirmed_labels=subjects)
-        plan = plan_ask(operators, (), operation)
-        if range_extremum and not (plan.aggregates or plan.operations or plan.condition):
-            logger.info("row aggregate confirmed kind=%s", range_extremum)
-            plan.aggregates = [range_extremum]
+        plan = plan_ask(operators, (), operation, extremum=range_extremum)
+        window_kind = extremum_window(question, subjects)
+        extrema = {KIND_MIN, KIND_MAX, KIND_ARGMIN, KIND_ARGMAX}.intersection(plan.aggregates)
+        if range_extremum and (len(rows) != 1 or annual_extra_parts or scoped_row_periods):
+            logger.info("row aggregate stopped reason=multiple_obligations")
+            return _spoken(
+                messages, "Уточните один ряд и его окно для экстремума.",
+                steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+                gaps=["aggregate_operation_unresolved"],
+            )
+        if extrema and window_kind in {"quarter", "period_quarter_count_invalid"}:
+            # Календарная ось у отдельного и накопительного ряда может быть одной и той же.
+            invalid = window_kind == "period_quarter_count_invalid"
+            gap = window_kind if invalid else "row_year_duration_unconfirmed"
+            logger.info("row aggregate stopped reason=%s", gap)
+            return _spoken(
+                messages,
+                "В календарном году четыре квартала. Уточните границы периода." if invalid else
+                "Не могу подтвердить, что ряд за кварталы не накопительный. Уточните длительность.",
+                steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+                gaps=[gap],
+            )
         if (
             ranker is not None and not operation and plan.operations == [OP_CHANGE_NOUN]
             and len(rows) == 1
@@ -4462,6 +4484,7 @@ def build_graph(
                     labels=NUMBER.findall(reply),
                 )
         period_text = period_question(question, subjects)
+        strict_extremum = bool(extrema and window_kind == "year")
         asks_period = await _asks_period(period_text, job_id) or bool(scope.keys)
         year, axes, annual_window = await _annual_quarter_year(question, rows, job_id, operation)
         if year:
@@ -4531,6 +4554,7 @@ def build_graph(
         dropped: list[str] = []
         period_miss: list[str] = []
         unit_by_row: dict[str, str] = {}
+        quantities_by_row: dict[str, RowQuantities] = {}
         points_units: dict[str, str] = {}
         subject_names: dict[str, str] = {}
         subject_sheets: dict[str, str] = {}
@@ -4560,6 +4584,15 @@ def build_graph(
                 if scope.excluded_keys and not missed:
                     keys = [key for key in keys if key not in set(scope.excluded_keys)]
                     missed = not keys
+                if strict_extremum and not _annual_extremum_axis(
+                    row, keys, await _book_axes(job_id),
+                ):
+                    logger.info("row aggregate stopped reason=annual_basis_unproven")
+                    return _spoken(
+                        messages, "Не смог подтвердить годовые значения для этого экстремума.",
+                        steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+                        gaps=["row_year_duration_unconfirmed"],
+                    )
                 if missed or not keys:
                     logger.info(
                         "row read period_miss keys=%d missed=%s",
@@ -4625,6 +4658,26 @@ def build_graph(
                 step["resolved_scope"] = {"row_key": row_key, "periods": list(keys)}
             steps = [*steps, step]
             stamped = [_stamp(item, row) for item in items]
+            addresses = {
+                (str((item.get("source") or {}).get("cell")), str(item.get("period_id")))
+                for item in stamped
+            } if strict_extremum else set()
+            if strict_extremum and (len({cell for cell, _ in addresses}) != len(addresses) or any(
+                item.get("row_key") != row_key
+                or (source := item.get("source") or {}).get("sheet") not in
+                (None, "", row.get("sheet"))
+                or not source.get("cell")
+                or (timeline := item.get("timeline") or {}).get("axis_id") not in
+                (None, "", *(row.get("axis_ids") or ()))
+                or not annual_dates_compatible(str(item["period_id"]), timeline)
+                for item in stamped
+            )):
+                logger.warning("row aggregate skipped reason=source_mismatch")
+                return _spoken(
+                    messages, "Не смог подтвердить источник всех значений ряда.",
+                    steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+                    gaps=["aggregate_source_unconfirmed"],
+                )
             if scoped_row_periods and row_key in scoped_row_periods:
                 on_scope = [item for item in stamped if item.get("period_id") in keys]
                 if len(on_scope) != len(stamped):
@@ -4666,6 +4719,21 @@ def build_graph(
                     stamped, [*keys, *absent] if _own_axis(row) else [],
                 )
                 unit_by_row[name] = _series_unit(stamped)
+                if plan.condition is not None and (
+                    plan.limits is not None or plan.condition.source == SOURCE_BOOK
+                ):
+                    # Порог из другой строки уже сформирован в нормализованной шкале.
+                    # До общего доказательства двух рядов оставляем прежний путь.
+                    quantities_by_row[name] = RowQuantities(
+                        series_by_row[name], unit_by_row[name], plan.condition.threshold,
+                    )
+                    logger.info("row quantities legacy reason=book_threshold")
+                elif plan.aggregates or plan.condition is not None:
+                    quantities_by_row[name] = prepare_row_quantities(
+                        stamped, [*keys, *absent] if _own_axis(row) else [], operators,
+                        threshold=plan.condition.threshold if plan.condition is not None else None,
+                        raw_question=question,
+                    )
                 if OP_CHANGE_POINTS in plan.operations:
                     points_units[name] = _row_points_unit(stamped)
                 label = str(row.get("label") or row_key)
@@ -4826,10 +4894,31 @@ def build_graph(
                 [literals_calculation(quarter_notes)] if quarter_notes else []
             )
             ask_gaps: list[str] = []
-            for label, series in series_by_row.items():
+            for label, quantities in quantities_by_row.items():
+                if quantities.gap:
+                    logger.warning("row aggregate skipped reason=quantity gap=%s", quantities.gap)
+                    shown += "\n\nНе подтвердил единицы или совместимость значений для расчёта."
+                    ask_gaps.append(quantities.gap)
+                    continue
+                series = quantities.series
+                if strict_extremum and (partial or scope.gaps or any(
+                    value is None for _period, value in series
+                )):
+                    logger.info(
+                        "row aggregate skipped reason=incomplete_window periods=%d", len(series),
+                    )
+                    shown += "\n\nНе могу подтвердить экстремум: в запрошенном ряду есть пропуски."
+                    ask_gaps.append("aggregate_window_incomplete")
+                    continue
+                normalized_plan = plan
+                if plan.condition is not None:
+                    normalized_plan = replace(
+                        plan, condition=replace(plan.condition, threshold=quantities.threshold),
+                    )
                 outcome = answer_ask(
-                    plan, label, series, _rounded_value, _row_reasons(series),
-                    unit_by_row.get(label, ""),
+                    normalized_plan, label, series,
+                    _full_value if strict_extremum else _rounded_value, _row_reasons(series),
+                    quantities.unit,
                 )
                 if plan.condition is not None and outcome.checked:
                     record_condition(
@@ -6511,6 +6600,16 @@ def build_graph(
                     )
 
         aspect = selected_aspect or await _aspect(question, op_labels)
+        if aspect in {"operation_unresolved", "unavailable"}:
+            unavailable = aspect == "unavailable"
+            logger.info("row aggregate stopped reason=%s", aspect)
+            return _spoken(
+                messages,
+                "Сервис выбора операции недоступен. Повторите позже." if unavailable else
+                "Уточните действие над рядом: вывести значения или найти экстремум?",
+                steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+                gaps=["clm_unavailable:operation" if unavailable else "operation_kind_unconfirmed"],
+            )
         if agreed:
             if aspect not in ("values", "range_max", "range_min"):
                 logger.info("row sources proof skipped reason=aspect")
@@ -7144,11 +7243,12 @@ def build_graph(
                 ),
                 "reading": "Письменное заключение по названным строкам.",
         }
-        years, invalid = year_ranges(question)
-        if len(years) > 1 and not invalid:
+        # Действие, которое уже разобрал существующий план, не отдаём другому слоту.
+        if extremum_window(question) and not detect_operations(operator_text(question)):
             choices.update({
                 "range_max": "Найти наибольшее значение в ряду и период, когда это значение было.",
                 "range_min": "Найти наименьшее значение в ряду и период, когда это значение было.",
+                "operation_unresolved": "Ни один вариант не подходит или действие неясно.",
             })
         coarse = await _narrow(question, choices, "coarse")
         if coarse != "structure":
@@ -7182,26 +7282,30 @@ def build_graph(
 
     async def _narrow(question: str, criteria: dict[str, str], stage: str) -> str | None:
         menu = dict(criteria)
+        closed_operation = "operation_unresolved" in menu
         shrunk = False
         while True:
             if ranker is None or len(menu) < 2:
                 reason = "no_ranker" if ranker is None else "menu_exhausted"
                 logger.info("row aspect fallback reason=%s stage=%s", reason, stage)
-                return None
+                return "operation_unresolved" if closed_operation else None
             try:
                 choice = await ranker.choose(question, menu)
             except ModelError as exc:
                 _note_clm_unavailable("row_aspect", exc)
                 logger.warning(
-                    "row aspect choice failed cause=%s status=%s fallback=words",
+                    "row aspect choice failed cause=%s status=%s fallback=%s",
                     type(exc.__cause__).__name__ if exc.__cause__ else "none",
-                    exc.status,
+                    exc.status, "unavailable" if closed_operation else "words",
                 )
-                return None
+                return "unavailable" if closed_operation else None
             decision = decide_margin(
                 choice.probabilities, set(menu), menu_open=False, margins=margins
             )
             taken = str(decision.get("key") or "")
+            if closed_operation and decision.get("act") == "take" and choice.key != taken:
+                logger.warning("row aspect rejected reason=contradictory_key stage=%s", stage)
+                return "operation_unresolved"
             if decision.get("act") == "take" and taken in menu:
                 return taken
             if decision.get("act") == "take":
@@ -7209,12 +7313,13 @@ def build_graph(
                 logger.info("row aspect choice ignored reason=unknown_choice stage=%s", stage)
             if shrunk:
                 logger.info("row aspect fallback reason=low_margin stage=%s", stage)
-                return None
-            weakest = min(menu, key=lambda name: float(choice.probabilities.get(name, 0.0)))
+                return "operation_unresolved" if closed_operation else None
+            candidates = (name for name in menu if name != "operation_unresolved")
+            weakest = min(candidates, key=lambda name: float(choice.probabilities.get(name, 0.0)))
             smaller = {key: text for key, text in menu.items() if key != weakest}
             if len(smaller) < 2:
                 logger.info("row aspect fallback reason=menu_exhausted stage=%s", stage)
-                return None
+                return "operation_unresolved" if closed_operation else None
             logger.info("row aspect narrow options=%d", len(smaller))
             menu = smaller
             shrunk = True
@@ -14867,6 +14972,25 @@ def _subject_key(row: dict[str, Any], rows: list[dict[str, Any]]) -> str:
     if not section or sum(_section_name(item) == section for item in on_sheet) != 1:
         detail = str(row.get("row_key") or "-")
     return f"{label} [{sheet or '-'} / {detail}]"
+
+
+def _annual_extremum_axis(
+    row: dict[str, Any], keys: list[str], axes: list[dict[str, Any]],
+) -> bool:
+    if any(not re.fullmatch(YEAR, key) for key in keys):
+        return False
+    if not keys:
+        return True  # Отсутствие названных периодов обрабатывает вызывающий.
+    owned = [axis for axis in axes if axis.get("id") in (row.get("axis_ids") or ())]
+    if len(owned) != 1 or owned[0].get("grain") not in (None, "", "year"):
+        return False
+    axis = owned[0]
+    if axis.get("sheet") not in (None, "", row.get("sheet")):
+        return False
+    periods = [p for p in (axis.get("periods") or ()) if p.get("period_key") in keys]
+    return len(periods) == len(keys) == len({p["period_key"] for p in periods}) and all(
+        annual_dates_compatible(p["period_key"], p) for p in periods
+    )
 
 
 def _row_series(

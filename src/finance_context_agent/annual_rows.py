@@ -31,6 +31,20 @@ def covers_quarters(axis: dict[str, Any], keys: tuple[str, ...]) -> bool:
     return True
 
 
+def annual_dates_compatible(year: str, data: dict[str, Any]) -> bool:
+    """Дата не должна противоречить годовому зерну; финансовый год может быть не календарным."""
+    try:
+        start, end = (
+            date.fromisoformat(data[field]) if data.get(field) else None
+            for field in ("start_date", "end_date")
+        )
+    except (TypeError, ValueError):
+        return False
+    if start is not None and end is not None:
+        return (end - start).days in {364, 365} and int(year) in {start.year, end.year}
+    return all(abs(day.year - int(year)) <= 1 for day in (start, end) if day is not None)
+
+
 # Узкая формула сброса: ни ссылки на другие листы, ни имена, ни функции во входах.
 _REFER = (r"(?:\$?[A-Z]{1,3}\$?[1-9]\d{0,6}|"
           r"R(?:\[-?\d{1,7}\]|[1-9]\d{0,6})?C(?:\[-?\d{1,5}\]|[1-9]\d{0,4})?)")
