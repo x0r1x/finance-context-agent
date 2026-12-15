@@ -5288,13 +5288,7 @@ def build_graph(
                         logger.info("row place proof skipped reason=grain")
                         return rows
                     exists.append([year for year in years if year in available])
-                for i, own in enumerate(exists):
-                    if own == years and not exists[1 - i]:
-                        if len({_row_scenarios(row) for row in rows}) != 1:
-                            logger.info("row place proof skipped reason=scenario_mismatch")
-                            return rows
-                        logger.info("row place proof outcome=unique_axis periods=%d", len(years))
-                        return [rows[i]]
+                # Наличие года у одной строки не доказывает тождество периметра.
                 if not all(keys == years for keys in exists):
                     logger.info("row place proof skipped reason=partial_axis")
                     return rows
