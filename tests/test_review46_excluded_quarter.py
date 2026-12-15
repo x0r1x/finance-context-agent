@@ -22,3 +22,16 @@ async def test_quarter_exclusion_cannot_publish_full_year(router, mode, restrict
     assert state["satisfactory"] is False
     assert state["gaps"]
     assert not state["citations"]
+
+
+@pytest.mark.parametrize("restriction", ["кроме 2035Q3", "за вычетом кв. 3", "не Q3"])
+def test_period_exclusion_has_shared_formal_spans(restriction):
+    from finance_context_agent.periods import excluded_phrases
+
+    assert excluded_phrases(f"Поступления за 2035 год {restriction}?") == [restriction]
+
+
+def test_numeral_near_nonperiod_condition_is_not_an_exclusion():
+    from finance_context_agent.periods import excluded_phrases
+
+    assert not excluded_phrases("Коэффициент без дофинансирования за 2035Q3?")
