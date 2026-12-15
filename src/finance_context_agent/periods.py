@@ -577,7 +577,7 @@ _YEAR_TO_QUARTER = re.compile(
     rf"(?:квартал(?:а)?|кв\.?)(?!\w)(?:\s+(?P<end_year>{YEAR})(?!\w))?",
     re.IGNORECASE,
 )
-_QUARTER_END = re.compile(r"(?<!\w)(?:на\s+)?кон(?:ец|це)\s*$", re.IGNORECASE)
+_QUARTER_END = re.compile(r"(?<!\w)(?:(?:на\s+)?кон(?:ец|це)|к\s+концу)\s*$", re.IGNORECASE)
 
 
 def quarter_window(text: str) -> tuple[str, tuple[str, ...]] | None:

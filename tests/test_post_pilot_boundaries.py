@@ -4,6 +4,7 @@ import json
 import httpx
 import pytest
 
+from finance_context_agent.clients.parser import ParserClient
 from finance_context_agent.clients.ranker import Choice, Margins, RankerClient
 from finance_context_agent.settings import Settings
 from tests.fakes import FakeParser, ScriptedModel, catalog_row
@@ -14,11 +15,13 @@ from tests.test_row_aspect_empty import _fact
 from tests.test_row_windows import WindowChoices
 
 
+@pytest.mark.parametrize("parser_wire", [False, True])
 @pytest.mark.parametrize("router", [False, True])
 @pytest.mark.parametrize(
-    "mode", ["quarter", "ytd", "reject", "other", "unit", "no_reset", "missing", "scenario"],
+    "mode", ["quarter", "ytd", "half", "reject", "other", "unit", "no_reset", "missing",
+        "scenario", "extra_places", "proof_capacity"],
 )
-async def test_window_wire_confirms_subject_separately_from_proved_role(router, mode):
+async def test_window_wire_confirms_subject_separately_from_proved_role(router, mode, parser_wire):
     parser = FakeParser()
     parser.axes = [{
         "id": "axis", "sheet": "Доставка", "grain": "quarter",
@@ -42,6 +45,29 @@ async def test_window_wire_confirms_subject_separately_from_proved_role(router, 
         c.pop()
     if mode == "scenario":
         parser.rows["job-1"][1]["label_path"] = ["Бюджет"]
+    if mode in {"extra_places", "proof_capacity"}:
+        for key in ("51", "66"):
+            parser.rows["job-1"].append(catalog_row(
+                key, "Перевозки", sheet="Резерв", axis=["other"], kind="fact",
+                label_path=[f"Сценарий {key}"],
+            ))
+        parser.axes.append({**parser.axes[0], "id": "other", "sheet": "Резерв"})
+        if mode == "proof_capacity":
+            parser.rows["job-1"][-2]["has_formula"] = True
+    if parser_wire:
+        rows = parser.rows["job-1"]
+        # Реальный клиент разбирает две страницы контракта FCB, не FakeParser.list_rows.
+        def catalog_page(request):
+            assert request.url.path == "/v1/context-jobs/job-1/catalog"
+            offset = int(request.url.params["offset"])
+            page = rows[:2] if offset == 0 else rows[2:]
+            return httpx.Response(200, json={
+                "schema_version": "catalog-2", "offset": offset, "total": len(rows),
+                "axes": parser.axes, "rows": page,
+            })
+        async with httpx.AsyncClient(transport=httpx.MockTransport(catalog_page)) as http:
+            client = ParserClient("http://mock.fcb", client=http)
+            parser.rows["job-1"] = await client.list_rows("job-1")
     parser.observations["job-1", "23"] = q
     parser.observations["job-1", "8"] = c
     bodies = []
@@ -56,7 +82,7 @@ async def test_window_wire_confirms_subject_separately_from_proved_role(router, 
             if name in {"kind", "then", "operation"}:
                 key = "row" if name == "kind" else "none"
             if name == "verify":
-                key = "no"
+                key = "yes" if mode == "half" else "no"
             if name == "window_source":
                 key = "none"
             if name == "window_subject":
@@ -73,22 +99,31 @@ async def test_window_wire_confirms_subject_separately_from_proved_role(router, 
                               margins=Margins.from_settings(settings))
         query = ("Перевозки с начала 2035 до конца 3 квартала?" if mode == "ytd"
                  else "Перевозки за 3 квартал 2035?")
+        if mode == "half":
+            query = "Перевозки за первое полугодие 2035?"
         answer = (await _turn(_graph(parser, ScriptedModel(), ranker, settings), query)).values
     subject = [
         b["questions"]["window_subject"] for b in bodies if "window_subject" in b["questions"]
     ]
-    if mode in {"quarter", "ytd", "reject", "other"}:
+    if mode in {"quarter", "ytd", "reject", "other", "extra_places"}:
         assert len(subject) == 1
         assert {"pair", "none"} < set(subject[0]["criteria"])
-        assert len(subject[0]["criteria"]) == 3
+        assert len(subject[0]["criteria"]) == (5 if mode == "extra_places" else 3)
         assert "Резервный вариант" in str(subject[0]["criteria"])
         assert "O23" not in str(subject) and "O8" not in str(subject)
+    elif mode == "half":
+        assert not subject and any("verify" in b["questions"] for b in bodies)
     else:
         assert not subject and any("window_source" in b["questions"] for b in bodies)
-    assert answer["satisfactory"] is (mode in {"quarter", "ytd"})
-    if mode in {"quarter", "ytd"}:
-        wanted = "O8" if mode == "ytd" else "O23"
-        assert {x["cell"].split("!")[-1] for x in answer["citations"]} == {wanted}
+        if mode == "proof_capacity":
+            assert not parser.observation_calls
+    assert answer["satisfactory"] is (mode in {"quarter", "ytd", "half", "extra_places"})
+    if mode in {"quarter", "ytd", "half", "extra_places"}:
+        wanted = {"O8"} if mode == "ytd" else {"O23"}
+        if mode == "half":
+            wanted = {"M23", "N23"}
+            assert "Итого: 20" in answer["draft"]
+        assert {x["cell"].split("!")[-1] for x in answer["citations"]} == wanted
     else:
         assert not answer["citations"]
 

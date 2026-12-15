@@ -1,8 +1,11 @@
+import json
+
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, MockTransport, Response
 
 from finance_context_agent.app import create_app
 from finance_context_agent.clients.lock import MemoryThreadLock
+from finance_context_agent.clients.parser import ParserClient
 from finance_context_agent.clients.ranker import Choice, ModelError
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.settings import Settings
@@ -251,3 +254,55 @@ async def test_unresolved_sources_show_two_real_places_in_chat_api(router):
     answer = response.json()["choices"][0]["message"]["content"]
     assert "1. лист Ledger" in answer and "2. лист Summary" in answer
     assert "91.25" not in answer and len(ranker.source_calls) == 1
+
+class CatalogAgreement(ChooseSources):
+    async def choose_many(self, state, questions):
+        if set(questions) == {"verify"}:
+            return {"verify": Choice("yes", {"yes": .97, "no": .02})}
+        if {"kind", "then", "operation"} <= questions.keys():
+            keys = {"kind": "row", "then": "none", "operation": "none"}
+            assert all(key in questions[name][1] for name, key in keys.items())
+            return {name: Choice(key, {key: .97}) for name, key in keys.items()}
+        if questions and all(k.startswith("source_") for k in questions):
+            head, raw = state.rsplit("\nМеста: ", 1)
+            places = json.loads(raw)
+            assert "Значения, единицы и периоды сверены по каждой запрошенной точке" in head
+            assert all(p["parser_hints"]["currency"] == "RUB" for p in places)
+            assert all(p["has_formula"] is True for p in places)
+            assert all("91.25" not in str(p) and "73.25" not in str(p) for p in places)
+        return await super().choose_many(state, questions)
+
+
+@pytest.mark.parametrize("router", [False, True])
+@pytest.mark.parametrize(("mode", "query", "number"), [
+    ("agree", QUERY, "+18.00"),
+    ("agree", "На сколько процентов Operating income вырос за 2023 к 2022?", "+24.57"),
+    ("semantic", QUERY, ""),
+    ("round", QUERY, ""),
+])
+async def test_agreement_keeps_grounded_comparison_context_across_fcb_wire(
+    router, mode, query, number,
+):
+    parser = _annual_sources(mode)
+    rows = [
+        {**row, "has_formula": True, "hints": {"unit": "money", "currency": "RUB", "scale": "unit"}}
+        for row in parser.rows["job-1"]
+    ]
+    async with AsyncClient(transport=MockTransport(
+        lambda _: Response(200, json={"schema_version": "catalog-2", "total": 2, "rows": rows}),
+    )) as http:
+        parser.rows["job-1"] = await ParserClient("http://mock.fcb", client=http).list_rows("job-1")
+    ranker = CatalogAgreement(mode).push("books", BOOKS)
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker, Settings(router_enabled=router)), query,
+    )
+    if number:
+        assert snap.values["satisfactory"]
+        assert number in snap.values["draft"]
+        assert {x["cell"].split("!")[-1] for x in snap.values["citations"]} == {
+            "J5", "J6", "M5", "M6",
+        }
+    else:
+        assert not snap.values["satisfactory"] and not snap.values["citations"]
+        assert snap.values["ask"]["kind"] == "row_place"
+    assert len(ranker.source_calls) == (0 if mode == "round" else 1)
