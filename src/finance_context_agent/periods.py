@@ -706,15 +706,29 @@ _SHORT_YEAR_CONNECTOR = re.compile(
 )
 
 
-def _ordinal_year_boundary(text: str, end: int, ending: str) -> bool:
-    """Без явного «г» не считаем порядковое числительное годом перед следующим словом."""
-    if ending.strip().casefold().rstrip(".") == "г":
-        return True
-    following = _SHORT_YEAR_FOLLOWING_WORD.match(text, end)
-    if following is None or _SHORT_YEAR_CONNECTOR.fullmatch(following["word"]):
-        return True
-    _logger.info("short calendar candidate rejected reason=ordinal_word")
-    return False
+def _ordinal_year_boundary(
+    text: str, end: int, ending: str, decisions: dict[tuple[int, str], bool],
+) -> bool:
+    """Общий маркер или определяемое слово после списка относится ко всему списку."""
+    chain: list[tuple[int, str]] = []
+    while (slot := (end, ending)) not in decisions:
+        chain.append(slot)
+        if ending.strip().casefold().rstrip(".") == "г":
+            result = True
+            break
+        following_number = _SHORT_YEAR_TAIL.match(text, end)
+        if following_number:
+            end, ending = following_number.end("ending"), following_number["ending"]
+            continue
+        following_word = _SHORT_YEAR_FOLLOWING_WORD.match(text, end)
+        result = not following_word or bool(_SHORT_YEAR_CONNECTOR.fullmatch(following_word["word"]))
+        break
+    else:
+        result = decisions[slot]
+    decisions.update(dict.fromkeys(chain, result))
+    if not result:
+        _logger.info("short calendar candidate rejected reason=ordinal_word")
+    return result
 
 
 def short_year_spans(text: str) -> list[tuple[int, int, str, str]]:
@@ -722,6 +736,7 @@ def short_year_spans(text: str) -> list[tuple[int, int, str, str]]:
     masked = _period_input(text)
     found: dict[tuple[int, int], tuple[str, str]] = {}
     annual_ends = {match.end() for match in _FULL_YEAR_LIST_HEAD.finditer(masked)}
+    ordinal_boundaries: dict[tuple[int, str], bool] = {}
     reserved: list[tuple[int, int]] = []
     for match in (item for pattern in _SHORT_RANGES for item in pattern.finditer(masked)):
         for group in ("first", "last"):
@@ -738,7 +753,7 @@ def short_year_spans(text: str) -> list[tuple[int, int, str, str]]:
                 start = match.start("mark")
             if groups.get("ending"):
                 end = match.end("ending")
-                if not _ordinal_year_boundary(masked, end, groups["ending"]):
+                if not _ordinal_year_boundary(masked, end, groups["ending"], ordinal_boundaries):
                     continue
                 annual_ends.add(end)
             sep = " " if groups.get("glued") and text[start - 1].isalpha() else ""
@@ -746,7 +761,7 @@ def short_year_spans(text: str) -> list[tuple[int, int, str, str]]:
     for tail in sorted(annual_ends):
         while (match := _SHORT_YEAR_TAIL.match(masked, tail)) is not None:
             start, end = match.start("short"), match.end("ending")
-            if not _ordinal_year_boundary(masked, end, match["ending"]):
+            if not _ordinal_year_boundary(masked, end, match["ending"], ordinal_boundaries):
                 break
             found[(start, end)] = (match["short"], "")
             tail = end

@@ -84,6 +84,8 @@ async def test_new_short_period_replaces_old_period_after_confirmed_followup(rou
     "прибыль за 20-й месяц", "продажи в 22-м квартале",
     "итого в 20-й строке за 2025 год", "сколько на 21-м листе",
     "выручка за 2025 и 20-й месяц",
+    "прибыль в 20-й и 21-й строках за 2025 год",
+    "продажи в 21-м, 22-м и 23-м кварталах",
 ])
 def test_an_ordinal_with_a_following_noun_is_not_a_short_year(question):
     axes = [{"periods": [{"period_key": "2025"}]}]
@@ -93,6 +95,7 @@ def test_an_ordinal_with_a_following_noun_is_not_a_short_year(question):
 @pytest.mark.parametrize("router", [False, True])
 @pytest.mark.parametrize(("question", "expected"), [
     ("Чистая прибыль в 20-й строке за 2025 год?", {"A1"}),
+    ("Чистая прибыль в 20-й и 21-й строках за 2025 год?", {"A1"}),
     ("Чистая прибыль за 20-й месяц?", set()),
 ])
 async def test_row_ordinal_does_not_add_a_year_to_the_graph(router, question, expected):
