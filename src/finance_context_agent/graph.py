@@ -10,7 +10,7 @@ import logging
 import re
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date
@@ -6023,6 +6023,8 @@ def build_graph(
         translated = ""
         meaning = None
         meaning_failed = False
+        rejected_keys: set[str] = set()
+        rejected_labels: set[str] = set()
 
         def row_stop(outcome: str) -> PathResult:
             text, gap = _ROW_MEANING_REPLIES[outcome]
@@ -6058,6 +6060,9 @@ def build_graph(
                 if outcome == "sure":
                     matched = by_meaning
                     found_via = "meaning"
+                elif outcome == "translate_rejected":
+                    rejected_keys = {str(r["row_key"]) for r in by_meaning}
+                    rejected_labels = {book_key(str(r.get("label") or "")) for r in by_meaning}
                 elif outcome == "ask":
                     ask = {
                         **row_verify_ask(nearest), "row_request": question,
@@ -6110,6 +6115,7 @@ def build_graph(
             return unresolved
 
         if not matched and catalog:
+            bounded_translation = meaning == _MEANING_EMPTY or bool(rejected_keys)
             translated = await _translate(question)
             if translated:
                 asked, resolved_aspect, roles = await _row_roles(
@@ -6122,12 +6128,18 @@ def build_graph(
                     )
                 matched = labels_named(translated, catalog, roles)
                 found_via = "translated_labels"
-                if not matched and meaning != _MEANING_EMPTY:
+                if not matched and not bounded_translation:
                     matched = _named_section_children(translated, catalog)
                     found_via = "translated_section"
-            if meaning == _MEANING_EMPTY:
+            if bounded_translation:
                 if not matched:
-                    return row_stop(_MEANING_EMPTY)
+                    return row_stop(_MEANING_UNCONFIRMED if rejected_keys else _MEANING_EMPTY)
+                if any(
+                    str(r.get("row_key")) in rejected_keys
+                    or book_key(str(r.get("label") or "")) in rejected_labels for r in matched
+                ):
+                    logger.info("row translation unresolved reason=rejected_source")
+                    return row_stop(_MEANING_UNCONFIRMED)
                 if len(matched) != 1:
                     logger.info("row translation unresolved reason=multiple candidates=%d",
                                 len(matched))
@@ -6138,7 +6150,7 @@ def build_graph(
                     return row_stop(_MEANING_UNCONFIRMED)
                 try:
                     checked = await ranker.choose_many(
-                        router_state(question, {}, prior),
+                        router_state(question, {}, "" if rejected_keys else prior),
                         {"verify": (_ROW_BOUNDED_VERIFY, {
                             "yes": _ROW_YES.format(label=next(iter(options.values()))),
                             "no": _ROW_NONE,
@@ -6152,8 +6164,15 @@ def build_graph(
                 if (
                     verdict is None or verdict.key != "yes"
                     or verdict.probabilities.get("yes", 0) < settings.row_verify_sure
+                    or (rejected_keys and decide_margin(
+                        verdict.probabilities, {"yes", "no"}, menu_open=False, margins=margins,
+                    ).get("key") != "yes")
                 ):
                     return row_stop(_MEANING_UNCONFIRMED)
+                if rejected_keys:
+                    # Ни проверка окна, ни поиск другого места не восстанавливают отвергнутый ряд.
+                    catalog = [r for r in catalog if r.get("row_key") not in rejected_keys]
+                    all_rows = [r for r in all_rows if r.get("row_key") not in rejected_keys]
                 logger.info("row translation confirmed reason=literal_and_verified")
             if not matched:
                 # Поиск по смыслу не ответил: отсутствия на листе он не доказал, «на листе нет»
@@ -6836,6 +6855,23 @@ def build_graph(
             )
 
         rejected = ""
+        excluded: list[dict[str, Any]] = []
+
+        def strong_rejection(choice: Choice, allowed: set[str]) -> bool:
+            decision = decide_margin(
+                choice.probabilities, allowed, menu_open=False, margins=margins,
+            )
+            return decision.get("act") == "take" and decision.get("key") == choice.key
+
+        def translation_after_rejection(
+            labels: Iterable[str],
+        ) -> tuple[str, list[dict[str, Any]], str] | str:
+            # Продолжение нельзя истолковывать заново как самостоятельный запрос к книге.
+            if prior or confirmed_subject:
+                return _MEANING_UNCONFIRMED
+            logger.info("row meaning translation reason=all_candidates_rejected")
+            return "translate_rejected", [*excluded, *(r for k in labels for r in by_label[k])], ""
+
         try:
             window = row_window(question) if narrowed and count > 1 and not acronyms else None
             if window and window.kind == "point" and not confirmed_subject:
@@ -6860,8 +6896,13 @@ def build_graph(
                     if check.key == "no" and p_yes >= settings.row_verify_sure:
                         logger.warning("row meaning point_exact outcome=inconsistent")
                         return _MEANING_UNCONFIRMED
-                    if check.key == "no" and p_yes < settings.row_verify_floor:
+                    if (
+                        check.key == "no" and p_yes < settings.row_verify_floor
+                        and strong_rejection(check, {"yes", "no"})
+                    ):
+                        excluded.extend(by_label[candidate])
                         options.pop(candidate)
+                        count = len(options)
                     logger.info("row meaning point_exact outcome=unconfirmed remaining=%d",
                                 len(options))
                     stage = "pick"
@@ -6935,6 +6976,8 @@ def build_graph(
                         "row meaning unresolved labels=%d candidates=%d source=%s reason=none",
                         total, count, source,
                     )
+                    if strong_rejection(pick, set(menu)):
+                        return translation_after_rejection(options)
                     return _MEANING_UNCONFIRMED
             if pick is not None:
                 top = pick.probabilities[leader]
@@ -7017,6 +7060,10 @@ def build_graph(
             outcome = "absent"
         logger.info("row verify outcome=%s p=%.2f", outcome, p_yes)
         if narrowed and outcome == "absent":
+            if count == 1 and verification.key == "no" and strong_rejection(
+                verification, {"yes", "no"},
+            ):
+                return translation_after_rejection([leader])
             return _MEANING_UNCONFIRMED
         return outcome, by_label[leader], leader
 
