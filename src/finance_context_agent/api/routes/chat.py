@@ -70,6 +70,9 @@ router = APIRouter()
 logger = logging.getLogger("finance_context_agent.api")
 
 _TURN_LOCK_GRACE_SEC = 5.0
+# Своих строк хода у модели нет: после этой паузы говорим, что вопрос принят.
+_THINKING_AFTER_SEC = 3.0
+_THINKING = "Думаю над ответом…"
 _UPSTREAM_ERRORS = (
     ModelError, ParserError, FasError, OpenWebUIError, httpx.HTTPError, RedisError,
     GraphRecursionError,
@@ -244,7 +247,13 @@ async def _run(
                 )
                 # После запуска задаче принадлежат и дедлайн, и блокировка, даже без HTTP-клиента.
                 handed = True
-                first = await queue.get()
+                # До паузы ошибка ещё уходит своим HTTP-кодом, а быстрый ответ - без лишней строки.
+                try:
+                    async with asyncio.timeout(_THINKING_AFTER_SEC):
+                        first = await queue.get()
+                except TimeoutError:
+                    logger.info("stream thinking shown after_sec=%s", _THINKING_AFTER_SEC)
+                    first = _THINKING
             if first is end_marker():
                 result = await task
                 if isinstance(result, dict):
