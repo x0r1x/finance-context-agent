@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
+import ssl
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from finance_context_agent.clients.gateway import GatewayAuth
 from finance_context_agent.settings import field_default
 
 logger = logging.getLogger(__name__)
@@ -21,6 +23,23 @@ class ModelError(Exception):
         self.status = status
         self.body = body[:300]
         super().__init__(message)
+
+
+async def post_model(
+    client: httpx.AsyncClient, url: str, payload: dict[str, Any], gateway: GatewayAuth,
+) -> httpx.Response:
+    """Сохраняет тип сбоя для графа, не прикрепляя исходную ошибку с заголовками."""
+    try:
+        return await client.post(
+            url, json=payload, headers=gateway.headers(), follow_redirects=False,
+        )
+    except httpx.HTTPError as exc:
+        safe = gateway.redact(str(exc))
+        # У HTTPStatusError обязательны request и response: оставляем общий признак HTTPX.
+        error_type = type(exc) if isinstance(exc, httpx.RequestError) else httpx.HTTPError
+        cause = error_type(safe)
+    # Вне except исходная ошибка не попадает даже в __context__.
+    raise ModelError(safe) from cause
 
 
 def chat_completions_url(base_url: str) -> str:
@@ -43,13 +62,19 @@ class OpenAIChat:
         client: httpx.AsyncClient | None = None,
         *,
         temperature: float | None = None,
+        tls_context: ssl.SSLContext | None = None,
     ) -> None:
         self._url = chat_completions_url(base_url)
         self._model = model
         self._temperature = field_default("llm_temperature") if temperature is None else temperature
-        self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        self._gateway = GatewayAuth(api_key)
         seconds = field_default("llm_timeout_sec") if timeout is None else timeout
-        self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(float(seconds)))
+        if client is not None and tls_context is not None:
+            raise ValueError("Configure TLS on the supplied HTTP client")
+        self._client = client or httpx.AsyncClient(
+            timeout=httpx.Timeout(float(seconds)),
+            verify=tls_context if tls_context is not None else True,
+        )
         self._owns_client = client is None
 
     async def aclose(self) -> None:
@@ -70,15 +95,12 @@ class OpenAIChat:
         }
         if tools:
             payload["tools"] = tools
-        try:
-            response = await self._client.post(self._url, json=payload, headers=self._headers)
-        except httpx.HTTPError as exc:
-            raise ModelError(str(exc)) from exc
-        if response.status_code >= 400:
+        response = await post_model(self._client, self._url, payload, self._gateway)
+        if not response.is_success:
             raise ModelError(
                 str(response.status_code),
                 status=response.status_code,
-                body=response.text[:300],
+                body=self._gateway.response_body(response.text),
             )
         message = _message(response.json())
         logger.info("llm post %s %s", self._url, self._model)
