@@ -15,6 +15,7 @@ from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from finance_context_agent.api import router
 from finance_context_agent.api.auth import ApiError, api_error_handler
 from finance_context_agent.clients.fas import FasClient
+from finance_context_agent.clients.gateway import model_tls_context
 from finance_context_agent.clients.llm import OpenAIChat
 from finance_context_agent.clients.lock import RedisThreadLock
 from finance_context_agent.clients.openwebui import OpenWebUIClient
@@ -70,11 +71,16 @@ def log_ranker_margins(margins: Margins) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings: Settings = app.state.settings
+    tls_context = model_tls_context(settings.tls_cert_path)
     log_auth_mode(settings)
     log_compare_limit(settings)
     margins = Margins.from_settings(settings)
     log_ranker_margins(margins)
-    parser = ParserClient(settings.resolved_parser_base_url(), timeout=settings.parser_timeout_sec)
+    parser = ParserClient(
+        settings.resolved_parser_base_url(),
+        api_key=settings.parser_api_key,
+        timeout=settings.parser_timeout_sec,
+    )
     openwebui = OpenWebUIClient(
         settings.resolved_openwebui_base_url(),
         settings.openwebui_api_key,
@@ -86,6 +92,7 @@ async def lifespan(app: FastAPI):
         settings.llm_model,
         timeout=settings.llm_timeout_sec,
         temperature=settings.llm_temperature,
+        tls_context=tls_context,
     )
     ranker = RankerClient(
         settings.resolved_ranker_base_url(),
@@ -93,10 +100,12 @@ async def lifespan(app: FastAPI):
         settings.ranker_model,
         margins=margins,
         timeout=settings.ranker_timeout_sec,
+        tls_context=tls_context,
     )
     fas = (
         FasClient(
             settings.resolved_fas_base_url(),
+            api_key=settings.fas_api_key,
             timeout=settings.fas_timeout_sec,
             wait=settings.fas_wait_sec,
             op_wait=settings.op_wait_sec,

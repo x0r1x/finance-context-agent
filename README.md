@@ -73,21 +73,28 @@ Active only when `FAS_BASE_URL` is set. Without it the agent answers from the bo
 
 ## Environment
 
+When set, each of the parser, analysis, LLM and CLM keys goes only to its own
+configured endpoint in both `Authorization: Bearer …` and `X-API-Key`. Incoming
+client credentials are not forwarded and redirects are not followed.
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PARSER_BASE_URL` | `http://127.0.0.1:8080` | Parser. Inside the container a loopback host is rewritten to `host.docker.internal`. The base does not gain `/v1` |
+| `PARSER_API_KEY` | empty | Optional service key for requests to the parser only |
 | `PARSER_TIMEOUT_SEC` | `15` | Parser HTTP timeout, seconds. Greater than 0 |
 | `FAS_BASE_URL` | empty | Analysis service. Empty turns it off: the agent answers from the book rows only. Inside the container a loopback host is rewritten to `host.docker.internal`. The base does not gain `/v1` |
+| `FAS_API_KEY` | empty | Optional service key for requests to the analysis service only |
 | `FAS_TIMEOUT_SEC` | `30` | One HTTP request to the analysis service, seconds. Greater than 0. Keep it above 20: the service holds a request that long while it loads a book |
 | `FAS_WAIT_SEC` | `60` | Whole call with retries (the service is still loading the book), seconds. Greater than 0 |
 | `COMPARE_BOOKS_MAX` | `4` | Other books compared with the open one in one question. Cut at start (WARNING in the log) if the worst case of `FAS_WAIT_SEC`, `PARSER_TIMEOUT_SEC` and `RANKER_TIMEOUT_SEC` does not fit `LOCK_TTL_SEC`; with `RANKER_TIMEOUT_SEC=300` it is 2. At least 1 |
 | `LLM_BASE_URL` | `http://127.0.0.1:1234/v1` | Model. Inside the container a loopback host is rewritten to `host.docker.internal` |
-| `LLM_API_KEY` | empty | Sent as `Authorization: Bearer …` when set |
+| `LLM_API_KEY` | empty | Optional key for requests to the LLM only |
+| `TLS_CERT_PATH` | empty | PEM trust bundle for LLM and CLM HTTPS only. Mount it at this path inside the container. A missing or invalid file stops startup; with no path, HTTPX trust defaults are unchanged. No client certificate |
 | `LLM_MODEL` | `local` | Model name sent to the LLM server |
 | `LLM_TIMEOUT_SEC` | `60` | Model HTTP timeout, seconds. Greater than 0 |
 | `LLM_TEMPERATURE` | `0` | Sampling temperature, from 0 to 2 |
 | `RANKER_BASE_URL` | `http://127.0.0.1:8700/v1/systemone` | CLM choice. Inside the container a loopback host is rewritten to `host.docker.internal`. The path is kept. Every turn chooses `books` or `other`. Several row labels or file names ask it again |
-| `RANKER_API_KEY` | empty | Sent as `Authorization: Bearer …` when set |
+| `RANKER_API_KEY` | empty | Optional key for requests to the CLM only |
 | `RANKER_MODEL` | `clm-latest` | Model name sent to the ranker |
 | `RANKER_PICK_FLOOR`, `RANKER_PICK_GAP` | `0.55`, `0.15` | A CLM choice is taken when the leader has at least `PICK_FLOOR` and beats the second by `PICK_GAP`. Change only after a run of `scripts/router_eval.py`, which reads the same variables and writes them into its result |
 | `RANKER_MENU_FLOOR`, `RANKER_MENU_CAP` | `0.25`, `8` | A menu offers options at or above `MENU_FLOOR`, at most `MENU_CAP` (1 to 26, the CLM protocol limit). `MENU_FLOOR` above `PICK_FLOOR` stops the start |

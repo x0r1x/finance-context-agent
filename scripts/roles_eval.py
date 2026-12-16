@@ -33,6 +33,7 @@ from pydantic import ValidationError
 
 # ruff: noqa: E402
 try:
+    from finance_context_agent.clients.gateway import model_tls_context
     from finance_context_agent.clients.llm import ModelError
     from finance_context_agent.clients.ranker import Margins, RankerClient
     from finance_context_agent.operations import (
@@ -170,6 +171,7 @@ async def main() -> int:
     ranker = RankerClient(
         settings.resolved_ranker_base_url(), settings.ranker_api_key, settings.ranker_model,
         margins=margins, timeout=settings.ranker_timeout_sec,
+        tls_context=model_tls_context(settings.tls_cert_path),
     )
     outcomes: Counter[str] = Counter()
     results: list[tuple[Case, dict[str, bool | str | None]]] = []
