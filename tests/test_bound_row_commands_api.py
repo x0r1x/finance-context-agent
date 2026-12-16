@@ -220,7 +220,7 @@ async def test_unconfirmed_command_does_not_read_values(router):
         "Что интересного с Чистая прибыль с 2022 по 2024?",
     )
     assert not body["satisfactory"]
-    assert "Уточните действие" in answer
+    assert "Что показать по этому ряду?" in answer and "2. значения и формулы" in answer
     assert not parser.observation_calls and not body["citations"]
 
 

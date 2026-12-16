@@ -153,7 +153,7 @@ async def test_proven_alternatives_require_a_confirmed_discriminating_role(route
             name.startswith(("series_input_scope", "series_role_", "variant_"))
             for menu in ranker.menus[menus:] for name in menu
         )
-        assert out["picked"]["value"] == chosen["value"]
+        assert out["picked"] == {"coefficient_variant": chosen["value"]}
         # Выбор не заменяет проверку чисел: без входа формулы «готово» нет.
         assert out["satisfactory"] is (mode != "missing_proof")
 

@@ -649,6 +649,12 @@ class FakeRanker:
             # Existing scripted routing tests model a confirmed continuation with no explicit
             # change. Dedicated reference tests supply yes/no/unclear/transport explicitly.
             return {name: Choice("no", {"no": 0.99, "yes": 0.01}) for name in questions}
+        quiet = {"book_formula": "value", "prior_subject": "own"}
+        if len(questions) == 1 and (slot := next(iter(questions))) in quiet and not (
+            self._queue and isinstance(self._queue[0], dict) and slot in self._queue[0]
+        ):
+            # Тест эти вопросы не задал: спрашивают число, предмет свой. Очередь не тронута.
+            return {slot: Choice(quiet[slot], {quiet[slot]: 0.99})}
         if _is_row_meaning(questions) and not _scripted_for_rows(self._queue, questions):
             # Строка по смыслу (фаза 6б): ответ на неё тест задаёт явно (``push_answers``).
             # Не задал — CLM «недоступна», и ход идёт прежним путём перевода. Очередь не тронута:

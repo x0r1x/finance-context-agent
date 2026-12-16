@@ -11,7 +11,7 @@ from finance_context_agent.routing import (
     row_place_text,
 )
 from finance_context_agent.select import dual_options, dual_phrases, explicit_roles
-from tests.fakes import FakeRanker, observation
+from tests.fakes import FakeRanker, ScriptedModel, observation
 from tests.test_influence_place import _book, _header, _off, _traced
 from tests.test_router import JOB, _ask, _reply
 from tests.test_why_direction import ORIGIN, _fact, _graph, _words
@@ -58,7 +58,7 @@ async def test_a_second_row_is_chosen_by_its_name_and_the_choice_lives_one_turn(
     await _ask(graph, question)
     snap = await _reply(graph, "Cash available for sweep")
     assert _traced(parser) == [(ORIGIN, "dependents")]
-    assert snap.values["picked"]["value"] == ORIGIN
+    assert snap.values["picked"] == {"influence_row": ORIGIN}
     snap = await _ask(graph, question)
     assert snap.values["ask"]["kind"] == "choice"
     assert snap.values["picked"] == {}
@@ -88,3 +88,58 @@ def test_a_long_section_name_takes_one_short_line() -> None:
     for text in (choice, place):
         line = next(item for item in text.splitlines() if item.startswith("1. "))
         assert line.endswith("…") and len(line) < 220
+
+
+LABEL = "Cash available for sweep"
+
+
+def _yearly_book():
+    """Одна подпись на двух листах, обе строки с годами."""
+    parser = _book(_fact("Memo|90|Memo!r1", LABEL, "Memo", "Notes"))
+    years = ("2022", "2023", "2024")
+    parser.axes = [
+        {"id": f"{sheet}!r1", "sheet": sheet, "grain": "year",
+         "periods": [{"period_key": year} for year in years]}
+        for sheet in dict.fromkeys(str(row["sheet"]) for row in parser.rows[JOB])
+    ]
+    for row in parser.rows[JOB]:
+        if row["label"] == LABEL:
+            row["axis_ids"] = [f"{row['sheet']}!r1"]
+            value = "77" if row["sheet"] == "Memo" else "55"
+            parser.observations[(JOB, row["row_key"])] = [
+                observation(row["row_key"], year, value, f"{col}90", label=LABEL)
+                for col, year in zip("DEF", years, strict=True)
+            ]
+    return parser
+
+
+@pytest.mark.parametrize(("key", "walked"), [("row_1", True), ("own", False), ("unclear", False)])
+async def test_a_question_without_its_own_row_takes_the_row_of_the_last_question(
+    key: str, walked: bool
+) -> None:
+    parser = _yearly_book()
+    ranker = FakeRanker()
+    graph = _graph(ranker, parser, router=False, model=ScriptedModel().push_text("она"))
+    await _ask(graph, f"На что влияет {LABEL}?")
+    await _reply(graph, "2")
+    ranker.push("books", {"books": 0.97}).push_answers({"prior_subject": (key, {key: 0.95})})
+    snap = await _ask(graph, "А на что влияет она?")
+    # Подпись стоит в двух местах: предмет взят из прошлого вопроса, место спрашивает меню.
+    assert (snap.values["ask"].get("slot") == "influence_row") is walked
+
+
+async def test_the_second_menu_remembers_the_first_answer() -> None:
+    from tests.test_bound_row_commands_api import _AspectRanker
+
+    ranker = _AspectRanker("operation_unresolved").push("books", {"books": 0.97, "other": 0.01})
+    graph = _graph(ranker, _yearly_book(), router=False)
+    snap = await _ask(graph, f"Что интересного с {LABEL} с 2022 по 2024?")
+    asked = []
+    while snap.values["ask"]:
+        asked.append(snap.values["ask"].get("slot") or snap.values["ask"]["kind"])
+        assert len(asked) < 4, asked
+        options = [line for line in snap.values["user_question"].splitlines() if line[:1].isdigit()]
+        number = next((line.split(".")[0] for line in options if "Memo" in line), "1")
+        snap = await _reply(graph, number)
+    assert sorted(asked) == ["row_aspect", "row_place"]
+    assert "77" in snap.values["draft"] and "55" not in snap.values["draft"]

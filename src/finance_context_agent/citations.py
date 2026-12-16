@@ -290,6 +290,84 @@ def formula_text_of(item: Any) -> str:
     return text if isinstance(text, str) else ""
 
 
+_QUOTED_SHEET = r"'(?:[^']|'')+'!|[^\W\d][\w.]*!"
+_FORMULA_REF = re.compile(
+    rf"(?P<sheet>{_QUOTED_SHEET})?(?P<c1>\$?[A-Z]{{1,3}})(?P<r1>\$?\d+)"
+    r"(?::(?P<c2>\$?[A-Z]{1,3})(?P<r2>\$?\d+))?(?![\w(])"
+)
+_TYPED = "typed"
+
+
+def _column(name: str) -> int:
+    number = 0
+    for letter in name.lstrip("$"):
+        number = number * 26 + ord(letter) - ord("A") + 1
+    return number
+
+
+def _formula_shape(text: str, cell: str) -> str:
+    """Формула без сдвига вдоль строки: у протянутой формулы вид один во всех столбцах.
+
+    shortcut: на чужом листе столбец не сверяется (год там бывает четырьмя кварталами), только
+    строка и ширина диапазона; сверять, когда парсер отдаст период каждой ссылки.
+    """
+    own = _FORMULA_REF.fullmatch(cell.rpartition("!")[2].replace("$", ""))
+    at = _column(own["c1"]) if own else 0
+
+    def ref(match: re.Match[str]) -> str:
+        first, last = match["c1"], match["c2"] or match["c1"]
+        width = _column(last) - _column(first)
+        if first.startswith("$"):
+            place = first
+        else:
+            place = "" if match["sheet"] else f"[{_column(first) - at}]"
+        return f"{match['sheet'] or ''}{place}R{match['r1']}:{match['r2'] or match['r1']}+{width}"
+
+    return _FORMULA_REF.sub(ref, re.sub(r"\s+", "", text)).replace("++", "+")
+
+
+def formula_regimes(observations: list[dict[str, Any]]) -> str:
+    """Где вдоль строки меняется способ расчёта: введённые числа, затем одна формула, затем другая.
+
+    Одна строка на непрерывный участок. Пустые ячейки не участвуют, один период сравнивать не с чем.
+    """
+    rows: dict[str, list[dict[str, Any]]] = {}
+    for item in observations:
+        if item.get("value") not in (None, "") and item.get("period_id") and item.get("row_key"):
+            rows.setdefault(str(item["row_key"]), []).append(item)
+    blocks = []
+    for items in rows.values():
+        items = sorted(
+            {str(i["period_id"]): i for i in items}.values(), key=lambda i: str(i["period_id"])
+        )
+        runs: list[tuple[str, list[dict[str, Any]]]] = []
+        for item in items:
+            text = formula_text_of(item)
+            cell = str((item.get("source") or {}).get("cell") or "")
+            shape = _formula_shape(text, cell) if text else _TYPED
+            if runs and runs[-1][0] == shape:
+                runs[-1][1].append(item)
+            else:
+                runs.append((shape, [item]))
+        if len(items) < 2 or all(shape == _TYPED for shape, _ in runs):
+            continue
+        label = " ".join(str(items[0].get("label") or "").split())
+        if len(runs) == 1:
+            blocks.append(f"«{label}»: формула одна за весь ряд, сдвигаются только столбцы.")
+            continue
+        lines = []
+        for shape, run in runs:
+            first, last = str(run[0]["period_id"]), str(run[-1]["period_id"])
+            span = first if first == last else f"{first}-{last}"
+            same = " (одна на все эти периоды)" if len(run) > 1 else ""
+            lines.append(
+                f"- {span}: введённые числа, формулы нет" if shape == _TYPED
+                else f"- {span}: формула {formula_text_of(run[0])}{same}"
+            )
+        blocks.append(f"Способ расчёта «{label}» меняется по периодам:\n" + "\n".join(lines))
+    return "\n\n".join(blocks)
+
+
 def _numbers(
     text: str,
     matched: list[tuple[dict[str, Any], dict[str, Any]]],

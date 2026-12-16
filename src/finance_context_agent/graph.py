@@ -57,6 +57,7 @@ from finance_context_agent.citations import (
     declared_in,
     direct_precedents,
     formula_body,
+    formula_regimes,
     formula_text_of,
     gap_kinds,
     ground_reply,
@@ -483,7 +484,7 @@ class AgentState(TypedDict, total=False):
     what_if: bool
     # Вырезанные обороты гипотез («ставка вырастет на 10%»): ``check`` называет их в строке ответа.
     what_if_clauses: list[str]
-    # Выбранный вариант меню ``choice``: ``{slot, value}``, один ход.
+    # Выбранные варианты меню ``choice``: ``{slot: value}``, один ход.
     picked: dict[str, str]
     # Слоты из прошлого хода, пережившие паузу: из них заново строится ``TurnPlan.carried``.
     carried_slots: dict[str, list[str]]
@@ -2835,6 +2836,11 @@ def build_graph(
                 evidence=list(state.get("evidence") or []),
                 gaps=["row_not_found"],
             )
+        if picked.get("ask", {}).get("kind") == CHOICE_ASK:
+            # Следующее меню того же вопроса: уже данный ответ не забываем (``_choice_reply``).
+            picked["ask"] = {
+                **picked["ask"], "before": {"ask": ask, "text": str(option.get("n") or text)},
+            }
         if periods and picked.get("ask", {}).get("kind") in {ROW_VERIFY_ASK, ROW_PLACE_ASK}:
             picked["ask"] = {
                 **picked["ask"], "reference_job_id": job_id, "reference_periods": periods,
@@ -2997,7 +3003,7 @@ def build_graph(
                 },
             }
         if ask.get("kind") == CHOICE_ASK:
-            return await _choice_reply(state, ask, text, messages)
+            return await _choice_reply(state, ask, text, messages, owner)
         if ask.get("kind") == WHY_DIRECTION_ASK:
             # Направление «почему» про строку не зависит от сервиса анализа: разбор идёт и без него.
             return await _why_direction_reply(state, ask, text, messages)
@@ -4050,6 +4056,8 @@ def build_graph(
                 input_facts[key] = [{"gap": "input_values_incomplete"}]
         head = "| Вход | Период | Значение | Ячейка |\n| --- | --- | --- | --- |"
         text = "\n".join([*totals, "Формулы:", *formulas, "", head, *rows])
+        if regimes := formula_regimes(raw):
+            text = f"{regimes}\n\n{text}"
         if no_formula:
             text += "\n\nФормулы нет у: " + "; ".join(no_formula) + "."
         value_gaps = [
@@ -5129,6 +5137,8 @@ def build_graph(
                     plan_items, job_id, exact_reads, aspect, gaps,
                     empty_quarters=empty_quarters, scalar_keys=scalar_keys,
                 )
+            if aspect == "value_and_formula" and (regimes := formula_regimes(kept)):
+                shown = f"{regimes}\n\n{shown}"
             shared_evidence: list[dict[str, Any]] = []
             if agreeing_sources:
                 shared_evidence = [item for points in agreeing_sources[1:] for item in points]
@@ -5156,11 +5166,15 @@ def build_graph(
                 if str(r.get("row_key") or "") not in with_formula
             ]
             # Строка с формулой не закрывает свои периоды без формулы: период назван отдельно.
+            # Пустую ячейку называем, только если её период спросили.
             lacking += [
                 f"{_place(i, 'label')} за {i.get('period_id')}"
                 for i in raw
                 if str(i.get("row_key") or "") in with_formula and not _formula_of(i)
+                and (i.get("value") not in (None, "") or periods_of(question))
             ]
+            if regimes := formula_regimes(raw):
+                text = f"{regimes}\n\n{text}"
             if lacking:
                 names = ", ".join(lacking)
                 text += f"\n\nФормулы нет у строк: {names}."
@@ -6635,6 +6649,8 @@ def build_graph(
         ушёл бы новым вопросом.
         """
         ask = choice_ask(slot, options, cap=margins.menu_cap)
+        if state.get("picked"):
+            ask["picked"] = dict(state["picked"])
         logger.info("choice asked slot=%s options=%d", slot, len(options))
         payload = _ask_payload(
             {**state, "steps": steps, "evidence": evidence},
@@ -6648,7 +6664,8 @@ def build_graph(
         return payload
 
     async def _choice_reply(
-        state: dict[str, Any], ask: dict[str, Any], text: str, messages: list[dict[str, Any]]
+        state: dict[str, Any], ask: dict[str, Any], text: str, messages: list[dict[str, Any]],
+        owner: str,
     ) -> dict[str, Any]:
         """Ответ на меню ``choice``: тот же вопрос идёт заново с выбранным вариантом."""
         chosen = await _pick_reply(text, ask, state)
@@ -6665,8 +6682,20 @@ def build_graph(
         slot = str(ask.get("slot") or "")
         logger.info("ask answered kind=%s slot=%s via=%s", CHOICE_ASK, slot, chosen.get("via", "-"))
         question = str(option.get("question") or _executed_question(state))
+        picked = {**(ask.get("picked") or {}), slot: str(option.get("value") or "")}
+        before = ask.get("before")
+        if before:
+            # Меню места уже отвечено: повторяем тот ответ вместе с новым выбором.
+            return await _row_verify_reply(
+                {**state, "picked": picked}, before["ask"], before["text"], messages, owner
+            )
         # Путь уже выбран до паузы: заново тему и вид вопроса не решаем.
         route = {**ask["route"], "question": question} if ask.get("route") else {}
+        why, compare, left, _ = _resumed(ask)
+        lost = [part for part in (_mode_name(why, compare), left) if part]
+        if lost:
+            # Режим («сравни», «почему») выбранный вариант не выполнит: ответ это скажет.
+            logger.warning("choice unanswered parts=%s", ",".join(lost))
         # Как у меню пути: меню и номер в историю модели не попадают, прошлый ход идёт с вопросом.
         return {
             **new_turn_input(question),
@@ -6681,7 +6710,11 @@ def build_graph(
             "user_question": "",
             "asked_questions": [],
             "route": route,
-            "picked": {"slot": slot, "value": str(option.get("value") or "")},
+            "picked": picked,
+            **({
+                "unmet_note": _not_done_text(lost[0], "no_leader"),
+                "gaps": [f"then_unanswered:{part}" for part in lost],
+            } if lost else {}),
         }
 
     def _influence_rows_ask(
@@ -6814,18 +6847,22 @@ def build_graph(
         labels = list(dict.fromkeys(str(row.get("label") or "") for row in matched))
         # Чтение строки из смешанного плана не открывает новую операцию над общим хвостом.
         aspect = await _aspect(
-            question, op_labels, labels, selected_aspect, _route_operation(state),
+            question, op_labels, labels, _picked(state, _ROW_ASPECT) or selected_aspect,
+            _route_operation(state),
             allow_extremum=not planned_row_parts,
         )
         if aspect in {"operation_unresolved", "operation_kind_unconfirmed", "unavailable"}:
-            unavailable = aspect == "unavailable"
             logger.info("row aggregate stopped reason=%s", aspect)
+            if aspect != "unavailable":
+                return _choice_payload(
+                    state, messages, _ROW_ASPECT, "Что показать по этому ряду?",
+                    [{"value": key, "label": text} for key, text in _ROW_ASPECT_MENU.items()],
+                    steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+                )
             return _spoken(
-                messages,
-                "Сервис выбора операции недоступен. Повторите позже." if unavailable else
-                "Уточните действие над рядом: вывести значения или найти экстремум?",
+                messages, "Сервис выбора операции недоступен. Повторите позже.",
                 steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
-                gaps=["clm_unavailable:operation" if unavailable else "operation_kind_unconfirmed"],
+                gaps=["clm_unavailable:operation"],
             )
         if agreed:
             if aspect not in ("values", "range_max", "range_min"):
@@ -8242,6 +8279,43 @@ def build_graph(
             ), catalog
         return None, catalog
 
+    async def _book_formula_row(
+        question: str, job_id: str, catalog: list[dict[str, Any]] | None
+    ) -> tuple[str, list[dict[str, Any]] | None]:
+        """Строка книги, про устройство которой спросили; иначе пусто.
+
+        Сервис анализа считает показатель по своему определению. Вопрос «как считается» про
+        показатель, который в книге есть, - о формуле книги: вид ответа решает CLM.
+        """
+        if fas is None or ranker is None or not job_id:
+            return "", catalog
+        try:
+            rows = catalog if catalog is not None else _plain_rows(await parser.list_rows(job_id))
+        except (ParserError, httpx.HTTPError, ValueError) as exc:
+            logger.warning("book formula skipped reason=catalog error=%s", type(exc).__name__)
+            return "", catalog
+        labels = _subject_labels(question, rows)
+        if len(labels) != 1:
+            logger.info("book formula skipped reason=labels count=%d", len(labels))
+            return "", rows
+        key = await _closed_choice(_BOOK_FORMULA, question, _BOOK_FORMULA_MENU)
+        return labels[0] if key == "formula" else "", rows
+
+    async def _closed_choice(slot: str, state: str, menu: dict[str, str]) -> str:
+        """Ключ уверенного выбора CLM в одном закрытом меню; иначе пусто, причина в логе."""
+        try:
+            answers = await ranker.choose_many(state, {slot: ("Что верно для вопроса?", menu)})
+        except ModelError as exc:
+            _note_clm_unavailable(slot, exc)
+            return ""
+        choice = answers.get(slot)
+        decision = decide_margin(
+            choice.probabilities, set(menu), menu_open=False, margins=margins
+        ) if choice is not None else {}
+        key = str(decision.get("key") or "") if decision.get("act") == "take" else ""
+        logger.info("closed choice slot=%s outcome=%s", slot, key or "undecided")
+        return key
+
     async def _rules_turn(
         state: dict[str, Any],
         messages: list[dict[str, Any]],
@@ -8268,7 +8342,8 @@ def build_graph(
         )
         if summary is not None:
             return summary
-        metric_reply = await _metric_turn(
+        label, catalog = await _book_formula_row(question, job_id, catalog)
+        metric_reply = None if label else await _metric_turn(
             state,
             messages,
             question=question,
@@ -8302,6 +8377,8 @@ def build_graph(
             book_name=book_name,
             catalog=catalog,
             owner=owner,
+            row_label=label,
+            routed=bool(label),
             # Не пусто только после меню, которое роутер спросил (отказ от показателя «0»).
             prior=str(state.get("turn_prior") or ""),
         )
@@ -10825,6 +10902,9 @@ def build_graph(
             *(str(row["label"]) for row in [
                 *labels_named(question, rows), *rows_for_phrase(question, rows)
             ] if row.get("label")),
+            # Сокращение внутри длинной подписи: «Коэффициент покрытия долга (DSCR)».
+            *(label for label in dict.fromkeys(str(row.get("label") or "") for row in rows)
+              if coefficient.label_codes(label) & coefficient.request_tokens(question)),
         ]))
         keys = {
             str(item.get("period_key") or "") for axis in axes for item in axis.get("periods") or []
@@ -10863,6 +10943,50 @@ def build_graph(
             len(rows), len(axes),
         )
         return facts, catalog
+
+    async def _prior_subject(
+        state: dict[str, Any], question: str, job_id: str, catalog: list[dict[str, Any]] | None
+    ) -> str:
+        """Вопрос без своего предмета («на что она влияет?») получает строку прошлого вопроса.
+
+        Относится ли он к ней, решает CLM по закрытому меню; не уверена - вопрос не меняется.
+        """
+        if ranker is None or not job_id or state.get("pending_op") or state.get("picked"):
+            return question
+        previous = base_context(state.get("prior_context"), job_id, settings.prior_turns)
+        if not previous:
+            logger.info("prior subject skipped reason=no_context")
+            return question
+        try:
+            rows = catalog if catalog is not None else _plain_rows(await parser.list_rows(job_id))
+        except (ParserError, httpx.HTTPError, ValueError) as exc:
+            logger.warning("prior subject skipped reason=catalog error=%s", type(exc).__name__)
+            return question
+        if _subject_labels(question, rows):
+            logger.info("prior subject skipped reason=own_subject")
+            return question
+        labels = _subject_labels(str(previous["question"]), rows)[:_PRIOR_SUBJECTS]
+        if not labels:
+            logger.info("prior subject skipped reason=no_prior_row")
+            return question
+        menu = {
+            f"row_{number}": (
+                f"Своего предмета в вопросе нет: местоимение или пропуск означает «{label}» "
+                "из прошлого вопроса."
+            )
+            for number, label in enumerate(labels, start=1)
+        }
+        menu["own"] = "В вопросе назван свой предмет, в том числе другими словами или сокращённо."
+        menu["unclear"] = "Нельзя уверенно сказать, о какой строке вопрос."
+        key = await _closed_choice(
+            _PRIOR_SUBJECT,
+            f"Прошлый вопрос: {previous['question']}\nНовый вопрос: {question}",
+            menu,
+        )
+        if not key.startswith("row_"):
+            return question
+        label = labels[int(key.removeprefix("row_")) - 1]
+        return f"{question.strip().rstrip('?.! ')} - строка «{label}»?"
 
     async def _rules_prelude(
         state: dict[str, Any],
@@ -12743,6 +12867,18 @@ def build_graph(
                         use_rules = False
                         if routed is not None:
                             return _unmet_answer(routed, messages, rules_gap)
+            if use_rules and not router_on:
+                bound = await _prior_subject(state, question, job_id, catalog)
+                if bound != question:
+                    question = bound
+                    state = {**state, "_period_bound_question": bound}
+                    plan.question = bound
+                    if wants_influence(question, ""):
+                        done, catalog = await _influence_path(
+                            state, messages, question=question, job_id=job_id, book_name=book_name
+                        )
+                        if done is not None:
+                            return done
             if use_rules:
                 ruled = await _rules_turn(
                     state,
@@ -13147,8 +13283,10 @@ def build_graph(
             token = _CLM_FAILURES.set(failed)
             try:
                 reply = await node(state, config)
+                # Невыполненная часть вопроса, как и сбой CLM, не стирается причинами пути.
                 prior_faults = [
-                    gap for gap in (state.get("gaps") or []) if gap.startswith("clm_unavailable:")
+                    gap for gap in (state.get("gaps") or [])
+                    if gap.startswith(("clm_unavailable:", "then_unanswered:"))
                 ]
                 if failed or prior_faults:
                     reply["gaps"] = union(
@@ -17143,15 +17281,55 @@ def _executed_carried(state: dict[str, Any]) -> dict[str, list[str]]:
 
 # Шаги, чьи варианты спрашивает меню ``choice``.
 _INFLUENCE_ROW = "influence_row"
+_ROW_ASPECT = "row_aspect"
+# Вопросы к CLM с закрытым меню (``_closed_choice``).
+_BOOK_FORMULA = "book_formula"
+_PRIOR_SUBJECT = "prior_subject"
 _PHRASE_ROLE = "phrase_role"
 _COEFFICIENT_FAMILY = "coefficient_family"
 _COEFFICIENT_VARIANT = "coefficient_variant"
 
 
+_ROW_ASPECT_MENU = {
+    "values": "значения по периодам",
+    "value_and_formula": "значения и формулы",
+    "range_max": "наибольшее значение и его период",
+    "range_min": "наименьшее значение и его период",
+}
+
+_BOOK_FORMULA_MENU = {
+    "formula": (
+        "Спрашивают, как показатель устроен в книге: формула, из чего он считается, "
+        "меняется ли способ расчёта по периодам. Значения могут просить вместе с этим."
+    ),
+    "value": (
+        "Спрашивают только числа: значение, сравнение, рост, наибольшее или наименьшее, "
+        "либо вывод о показателе."
+    ),
+    "other": "Другое или нельзя уверенно сказать.",
+}
+
+# Сколько строк прошлого вопроса предлагаем как предмет нового.
+_PRIOR_SUBJECTS = 5
+
+
+def _subject_labels(question: str, rows: list[dict[str, Any]]) -> list[str]:
+    """Подписи строк со значениями, названные в вопросе: целиком либо сокращением из подписи."""
+    live = [row for row in rows if _influence_fact(row) and row.get("axis_ids")]
+    named = list(dict.fromkeys(str(row["label"]) for row in labels_named(question, live)))
+    if named:
+        return named
+    # Сокращение короче трёх букв совпадёт со служебным словом.
+    codes = {token for token in coefficient.request_tokens(question) if len(token) > 2}
+    return list(dict.fromkeys(
+        str(row["label"]) for row in live
+        if coefficient.label_codes(str(row.get("label") or "")) & codes
+    ))
+
+
 def _picked(state: dict[str, Any], slot: str) -> str:
     """Что человек выбрал в меню ``choice`` этого хода для шага ``slot``; не выбирал - пусто."""
-    picked = state.get("picked") or {}
-    return str(picked.get("value") or "") if picked.get("slot") == slot else ""
+    return str((state.get("picked") or {}).get(slot) or "")
 
 
 def _choice_route(result: Any, route: dict[str, Any]) -> Any:
@@ -18115,7 +18293,7 @@ def _compose_influence(
         if inputs:
             parts.append(f"Из чего считается строка «{origin_label}». {_PREFACE_INPUTS}")
         else:
-            parts.append(_PREFACE)
+            parts.append(f"На что влияет строка «{origin_label}». {_PREFACE}")
     if honest:
         if inputs and walked.get("origin_input"):
             parts.append(_ORIGIN_IS_INPUT)

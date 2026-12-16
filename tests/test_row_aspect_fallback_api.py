@@ -57,9 +57,9 @@ async def test_proved_command_survives_aspect_transport_or_margin(
 
 @pytest.mark.parametrize("router", [False, True])
 @pytest.mark.parametrize(("failure", "gap"), [
-    ("low_margin", "operation_kind_unconfirmed"),
+    ("low_margin", "choice:row_aspect"),
     ("unavailable", "clm_unavailable:operation"),
-    ("operation_unresolved", "operation_kind_unconfirmed"),
+    ("operation_unresolved", "choice:row_aspect"),
 ])
 async def test_no_invented_command_for_a_residual_question(router, failure, gap):
     parser = _labeled_series("Резерв")
@@ -82,7 +82,7 @@ async def test_explicit_none_does_not_override_or_fall_back_to_available_read(ro
         parser, _ranker(router, "operation_unresolved"), router, "Приток за 2022–2024.",
     )
     assert body["satisfactory"] is False
-    assert "operation_kind_unconfirmed" in body["gaps"]
+    assert "choice:row_aspect" in body["gaps"]
     assert not body["citations"] and not parser.observation_calls
 
 
@@ -116,7 +116,7 @@ async def test_amount_projection_does_not_make_an_unknown_aggregation_ready(rout
     assert "сумма —" not in answer
     if take == "values":
         assert body["satisfactory"] is False and not body["citations"]
-        assert "operation_kind_unconfirmed" in body["gaps"]
+        assert "choice:row_aspect" in body["gaps"]
     else:
         assert body["satisfactory"] is True
         assert "минимум" in answer and "2022" in answer
