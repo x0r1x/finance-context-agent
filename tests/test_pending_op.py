@@ -825,3 +825,49 @@ async def test_progress_lines_do_not_stick_together_in_a_stream(
         if frame.strip() != "data: [DONE]"
     ]
     assert "".join(texts) == shown
+
+
+@pytest.mark.parametrize(("delay", "fails", "shown", "status"), [
+    (0.0, False, "Ответ.", 200),
+    (0.3, False, "Думаю над ответом…\n\nОтвет.", 200),
+    (0.0, True, "", 503),
+    (0.3, True, "Думаю над ответом…", 200),
+])
+@pytest.mark.asyncio
+async def test_a_silent_turn_says_it_is_thinking_after_a_pause(
+    monkeypatch, delay: float, fails: bool, shown: str, status: int
+) -> None:
+    """Думает модель, строк хода нет: чат видит, что вопрос принят. Быстрый ход - без строки."""
+    from finance_context_agent.api.routes import chat
+    from finance_context_agent.clients.parser import ParserError
+    from tests.fakes import ScriptedModel
+    from tests.test_file_intake import KEY_LC, _bearer
+
+    async def turn(*_args, **_kwargs) -> dict:
+        await asyncio.sleep(delay)
+        if fails:
+            raise ParserError(502, "boom")
+        return chat.message_completion("Ответ.", thread_id=THREAD)
+
+    monkeypatch.setattr(chat, "_run_locked", turn)
+    monkeypatch.setattr(chat, "_THINKING_AFTER_SEC", 0.1)
+    app, _graph = _app(FakeParser(), ScriptedModel(), _settings())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "stream": True, "model": "finance-context-agent", "thread_id": THREAD,
+                "messages": [{"role": "user", "content": "Какой DSCR?"}],
+            },
+            headers=_bearer(KEY_LC),
+        )
+    assert response.status_code == status
+    if status != 200:
+        assert response.json()["error"] == "upstream_unavailable"
+        return
+    frames = [json.loads(line[6:]) for line in response.text.splitlines()
+              if line.startswith("data: ") and "[DONE]" not in line]
+    texts = [f["choices"][0]["delta"].get("content", "") for f in frames if f.get("choices")]
+    assert "".join(texts) == shown
+    assert ("[DONE]" in response.text) is not fails
+    assert any(f.get("error") == "upstream_unavailable" for f in frames) is fails
