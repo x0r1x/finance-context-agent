@@ -984,15 +984,60 @@ def period_spans(folded: str) -> list[tuple[str, int, int]]:
 
 
 
+_YEAR_UNIT = r"(?:год(?:а|у|е|ом|ы|ов)?|гг?\.?)"
+_COMPARISON_NOUN = r"(?:сравнени|сопоставлени)"
+_COMPARISON_LINK = (
+    rf"(?:по\s+{_COMPARISON_NOUN}ю|в\s+{_COMPARISON_NOUN}и)\s+со?"
+    r"|по\s+отношению\s+к|относительно"
+)
+
+
 def period_pair_role(text: str, spans: list[tuple[str, int, int]]) -> str:
-    """Роль первой границы в явной записи пары; перечисление не переопределяет порядок."""
+    """Роль первого члена: источник перехода, сравниваемый период или не доказана."""
     if len(spans) != 2 or spans[0][2] > spans[1][1]:
         return "listed"
-    bridge = text[spans[0][2]:spans[1][1]]
-    # Формальная связь «период к периоду»: после «к» стоит база сравнения.
-    if re.fullmatch(r"\s+к\s+", bridge, re.IGNORECASE):
-        return "compared"
-    return "listed"
+    first, start, end = spans[0]
+    unit = rf"{_YEAR_ENDING}(?:\s*{_YEAR_UNIT})?" if re.fullmatch(YEAR, first) else ""
+    bridge = text[end:spans[1][1]]
+    if not (link := re.fullmatch(
+        rf"{unit}\s+(?P<direction>к|на|до|со?|от|(?P<reference>{_COMPARISON_LINK}))\s+",
+        bridge, re.I,
+    )):
+        return "listed"
+    prefix = re.search(r"(?<!\w)(со?|от|к)\s*$", text[:start], re.I)
+    side = prefix[1].casefold() if prefix else ""
+    relation = link["direction"].casefold()
+    if side in {"с", "со", "от"}:
+        return "base" if relation in {"к", "на", "до"} else "listed"
+    if side == "к":
+        return "compared" if relation in {"с", "со", "от"} else "listed"
+    return "compared" if relation == "к" or link["reference"] else "listed"
+
+
+def period_pair_order(role: str, keys: list[str]) -> list[str]:
+    """Роли применимы только к двум различным привязанным ключам."""
+    if len(keys) != 2 or keys[0] == keys[1]:
+        return []
+    if role == "base":
+        return keys
+    if role == "compared":
+        return keys[::-1]
+    shapes = [
+        re.fullmatch(rf"({YEAR})(?:-?([QH])[1-4]|(-\d{{2}})(-\d{{2}})?)?", key, re.I)
+        for key in keys
+    ]
+    first, second = shapes
+    if first is None or second is None:
+        return []
+    # Разное зерно внутри одного года не задаёт строгого порядка.
+    if first[1] == second[1] and (
+        (first[2] or "").upper(), bool(first[3]), bool(first[4])
+    ) != ((second[2] or "").upper(), bool(second[3]), bool(second[4])):
+        return []
+    stamps = [tuple(map(int, re.findall(r"\d+", key))) for key in keys]
+    if stamps[0] == stamps[1]:
+        return []
+    return keys if stamps[0] < stamps[1] else keys[::-1]
 
 
 def _subyear_candidates(
