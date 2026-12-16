@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from finance_context_agent.routing import choice_ask, choice_text
+from finance_context_agent.routing import (
+    choice_ask,
+    choice_text,
+    row_place_ask,
+    row_place_text,
+)
 from finance_context_agent.select import dual_options, dual_phrases, explicit_roles
 from tests.fakes import FakeRanker, observation
 from tests.test_influence_place import _book, _header, _off, _traced
@@ -74,3 +79,12 @@ def test_a_long_list_is_cut_and_says_how_many_are_left() -> None:
     text = choice_text("Какой?", ask)
     assert "5. Вариант 4" in text and "6." not in text
     assert "И ещё 4" in text
+
+
+def test_a_long_section_name_takes_one_short_line() -> None:
+    long = "Раздел\n1) " + "слово " * 200
+    choice = choice_text("Какой?", choice_ask("any", [{"value": "1", "label": long}], cap=5))
+    place = row_place_text(row_place_ask("EBITDA", [("Коэффициенты", long)], cap=5))
+    for text in (choice, place):
+        line = next(item for item in text.splitlines() if item.startswith("1. "))
+        assert line.endswith("…") and len(line) < 220
