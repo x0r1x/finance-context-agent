@@ -361,7 +361,10 @@ def formula_regimes(observations: list[dict[str, Any]]) -> str:
             span = first if first == last else f"{first}-{last}"
             same = " (одна на все эти периоды)" if len(run) > 1 else ""
             lines.append(
-                f"- {span}: введённые числа, формулы нет" if shape == _TYPED
+                # Парсер помечает введённое число сам; без пометки говорим только, что формулы нет.
+                (f"- {span}: введённые числа, формулы нет" if all(
+                    isinstance(item.get("formula"), dict) for item in run
+                ) else f"- {span}: формулы нет") if shape == _TYPED
                 else f"- {span}: формула {formula_text_of(run[0])}{same}"
             )
         blocks.append(f"Способ расчёта «{label}» меняется по периодам:\n" + "\n".join(lines))

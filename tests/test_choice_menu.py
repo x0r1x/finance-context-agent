@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from finance_context_agent.graph import _subject_labels
 from finance_context_agent.routing import (
     choice_ask,
     choice_text,
@@ -11,7 +12,7 @@ from finance_context_agent.routing import (
     row_place_text,
 )
 from finance_context_agent.select import dual_options, dual_phrases, explicit_roles
-from tests.fakes import FakeRanker, ScriptedModel, observation
+from tests.fakes import FakeFas, FakeRanker, ScriptedModel, observation
 from tests.test_influence_place import _book, _header, _off, _traced
 from tests.test_router import JOB, _ask, _reply
 from tests.test_why_direction import ORIGIN, _fact, _graph, _words
@@ -123,9 +124,9 @@ async def test_a_question_without_its_own_row_takes_the_row_of_the_last_question
     await _ask(graph, f"На что влияет {LABEL}?")
     await _reply(graph, "2")
     ranker.push("books", {"books": 0.97}).push_answers({"prior_subject": (key, {key: 0.95})})
-    snap = await _ask(graph, "А на что влияет она?")
-    # Подпись стоит в двух местах: предмет взят из прошлого вопроса, место спрашивает меню.
-    assert (snap.values["ask"].get("slot") == "influence_row") is walked
+    parser.trace_calls.clear()
+    await _ask(graph, "А на что влияет она?")
+    assert bool(_traced(parser)) is walked
 
 
 async def test_the_second_menu_remembers_the_first_answer() -> None:
@@ -143,3 +144,78 @@ async def test_the_second_menu_remembers_the_first_answer() -> None:
         snap = await _reply(graph, number)
     assert sorted(asked) == ["row_aspect", "row_place"]
     assert "77" in snap.values["draft"] and "55" not in snap.values["draft"]
+
+
+async def test_the_chosen_place_is_not_asked_again_about_the_same_row() -> None:
+    parser = _yearly_book()
+    ranker = FakeRanker()
+    graph = _graph(ranker, parser, router=False)
+    await _ask(graph, f"На что влияет {LABEL}?")
+    await _reply(graph, "2")
+    parser.trace_calls.clear()
+    same = {"prior_subject": ("row_1", {"row_1": 0.95})}
+    ranker.push("books", {"books": 0.97}).push_answers(same)
+    snap = await _ask(graph, "А на что влияет она?")
+    assert snap.values["ask"] == {}
+    assert _traced(parser) == [(ORIGIN, "dependents")]
+    # Новый вопрос с той же подписью место спрашивает: выбор относился к прежнему разговору.
+    snap = await _ask(graph, f"На что влияет {LABEL}?")
+    assert snap.values["ask"]["slot"] == "influence_row"
+
+
+async def test_both_directions_are_answered_about_one_row() -> None:
+    parser = _yearly_book()
+    ranker = FakeRanker().push_answers(
+        {"book_formula": ("both", {"both": 0.95})}
+    )
+    graph = _graph(ranker, parser, fas=FakeFas(), router=False)
+    snap = await _ask(graph, f"Из чего складывается {LABEL} в 2022 и на что влияет она?")
+    assert snap.values["ask"]["slot"] == "influence_row"
+    ranker.push_answers(
+        {"book_formula": ("both", {"both": 0.95})}
+    )
+    snap = await _reply(graph, "2")
+    draft = snap.values["draft"]
+    assert "55" in draft and "77" not in draft
+    assert f"На что влияет строка «{LABEL}»" in draft
+    assert _traced(parser) == [(ORIGIN, "dependents")]
+
+
+@pytest.mark.parametrize(
+    ("question", "named"),
+    [
+        ("Из чего складывается Cover в 2022?", ["Cover"]),
+        ("Из чего складывается Cover with cash в 2022?", ["Cover with cash"]),
+        ("Из чего складываются Cover и Net revenue?", ["Cover", "Net revenue"]),
+    ],
+)
+def test_a_fully_named_label_beats_the_longer_ones(question: str, named: list[str]) -> None:
+    rows = [
+        {**_fact(f"Memo|{n}|Memo!r1", label, "Memo", "Notes"), "axis_ids": ["y"]}
+        for n, label in enumerate(["Cover", "Cover with cash", "Net revenue"], 80)
+    ]
+    assert sorted(_subject_labels(question, rows)) == sorted(named)
+
+
+@pytest.mark.parametrize(
+    ("question", "whole"),
+    [("выведи Cover", True), ("выведи Cover и Cover with cash", False)],
+)
+async def test_a_longer_label_is_not_demanded_unless_it_is_asked(
+    question: str, whole: bool
+) -> None:
+    """Ответ по спрошенной строке полон; спрошенную соседнюю потерять нельзя."""
+    rows = [
+        {**_fact(f"Memo|{n}|Memo!r1", label, "Memo", "Notes"), "axis_ids": ["y"]}
+        for n, label in enumerate(["Cover", "Cover with cash"], 80)
+    ]
+    parser = _book(*rows)
+    parser.axes = [
+        {"id": "y", "sheet": "Memo", "grain": "year", "periods": [{"period_key": "2022"}]}
+    ]
+    parser.observations[(JOB, "Memo|80|Memo!r1")] = [
+        observation("Memo|80|Memo!r1", "2022", "77", "D80", label="Cover")
+    ]
+    snap = await _ask(_off(parser), question)
+    assert "77" in snap.values["draft"]
+    assert snap.values["satisfactory"] is whole

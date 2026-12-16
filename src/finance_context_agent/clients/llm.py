@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import ssl
@@ -14,6 +15,10 @@ from finance_context_agent.clients.gateway import GatewayAuth
 from finance_context_agent.settings import field_default
 
 logger = logging.getLogger(__name__)
+
+
+# Паузы перед повтором, когда не удалось соединиться (в том числе не нашёлся адрес).
+_CONNECT_PAUSES = (0.5, 1.5)
 
 
 class ModelError(Exception):
@@ -30,9 +35,17 @@ async def post_model(
 ) -> httpx.Response:
     """Сохраняет тип сбоя для графа, не прикрепляя исходную ошибку с заголовками."""
     try:
-        return await client.post(
-            url, json=payload, headers=gateway.headers(), follow_redirects=False,
-        )
+        for pause in (*_CONNECT_PAUSES, None):
+            try:
+                return await client.post(
+                    url, json=payload, headers=gateway.headers(), follow_redirects=False,
+                )
+            except httpx.ConnectError:
+                # Соединения не было, запрос не ушёл: повтор ничего не задваивает.
+                if pause is None:
+                    raise
+                logger.warning("model connect retry pause=%s", pause)
+                await asyncio.sleep(pause)
     except httpx.HTTPError as exc:
         safe = gateway.redact(str(exc))
         # У HTTPStatusError обязательны request и response: оставляем общий признак HTTPX.

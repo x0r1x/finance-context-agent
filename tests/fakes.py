@@ -649,7 +649,10 @@ class FakeRanker:
             # Existing scripted routing tests model a confirmed continuation with no explicit
             # change. Dedicated reference tests supply yes/no/unclear/transport explicitly.
             return {name: Choice("no", {"no": 0.99, "yes": 0.01}) for name in questions}
-        quiet = {"book_formula": "value", "prior_subject": "own"}
+        quiet = {
+            "book_formula": "value", "prior_subject": "own", "named_row": "unclear",
+            "extremum_kind": "unclear",
+        }
         if len(questions) == 1 and (slot := next(iter(questions))) in quiet and not (
             self._queue and isinstance(self._queue[0], dict) and slot in self._queue[0]
         ):
