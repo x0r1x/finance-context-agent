@@ -200,7 +200,7 @@ services:
     environment:
       OPENAI_API_BASE_URL: http://agent:8090/v1
       OPENAI_API_KEY: ${CLIENT_KEY_OPENWEBUI:-local}
-      # По X-User-Id агент сверяет владельца файла из чата.
+      # По X-User-Id у каждого пользователя свой список книг, по X-Thread-Id - свой чат.
       OPENAI_API_CONFIGS: '{"0":{"headers":{"X-User-Id":"{{USER_ID}}","X-Thread-Id":"{{CHAT_ID}}"}}}'
       AIOHTTP_CLIENT_TIMEOUT: "600"
       ENABLE_OPENAI_API: "true"
