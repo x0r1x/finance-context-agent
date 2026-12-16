@@ -219,3 +219,16 @@ async def test_a_longer_label_is_not_demanded_unless_it_is_asked(
     snap = await _ask(_off(parser), question)
     assert "77" in snap.values["draft"]
     assert snap.values["satisfactory"] is whole
+
+
+async def test_what_a_row_is_used_for_is_not_answered_with_what_it_is_made_of() -> None:
+    parser = _yearly_book()
+    ranker = FakeRanker()
+    graph = _graph(ranker, parser, fas=FakeFas(), router=False)
+    for text in (f"Для чего используется {LABEL} в 2022?", "2"):
+        ranker.push("books", {"books": 0.97}).push_answers(
+            {"book_formula": ("used", {"used": 0.95})}
+        )
+        snap = await (_reply(graph, text) if text == "2" else _ask(graph, text))
+    assert _traced(parser) == [(ORIGIN, "dependents")]
+    assert f"На что влияет строка «{LABEL}»" in snap.values["draft"]

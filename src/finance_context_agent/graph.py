@@ -8336,7 +8336,9 @@ def build_graph(
     async def _book_formula_row(
         question: str, job_id: str, catalog: list[dict[str, Any]] | None
     ) -> tuple[str, list[str], list[dict[str, Any]] | None]:
-        """Спросили ли, как строка устроена (``formula``, ``both`` - и на что влияет), и её подписи.
+        """Вид вопроса об устройстве строки и её подписи; не о нём - пустой вид.
+
+        ``formula`` - из чего она, ``used`` - куда идёт дальше, ``both`` - то и другое.
 
         Сервис анализа считает показатель по своему определению. Вопрос «как считается» про
         показатель, который в книге есть, - о формуле книги: вид ответа решает CLM.
@@ -8353,7 +8355,7 @@ def build_graph(
             logger.info("book formula skipped reason=no_label")
             return "", [], rows
         key = await _closed_choice(_BOOK_FORMULA, question, _BOOK_FORMULA_MENU)
-        return key if key in ("formula", "both") else "", labels, rows
+        return key if key in ("formula", "used", "both") else "", labels, rows
 
     async def _closed_choice(slot: str, state: str, menu: dict[str, str]) -> str:
         """Ключ уверенного выбора CLM в одном закрытом меню; иначе пусто, причина в логе."""
@@ -8373,8 +8375,12 @@ def build_graph(
     async def _both_directions(
         state: dict[str, Any], messages: list[dict[str, Any]], labels: list[str], *,
         question: str, job_id: str, book_name: str, owner: str, catalog: list[dict[str, Any]],
+        inputs: bool = True,
     ) -> dict[str, Any]:
-        """«Из чего складывается X и на что влияет»: одна строка книги, оба ответа в одном."""
+        """«Из чего складывается X и на что влияет»: одна строка книги, оба ответа в одном.
+
+        Без ``inputs`` - только вторая половина: «для чего используется X».
+        """
         names = {_folded(label) for label in labels}
         facts = [
             row for row in catalog
@@ -8390,6 +8396,13 @@ def build_graph(
             )
         origin = origin or facts[0]
         label = str(origin["label"]).strip()
+        if not inputs:
+            logger.info("row use asked")
+            return await _influence_turn(
+                state, messages, question=question, job_id=job_id, book_name=book_name,
+                origin=str(origin["row_key"]), catalog=catalog, direction="dependents",
+                mark_row=True,
+            )
         down = await _row_turn(
             {**state, "picked": {**(state.get("picked") or {}), _ROW_ASPECT: "value_and_formula"}},
             messages, question=question, job_id=job_id, book_name=book_name, catalog=catalog,
@@ -8445,14 +8458,18 @@ def build_graph(
         if summary is not None:
             return summary
         # Строку и место человек уже выбрал: показатель сервиса не считаем, место не спрашиваем.
-        label, place, kind = "", None, ""
+        label, place = "", None
+        kind, labels, catalog = await _book_formula_row(question, job_id, catalog)
+        if kind in ("used", "both"):
+            if same_row is not None:
+                state = {**state, "picked": {
+                    **(state.get("picked") or {}), _INFLUENCE_ROW: str(same_row["row_key"]),
+                }}
+            return await _both_directions(
+                state, messages, labels, question=question, job_id=job_id,
+                book_name=book_name, owner=owner, catalog=catalog or [], inputs=kind == "both",
+            )
         if same_row is None:
-            kind, labels, catalog = await _book_formula_row(question, job_id, catalog)
-            if kind == "both":
-                return await _both_directions(
-                    state, messages, labels, question=question, job_id=job_id,
-                    book_name=book_name, owner=owner, catalog=catalog or [],
-                )
             label = labels[0] if kind and len(labels) == 1 else ""
             # Строку человек выбрал в меню этого же вопроса.
             same_row = next((
@@ -17519,6 +17536,10 @@ _BOOK_FORMULA_MENU = {
     "both": (
         "Две просьбы сразу: из чего показатель считается или складывается, и на что он сам "
         "влияет, куда идёт дальше."
+    ),
+    "used": (
+        "Спрашивают только, куда показатель идёт дальше: на что влияет, для чего или где "
+        "используется. Из чего он сам состоит, не спрашивают."
     ),
     "value": (
         "Спрашивают только числа: значение, сравнение, рост, наибольшее или наименьшее, "
