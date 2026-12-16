@@ -57,9 +57,33 @@ async def test_the_named_section_picks_the_row_and_is_not_a_second_subject() -> 
 
 async def test_a_row_and_a_header_without_the_section_word_stay_two_subjects() -> None:
     parser = _book(_header("Cash flow", "Model"))
-    snap = await _ask(_off(parser), f"На что влияет {LABEL} и Cash flow?")
+    graph = _off(parser)
+    snap = await _ask(graph, f"На что влияет {LABEL} и Cash flow?")
     assert parser.trace_calls == []
-    assert "В вопросе названы и строка, и заголовок." in snap.values["draft"]
+    assert "«Cash flow» - заголовок раздела" in snap.values["user_question"]
+    assert f"1. {LABEL}" in snap.values["user_question"]
+    await _reply(graph, "1")
+    assert _traced(parser) == [(ORIGIN, "dependents")]
+
+
+@pytest.mark.parametrize("answer", ["2", "Optional prepayment"])
+async def test_a_header_offers_its_rows_and_the_answer_walks_one(answer: str) -> None:
+    parser = _book(
+        _header("Sweep", "Memo"),
+        _fact("Memo|90|Memo!r1", "Fees", "Memo", "Sweep"),
+        _fact("Memo|91|Memo!r1", "Optional prepayment", "Memo", "Sweep"),
+    )
+    graph = _off(parser)
+    snap = await _ask(graph, "На что влияет Sweep?")
+    assert "1. Fees" in snap.values["user_question"]
+    await _reply(graph, answer)
+    assert _traced(parser) == [("Memo|91|Memo!r1", "dependents")]
+
+
+async def test_a_header_without_rows_is_said() -> None:
+    snap = await _ask(_off(_book(_header("Sweep", "Memo"))), "На что влияет Sweep?")
+    assert "Sweep - заголовок раздела, строк со значениями в нём нет" in snap.values["draft"]
+    assert snap.values["gaps"] == ["row_empty"]
 
 
 async def test_several_places_ask_a_numbered_menu_and_the_answer_walks_the_row() -> None:
