@@ -6,6 +6,7 @@ import pytest
 from langgraph.types import Command
 
 from finance_context_agent.clients.ranker import Choice
+from finance_context_agent.coefficient_rows import families
 from finance_context_agent.periods import expand_quarter_series
 from finance_context_agent.row_windows import unique_quarter_place
 from finance_context_agent.settings import Settings
@@ -252,7 +253,9 @@ def test_swapped_payments_are_not_a_distinct_definition():
 
 async def test_a_variant_without_the_asked_year_is_not_offered():
     parser = qualified_book()
-    parser.axes.append({"id": "quarters", "grain": "quarter", "periods": [{"period_key": "2035Q1"}]})
+    parser.axes.append(
+        {"id": "quarters", "grain": "quarter", "periods": [{"period_key": "2035Q1"}]}
+    )
     row = catalog_row("Кварталы|9|quarters", "QTX квартальный", sheet="Кварталы",
                       axis=["quarters"], kind="fact", label_path=["Год"])
     row["has_formula"] = True
@@ -261,3 +264,14 @@ async def test_a_variant_without_the_asked_year_is_not_offered():
     out = (await _turn(g, "Какой QTX за 2035?")).values
     assert out["ask"]["slot"] == "coefficient_variant"
     assert "QTX квартальный" not in out["user_question"]
+
+
+@pytest.mark.parametrize(("label", "unit", "kept"), [
+    ("QTX", "money", False), ("qtx ", "count", False),
+    ("QTX", None, True), ("QTX", "ratio", True), ("Резерв под QTX", "money", True),
+])
+def test_a_name_measured_in_money_is_not_a_coefficient(label, unit, kept):
+    rows = qualified_book().rows["job-1"]
+    own = catalog_row("Отчёт|3|annual", label, sheet="Отчёт", axis=["annual"], kind="fact")
+    own["hints"] = {"unit": unit}
+    assert bool(families([*rows, own], {"qtx"})) is kept
