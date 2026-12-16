@@ -5538,6 +5538,7 @@ def build_graph(
         chosen = await _pick_reply(text, ask, state)
         if chosen is None or chosen["kind"] != "set":
             logger.info("ask closed reason=not_a_choice kind=%s", CHOICE_ASK)
+            _lost_second_part(ask, "not_a_choice")
             return {
                 **new_turn_input(text),
                 "messages": messages,
@@ -5551,6 +5552,11 @@ def build_graph(
         question = str(option.get("question") or _executed_question(state))
         # Путь уже выбран до паузы: заново тему и вид вопроса не решаем.
         route = {**ask["route"], "question": question} if ask.get("route") else {}
+        why, compare, left, _ = _resumed(ask)
+        lost = [part for part in (_mode_name(why, compare), left) if part]
+        if lost:
+            # Режим («сравни», «почему») выбранный вариант не выполнит: ответ это скажет.
+            logger.warning("choice unanswered parts=%s", ",".join(lost))
         # Как у меню пути: меню и номер в историю модели не попадают, прошлый ход идёт с вопросом.
         return {
             **new_turn_input(question),
@@ -5566,6 +5572,10 @@ def build_graph(
             "asked_questions": [],
             "route": route,
             "picked": {"slot": slot, "value": str(option.get("value") or "")},
+            **({
+                "unmet_note": _not_done_text(lost[0], "no_leader"),
+                "gaps": [f"then_unanswered:{part}" for part in lost],
+            } if lost else {}),
         }
 
     def _influence_rows_ask(
@@ -5781,7 +5791,10 @@ def build_graph(
                 seen.add(key)
                 facts.append(row)
         chosen = _picked(state, _INFLUENCE_ROW)
-        facts = [row for row in facts if str(row["row_key"]) == chosen] or facts
+        picked_rows = [row for row in facts if str(row["row_key"]) == chosen]
+        if chosen and not picked_rows:
+            logger.warning("choice stale slot=%s rows=%d", _INFLUENCE_ROW, len(facts))
+        facts = picked_rows or facts
         link: list[tuple[str, str]] = []
         if len(facts) > 1 and wants_link(question, _op_labels(state)):
             ordered = _link_rows(question, catalog)
@@ -6733,6 +6746,8 @@ def build_graph(
                 return answer, catalog
             logger.info("compare rows skipped reason=rows_named count=%d", len(ordered_rows))
         facts, headers = _influence_subjects(words, scoped)
+        if sheets.sheets and not facts and not headers:
+            logger.info("influence sheet not used reason=no_row_on_sheet")
         # Обход идёт по строке: у названного раздела предлагаем его строки.
         known = {str(row.get("row_key") or "") for row in facts}
         inside = {
@@ -6741,6 +6756,8 @@ def build_graph(
         }
         chosen = _picked(state, _INFLUENCE_ROW)
         origin = chosen if chosen in known or chosen in inside else ""
+        if chosen and not origin:
+            logger.warning("choice stale slot=%s rows=%d", _INFLUENCE_ROW, len(facts))
         if not origin and len(facts) == 1 and not headers:
             origin = str(facts[0].get("row_key") or "")
         link: list[tuple[str, str]] = []
@@ -10714,8 +10731,10 @@ def build_graph(
             token = _CLM_FAILURES.set(failed)
             try:
                 reply = await node(state, config)
+                # Невыполненная часть вопроса, как и сбой CLM, не стирается причинами пути.
                 prior_faults = [
-                    gap for gap in (state.get("gaps") or []) if gap.startswith("clm_unavailable:")
+                    gap for gap in (state.get("gaps") or [])
+                    if gap.startswith(("clm_unavailable:", "then_unanswered:"))
                 ]
                 if failed or prior_faults:
                     reply["gaps"] = union(
@@ -12746,7 +12765,7 @@ def _parse_pick(text: str, ask: dict[str, Any]) -> dict[str, Any] | None:
         return None
     named = [
         item
-        for item in options
+        for item in [*options, *(ask.get("hidden") or [])]
         if folded in {_fold(str(item.get("label") or "")), _fold(str(item.get("metric") or ""))}
         and folded
     ]
@@ -15462,7 +15481,7 @@ def _compose_influence(
         if inputs:
             parts.append(f"Из чего считается строка «{origin_label}». {_PREFACE_INPUTS}")
         else:
-            parts.append(_PREFACE)
+            parts.append(f"На что влияет строка «{origin_label}». {_PREFACE}")
     if honest:
         if inputs and walked.get("origin_input"):
             parts.append(_ORIGIN_IS_INPUT)

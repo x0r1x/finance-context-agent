@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from finance_context_agent.graph import _parse_pick
 from finance_context_agent.routing import (
     choice_ask,
     choice_text,
@@ -88,3 +89,13 @@ def test_a_long_section_name_takes_one_short_line() -> None:
     for text in (choice, place):
         line = next(item for item in text.splitlines() if item.startswith("1. "))
         assert line.endswith("…") and len(line) < 220
+
+
+def test_an_option_beyond_the_menu_can_be_named_but_not_numbered() -> None:
+    options = [{"value": row, "label": row} for row in ROWS]
+    choice = choice_ask("influence_row", options, cap=2)
+    place = row_place_ask("Tax", [("Annex", ""), ("Memo", ""), ("Model", "Notes")], cap=2)
+    for ask, hidden in ((choice, ROWS[2]), (place, "лист Model, раздел Notes")):
+        assert len(ask["options"]) == 2 and ask["more"] == 1
+        assert _parse_pick(hidden, ask)["option"]["label"] == hidden
+        assert _parse_pick("3", ask) is None

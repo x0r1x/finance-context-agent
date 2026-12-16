@@ -258,6 +258,14 @@ ROW_VERIFY_DECLINE = "decline"
 ROW_PLACE_ASK = "row_place"
 
 
+def _cut_menu(ask: dict[str, Any], cap: int) -> dict[str, Any]:
+    """Показываем ``cap`` вариантов; остальные человек может назвать (``graph._parse_pick``)."""
+    options = ask["options"]
+    if len(options) > cap:
+        ask.update(options=options[:cap], hidden=options[cap:], more=len(options) - cap)
+    return ask
+
+
 def row_place_ask(
     label: str, places: list[tuple[str, str]], *, cap: int
 ) -> dict[str, Any]:
@@ -267,7 +275,7 @@ def row_place_ask(
     лишние считаются в ``more``, текст меню просит назвать лист точнее.
     """
     options: list[dict[str, Any]] = []
-    for number, (sheet, section) in enumerate(places[:cap], start=1):
+    for number, (sheet, section) in enumerate(places, start=1):
         parts = ([f"лист {sheet}"] if sheet else []) + ([f"раздел {section}"] if section else [])
         options.append(
             {
@@ -285,9 +293,7 @@ def row_place_ask(
         "options": options,
         "allow_none": False,
     }
-    if len(places) > cap:
-        ask["more"] = len(places) - cap
-    return ask
+    return _cut_menu(ask, cap)
 
 
 def row_place_text(ask: dict[str, Any]) -> str:
@@ -323,13 +329,11 @@ def choice_ask(slot: str, options: list[dict[str, str]], *, cap: int) -> dict[st
         "source": "clm",
         "options": [
             {"n": number, "kind": "choice", **option}
-            for number, option in enumerate(options[:cap], start=1)
+            for number, option in enumerate(options, start=1)
         ],
         "allow_none": False,
     }
-    if len(options) > cap:
-        ask["more"] = len(options) - cap
-    return ask
+    return _cut_menu(ask, cap)
 
 
 def choice_text(head: str, ask: dict[str, Any]) -> str:

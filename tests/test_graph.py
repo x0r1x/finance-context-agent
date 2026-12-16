@@ -2446,7 +2446,7 @@ async def test_influence_lists_a_direct_row_before_an_indirect_one() -> None:
     ranker = FakeRanker()
     snap = await _turn(_graph(parser, model, ranker), "На что влияет EBITDA?")
     text = snap.values["draft"]
-    assert text.startswith(_PREFACE)
+    assert text.startswith("На что влияет строка «") and _PREFACE in text.splitlines()[0]
     assert "все зависимые" not in text
     direct, indirect = text.split("Косвенные зависимости", maxsplit=1)
     assert "Прямые зависимости" in direct
@@ -2736,7 +2736,7 @@ async def test_a_leaf_without_edges_states_the_available_graph() -> None:
             thread=f"thread-{stopped}",
         )
         text = snap.values["draft"]
-        assert text.startswith(_PREFACE)
+        assert text.startswith("На что влияет строка «") and _PREFACE in text.splitlines()[0]
         assert _EMPTY_LINKS in text
         assert "не нашёл" not in text
         assert "граф полон" not in text
@@ -3118,7 +3118,7 @@ async def test_one_observation_failure_leaves_the_other_row() -> None:
     parser.observation_errors[("job-1", "ocf")] = ParserError(500, "boom")
     snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
     text = snap.values["draft"]
-    assert text.startswith(_PREFACE)
+    assert text.startswith("На что влияет строка «") and _PREFACE in text.splitlines()[0]
     assert "Строку OCF прочитать не удалось." in text
     assert "22" in text
     assert "observation:ocf" in snap.values["gaps"]
