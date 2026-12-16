@@ -8,6 +8,7 @@ from datetime import date
 from decimal import Decimal, localcontext
 from typing import Any
 
+from finance_context_agent.citations import formula_text_of
 from finance_context_agent.text_numbers import fold_decimal, observation_unit_text
 
 
@@ -132,7 +133,7 @@ def prove_quarter_pair(
         output = _a1((point.get("source") or {}).get("cell") or "")
         cur = _a1((right[i].get("source") or {}).get("cell") or "")
         prev = _a1((right[i-1].get("source") or {}).get("cell") or "")
-        formula = (point.get("formula") or {}).get("text") or ""
+        formula = formula_text_of(point)
         if (
             output is None or cur is None or prev is None or output[0] == cur[0]
             or output[1] != cur[1] or prev != (cur[0], cur[1] - 1)

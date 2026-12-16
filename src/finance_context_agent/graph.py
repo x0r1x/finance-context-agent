@@ -4609,7 +4609,7 @@ def build_graph(
                 shown += "\n\nНе все ячейки-источники удалось подтвердить."
                 gaps.append("row_sources_unconfirmed")
             if aspect == "value_and_formula" and (
-                scalar or any(not _linked_formula(item) for item in kept)
+                scalar or any(not _formula_of(item) for item in kept)
             ):
                 shown += "\n\nДля части показанных значений формулу подтвердить не удалось."
                 gaps.append("row_formula_unconfirmed")
@@ -4646,7 +4646,7 @@ def build_graph(
         asked_gaps: list[str] = []
         if aspect == "formula":
             # Формула одной строки не закрывает другую: строка без формулы названа отдельно.
-            with_formula = {str(i.get("row_key") or "") for i in raw if _linked_formula(i)}
+            with_formula = {str(i.get("row_key") or "") for i in raw if _formula_of(i)}
             lacking = [
                 str(r.get("label") or r.get("row_key"))
                 for r in rows
@@ -4656,7 +4656,7 @@ def build_graph(
             lacking += [
                 f"{_place(i, 'label')} за {i.get('period_id')}"
                 for i in raw
-                if str(i.get("row_key") or "") in with_formula and not _linked_formula(i)
+                if str(i.get("row_key") or "") in with_formula and not _formula_of(i)
             ]
             if lacking:
                 names = ", ".join(lacking)
@@ -9821,7 +9821,7 @@ def build_graph(
                 address = str(source.get("cell") or "")
                 sheet = str(source.get("sheet") or item.get("sheet") or "")
                 sheet = _split_cell(address)[0] or sheet
-                if address and _same_binary_formula(_linked_formula(item), kind, sheet, operands):
+                if address and _same_binary_formula(_formula_of(item), kind, sheet, operands):
                     matches.append({**item, "job_id": job_id, "sheet": sheet})
         if len(matches) != 1:
             logger.warning("prior operation formula unverified candidates=%d", len(matches))
@@ -9886,7 +9886,7 @@ def build_graph(
                 item = None
             if item:
                 cell = str((item.get("source") or {}).get("cell") or "")
-                formula = _linked_formula(item)
+                formula = _formula_of(item)
                 address = cell if "!" in cell else f"{item['sheet']}!{cell}"
                 formula_rows.append(f"Формула в файле ({address}): {formula}")
                 result["evidence"] = [*result.get("evidence", []), item]
@@ -10679,11 +10679,9 @@ def _row_empty_reason(
     """
     key = str(row.get("row_key") or "")
     own = [item for item in raw if key and str(item.get("row_key") or "") == key]
-    # Формулу ячейки причина читает так же, как таблица этого аспекта: одно правило — одно место.
-    formula_of = _formula_of if aspect == "adjustments" else _linked_formula
     catalog = row.get("has_formula")
     if own:
-        has_formula = any(formula_of(item) for item in own)
+        has_formula = any(_formula_of(item) for item in own)
         if not has_formula and catalog is True:
             # Каталог видит формулу, прочитанные ячейки — нет: данные спорят, не утверждаем.
             return "unknown"
@@ -10696,7 +10694,7 @@ def _row_empty_reason(
         return "unknown" if partial else "no_formula"
     if aspect == "adjustments":
         compared = [
-            item for item in own if not _observation_blank(item) and formula_of(item)
+            item for item in own if not _observation_blank(item) and _formula_of(item)
         ]
         return "single_formula" if len(compared) >= 2 and not partial else "unknown"
     # Формула есть, а таблица формул пуста: причину данные не называют — не утверждаем.
@@ -13814,7 +13812,6 @@ def _row_plan_items(
     required = _row_aspects(aspect, wants_total)
     if not required:
         return
-    formula_of = formula_text_of if aspect == "input_values" else _linked_formula
     for part, row_key, periods, rows in reads:
         subjects: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
@@ -13851,7 +13848,7 @@ def _row_plan_items(
                     continue
             else:
                 for row in nonblank if field == "value" else formula_rows:
-                    value = _shown_value(row) if field == "value" else formula_of(row)
+                    value = _shown_value(row) if field == "value" else _formula_of(row)
                     source = row.get("source") or {}
                     if value not in (None, "") and isinstance(source, dict) and source.get(
                         "cell"
@@ -13862,7 +13859,7 @@ def _row_plan_items(
                     # Явное сообщение об отсутствии формулы относится к наблюдению этой строки.
                     if field == "formula" and observations and (
                         aspect in ("input_values", "formula")
-                        and not any(formula_of(obs) for obs in observations)
+                        and not any(_formula_of(obs) for obs in observations)
                         and any(g.startswith(("row_formula_missing:", "aspect_empty:"))
                                 for g in gaps)
                     ):
@@ -13934,7 +13931,7 @@ def _value_records(
             "label": item.get("label") or "",
             "period_id": item.get("period_id") or "",
             "value": _table_display_value(item),
-            "formula": _linked_formula(item),
+            "formula": _formula_of(item),
             "sources": ", ".join(_row_source_addresses(item)) if exact_sources else _sources(item),
         }
         for item in observations
@@ -14046,7 +14043,7 @@ def _formula_table(observations: list[dict[str, Any]]) -> str:
     varied: set[tuple[str, str, str]] = set()
     grouped: dict[tuple[str, str, str], set[str]] = {}
     for item in observations:
-        text = _linked_formula(item)
+        text = _formula_of(item)
         if not text:
             continue
         identity = (_place(item, "sheet"), _place(item, "section"), _place(item, "label"))
@@ -14055,7 +14052,7 @@ def _formula_table(observations: list[dict[str, Any]]) -> str:
         if len(texts) > 1:
             varied.add(identity)
     for item in observations:
-        text = _linked_formula(item)
+        text = _formula_of(item)
         if not text:
             continue
         identity = (_place(item, "sheet"), _place(item, "section"), _place(item, "label"))
@@ -14156,19 +14153,7 @@ def _directs(item: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _formula_of(item: dict[str, Any]) -> str:
-    formula = item.get("formula") if isinstance(item.get("formula"), dict) else {}
-    return str(formula.get("text") or "").strip()
-
-
-def _linked_formula(item: dict[str, Any]) -> str:
-    """Formula of this cell. A blank class with no inputs is the row fingerprint."""
-    formula = item.get("formula") if isinstance(item.get("formula"), dict) else {}
-    text = str(formula.get("text") or "").strip()
-    if not text:
-        return ""
-    if "class" in formula and not formula.get("class") and not _directs(item):
-        return ""
-    return text
+    return formula_text_of(item).strip()
 
 
 def _place(item: dict[str, Any], key: str) -> str:
@@ -14230,7 +14215,7 @@ def _value_uncached(item: dict[str, Any]) -> bool:
     """В ячейке своя формула, а сохранённого значения файл не несёт (парсер: ``empty``)."""
     return (
         item.get("value_status") == "empty" and _observation_blank(item)
-        and bool(_linked_formula(item))
+        and bool(_formula_of(item))
     )
 
 
