@@ -73,7 +73,7 @@ async def test_several_places_ask_a_numbered_menu_and_the_answer_walks_the_row()
     assert _traced(parser) == [(ORIGIN, "dependents")]
     assert "Optional prepayment" in snap.values["draft"]
     assert snap.values["ask"] == {}
-    assert "row_places" not in snap.values["gaps"]
+    assert not [gap for gap in snap.values["gaps"] if gap.startswith("choice")]
 
 
 async def test_a_new_question_closes_the_menu() -> None:
@@ -85,11 +85,15 @@ async def test_a_new_question_closes_the_menu() -> None:
     assert snap.values["ask"] == {}
 
 
-async def test_two_rows_in_one_place_are_not_guessed() -> None:
+async def test_two_rows_in_one_place_are_told_apart_by_the_row_number() -> None:
     parser = _book(_fact(INSIDE, LABEL, "Model", "Cash flow"))
-    snap = await _ask(_off(parser), f"На что влияет {LABEL} на листе Model?")
+    graph = _off(parser)
+    snap = await _ask(graph, f"На что влияет {LABEL} на листе Model?")
     assert parser.trace_calls == []
-    assert "Одной строки для обхода нет." in snap.values["draft"]
+    assert "лист Model, раздел Cash flow, строка 91" in snap.values["user_question"]
+    number = ORIGIN.split("|")[1]
+    await _reply(graph, f"лист Model, раздел Cash flow, строка {number}")
+    assert _traced(parser) == [(ORIGIN, "dependents")]
 
 
 async def test_an_absent_sheet_is_named_and_another_sheet_is_not_taken() -> None:

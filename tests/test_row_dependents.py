@@ -50,6 +50,9 @@ def _routed() -> FakeRanker:
     return FakeRanker().push("books", BOOKS).push_route("row")
 
 
+FINE = {"formula": 0.03, "inputs": 0.03, "adjustments": 0.03, "dependents": 0.90}
+
+
 async def _row(ranker: FakeRanker, parser, question: str = QUESTION):
     return await _ask(_graph(ranker, parser), question)
 
@@ -155,7 +158,9 @@ async def test_the_place_menu_of_the_row_path_walks_the_chosen_row() -> None:
     parser.observations[(JOB, "Model|37|Model!r1")] = [
         observation("Model|37|Model!r1", "value-d", "5", "D37", label="Optional prepayment")
     ]
-    graph = _graph(_then_direction(_aspect("dependents"), "dependents"), parser)
+    # Путь «строка» меню помнит; вид ответа и направление после выбора решаются заново.
+    ranker = _aspect("dependents").push("structure", _STRUCTURE).push("dependents", FINE)
+    graph = _graph(_then_direction(ranker, "dependents"), parser)
     await _ask(graph, QUESTION)
     snap = await _reply(graph, "1")
     assert [call["origin"] for call in parser.trace_calls] == [ORIGIN]
@@ -170,10 +175,8 @@ async def test_a_named_section_with_several_rows_asks_for_a_row_not_a_section() 
     )
     question = "Какие строки берут значение из раздела Revolver?"
     snap = await _row(_aspect("dependents"), parser, question)
-    text = snap.values["draft"]
-    assert "Одной строки для обхода нет." in text
-    assert "Назовите строку из перечисленных." in text
-    assert "лист или раздел" not in text
+    assert "Про какую показать?" in snap.values["user_question"]
+    assert len({item["label"] for item in snap.values["ask"]["options"]}) >= 2
     assert parser.trace_calls == []
 
 

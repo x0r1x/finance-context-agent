@@ -300,6 +300,38 @@ def row_place_text(ask: dict[str, Any]) -> str:
     return text + "\n\nНапишите номер или название места."
 
 
+# Выбор из вариантов, которые назвал код: один механизм на любой шаг хода. После ответа тот же
+# вопрос идёт заново, а выбранное лежит в ``AgentState.picked`` под именем шага (``slot``).
+CHOICE_ASK = "choice"
+
+
+def choice_ask(slot: str, options: list[dict[str, str]], *, cap: int) -> dict[str, Any]:
+    """``options``: ``value`` - что вернуть шагу, ``label`` - имя варианта, ``note`` - пояснение,
+    ``question`` - вопрос с уже внесённым выбором (пусто - исходный)."""
+    ask: dict[str, Any] = {
+        "kind": CHOICE_ASK,
+        "slot": slot,
+        "source": "clm",
+        "options": [
+            {"n": number, "kind": "choice", **option}
+            for number, option in enumerate(options[:cap], start=1)
+        ],
+        "allow_none": False,
+    }
+    if len(options) > cap:
+        ask["more"] = len(options) - cap
+    return ask
+
+
+def choice_text(head: str, ask: dict[str, Any]) -> str:
+    lines = "\n".join(
+        f"{item['n']}. {item['label']}" + (f" - {item['note']}" if item.get("note") else "")
+        for item in ask["options"]
+    )
+    more = f"\nИ ещё {ask['more']}: назовите точнее." if ask.get("more") else ""
+    return f"{head}\n\n{lines}{more}\n\nНапишите номер или название."
+
+
 def row_verify_ask(label: str) -> dict[str, Any]:
     """Меню «Вы про строку X?»: 1 — да (``row`` — подпись строки), 2 — нет, человек назовёт сам.
 

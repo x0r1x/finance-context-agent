@@ -95,7 +95,7 @@ async def test_a_dual_question_on_the_original_text_is_logged(
         _graph(_project_irr_parser(), ScriptedModel(), _ranker()),
         "выведи из листа Ratios Project IRR",
     )
-    assert "лейбл Project IRR" in snap.values["draft"]
+    assert "лейбл Project IRR" in snap.values["user_question"]
     assert "row ask reason=dual stage=question" in _infos(caplog)
 
 
