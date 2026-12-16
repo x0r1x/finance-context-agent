@@ -1379,7 +1379,7 @@ async def test_an_unnamed_dual_asks_before_any_read() -> None:
         _graph(parser, model, ranker),
         "выведи из листа Ratios Project IRR",
     )
-    draft = snap.values["draft"]
+    draft = snap.values["user_question"]
     assert parser.observation_calls == []
     assert parser.context_calls == []
     assert model.seen == []
@@ -1389,8 +1389,7 @@ async def test_an_unnamed_dual_asks_before_any_read() -> None:
     assert "не нашёл" not in draft
     assert "цикл" not in draft
     assert _VALUE_HEADER not in draft
-    assert snap.values["gaps"] == ["row_role_unconfirmed"]
-    assert snap.values["satisfactory"] is False
+    assert snap.values["gaps"] == ["choice:phrase_role"]
 
 
 def _dual(label: str, *, sheet: str = "Ratios", path: list[str] | None = None) -> list[dict]:
@@ -1500,7 +1499,7 @@ async def test_a_comma_before_another_label_asks_instead_of_reading() -> None:
     model = ScriptedModel()
     ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
     snap = await _turn(_graph(parser, model, ranker), "выведи Project IRR, лейбл DSCR")
-    draft = snap.values["draft"]
+    draft = snap.values["user_question"]
     assert parser.observation_calls == []
     assert parser.context_calls == []
     assert model.seen == []
@@ -3238,9 +3237,8 @@ async def test_two_influence_labels_do_not_pick_the_first_row() -> None:
     assert parser.trace_calls == []
     assert parser.list_row_calls == ["job-1"]
     assert model.seen == []
-    assert "Одной строки для обхода нет." in snap.values["draft"]
-    assert "EBITDA" in snap.values["draft"]
-    assert "Revenue" in snap.values["draft"]
+    assert "1. EBITDA" in snap.values["user_question"]
+    assert "2. Revenue" in snap.values["user_question"]
     assert "trace_dependents" not in {step.get("name") for step in snap.values["steps"]}
 
 
@@ -3636,7 +3634,7 @@ async def test_several_equal_facts_are_listed() -> None:
     asked = snap.values["user_question"]
     assert "лист Коэффициенты" in asked
     assert "лист Для Стратегии 2017" in asked
-    assert snap.values["gaps"] == ["row_places"]
+    assert snap.values["gaps"] == ["choice:influence_row"]
 
 
 @pytest.mark.asyncio

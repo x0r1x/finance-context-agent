@@ -189,4 +189,5 @@ async def test_coefficient_scope_ambiguity_names_actual_book_variants(router):
     g = _graph(p, ScriptedModel(), ScopeEvidence(), Settings(router_enabled=router))
     answer = (await _turn(g, "Какой PLX в базовом плане за 2031?")).values
     assert not answer["satisfactory"] and not answer["citations"]
-    assert "PLX резерв" in answer["draft"] and "Сценарий 4" not in answer["draft"]
+    assert "PLX резерв" in answer["user_question"]
+    assert "Сценарий 4" not in answer["user_question"]

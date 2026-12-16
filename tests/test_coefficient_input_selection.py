@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import pytest
+from langgraph.types import Command
 
 from finance_context_agent.clients.ranker import Choice
 from finance_context_agent.periods import expand_quarter_series
 from finance_context_agent.row_windows import unique_quarter_place
 from finance_context_agent.settings import Settings
+from finance_context_agent.turn import run_config
 from tests.fakes import FakeParser, ScriptedModel, catalog_row, observation
 from tests.test_coefficient_rows import Choices
 from tests.test_graph import _graph, _turn
@@ -54,6 +56,12 @@ def qualified_book(*, reverse=False, missing=False, conflict=False):
             p.observations.setdefault(("job-1", key), []).append(o)
     p.rows["job-1"] = rows[::-1] if reverse else rows
     return p
+
+
+async def _answer(graph, text):
+    """Ответ человека на меню: продолжает тот же ход."""
+    await graph.ainvoke(Command(resume=text), run_config("thread-1"), durability="sync")
+    return (await graph.aget_state(run_config("thread-1"))).values
 
 
 class RoleRanker(Choices):
@@ -127,9 +135,26 @@ async def test_proven_alternatives_require_a_confirmed_discriminating_role(route
         }
     else:
         assert not out["citations"]
-        assert "coefficient_variant_unresolved" in out["gaps"]
-        if mode == "none":
-            assert "QTX исключая взносы" in out["draft"] and "QTX с остатком" in out["draft"]
+        if mode == "reject":
+            assert out["gaps"] == ["coefficient_variant_unresolved"]
+            return
+        assert out["gaps"] == ["choice:coefficient_variant"]
+        options = out["ask"]["options"]
+        assert "QTX исключая взносы" in out["user_question"]
+        assert "QTX с остатком" in out["user_question"]
+        menus = len(ranker.menus)
+        # Вариант с остатком: в книге ``missing_proof`` за один год нет его входа.
+        chosen = next(item for item in options if item["value"] == "План|6|annual")
+        out = await _answer(g, str(chosen["n"]))
+        assert out["ask"] == {}
+        # Вариант назвал человек: состав и сценарий модель второй раз не решает.
+        assert not any(
+            name.startswith(("series_input_scope", "series_role_", "variant_"))
+            for menu in ranker.menus[menus:] for name in menu
+        )
+        assert out["picked"]["value"] == chosen["value"]
+        # Выбор не заменяет проверку чисел: без входа формулы «готово» нет.
+        assert out["satisfactory"] is (mode != "missing_proof")
 
 
 class RawRowRanker(Choices):

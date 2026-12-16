@@ -252,6 +252,7 @@ from finance_context_agent.rankings import (
 )
 from finance_context_agent.reference_check import ReferenceCheck, confirm_reference
 from finance_context_agent.routing import (
+    CHOICE_ASK,
     FOLLOW_CRITERIA,
     FOLLOW_INSTRUCTIONS,
     KIND_CRITERIA,
@@ -290,6 +291,8 @@ from finance_context_agent.routing import (
     build_roles,
     build_route,
     check_roles,
+    choice_ask,
+    choice_text,
     effective_act,
     label_spans,
     legacy_metric2,
@@ -345,6 +348,9 @@ from finance_context_agent.select import (
     ambiguous_phrases,
     book_key,
     dual_clarification,
+    dual_head,
+    dual_options,
+    dual_phrases,
     explicit_roles,
     first_xlsx,
     is_book_list,
@@ -477,6 +483,8 @@ class AgentState(TypedDict, total=False):
     what_if: bool
     # Вырезанные обороты гипотез («ставка вырастет на 10%»): ``check`` называет их в строке ответа.
     what_if_clauses: list[str]
+    # Выбранный вариант меню ``choice``: ``{slot, value}``, один ход.
+    picked: dict[str, str]
     # Слоты из прошлого хода, пережившие паузу: из них заново строится ``TurnPlan.carried``.
     carried_slots: dict[str, list[str]]
     # Ответили «Что если?» уточнением: следующее сообщение — входы гипотезы. Живёт дольше хода
@@ -2802,26 +2810,19 @@ def build_graph(
         periods = _resume_reference_periods(ask, job_id)
         if stored:
             logger.info("row menu request restored reason=same_book")
-        influence = bool(ask.get("influence")) and place is not None
-        if influence:
-            picked = await _influence_place_turn(
-                state, messages, question=question, job_id=job_id, book_name=book_name,
-                label=label, place=place, then=_resumed(ask)[2],
-            )
-        else:
-            picked = await _row_turn(
-                {**state, "_continuation_periods": periods, "_period_bound_question": question},
-                messages,
-                question=question,
-                job_id=job_id,
-                book_name=book_name,
-                owner=owner,
-                routed=True,
-                row_label=label,
-                row_outcome="ask",
-                row_place=place,
-                prior=prior,
-            )
+        picked = await _row_turn(
+            {**state, "_continuation_periods": periods, "_period_bound_question": question},
+            messages,
+            question=question,
+            job_id=job_id,
+            book_name=book_name,
+            owner=owner,
+            routed=True,
+            row_label=label,
+            row_outcome="ask",
+            row_place=place,
+            prior=prior,
+        )
         if picked is None:
             # Защитная ветка: ``_row_turn`` без книги; пауза без книги не возникает.
             logger.warning("row verify resume failed reason=no_row")
@@ -2850,8 +2851,7 @@ def build_graph(
         # Режим «почему» или «сравни», с которым вопрос встал на паузу, ход строки не выполнил.
         why, compare, left, _rest = _resumed(ask)
         mode = _mode_name(why, compare)
-        # Обход и есть ответ на «почему»; вторую часть вопроса назвал ``_influence_place_turn``.
-        if (mode or left) and not influence:
+        if mode or left:
             picked = _unmet_answer(picked, messages, [(mode, "no_payload", left)])
         # ``gaps`` пустые: пауза выбора места держала ``row_places``, ответ их не наследует.
         done: dict[str, Any] = {"ask": {}, "user_question": "", "gaps": [], **picked}
@@ -2996,6 +2996,8 @@ def build_graph(
                     "row": str(chosen.get("option", {}).get("row") or ""),
                 },
             }
+        if ask.get("kind") == CHOICE_ASK:
+            return await _choice_reply(state, ask, text, messages)
         if ask.get("kind") == WHY_DIRECTION_ASK:
             # Направление «почему» про строку не зависит от сервиса анализа: разбор идёт и без него.
             return await _why_direction_reply(state, ask, text, messages)
@@ -6187,6 +6189,14 @@ def build_graph(
             find_text, question, catalog, stage="question",
         )
         if asked:
+            phrase = dual_phrases(find_text, catalog)[0]
+            options = dual_options(question, catalog, phrase)
+            if options:
+                return _choice_payload(
+                    state, messages, _PHRASE_ROLE, dual_head(phrase, catalog), options,
+                    steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+                )
+            logger.warning("row ask without menu reason=role_not_readable")
             return _spoken(
                 messages, asked, steps=steps, job_id=job_id, book_name=book_name,
                 evidence=evidence, gaps=["row_role_unconfirmed"],
@@ -6606,80 +6616,104 @@ def build_graph(
         payload["gaps"] = ["row_places"]
         return payload
 
-    def _influence_places_ask(
-        facts: list[dict[str, Any]],
+    def _choice_payload(
         state: dict[str, Any],
         messages: list[dict[str, Any]],
+        slot: str,
+        head: str,
+        options: list[dict[str, str]],
         *,
         steps: list[dict[str, Any]],
         job_id: str,
         book_name: str,
         evidence: list[dict[str, Any]],
-        then: str = "",
-    ) -> dict[str, Any] | None:
-        """Меню мест для обхода: одна подпись, у каждой строки своё место; иначе ``None``.
-
-        Пауза та же, что у чтения строки (``_places_ask``); ``influence`` в ней говорит, что
-        после выбора идёт обход, а не чтение значений.
-        """
-        labels = {_folded(str(row.get("label") or "")) for row in facts}
-        if len(facts) < 2 or len(labels) != 1 or len(_row_places(facts)) != len(facts):
-            return None
-        payload = _places_ask(
-            facts, "influence", state, messages,
-            steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
-        )
-        ask = {**_ask_with_mode(payload["ask"], "why", then), "influence": True}
-        return {**payload, "ask": ask}
-
-    async def _influence_place_turn(
-        state: dict[str, Any],
-        messages: list[dict[str, Any]],
-        *,
-        question: str,
-        job_id: str,
-        book_name: str,
-        label: str,
-        place: dict[str, str],
-        then: str,
     ) -> dict[str, Any]:
-        """Место выбрано в меню обхода: та же строка каталога, затем ``_direction_turn``."""
-        catalog, failed = await _influence_catalog(
-            state, messages, job_id=job_id, book_name=book_name
-        )
-        if failed is not None:
-            return failed
-        wanted = (place["sheet"], place["section"])
-        facts = [
-            row for row in catalog
-            if _influence_fact(row)
-            and _folded(str(row.get("label") or "")) == _folded(label)
-            and _row_place_key(row, str(row.get("label") or "").strip()) == wanted
-        ]
-        if len(facts) != 1:
-            logger.warning("influence place lost rows=%d", len(facts))
-            return _spoken(
-                messages,
-                "Выбранной строки в книге больше нет. Повторите вопрос.",
-                steps=list(state.get("steps") or []),
-                job_id=job_id,
-                book_name=book_name,
-                evidence=list(state.get("evidence") or []),
-                gaps=["row_place_missing"],
-            )
-        answer, direction = await _direction_turn(
-            state,
+        """Варианты, которые назвал код: нумерованное меню с паузой (``choice_ask``).
+
+        Любой шаг, который не может выбрать сам, отдаёт варианты сюда, а после ответа читает
+        выбранное через ``_picked``. Списком без паузы варианты не показываем: ответ «1» тогда
+        ушёл бы новым вопросом.
+        """
+        ask = choice_ask(slot, options, cap=margins.menu_cap)
+        logger.info("choice asked slot=%s options=%d", slot, len(options))
+        payload = _ask_payload(
+            {**state, "steps": steps, "evidence": evidence},
             messages,
-            question=question,
+            ask,
+            choice_text(head, ask),
             job_id=job_id,
             book_name=book_name,
-            origin=str(facts[0]["row_key"]),
-            catalog=catalog,
-            then=then,
-            mark_row=True,
         )
-        logger.info("influence place handoff=trace direction=%s", direction or "menu")
-        return answer if answer.get("ask") else _then_note(answer, messages, then, "why_influence")
+        payload["gaps"] = [f"choice:{slot}"]
+        return payload
+
+    async def _choice_reply(
+        state: dict[str, Any], ask: dict[str, Any], text: str, messages: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Ответ на меню ``choice``: тот же вопрос идёт заново с выбранным вариантом."""
+        chosen = await _pick_reply(text, ask, state)
+        if chosen is None or chosen["kind"] != "set":
+            logger.info("ask closed reason=not_a_choice kind=%s", CHOICE_ASK)
+            return {
+                **new_turn_input(text),
+                "messages": messages,
+                "ask": {},
+                "user_question": "",
+                "asked_questions": [],
+            }
+        option = chosen["option"]
+        slot = str(ask.get("slot") or "")
+        logger.info("ask answered kind=%s slot=%s via=%s", CHOICE_ASK, slot, chosen.get("via", "-"))
+        question = str(option.get("question") or _executed_question(state))
+        # Путь уже выбран до паузы: заново тему и вид вопроса не решаем.
+        route = {**ask["route"], "question": question} if ask.get("route") else {}
+        # Как у меню пути: меню и номер в историю модели не попадают, прошлый ход идёт с вопросом.
+        return {
+            **new_turn_input(question),
+            **_keep_what_if(state),
+            "carried_slots": _executed_carried(state),
+            "turn_prior": _resume_prior(state, CHOICE_ASK),
+            "_continuation_periods": _resume_reference_periods(
+                ask, str(state.get("job_id") or "")
+            ),
+            "messages": list(state.get("messages") or []),
+            "ask": {},
+            "user_question": "",
+            "asked_questions": [],
+            "route": route,
+            "picked": {"slot": slot, "value": str(option.get("value") or "")},
+        }
+
+    def _influence_rows_ask(
+        facts: list[dict[str, Any]], state: dict[str, Any], messages: list[dict[str, Any]],
+        **place: Any,
+    ) -> dict[str, Any]:
+        """Строк для обхода несколько: меню, различает их подпись либо место."""
+        labels = {_folded(str(row.get("label") or "")) for row in facts}
+        head = (
+            f"Подпись «{str(facts[0].get('label') or '').strip()}» есть в нескольких местах "
+            "книги. Какое нужно?"
+            if len(labels) == 1 else "В вопросе несколько строк. Про какую показать?"
+        )
+        options = []
+        for row in facts:
+            label = str(row.get("label") or "").strip()
+            sheet, section = _row_place_key(row, label)
+            where = ", ".join(
+                ([f"лист {sheet}"] if sheet else []) + ([f"раздел {section}"] if section else [])
+            )
+            options.append({
+                "value": str(row["row_key"]),
+                "label": where or "без листа" if len(labels) == 1 else label,
+                "note": "" if len(labels) == 1 else where,
+            })
+        repeated = Counter(item["label"] for item in options)
+        for item in options:
+            # Одно место у двух строк: различает их номер строки в ключе каталога.
+            if repeated[item["label"]] > 1 and len(parts := item["value"].split("|")) > 1:
+                item["label"] += f", строка {parts[1]}"
+        options.sort(key=lambda item: item["label"])
+        return _choice_payload(state, messages, _INFLUENCE_ROW, head, options, **place)
 
     async def _read_matched(
         matched: list[dict[str, Any]],
@@ -6951,6 +6985,8 @@ def build_graph(
             if key and key not in seen and _influence_fact(row):
                 seen.add(key)
                 facts.append(row)
+        chosen = _picked(state, _INFLUENCE_ROW)
+        facts = [row for row in facts if str(row["row_key"]) == chosen] or facts
         link: list[tuple[str, str]] = []
         if len(facts) > 1 and wants_link(question, _op_labels(state)):
             ordered = _link_rows(question, catalog)
@@ -6982,23 +7018,9 @@ def build_graph(
             return answer
         if len(facts) > 1:
             logger.info("row aspect handoff=clarification rows=%d", len(facts))
-            menu = _influence_places_ask(
+            return _influence_rows_ask(
                 facts, state, messages,
                 steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
-            )
-            if menu is not None:
-                return menu
-            text = _influence_clarification(facts, [], catalog)
-            return _spoken(
-                messages,
-                text,
-                steps=steps,
-                job_id=job_id,
-                book_name=book_name,
-                evidence=evidence,
-                gaps=[],
-                # Текст целиком из каталога, как в ``_influence_choice``: подписи объявлены.
-                labels=declared_in(text, _row_labels(facts)),
             )
         # Найденные строки не годятся для обхода: ответа о строке нет.
         # Защитная ветка: каталог и выбор строки разошлись (оба берут строки со значениями).
@@ -8160,6 +8182,9 @@ def build_graph(
                 return answer, catalog
             logger.info("compare rows skipped reason=rows_named count=%d", len(ordered_rows))
         origin, clarification, clarified = _influence_choice(words, scoped)
+        chosen = _picked(state, _INFLUENCE_ROW)
+        if chosen and any(str(row.get("row_key") or "") == chosen for row in named):
+            origin, clarification = chosen, None
         link: list[tuple[str, str]] = []
         if not origin and wants_link(question, _op_labels(state)):
             ordered = _link_rows(words, scoped)
@@ -8185,11 +8210,8 @@ def build_graph(
             return answer, catalog
         if clarification:
             facts, headers = _influence_subjects(words, scoped)
-            menu = None if headers else _influence_places_ask(
-                facts, state, messages, then=then, **place
-            )
-            if menu is not None:
-                return menu, catalog
+            if not headers:
+                return _influence_rows_ask(facts, state, messages, **place), catalog
             return (
                 _spoken(
                     messages,
@@ -9312,8 +9334,12 @@ def build_graph(
                 list(cont.reference_periods),
             )
 
+        taken_route: dict[str, Any] = {}
+
         def carried(result: Any) -> Any:
             """Пауза хода несёт решение «продолжает ли» до ответа человека (``turn_prior``)."""
+            if taken_route:
+                result = _choice_route(result, taken_route)
             if cont.reference_periods:
                 if result is None or result is _RULES:
                     return unresolved_continuation()
@@ -9321,7 +9347,9 @@ def build_graph(
                     ask = result["ask"]
                     if (
                         not settings.reference_crosscheck_enabled
-                        or ask.get("kind") not in {ROUTE_PICK, ROW_VERIFY_ASK, ROW_PLACE_ASK}
+                        or ask.get("kind") not in {
+                            CHOICE_ASK, ROUTE_PICK, ROW_VERIFY_ASK, ROW_PLACE_ASK,
+                        }
                     ):
                         return unresolved_continuation()
                     result = {**result, "ask": {
@@ -9429,6 +9457,16 @@ def build_graph(
                 slot_clarification(route.rest, state, messages, job_id=job_id, book_name=book_name)
             )
         act, taken = effective_act(route.kind_decision)
+        if act == "take":
+            named = taken in METRIC_KINDS and route.metric_decision.get("act") == "take"
+            taken_route.update(
+                kind=taken,
+                then=route.then,
+                operation=route.operation if route.operation_act == "take" else "",
+                reference_operation_checked=operation_checked,
+                metric=route.metric if named else "",
+                **route.rest.to_ask(),
+            )
         # Меню из одного пункта ``effective_act`` считает принятием: вопрос «показатель или
         # строка» у него тот же; остальное (``chosen=False``, допущение) — в своей ветке ниже.
         single = route.kind_decision.get("act") == "menu"
@@ -11700,6 +11738,29 @@ def build_graph(
                 reply["coefficient_retry_context"] = previous
             return reply
 
+        def pick_variant(
+            head: str, variants: list[coefficient.Variant], captions: list[str],
+        ) -> dict[str, Any]:
+            repeated = Counter(captions)
+            options = [
+                {
+                    "value": str(v.row["row_key"]),
+                    "label": caption,
+                    "name": str(v.row["label"]),
+                    # Одинаковые подписи различает место строки.
+                    "note": (
+                        f"лист {v.row['sheet']}, ключ {v.row['row_key']}"
+                        if repeated[caption] > 1 else ""
+                    ),
+                }
+                for v, caption in zip(variants, captions, strict=True)
+            ]
+            return _choice_payload(
+                state, messages, _COEFFICIENT_VARIANT, head, options,
+                steps=steps, job_id=job_id, book_name=book_name,
+                evidence=list(state.get("evidence") or []),
+            )
+
         def outcome(choice: Any, options: dict[str, str]) -> str:
             if choice is None:
                 return ""
@@ -11769,6 +11830,9 @@ def build_graph(
                             "Уточните, какой вариант прежнего расчёта нужно изменить.",
                             "coefficient_variant_unresolved",
                         )
+                chosen_family = _picked(state, _COEFFICIENT_FAMILY)
+                if chosen_family in families:
+                    families = {chosen_family: families[chosen_family]}
                 if coefficient.has_alias_collision(families):
                     exact = coefficient.literal_codes(question) & families.keys()
                     if len(exact) == 1:
@@ -11776,9 +11840,11 @@ def build_graph(
                     elif not exact:
                         logger.info("coefficient family ambiguous reason=alias_collision")
                         names = sorted(families)
-                        return incomplete(
-                            f"Уточните код показателя: {', '.join(names)}.",
-                            "coefficient_variant_unresolved", names,
+                        return _choice_payload(
+                            state, messages, _COEFFICIENT_FAMILY, "Какой показатель нужен?",
+                            [{"value": name, "label": name} for name in names],
+                            steps=steps, job_id=job_id, book_name=book_name,
+                            evidence=list(state.get("evidence") or []),
                         )
                 if len(families) != 1:
                     logger.info("coefficient skipped reason=family count=%d", len(families))
@@ -11919,11 +11985,19 @@ def build_graph(
                     "не возвращай отменённые условия из старых вопросов.\n"
                     if continuing else ""
                 )
-                variant = None
+                chosen = _picked(state, _COEFFICIENT_VARIANT)
+                variant = next(
+                    (v for v in candidates if str(v.row["row_key"]) == chosen), None,
+                ) if chosen else None
+                by_menu = variant is not None
+                if chosen and not by_menu:
+                    logger.warning("coefficient variant menu pick lost reason=not_a_candidate")
                 named = sorted(evidence_candidates, key=lambda v: (v.title, v.row["row_key"]))
                 role_menus = coefficient.input_roles(named, prepared)
                 role_context = ""
-                if role_menus:
+                if by_menu:
+                    logger.info("coefficient variant outcome=confirmed source=menu")
+                elif role_menus:
                     scope = {
                         "composition": (
                             "Запрошено готовое определение и названо различающее условие "
@@ -11995,13 +12069,9 @@ def build_graph(
                                 "coefficient input selection outcome=clarify scope=%s matched=%d",
                                 scope_choice or "undecided", len(remaining) if filtered else 0,
                             )
-                            captions = list(dict.fromkeys(
-                                coefficient.variant_caption(v, descriptions) for v in named
-                            ))
-                            return incomplete(
-                                "Уточните условие, которое отличает нужный состав коэффициента."
-                                + "".join(f"\n- {title}" for title in captions),
-                                "coefficient_variant_unresolved", captions,
+                            return pick_variant(
+                                "Показатель посчитан по-разному. Какой состав нужен?", named,
+                                [coefficient.variant_caption(v, descriptions) for v in named],
                             )
                 elif split_scope:
                     if len(named) + 2 > MAX_OPTIONS or len(named) > coefficient.MAX_VARIANTS:
@@ -12054,17 +12124,10 @@ def build_graph(
                     if pick == "table":
                         candidates = table
                     elif variant is None:
-                        captions = list(dict.fromkeys(
-                            coefficient.variant_caption(v, descriptions) for v in named
-                        ))
-                        suffix = (
-                            "".join(f"\n- {title}" for title in captions)
-                            if len(captions) <= coefficient.CLARIFY_VARIANTS else ""
-                        )
-                        return incomplete(
-                            "Уточните определение коэффициента. Если нужен сценарий, "
-                            f"назовите его или существенные условия.{suffix}",
-                            "coefficient_variant_unresolved", captions if suffix else None,
+                        return pick_variant(
+                            "Какое определение показателя нужно? Если нужен сценарий, "
+                            "назовите его или существенные условия.", named,
+                            [coefficient.variant_caption(v, descriptions) for v in named],
                         )
                 else:
                     logger.info("coefficient definitions skipped reason=already_scoped")
@@ -12105,20 +12168,24 @@ def build_graph(
                                     len(matches), unsure)
                         choices = [v for v, d in zip(candidates, decisions, strict=True)
                                    if d != "different"]
-                        titles = list(dict.fromkeys(
+                        if not choices:
+                            return incomplete(
+                                "Подходящего варианта в книге не нашёл. "
+                                "Назовите существенное условие точнее.",
+                                "coefficient_variant_unresolved",
+                            )
+                        titles = [
                             coefficient.variant_caption(v, descriptions) if split_scope else v.title
                             for v in choices
-                        ))
+                        ]
                         # Большой набор сценариев уточняем по их параметрам, а не стеной строк.
-                        if split_scope and len(titles) > coefficient.CLARIFY_VARIANTS:
+                        if split_scope and len(set(titles)) > coefficient.CLARIFY_VARIANTS:
                             return incomplete(
                                 "Уточните вариант расчёта или существенное условие сценария.",
                                 "coefficient_variant_unresolved",
                             )
-                        suffix = "".join(f"\n- {title}" for title in titles)
-                        return incomplete(
-                            f"Уточните вариант коэффициента для указанного периода.{suffix}",
-                            "coefficient_variant_unresolved", titles,
+                        return pick_variant(
+                            "Какой вариант показателя нужен?", choices, titles,
                         )
                     variant = matches[0]
                 stage = "read"
@@ -12207,7 +12274,10 @@ def build_graph(
                             "По этой строке не подтверждены единица или состав коэффициента.",
                             "coefficient_series_unproven",
                         )
-                if proof == "proved":
+                if proof == "proved" and by_menu:
+                    # Вариант назвал человек, увидев его состав: соответствие вопросу не спорим.
+                    logger.info("coefficient inputs verify skipped reason=menu")
+                elif proof == "proved":
                     stage = "verify"
                     # Модель видит только названия связанных входов, не числа и не адреса.
                     roles = list(dict.fromkeys(
@@ -12449,6 +12519,7 @@ def build_graph(
                     answered=answered,
                     prior=str(state.get("turn_prior") or ""),
                 )
+                routed = _choice_route(routed, forced)
                 if routed is _RULES:
                     # Сравнение не вышло: правила по словам.
                     use_rules = True
@@ -14467,7 +14538,9 @@ _METRIC_ASKS = ("metric_pick", "metric_confirm")
 # «почему» про строку, «Вы про строку X?» и выбор места подписи. Не в
 # списке: ``metric_confirm`` (один вариант, «нет» значит своё) и ``concept_pick`` (ответ словами
 # пишет решение в сервис анализа по угадке модели: нужно подтверждение, это будущая задача).
-_WORDS_ASKS = (ROUTE_PICK, "metric_pick", WHY_DIRECTION_ASK, ROW_VERIFY_ASK, ROW_PLACE_ASK)
+_WORDS_ASKS = (
+    CHOICE_ASK, ROUTE_PICK, "metric_pick", WHY_DIRECTION_ASK, ROW_VERIFY_ASK, ROW_PLACE_ASK,
+)
 _YES_WORDS = frozenset({"да", "yes"})
 _NO_WORDS = frozenset({"нет", "no"})
 
@@ -15119,8 +15192,8 @@ def _parse_pick(text: str, ask: dict[str, Any]) -> dict[str, Any] | None:
     named = [
         item
         for item in options
-        if folded in {_fold(str(item.get("label") or "")), _fold(str(item.get("metric") or ""))}
-        and folded
+        # ``name`` - короткое имя варианта, когда подпись пункта длиннее: «раздел | строка | лист».
+        if folded in {_fold(str(item.get(key) or "")) for key in ("label", "metric", "name")}
     ]
     return {"kind": "set", "option": named[0]} if len(named) == 1 else None
 
@@ -17041,6 +17114,26 @@ def _executed_carried(state: dict[str, Any]) -> dict[str, list[str]]:
     if built is not None and built.carried:
         return dict(built.carried)
     return carried_of(state.get("carried_slots"))
+
+
+# Шаги, чьи варианты спрашивает меню ``choice``.
+_INFLUENCE_ROW = "influence_row"
+_PHRASE_ROLE = "phrase_role"
+_COEFFICIENT_FAMILY = "coefficient_family"
+_COEFFICIENT_VARIANT = "coefficient_variant"
+
+
+def _picked(state: dict[str, Any], slot: str) -> str:
+    """Что человек выбрал в меню ``choice`` этого хода для шага ``slot``; не выбирал - пусто."""
+    picked = state.get("picked") or {}
+    return str(picked.get("value") or "") if picked.get("slot") == slot else ""
+
+
+def _choice_route(result: Any, route: dict[str, Any]) -> Any:
+    """Меню ``choice`` помнит путь хода: после ответа роутер не решает его второй раз."""
+    if isinstance(result, dict) and (result.get("ask") or {}).get("kind") == CHOICE_ASK:
+        return {**result, "ask": {**result["ask"], "route": dict(route)}}
+    return result
 
 
 def _executed_question(state: dict[str, Any]) -> str:
