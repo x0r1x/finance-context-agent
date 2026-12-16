@@ -9,6 +9,7 @@ import logging
 import re
 import time
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -689,6 +690,31 @@ async def test_an_explicit_job_id_still_gets_409_after_an_interrupted_turn() -> 
         await _send(client, MODEL_QUESTION, _bearer(KEY_LC), job_id=JOB)
         other = await _send(client, MODEL_QUESTION, _bearer(KEY_LC), job_id="job-2")
     assert other.status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("node", "job_id", "kept"),
+    [
+        ("ask_user", NEW_JOB, True),  # клиент приложил ту же книгу к ответу на меню
+        ("ask_user", "other", False),  # новая книга: старый вопрос больше не к месту
+        ("agent", NEW_JOB, False),  # ход оборвался, а не ждёт человека
+    ],
+)
+async def test_the_same_book_again_keeps_only_the_question_that_waits_for_an_answer(
+    node: str, job_id: str, kept: bool
+) -> None:
+    updates: list[dict[str, Any]] = []
+
+    class Graph:
+        async def aget_state(self, config: dict[str, Any]) -> SimpleNamespace:
+            return SimpleNamespace(values={"job_id": NEW_JOB}, next=(node,))
+
+        async def aupdate_state(self, config: Any, values: dict[str, Any], **_: Any) -> None:
+            updates.append(values)
+
+    await chat_routes._bind_book(Graph(), {}, job_id, "book.xlsx")
+    assert (updates == []) is kept
 
 
 @pytest.mark.asyncio

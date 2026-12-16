@@ -957,7 +957,8 @@ async def _bind_book(graph: Any, config: dict[str, Any], job_id: str, book_name:
     old = values.get("job_id")
     old_op = values.get("pending_op") or {}
     remaining = remove_book_build(old_op, job_id)
-    if not pending and old == job_id and remaining == old_op:
+    # Клиент может прикладывать ту же книгу к каждому сообщению: вопрос агента ждёт ответа.
+    if set(pending) <= {"ask_user"} and old == job_id and remaining == old_op:
         logger.info("intake bind skipped job_id=%s reason=already_bound", job_id)
         return
     await graph.aupdate_state(
