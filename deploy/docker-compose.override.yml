@@ -1,5 +1,5 @@
 # Остальной проект для локальной разработки: общий Redis, MinIO, парсер,
-# сервис анализа и эмулятор CLM. В продакшене этот файл не используется.
+# сервис анализа, чат Open WebUI и эмулятор CLM. В продакшене этот файл не используется.
 # Запуск вместе с базовым файлом:
 #   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml up -d --build --wait
 # Пути ниже считаются от этого каталога (deploy/).
@@ -182,10 +182,51 @@ services:
     environment:
       PARSER_BASE_URL: http://finance-context:8080
       FAS_BASE_URL: http://finance-analysis:8080
+      OPENWEBUI_BASE_URL: http://open-webui:8080
     depends_on:
       finance-context:
         condition: service_healthy
       finance-analysis:
+        condition: service_healthy
+
+  # Чат в браузере: http://localhost:3000, без входа (все - один пользователь).
+  # Ключ агента - CLIENT_KEY_OPENWEBUI из оболочки или --env-file, по умолчанию local;
+  # такой же должен быть у агента в ../.env (или AUTH_DISABLED=true).
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main-slim
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${OPEN_WEBUI_HOST_PORT:-3000}:8080"
+    environment:
+      OPENAI_API_BASE_URL: http://agent:8090/v1
+      OPENAI_API_KEY: ${CLIENT_KEY_OPENWEBUI:-local}
+      # По X-User-Id агент сверяет владельца файла из чата.
+      OPENAI_API_CONFIGS: '{"0":{"headers":{"X-User-Id":"{{USER_ID}}","X-Thread-Id":"{{CHAT_ID}}"}}}'
+      AIOHTTP_CLIENT_TIMEOUT: "600"
+      ENABLE_OPENAI_API: "true"
+      ENABLE_OLLAMA_API: "false"
+      DEFAULT_MODELS: finance-context-agent
+      WEBUI_AUTH: "false"
+      WEBUI_SECRET_KEY: finance-stack-local
+      ENABLE_PERSISTENT_CONFIG: "false"
+      # Нужен служебный ключ (OPENWEBUI_API_KEY агента) для скачивания файлов чата.
+      ENABLE_API_KEYS: "true"
+      # Книгу разбирает парсер, свой поиск Open WebUI по файлам не нужен.
+      BYPASS_EMBEDDING_AND_RETRIEVAL: "true"
+      # Служебные запросы ушли бы агенту как вопросы по книге.
+      ENABLE_TITLE_GENERATION: "false"
+      ENABLE_TAGS_GENERATION: "false"
+      ENABLE_FOLLOW_UP_GENERATION: "false"
+      ENABLE_AUTOCOMPLETE_GENERATION: "false"
+      ENABLE_RETRIEVAL_QUERY_GENERATION: "false"
+      ENABLE_SEARCH_QUERY_GENERATION: "false"
+    volumes:
+      - open-webui-data:/app/backend/data
+    # Первый старт создаёт базу дольше, чем ждёт проверка из образа.
+    healthcheck:
+      start_period: 300s
+    depends_on:
+      agent:
         condition: service_healthy
 
   # Локальная замена CLM (только для разработки). Запускается с --profile local-models.
@@ -229,3 +270,4 @@ volumes:
   minio-data:
   finance-context-data:
   fas-data:
+  open-webui-data:
