@@ -10,12 +10,14 @@ import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from finance_context_agent.api.routes.chat import _relay
 from finance_context_agent.clients.lock import MemoryThreadLock
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.pending_op import (
     PENDING_KIND,
     decide_pending,
     elapsed_phrase,
+    end_marker,
     expired,
     follow_sse,
     make_op,
@@ -797,3 +799,29 @@ async def test_cancel_posts_once_after_confirm_and_refuse_leaves_the_op() -> Non
     snap = await graph.aget_state(config)
     assert snap.values.get("pending_op") in ({}, None)
     assert fas.cancel_calls == ["op-1"]
+
+
+@pytest.mark.parametrize(("lines", "final", "shown"), [
+    (["в очереди", "в очереди", "читаю файл"], "Ответ.", "в очереди\n\nчитаю файл\n\nОтвет."),
+    (["в очереди", "читаю файл"], "читаю файл. Книга a.", "в очереди\n\nчитаю файл. Книга a."),
+    (["читаю файл"], "читаю файл", "читаю файл"),
+    (["в очереди", "читаю файл"], "в очереди", "в очереди\n\nчитаю файл"),
+])
+@pytest.mark.asyncio
+async def test_progress_lines_do_not_stick_together_in_a_stream(
+    lines: list[str], final: str, shown: str
+) -> None:
+    """Клиент склеивает кадры в один текст: каждая строка хода и итог идут отдельным абзацем."""
+    async def turn() -> dict:
+        return {"choices": [{"message": {"content": final}}]}
+
+    queue: asyncio.Queue = asyncio.Queue()
+    for item in [*lines[1:], end_marker()]:
+        queue.put_nowait(item)
+    frames = [frame async for frame in _relay(lines[0], queue, asyncio.create_task(turn()), {})]
+    texts = [
+        json.loads(frame.removeprefix("data: "))["choices"][0]["delta"].get("content", "")
+        for frame in frames
+        if frame.strip() != "data: [DONE]"
+    ]
+    assert "".join(texts) == shown
