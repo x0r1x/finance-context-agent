@@ -1,0 +1,106 @@
+"""«На что влияет X»: названный лист и раздел выбирают строку, иначе меню мест с паузой."""
+
+from __future__ import annotations
+
+import pytest
+
+from tests.fakes import FakeRanker, observation
+from tests.test_router import JOB, _ask, _reply
+from tests.test_why_direction import ORIGIN, _fact, _graph, _parser
+
+LABEL = "Cash available for sweep"
+TWIN = "Memo|90|Memo!r1"
+INSIDE = "Model|91|Model!r1"
+
+
+def _book(*twins: dict):
+    parser = _parser()
+    parser.rows[JOB].extend(twins)
+    parser.observations[(JOB, "Model|37|Model!r1")] = [
+        observation("Model|37|Model!r1", "value-d", "5", "D37", label="Optional prepayment")
+    ]
+    return parser
+
+
+def _off(parser):
+    return _graph(FakeRanker(), parser, router=False)
+
+
+def _traced(parser) -> list[tuple[str, str]]:
+    return [(call["origin"], call["direction"]) for call in parser.trace_calls]
+
+
+def _header(label: str, sheet: str) -> dict:
+    return {**_fact(f"{sheet}|{label}", label, sheet, ""), "kind": "abstract", "label_path": []}
+
+
+@pytest.mark.parametrize("question", [
+    f"На что влияет строка «{LABEL}» на листе Model?",
+    f"На что влияет {LABEL} на листе «Model»?",
+    f"лист Model: на что влияет {LABEL}?",
+])
+async def test_the_named_sheet_picks_the_row(question: str) -> None:
+    parser = _book(_fact(TWIN, LABEL, "Memo", "Notes"))
+    snap = await _ask(_off(parser), question)
+    assert _traced(parser) == [(ORIGIN, "dependents")]
+    assert "Optional prepayment" in snap.values["draft"]
+
+
+async def test_the_named_section_picks_the_row_and_is_not_a_second_subject() -> None:
+    parser = _book(
+        _fact(INSIDE, LABEL, "Model", "Covenants"),
+        _header("Cash flow", "Model"), _header("Covenants", "Model"),
+    )
+    await _ask(_off(parser), f"На что влияет {LABEL} в разделе «Cash flow» на листе Model?")
+    assert _traced(parser) == [(ORIGIN, "dependents")]
+
+
+async def test_a_row_and_a_header_without_the_section_word_stay_two_subjects() -> None:
+    parser = _book(_header("Cash flow", "Model"))
+    snap = await _ask(_off(parser), f"На что влияет {LABEL} и Cash flow?")
+    assert parser.trace_calls == []
+    assert "В вопросе названы и строка, и заголовок." in snap.values["draft"]
+
+
+async def test_several_places_ask_a_numbered_menu_and_the_answer_walks_the_row() -> None:
+    parser = _book(_fact(TWIN, LABEL, "Memo", "Notes"))
+    graph = _off(parser)
+    snap = await _ask(graph, f"На что влияет {LABEL}?")
+    assert parser.trace_calls == []
+    assert "1. лист Memo, раздел Notes" in snap.values["user_question"]
+    assert "2. лист Model, раздел Cash flow" in snap.values["user_question"]
+    snap = await _reply(graph, "2")
+    assert _traced(parser) == [(ORIGIN, "dependents")]
+    assert "Optional prepayment" in snap.values["draft"]
+    assert snap.values["ask"] == {}
+    assert "row_places" not in snap.values["gaps"]
+
+
+async def test_a_new_question_closes_the_menu() -> None:
+    parser = _book(_fact(TWIN, LABEL, "Memo", "Notes"))
+    graph = _off(parser)
+    await _ask(graph, f"На что влияет {LABEL}?")
+    snap = await _reply(graph, f"На что влияет {LABEL} на листе Model?")
+    assert _traced(parser) == [(ORIGIN, "dependents")]
+    assert snap.values["ask"] == {}
+
+
+async def test_two_rows_in_one_place_are_not_guessed() -> None:
+    parser = _book(_fact(INSIDE, LABEL, "Model", "Cash flow"))
+    snap = await _ask(_off(parser), f"На что влияет {LABEL} на листе Model?")
+    assert parser.trace_calls == []
+    assert "Одной строки для обхода нет." in snap.values["draft"]
+
+
+async def test_an_absent_sheet_is_named_and_another_sheet_is_not_taken() -> None:
+    parser = _book()
+    snap = await _ask(_off(parser), f"На что влияет {LABEL} на листе «Budget 2030»?")
+    assert parser.trace_calls == []
+    assert "«Budget 2030» в книге нет" in snap.values["draft"]
+
+
+async def test_a_sheet_without_the_row_does_not_take_the_row_of_another_sheet() -> None:
+    parser = _book()
+    snap = await _ask(_off(parser), f"На что влияет {LABEL} на листе Assumptions?")
+    assert parser.trace_calls == []
+    assert "такой строки нет; она есть на: Model" in snap.values["draft"]

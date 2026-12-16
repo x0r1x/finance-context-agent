@@ -2802,19 +2802,26 @@ def build_graph(
         periods = _resume_reference_periods(ask, job_id)
         if stored:
             logger.info("row menu request restored reason=same_book")
-        picked = await _row_turn(
-            {**state, "_continuation_periods": periods, "_period_bound_question": question},
-            messages,
-            question=question,
-            job_id=job_id,
-            book_name=book_name,
-            owner=owner,
-            routed=True,
-            row_label=label,
-            row_outcome="ask",
-            row_place=place,
-            prior=prior,
-        )
+        influence = bool(ask.get("influence")) and place is not None
+        if influence:
+            picked = await _influence_place_turn(
+                state, messages, question=question, job_id=job_id, book_name=book_name,
+                label=label, place=place, then=_resumed(ask)[2],
+            )
+        else:
+            picked = await _row_turn(
+                {**state, "_continuation_periods": periods, "_period_bound_question": question},
+                messages,
+                question=question,
+                job_id=job_id,
+                book_name=book_name,
+                owner=owner,
+                routed=True,
+                row_label=label,
+                row_outcome="ask",
+                row_place=place,
+                prior=prior,
+            )
         if picked is None:
             # Защитная ветка: ``_row_turn`` без книги; пауза без книги не возникает.
             logger.warning("row verify resume failed reason=no_row")
@@ -2843,7 +2850,8 @@ def build_graph(
         # Режим «почему» или «сравни», с которым вопрос встал на паузу, ход строки не выполнил.
         why, compare, left, _rest = _resumed(ask)
         mode = _mode_name(why, compare)
-        if mode or left:
+        # Обход и есть ответ на «почему»; вторую часть вопроса назвал ``_influence_place_turn``.
+        if (mode or left) and not influence:
             picked = _unmet_answer(picked, messages, [(mode, "no_payload", left)])
         # ``gaps`` пустые: пауза выбора места держала ``row_places``, ответ их не наследует.
         done: dict[str, Any] = {"ask": {}, "user_question": "", "gaps": [], **picked}
@@ -6598,6 +6606,81 @@ def build_graph(
         payload["gaps"] = ["row_places"]
         return payload
 
+    def _influence_places_ask(
+        facts: list[dict[str, Any]],
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        steps: list[dict[str, Any]],
+        job_id: str,
+        book_name: str,
+        evidence: list[dict[str, Any]],
+        then: str = "",
+    ) -> dict[str, Any] | None:
+        """Меню мест для обхода: одна подпись, у каждой строки своё место; иначе ``None``.
+
+        Пауза та же, что у чтения строки (``_places_ask``); ``influence`` в ней говорит, что
+        после выбора идёт обход, а не чтение значений.
+        """
+        labels = {_folded(str(row.get("label") or "")) for row in facts}
+        if len(facts) < 2 or len(labels) != 1 or len(_row_places(facts)) != len(facts):
+            return None
+        payload = _places_ask(
+            facts, "influence", state, messages,
+            steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+        )
+        ask = {**_ask_with_mode(payload["ask"], "why", then), "influence": True}
+        return {**payload, "ask": ask}
+
+    async def _influence_place_turn(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        question: str,
+        job_id: str,
+        book_name: str,
+        label: str,
+        place: dict[str, str],
+        then: str,
+    ) -> dict[str, Any]:
+        """Место выбрано в меню обхода: та же строка каталога, затем ``_direction_turn``."""
+        catalog, failed = await _influence_catalog(
+            state, messages, job_id=job_id, book_name=book_name
+        )
+        if failed is not None:
+            return failed
+        wanted = (place["sheet"], place["section"])
+        facts = [
+            row for row in catalog
+            if _influence_fact(row)
+            and _folded(str(row.get("label") or "")) == _folded(label)
+            and _row_place_key(row, str(row.get("label") or "").strip()) == wanted
+        ]
+        if len(facts) != 1:
+            logger.warning("influence place lost rows=%d", len(facts))
+            return _spoken(
+                messages,
+                "Выбранной строки в книге больше нет. Повторите вопрос.",
+                steps=list(state.get("steps") or []),
+                job_id=job_id,
+                book_name=book_name,
+                evidence=list(state.get("evidence") or []),
+                gaps=["row_place_missing"],
+            )
+        answer, direction = await _direction_turn(
+            state,
+            messages,
+            question=question,
+            job_id=job_id,
+            book_name=book_name,
+            origin=str(facts[0]["row_key"]),
+            catalog=catalog,
+            then=then,
+            mark_row=True,
+        )
+        logger.info("influence place handoff=trace direction=%s", direction or "menu")
+        return answer if answer.get("ask") else _then_note(answer, messages, then, "why_influence")
+
     async def _read_matched(
         matched: list[dict[str, Any]],
         messages: list[dict[str, Any]],
@@ -6899,6 +6982,12 @@ def build_graph(
             return answer
         if len(facts) > 1:
             logger.info("row aspect handoff=clarification rows=%d", len(facts))
+            menu = _influence_places_ask(
+                facts, state, messages,
+                steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+            )
+            if menu is not None:
+                return menu
             text = _influence_clarification(facts, [], catalog)
             return _spoken(
                 messages,
@@ -8036,9 +8125,27 @@ def build_graph(
         )
         if failed is not None:
             return failed, None
+        # Названный лист выбирает строку так же, как у чтения строки (``sheet_filter``).
+        place: dict[str, Any] = {
+            "steps": list(state.get("steps") or []),
+            "job_id": job_id,
+            "book_name": book_name,
+            "evidence": list(state.get("evidence") or []),
+        }
+        sheets = sheet_filter(question, catalog)
+        scoped = only_sheets(catalog, sheets)
+        words = without_named_sheets(question, sheets.sheets)
+        named = _named_facts(words, catalog)
+        if named and sheets.missing:
+            return _sheet_absent_reply(sheets, catalog, messages, **place), catalog
+        if named and not _named_facts(words, scoped):
+            if not sheets.scenarios:
+                return _sheet_miss_reply(named, sheets.sheets, messages, **place), catalog
+            logger.info("influence sheet skipped reason=scenario_without_row")
+            scoped = catalog
         sign = wants_compare_rows(question, _op_labels(state))
         if sign:
-            ordered_rows = _link_rows(question, catalog)
+            ordered_rows = _link_rows(words, scoped)
             if len(ordered_rows) == 2:
                 answer = await _compare_rows_turn(
                     state,
@@ -8052,10 +8159,10 @@ def build_graph(
                 )
                 return answer, catalog
             logger.info("compare rows skipped reason=rows_named count=%d", len(ordered_rows))
-        origin, clarification, clarified = _influence_choice(question, catalog)
+        origin, clarification, clarified = _influence_choice(words, scoped)
         link: list[tuple[str, str]] = []
         if not origin and wants_link(question, _op_labels(state)):
-            ordered = _link_rows(question, catalog)
+            ordered = _link_rows(words, scoped)
             if len(ordered) > 1:
                 origin = str(ordered[0].get("row_key") or "")
                 link = [
@@ -8077,6 +8184,12 @@ def build_graph(
             )
             return answer, catalog
         if clarification:
+            facts, headers = _influence_subjects(words, scoped)
+            menu = None if headers else _influence_places_ask(
+                facts, state, messages, then=then, **place
+            )
+            if menu is not None:
+                return menu, catalog
             return (
                 _spoken(
                     messages,
@@ -17065,15 +17178,7 @@ def _influence_choice(
     question: str, catalog: list[dict[str, Any]]
 ) -> tuple[str | None, str | None, list[str]]:
     """A single origin, a clarification with its row labels, or neither (the ordinary path)."""
-    folded = _folded(question)
-    facts = _named_facts(question, catalog)
-    kept = [_folded(str(row.get("label") or "")) for row in facts]
-    headers = [
-        row
-        for row in _header_rows_named(question, catalog)
-        if not _covered(folded, _core_label(str(row.get("label") or "")), kept)
-    ]
-    headers = _with_shared_headers(facts, headers, catalog)
+    facts, headers = _influence_subjects(question, catalog)
     if not facts and not headers:
         return None, None, []
     if len(facts) == 1 and not headers:
@@ -17082,6 +17187,31 @@ def _influence_choice(
     # Текст целиком из каталога: подписи объявляем по вхождениям в нём.
     rows = [*facts, *headers, *_children_of(headers, catalog)]
     return None, text, declared_in(text, _row_labels(rows))
+
+
+# Формальный признак места, как ``_SHEET_MARK`` у листа.
+_SECTION_MARK = re.compile(r"(?<!\w)(?:раздел\w*|section)(?!\w)", re.IGNORECASE)
+
+
+def _influence_subjects(
+    question: str, catalog: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Строки и заголовки, о которых вопрос. Названный раздел строки — её место, не предмет."""
+    folded = _folded(question)
+    facts = _named_facts(question, catalog)
+    kept = [_folded(str(row.get("label") or "")) for row in facts]
+    headers = [
+        row
+        for row in _header_rows_named(question, catalog)
+        if not _covered(folded, _core_label(str(row.get("label") or "")), kept)
+    ]
+    if _SECTION_MARK.search(question):
+        inside = {str(row.get("row_key") or "") for row in _children_of(headers, catalog)}
+        placed = [row for row in facts if str(row.get("row_key") or "") in inside]
+        if placed:
+            logger.info("influence section rows=%d of=%d", len(placed), len(facts))
+            return placed, []
+    return facts, _with_shared_headers(facts, headers, catalog)
 
 
 def _children_of(

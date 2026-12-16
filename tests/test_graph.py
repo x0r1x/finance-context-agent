@@ -3518,11 +3518,9 @@ async def test_two_construction_costs_are_named_and_not_traced() -> None:
         "На что влияет Construction Cost (k£)?",
     )
     assert parser.trace_calls == []
-    draft = snap.values["draft"]
-    assert "Одной строки для обхода нет." in draft
-    assert "Назовите лист или раздел." in draft
-    assert "CAPEX" in draft
-    assert "Uses" in draft
+    asked = snap.values["user_question"]
+    assert "1. лист Construction, раздел CAPEX" in asked
+    assert "2. лист Construction, раздел Uses" in asked
 
 
 @pytest.mark.asyncio
@@ -3635,11 +3633,10 @@ async def test_several_equal_facts_are_listed() -> None:
     ]
     snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
     assert parser.trace_calls == []
-    draft = snap.values["draft"]
-    assert "Одной строки для обхода нет." in draft
-    assert "Коэффициенты" in draft
-    assert "Для Стратегии 2017" in draft
-    assert snap.values["gaps"] == []
+    asked = snap.values["user_question"]
+    assert "лист Коэффициенты" in asked
+    assert "лист Для Стратегии 2017" in asked
+    assert snap.values["gaps"] == ["row_places"]
 
 
 @pytest.mark.asyncio
