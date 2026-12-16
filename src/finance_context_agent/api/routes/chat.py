@@ -343,20 +343,25 @@ async def _relay(
             item = await queue.get()
             if item is end_marker():
                 break
-            sent.append(str(item))
-            yield _frame(base, {"content": str(item)}, None)
+            line = str(item)
+            if line == sent[-1]:
+                continue
+            sent.append(line)
+            yield _frame(base, {"content": f"\n\n{line}"}, None)
         result = await task
         if not isinstance(result, dict):
             code = result.code if isinstance(result, _StreamError) else "upstream_unavailable"
             yield f"data: {json.dumps({'error': code}, ensure_ascii=False)}\n\n"
             return
         message = result["choices"][0]["message"]["content"]
+        # Продолжение последней строки хода дописываем к ней, остальное - с нового абзаца.
+        gap = "" if message.startswith(sent[-1]) else "\n\n"
         for earlier in reversed(sent):
             if earlier and message.startswith(earlier):
                 message = message[len(earlier):]
                 break
         if message:
-            yield _frame(base, {"content": message}, None)
+            yield _frame(base, {"content": gap + message}, None)
         yield _frame(base, {}, "stop")
         yield "data: [DONE]\n\n"
     finally:
