@@ -316,7 +316,13 @@ class Settings(BaseSettings):
 
     def reference_part_timeout(self) -> float:
         """A narrow row part gets one capped resolution and one capped reading."""
-        return min(50.0, self.ranker_timeout_sec)
+        # Потолок рассчитан на RANKER_TIMEOUT_SEC=60 и растёт вместе с ним: CLM бывает медленной.
+        return max(min(50.0, self.ranker_timeout_sec), self.ranker_timeout_sec * 5 / 6)
+
+    def row_agreement_timeout(self) -> float:
+        """Малое меню CLM: одно решение."""
+        # Потолок рассчитан на RANKER_TIMEOUT_SEC=60 и растёт вместе с ним: CLM бывает медленной.
+        return max(min(20.0, self.ranker_timeout_sec), self.ranker_timeout_sec / 3)
 
     def reference_parts_worst(self) -> float:
         return self.compare_books_worst(0) + 4 * self.reference_part_timeout()

@@ -4080,7 +4080,7 @@ def build_graph(
             "none": "Это остаток, доля, другой показатель или не хватает подтверждения.",
         }
         try:
-            async with asyncio.timeout(min(20, settings.ranker_timeout_sec)):
+            async with asyncio.timeout(settings.row_agreement_timeout()):
                 answer = await ranker.choose_many(question, {"year_basis": (
                     "Подтверди запрошенный вид годового итога. Формулы связывают ряды, "
                     "но не доказывают, что показатель аддитивен. Если нужен остаток, "
