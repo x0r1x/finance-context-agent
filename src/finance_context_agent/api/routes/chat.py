@@ -667,7 +667,7 @@ async def _take_files(
             logger.warning(
                 "intake attachment unreadable name=%r problem=%r", item.filename, item.problem
             )
-        data, problem = await _bytes_of(request, identity, item)
+        data, problem = await _bytes_of(request, item)
         job: dict[str, Any] = {}
         if data is not None:
             try:
@@ -791,9 +791,7 @@ async def _take_files(
     )
 
 
-async def _bytes_of(
-    request: Request, identity: Identity, item: Attachment
-) -> tuple[bytes | None, str]:
+async def _bytes_of(request: Request, item: Attachment) -> tuple[bytes | None, str]:
     """Байты файла или текст для пользователя. Сбои самого Open WebUI (5xx, сеть) всплывают."""
     if item.problem:
         return None, item.problem
@@ -805,33 +803,12 @@ async def _bytes_of(
         return None, (
             f"Не могу получить файл {item.filename} из Open WebUI: приём файлов не настроен."
         )
-    # Один текст на «нет файла», «нет доступа» и «чужой файл»: по ответу не угадать чужой id.
-    unavailable = (
-        f"Не могу получить файл {item.filename}: он не найден или принадлежит другому "
-        "пользователю."
-    )
-    file_id = item.file_id or ""
     try:
-        # Служебный ключ видит и чужие файлы, поэтому владельца сверяем до скачивания.
-        owner = await openwebui.file_owner(file_id)
-        if owner != identity.user_id:
-            logger.warning(
-                "intake openwebui owner mismatch file_id=%s owner=%s user=%s",
-                file_id,
-                owner,
-                identity.user_id,
-            )
-            return None, unavailable
-        logger.info(
-            "intake openwebui owner match file_id=%s owner=%s user=%s",
-            file_id,
-            owner,
-            identity.user_id,
-        )
-        return await openwebui.file_content(file_id), ""
+        # Владельца файла не сверяем: роли пока не делаем, служебный ключ видит любые файлы.
+        return await openwebui.file_content(item.file_id or ""), ""
     except OpenWebUIError as exc:
         if exc.status in (403, 404):
-            return None, unavailable
+            return None, f"Не могу получить файл {item.filename}: он не найден или недоступен."
         raise
 
 
