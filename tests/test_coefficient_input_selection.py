@@ -248,3 +248,16 @@ def test_swapped_payments_are_not_a_distinct_definition():
         "a": ({"2037": {}}, "proved", [numerator, left, right]),
         "b": ({"2037": {}}, "proved", [numerator, right, left]),
     }) == {}
+
+
+async def test_a_variant_without_the_asked_year_is_not_offered():
+    parser = qualified_book()
+    parser.axes.append({"id": "quarters", "grain": "quarter", "periods": [{"period_key": "2035Q1"}]})
+    row = catalog_row("Кварталы|9|quarters", "QTX квартальный", sheet="Кварталы",
+                      axis=["quarters"], kind="fact", label_path=["Год"])
+    row["has_formula"] = True
+    parser.rows["job-1"].append(row)
+    g = _graph(parser, ScriptedModel(), RoleRanker("none"), Settings(router_enabled=False))
+    out = (await _turn(g, "Какой QTX за 2035?")).values
+    assert out["ask"]["slot"] == "coefficient_variant"
+    assert "QTX квартальный" not in out["user_question"]

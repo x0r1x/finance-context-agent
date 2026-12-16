@@ -10,7 +10,7 @@ import logging
 import re
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date
@@ -6686,17 +6686,27 @@ def build_graph(
 
     def _influence_rows_ask(
         facts: list[dict[str, Any]], state: dict[str, Any], messages: list[dict[str, Any]],
+        *, inside: Sequence[dict[str, Any]] = (), headers: Sequence[dict[str, Any]] = (),
         **place: Any,
     ) -> dict[str, Any]:
-        """Строк для обхода несколько: меню, различает их подпись либо место."""
-        labels = {_folded(str(row.get("label") or "")) for row in facts}
+        """Строк для обхода несколько: меню, различает их подпись либо место.
+
+        ``inside`` - строки названного раздела: идут после названных строк, в порядке книги.
+        """
+        names = {_folded(str(row.get("label") or "")) for row in [*facts, *inside]}
+        # Одна подпись: различает место. Раздел назван - подпись нужна и у единственной строки.
+        same = len(names) == 1 and not headers
+        titles = list(dict.fromkeys(str(row.get("label") or "").strip() for row in headers))
         head = (
+            f"«{'», «'.join(titles)}» - заголовок раздела, а влияние считается по строке. "
+            "Какая строка нужна?"
+            if titles else
             f"Подпись «{str(facts[0].get('label') or '').strip()}» есть в нескольких местах "
             "книги. Какое нужно?"
-            if len(labels) == 1 else "В вопросе несколько строк. Про какую показать?"
+            if same else "В вопросе несколько строк. Про какую показать?"
         )
         options = []
-        for row in facts:
+        for row in [*facts, *inside]:
             label = str(row.get("label") or "").strip()
             sheet, section = _row_place_key(row, label)
             where = ", ".join(
@@ -6704,15 +6714,15 @@ def build_graph(
             )
             options.append({
                 "value": str(row["row_key"]),
-                "label": where or "без листа" if len(labels) == 1 else label,
-                "note": "" if len(labels) == 1 else where,
+                "label": where or "без листа" if same else label,
+                "note": "" if same else where,
             })
         repeated = Counter(item["label"] for item in options)
         for item in options:
             # Одно место у двух строк: различает их номер строки в ключе каталога.
             if repeated[item["label"]] > 1 and len(parts := item["value"].split("|")) > 1:
                 item["label"] += f", строка {parts[1]}"
-        options.sort(key=lambda item: item["label"])
+        options[:len(facts)] = sorted(options[:len(facts)], key=lambda item: item["label"])
         return _choice_payload(state, messages, _INFLUENCE_ROW, head, options, **place)
 
     async def _read_matched(
@@ -6975,7 +6985,7 @@ def build_graph(
         Замер d1: аспект брал «из чего считается» (3 из 24) и обычные вопросы о значении (4 из 36),
         поэтому в трассу он не идёт сам. Строка одна — ``_direction_turn`` (тот же вопрос
         ``why_direction``, тот же порог и меню, что у «почему»). Строк несколько — уточнение
-        (``_influence_clarification``), первая попавшаяся не берётся. Заголовков в ``matched``
+        (``_influence_rows_ask``), первая попавшаяся не берётся. Заголовков в ``matched``
         нет: ``labels_named`` и ``_named_section_children`` отдают только строки со значениями.
         """
         facts: list[dict[str, Any]] = []
@@ -8181,10 +8191,17 @@ def build_graph(
                 )
                 return answer, catalog
             logger.info("compare rows skipped reason=rows_named count=%d", len(ordered_rows))
-        origin, clarification, clarified = _influence_choice(words, scoped)
+        facts, headers = _influence_subjects(words, scoped)
+        # Обход идёт по строке: у названного раздела предлагаем его строки.
+        known = {str(row.get("row_key") or "") for row in facts}
+        inside = {
+            str(row["row_key"]): row for row in _children_of(headers, scoped)
+            if row.get("row_key") and str(row["row_key"]) not in known and _influence_fact(row)
+        }
         chosen = _picked(state, _INFLUENCE_ROW)
-        if chosen and any(str(row.get("row_key") or "") == chosen for row in named):
-            origin, clarification = chosen, None
+        origin = chosen if chosen in known or chosen in inside else ""
+        if not origin and len(facts) == 1 and not headers:
+            origin = str(facts[0].get("row_key") or "")
         link: list[tuple[str, str]] = []
         if not origin and wants_link(question, _op_labels(state)):
             ordered = _link_rows(words, scoped)
@@ -8208,23 +8225,21 @@ def build_graph(
                 link=link or None,
             )
             return answer, catalog
-        if clarification:
-            facts, headers = _influence_subjects(words, scoped)
-            if not headers:
-                return _influence_rows_ask(facts, state, messages, **place), catalog
-            return (
-                _spoken(
-                    messages,
-                    clarification,
-                    steps=list(state.get("steps") or []),
-                    job_id=job_id,
-                    book_name=book_name,
-                    evidence=list(state.get("evidence") or []),
-                    gaps=[],
-                    labels=clarified,
-                ),
-                catalog,
-            )
+        if facts or inside:
+            return _influence_rows_ask(
+                facts, state, messages, inside=list(inside.values()), headers=headers, **place
+            ), catalog
+        if headers:
+            logger.info("influence stopped reason=header_without_rows headers=%d", len(headers))
+            names = list(dict.fromkeys(str(row.get("label") or "").strip() for row in headers))
+            return _spoken(
+                messages,
+                f"{' и '.join(names)} - заголовок раздела, строк со значениями в нём нет: "
+                "обход зависимостей не запускается.",
+                gaps=["row_empty"],
+                labels=names,
+                **place,
+            ), catalog
         return None, catalog
 
     async def _rules_turn(
@@ -11929,6 +11944,27 @@ def build_graph(
                     logger.info("coefficient period exclusion applied years=%d excluded=%d",
                                 len(allowed), len(keys) - len(allowed))
                     keys = allowed
+                stage = "read"
+                axes = await _book_axes(job_id)
+
+                def annual_axes(item: coefficient.Variant) -> set[str]:
+                    return {
+                        a["id"] for a in axes if a.get("id") in item.row["axis_ids"]
+                        and a.get("grain") == "year"
+                        and set(keys) <= {
+                            str(v.get("period_key") or "") for v in a.get("periods") or ()
+                        }
+                    }
+
+                # Строку без спрошенных лет не предлагаем: выбор привёл бы к отказу.
+                total = len(candidates)
+                candidates = [v for v in candidates if annual_axes(v)]
+                if len(candidates) != total:
+                    logger.info("coefficient variants without axis dropped=%d left=%d",
+                                total - len(candidates), len(candidates))
+                if not candidates:
+                    return incomplete("Ни в одном варианте нет нужной годовой оси.",
+                                      "coefficient_series_unproven")
                 stage = "variant"
                 signed = coefficient.signed_conditions(question)
                 if signed:
@@ -12189,18 +12225,7 @@ def build_graph(
                         )
                     variant = matches[0]
                 stage = "read"
-                axes = await _book_axes(job_id)
-                axis_ids = {
-                    a["id"] for a in axes if a.get("id") in variant.row["axis_ids"]
-                    and a.get("grain") == "year"
-                    and set(keys) <= {
-                        str(v.get("period_key") or "") for v in a.get("periods") or ()
-                    }
-                }
-                if not axis_ids:
-                    logger.info("coefficient read outcome=axis_mismatch")
-                    return incomplete("В выбранном варианте нет нужной годовой оси.",
-                                      "coefficient_series_unproven")
+                axis_ids = annual_axes(variant)
                 ready_inputs = prepared.get(str(variant.row["row_key"]))
                 if ready_inputs is None:
                     observed, cut = await _axis_periods(job_id, variant.row["row_key"], keys)
@@ -17261,27 +17286,6 @@ def _covered(question: str, short: str, longer: list[str]) -> bool:
     return not bounded_label(_folded(reduced), short)
 
 
-def _influence_row_key(question: str, catalog: list[dict[str, Any]]) -> str | None:
-    """One value-row label named in the question. A section child does not qualify."""
-    origin, _clarification, _labels = _influence_choice(question, catalog)
-    return origin
-
-
-def _influence_choice(
-    question: str, catalog: list[dict[str, Any]]
-) -> tuple[str | None, str | None, list[str]]:
-    """A single origin, a clarification with its row labels, or neither (the ordinary path)."""
-    facts, headers = _influence_subjects(question, catalog)
-    if not facts and not headers:
-        return None, None, []
-    if len(facts) == 1 and not headers:
-        return str(facts[0].get("row_key") or "") or None, None, []
-    text = _influence_clarification(facts, headers, catalog)
-    # Текст целиком из каталога: подписи объявляем по вхождениям в нём.
-    rows = [*facts, *headers, *_children_of(headers, catalog)]
-    return None, text, declared_in(text, _row_labels(rows))
-
-
 # Формальный признак места, как ``_SHEET_MARK`` у листа.
 _SECTION_MARK = re.compile(r"(?<!\w)(?:раздел\w*|section)(?!\w)", re.IGNORECASE)
 
@@ -17311,16 +17315,6 @@ def _children_of(
     headers: list[dict[str, Any]], catalog: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     return [child for row in headers for child in _header_children(row, catalog)]
-
-
-def _row_labels(rows: list[dict[str, Any]]) -> list[str]:
-    """Подписи строк, листов и разделов, которые код вписывает в текст ответа из каталога."""
-    found: list[str] = []
-    for row in rows:
-        found.append(str(row.get("label") or ""))
-        found.append(str(row.get("sheet") or ""))
-        found.extend(str(item) for item in (row.get("label_path") or []))
-    return list(dict.fromkeys(item.strip() for item in found if item.strip()))
 
 
 def _named_facts(question: str, catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -17407,99 +17401,6 @@ def _influence_fact(row: dict[str, Any]) -> bool:
 
 def _row_header(row: dict[str, Any]) -> bool:
     return row.get("kind") == "abstract" or row.get("disposition") == "header"
-
-
-def _influence_clarification(
-    facts: list[dict[str, Any]],
-    headers: list[dict[str, Any]],
-    catalog: list[dict[str, Any]],
-) -> str:
-    shared = _shared_labels(facts, headers)
-    parts: list[str] = []
-    if shared:
-        parts.extend(
-            f"Подпись {label} есть и у заголовка, и у строки. Обход не запускается."
-            for label in shared
-        )
-    elif facts and headers:
-        parts.append(
-            "В вопросе названы и строка, и заголовок. Обход одной из них не запускается."
-        )
-    elif len(facts) >= 2:
-        parts.append("Одной строки для обхода нет.")
-    else:
-        names = " и ".join(_header_title(row, headers) for row in headers)
-        parts.append(
-            f"{names} — заголовок раздела, не строка формулы. "
-            "Обход зависимостей от заголовка не запускается."
-        )
-    if facts:
-        parts.extend(_fact_line(row) for row in facts)
-    if len(facts) >= 2 and not headers:
-        # Одна подпись у разных строк различается листом или разделом; разные подписи (строки
-        # названного раздела) — самой строкой.
-        same = len({_folded(str(row.get("label") or "")) for row in facts}) == 1
-        parts.append("Назовите лист или раздел." if same else "Назовите строку из перечисленных.")
-    several = len(headers) > 1
-    parts.extend(_header_block(row, headers, catalog, several=several) for row in headers)
-    return "\n".join(parts)
-
-
-def _shared_labels(facts: list[dict[str, Any]], headers: list[dict[str, Any]]) -> list[str]:
-    header_labels = {_folded(str(row.get("label") or "")) for row in headers}
-    found: list[str] = []
-    seen: set[str] = set()
-    for row in facts:
-        label = _folded(str(row.get("label") or ""))
-        if label not in header_labels or label in seen:
-            continue
-        seen.add(label)
-        found.append(str(row.get("label") or "").strip())
-    return found
-
-
-def _fact_line(row: dict[str, Any]) -> str:
-    label = str(row.get("label") or "").strip()
-    sheet = str(row.get("sheet") or "").strip()
-    path = [str(item).strip() for item in (row.get("label_path") or []) if str(item).strip()]
-    if path:
-        return f"{label} — лист {sheet}, раздел {path[-1]}."
-    return f"{label} — лист {sheet}."
-
-
-def _header_title(row: dict[str, Any], headers: list[dict[str, Any]]) -> str:
-    label = str(row.get("label") or "").strip()
-    folded = _folded(label)
-    twins = [other for other in headers if _folded(str(other.get("label") or "")) == folded]
-    sheet = str(row.get("sheet") or "").strip()
-    if len(twins) > 1 and sheet:
-        return f"{label} — лист {sheet}"
-    return label
-
-
-def _header_block(
-    row: dict[str, Any],
-    headers: list[dict[str, Any]],
-    catalog: list[dict[str, Any]],
-    *,
-    several: bool,
-) -> str:
-    labels = [
-        str(child.get("label") or "").strip()
-        for child in _header_children(row, catalog)
-        if str(child.get("label") or "").strip()
-    ]
-    shown = labels[:_HEADER_CHILD_CAP]
-    if not shown:
-        body = "В разделе строк нет."
-    else:
-        body = "; ".join(shown)
-        extra = len(labels) - len(shown)
-        body = f"{body}. Ещё строк в разделе: {extra}." if extra else f"{body}."
-    title = _header_title(row, headers)
-    if several:
-        return f"{title}: {body}"
-    return f"{title}. {body}"
 
 
 def _named_section_children(
