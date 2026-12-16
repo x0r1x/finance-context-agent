@@ -292,7 +292,7 @@ def row_place_ask(
 
 def row_place_text(ask: dict[str, Any]) -> str:
     label = str(ask["options"][0].get("row") or "")
-    lines = "\n".join(f"{item['n']}. {item['label']}" for item in ask["options"])
+    lines = "\n".join(f"{item['n']}. {menu_label(item['label'])}" for item in ask["options"])
     text = f"Подпись «{label}» есть в нескольких местах книги. Какое нужно?\n\n{lines}"
     more = int(ask.get("more") or 0)
     if more:
@@ -303,6 +303,15 @@ def row_place_text(ask: dict[str, Any]) -> str:
 # Выбор из вариантов, которые назвал код: один механизм на любой шаг хода. После ответа тот же
 # вопрос идёт заново, а выбранное лежит в ``AgentState.picked`` под именем шага (``slot``).
 CHOICE_ASK = "choice"
+
+
+_MENU_LABEL_LIMIT = 200
+
+
+def menu_label(text: str) -> str:
+    """Подпись пункта одной строкой: имя раздела в книге бывает на полстраницы."""
+    line = " ".join(text.split())
+    return line if len(line) <= _MENU_LABEL_LIMIT else f"{line[:_MENU_LABEL_LIMIT].rstrip()}…"
 
 
 def choice_ask(slot: str, options: list[dict[str, str]], *, cap: int) -> dict[str, Any]:
@@ -325,7 +334,8 @@ def choice_ask(slot: str, options: list[dict[str, str]], *, cap: int) -> dict[st
 
 def choice_text(head: str, ask: dict[str, Any]) -> str:
     lines = "\n".join(
-        f"{item['n']}. {item['label']}" + (f" - {item['note']}" if item.get("note") else "")
+        f"{item['n']}. {menu_label(item['label'])}"
+        + (f" - {menu_label(item['note'])}" if item.get("note") else "")
         for item in ask["options"]
     )
     more = f"\nИ ещё {ask['more']}: назовите точнее." if ask.get("more") else ""
