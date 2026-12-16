@@ -19,7 +19,7 @@ from finance_context_agent.settings import Settings
 logger = logging.getLogger(__name__)
 
 LOCAL = "local"
-_USER_ID = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
+_USER_ID = re.compile(r"^[A-Za-z0-9_.@-]{1,255}$")
 
 
 class ApiError(Exception):
