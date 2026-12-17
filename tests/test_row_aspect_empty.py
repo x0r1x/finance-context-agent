@@ -185,8 +185,8 @@ async def test_adjustments_on_one_row_and_no_formula_on_another_show_the_table()
     text = snap.values["draft"]
     assert "=7" in text
     assert "введённое значение" not in text
-    # Таблица без цитат: неудовлетворительно с названной причиной (#31).
-    assert _gaps(snap) == ["citation:none"]
+    # Единственное число таблицы - формула ячейки C2: она и есть источник.
+    assert _gaps(snap) == []
 
 
 async def test_an_unknown_cause_does_not_claim_a_typed_value() -> None:

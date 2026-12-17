@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import heapq
+import itertools
 import json
 import logging
 import re
@@ -4067,7 +4068,8 @@ def build_graph(
                 input_facts[key] = [{"gap": "input_values_incomplete"}]
         head = "| Вход | Период | Значение | Ячейка |\n| --- | --- | --- | --- |"
         text = "\n".join([*totals, "Формулы:", *formulas, "", head, *rows])
-        if regimes := formula_regimes(raw):
+        regimes = formula_regimes(raw)
+        if regimes:
             text = f"{regimes}\n\n{text}"
         if no_formula:
             text += "\n\nФормулы нет у: " + "; ".join(no_formula) + "."
@@ -4090,6 +4092,7 @@ def build_graph(
         return _spoken(
             messages, text, steps=steps, job_id=job_id, book_name=book_name,
             evidence=[*evidence, *raw, *read], gaps=gaps, labels=labels,
+            calculations=[literals_calculation(regimes.splitlines())],
         )
 
     async def _additive_inputs(
@@ -4699,6 +4702,17 @@ def build_graph(
                         items, cut = _in_period_order(proven, keys), False
                     else:
                         items, cut = await _axis_periods(job_id, row_key, keys)
+                        if not asks_period and (empty := _empty_edges(items, keys)):
+                            # Период не назван: шкала листа длиннее ряда, это не пропуски в нём.
+                            logger.info("row read empty edges dropped count=%d", len(empty))
+                            keys = [key for key in keys if key not in empty]
+                            items = [i for i in items if i.get("period_id") not in empty]
+                            if plan_required is not None:
+                                plan_required[:] = [
+                                    entry for entry in plan_required
+                                    if entry["item"][1] != f"{job_id}/{row_key}"
+                                    or entry["item"][3] not in empty
+                                ]
                 except (ParserError, httpx.HTTPError) as exc:
                     if read_failures is None:
                         raise
@@ -5175,6 +5189,7 @@ def build_graph(
                 )
             if aspect == "value_and_formula" and (regimes := formula_regimes(kept)):
                 shown = f"{regimes}\n\n{shown}"
+                ask_calcs.append(literals_calculation(regimes.splitlines()))
             shared_evidence: list[dict[str, Any]] = []
             if agreeing_sources:
                 shared_evidence = [item for points in agreeing_sources[1:] for item in points]
@@ -5193,6 +5208,7 @@ def build_graph(
                 calculations=ask_calcs,
             )
         asked_gaps: list[str] = []
+        asked_calcs: list[dict[str, Any]] = []
         if aspect == "formula":
             # Формула одной строки не закрывает другую: строка без формулы названа отдельно.
             with_formula = {str(i.get("row_key") or "") for i in raw if _formula_of(i)}
@@ -5211,6 +5227,7 @@ def build_graph(
             ]
             if regimes := formula_regimes(raw):
                 text = f"{regimes}\n\n{text}"
+                asked_calcs.append(literals_calculation(regimes.splitlines()))
             if lacking:
                 names = ", ".join(lacking)
                 text += f"\n\nФормулы нет у строк: {names}."
@@ -5237,6 +5254,7 @@ def build_graph(
             book_name=book_name,
             evidence=[*evidence, *raw],
             gaps=asked_gaps,
+            calculations=asked_calcs,
         )
 
     async def _scalar_lines(
@@ -8371,6 +8389,62 @@ def build_graph(
         key = await _closed_choice(_BOOK_FORMULA, question, _BOOK_FORMULA_MENU)
         return key if key in ("formula", "used", "both") else "", labels, rows
 
+    async def _beside_book_row(
+        metric_reply: dict[str, Any], state: dict[str, Any], messages: list[dict[str, Any]],
+        *, question: str, job_id: str, book_name: str, owner: str,
+        catalog: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Показатель посчитал сервис по своему определению, а в книге он есть готовой строкой:
+        её числа идут рядом, иначе расхождение с книгой осталось бы незамеченным."""
+        shown = {
+            str(item.get("row_key") or "") for item in metric_reply.get("evidence") or []
+        }
+        rows = _own_rows(metric_reply.get("steps"), catalog)
+        skip = (
+            "pause" if metric_reply.get("ask")
+            # Несколько одноимённых строк: какую сравнивать, человек не сказал.
+            else "rows" if len(rows) != 1
+            else "input" if str(rows[0]["row_key"]) in shown
+            else ""
+        )
+        if skip:
+            logger.info("book row beside metric skipped reason=%s rows=%d", skip, len(rows))
+            return metric_reply
+        label = str(rows[0]["label"]).strip()
+        place = dict(zip(("sheet", "section"), _row_place_key(rows[0], label), strict=True))
+        try:
+            read = await _row_turn(
+                {
+                    **state, "steps": metric_reply["steps"], "evidence": metric_reply["evidence"],
+                    "picked": {**(state.get("picked") or {}), _ROW_ASPECT: "values"},
+                },
+                messages, question=question, job_id=job_id, book_name=book_name, catalog=catalog,
+                owner=owner, row_label=label, routed=True,
+                row_place=place,
+            )
+        except (ParserError, httpx.HTTPError, ValueError) as exc:
+            # Посчитанный ответ сервиса из-за сбоя второго чтения не теряем.
+            logger.warning("book row beside metric skipped reason=%s", type(exc).__name__)
+            return metric_reply
+        if read is None or read.get("ask") or read.get("row_not_found"):
+            logger.warning(
+                "book row beside metric skipped reason=%s",
+                "no_reply" if read is None else "menu" if read.get("ask") else "row_not_found",
+            )
+            return metric_reply
+        logger.info("book row beside metric shown")
+        note = (
+            f"Выше - расчёт сервиса анализа по его определению. В книге есть своя строка «{label}» "
+            f"(лист {rows[0].get('sheet')}), у неё своя формула, поэтому числа могут отличаться:"
+        )
+        return {
+            **merge_row_reply(metric_reply, {
+                **read, "draft": f"{note}\n\n{read['draft']}",
+                "calculations": [*read.get("calculations", []), literals_calculation([note])],
+            }, messages),
+            "shown_labels": union(metric_reply.get("shown_labels"), read.get("shown_labels")),
+        }
+
     async def _also_named(
         question: str, catalog: list[dict[str, Any]], named: list[dict[str, Any]],
         roles: dict[str, str] | None,
@@ -8554,11 +8628,24 @@ def build_graph(
             deferred_kind = str(metric_reply.pop("deferred_kind", ""))
             deferred_error = metric_reply.pop("deferred_error", None)
             if not deferred_kind:
-                return metric_reply
+                return await _beside_book_row(
+                    metric_reply, state, messages, question=question, job_id=job_id,
+                    book_name=book_name, owner=owner, catalog=catalog or [],
+                )
             deferred = metric_reply
         if deferred is not None and metric_obligation and deferred_kind != "unavailable":
             logger.info("metric reply kept kind=%s reason=explicit_obligation", deferred_kind)
             return deferred
+        own = _own_rows(deferred.get("steps"), catalog or []) if deferred and not label else []
+        if own and not bounded_label(_folded(question), _own_code(deferred.get("steps"))):
+            # Показатель угадала модель, человек его не называл: строку ищем по словам вопроса.
+            logger.info("row by metric code skipped reason=not_named")
+            own = []
+        if len(own) == 1:
+            # Сервис не посчитал, а готовая строка показателя в книге одна: её и читаем.
+            logger.info("row taken reason=only_named kind=%s", deferred_kind)
+            label = str(own[0]["label"]).strip()
+            place = dict(zip(("sheet", "section"), _row_place_key(own[0], label), strict=True))
 
         picked = await _row_turn(
             state,
@@ -17458,6 +17545,24 @@ def _observation_blank(item: dict[str, Any]) -> bool:
     return value is None or str(value).strip() == ""
 
 
+def _empty_edges(items: list[dict[str, Any]], keys: list[str]) -> set[str]:
+    """Периоды до первого и после последнего значения ряда, если их ячейки прямо названы пустыми.
+
+    Пропуск внутри ряда, ячейка без ответа парсера и формула без значения сюда не входят.
+    """
+    blank = {
+        key for key in keys
+        if (own := [item for item in items if item.get("period_id") == key])
+        and all(_observation_blank(item) and not _value_uncached(item) for item in own)
+    }
+    if len(blank) == len(keys):
+        return set()
+    edges: set[str] = set()
+    for order in (keys, keys[::-1]):
+        edges.update(itertools.takewhile(blank.__contains__, order))
+    return edges
+
+
 def _value_uncached(item: dict[str, Any]) -> bool:
     """В ячейке своя формула, а сохранённого значения файл не несёт (парсер: ``empty``)."""
     return (
@@ -17586,7 +17691,8 @@ _ROW_ASPECT_MENU = {
 _BOOK_FORMULA_MENU = {
     "formula": (
         "Спрашивают, как показатель устроен в книге: формула, из чего он считается, "
-        "меняется ли способ расчёта по периодам. Значения могут просить вместе с этим."
+        "меняется ли способ расчёта по периодам, что значит или чем отличается формула. "
+        "Значения могут просить вместе с этим."
     ),
     "both": (
         "Две просьбы сразу: из чего показатель считается или складывается, и на что он сам "
@@ -17650,6 +17756,26 @@ def _subject_labels(question: str, rows: list[dict[str, Any]]) -> list[str]:
         str(row["label"]) for row in live
         if coefficient.label_codes(str(row.get("label") or "")) & codes
     ))
+
+
+def _own_code(steps: Any) -> str:
+    return re.sub(r"_(?:min|max|avg)$", "", _first_metric(steps))
+
+
+def _own_rows(steps: Any, catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Готовые строки книги для показателя сервиса: тот же код в подписи («DSCR»).
+
+    shortcut: составной код («ebitda_margin») не ищем, иначе рядом встала бы строка EBITDA;
+    расширять, когда сервис анализа отдаст строку книги, связанную с показателем.
+    """
+    code = _own_code(steps)
+    if not code or "_" in code:
+        return []
+    labels = _subject_labels(code, catalog)
+    return [
+        row for row in catalog
+        if _influence_fact(row) and row.get("axis_ids") and row.get("label") in labels
+    ]
 
 
 def _picked(state: dict[str, Any], slot: str) -> str:
