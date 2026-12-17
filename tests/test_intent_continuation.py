@@ -422,3 +422,12 @@ async def test_a_named_row_needs_no_check_of_the_remark():
     await talk.say(RANGE)
     await talk.say("а Возвраты?")
     assert talk.asked == []
+
+
+@pytest.mark.parametrize("question", ["а в 2023?", "А за 2023 и 2024?"])
+async def test_a_new_period_is_read_by_the_code_without_the_remark_check(question):
+    talk = _Remark()
+    await talk.say(RANGE)
+    again = await talk.say(question)
+    assert talk.asked == []
+    assert "+25.00%" not in again["draft"], again["draft"]
