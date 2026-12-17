@@ -551,6 +551,17 @@ _ANNUAL_EXCLUSION = re.compile(
     re.IGNORECASE,
 )
 
+# Исключение периода, которое точные формы выше не взяли («без первых двух лет», «не включая Q3»):
+# предлог между ними значит, что исключают не период («без субсидий за 2021»).
+# Год после существительного («без НДС 2023») - год показателя, после прилагательного - исключённый.
+_EXCLUSION_LEFT = re.compile(
+    rf"(?:{_EXCLUSION_WORDS.pattern}|(?<!\w)(?:без|не\s+\w+[ая]я)(?!\w))\s+(?:"
+    rf"(?:(?!(?:за|в|во|с|со|по|на|к|и|{YEAR})\s)[\w-]+\s+){{0,3}}"
+    r"(?:год\w*|лет|квартал\w*|месяц\w*|полугоди\w*)"
+    rf"|(?:[\w-]+(?:[ыои]й|[ое]го|[ыи]х)\s+)?(?:{YEAR}|[QH][1-4]))(?!\w)",
+    re.IGNORECASE,
+)
+
 
 def annual_exclusion_scope(text: str) -> tuple[str, tuple[str, ...], bool]:
     """Положительные даты, исключения на годовой оси и конфликт с более мелким зерном."""
@@ -560,12 +571,14 @@ def annual_exclusion_scope(text: str) -> tuple[str, tuple[str, ...], bool]:
     conflict = bool(exclusion_spans(masked))
     positive = text
     selectors = []
-    for match in _ANNUAL_EXCLUSION.finditer(masked):
+    for match in list(_ANNUAL_EXCLUSION.finditer(masked)):
         positive = _blanked(positive, *match.span())
         if match["year"]:
             selectors.append(match["year"])
         else:
             selectors.extend(re.split(r"\s+и\s+", match["ordinal"].casefold()))
+        masked = _blanked(masked, *match.span())
+    conflict |= bool(_EXCLUSION_LEFT.search(masked))
     return positive, tuple(selectors), conflict
 
 
