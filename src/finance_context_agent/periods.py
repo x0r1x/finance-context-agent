@@ -7,6 +7,7 @@ import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 from finance_context_agent.aggregates import threshold_spans
@@ -1055,6 +1056,26 @@ def period_pair_role(text: str, spans: list[tuple[str, int, int]]) -> str:
     if side == "к":
         return "compared" if relation in {"с", "со", "от"} else "listed"
     return "compared" if relation == "к" or link["reference"] else "listed"
+
+
+def compared_pair(
+    text: str, spans: list[tuple[str, int, int]],
+) -> tuple[str, list[tuple[str, int, int]]]:
+    """Роль и два периода, между которыми в вопросе стоит сравнение, сколько бы их ни было рядом.
+
+    Сравнения нет - ``listed`` и все периоды как есть. Сравнений несколько и они расходятся -
+    ``unclear`` без пары: какое из них относится к строке, по порядку слов не видно.
+    """
+    found = {
+        (role, pair[0][0], pair[1][0]): list(pair)
+        for pair in pairwise(spans) if (role := period_pair_role(text, list(pair))) != "listed"
+    }
+    if not found:
+        return "listed", spans
+    if len(found) > 1:
+        return "unclear", []
+    (role, _, _), pair = next(iter(found.items()))
+    return role, pair
 
 
 def period_pair_order(role: str, keys: list[str]) -> list[str]:

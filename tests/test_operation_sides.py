@@ -29,3 +29,35 @@ async def test_an_unread_base_is_never_replaced_by_the_calendar(words):
     snap, _ = await _ask(book, f"На сколько процентов изменилась {LABEL} {words}?")
     assert "+25.00%" not in snap.values["draft"], snap.values["draft"]
     assert snap.values["gaps"] and not snap.values["satisfactory"]
+
+
+OTHER = "Выручка сегмента A"
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    # Вторая часть вопроса не отменяет сторон сравнения: ни своим периодом, ни второй строкой.
+    (f"На сколько процентов изменилась {LABEL} в 2022 к 2023, и какая {OTHER} за 2023?", "-20.00%"),
+    (f"На сколько процентов изменилась {LABEL} в 2022 к 2023, и какая {OTHER} за 2024?", "-20.00%"),
+    (f"Какая {OTHER} за 2024 и на сколько процентов изменилась {LABEL} в 2022 к 2023?", "-20.00%"),
+    (f"На сколько процентов изменились {LABEL} и {OTHER} в 2022 к 2023?", "-20.00%"),
+    (f"На сколько процентов изменилась {LABEL} с 2022 по 2023, и какая {OTHER} за 2023",
+     "+25.00%"),
+    (f"На сколько процентов изменилась {LABEL} в 2022 относительно значения за 2023, "
+     f"и какая {OTHER} за 2023?", ""),
+    (f"На сколько процентов изменилась {LABEL} в 2022 против уровня 2023, "
+     f"и какая {OTHER} за 2024?", ""),
+    (f"На сколько процентов изменилась {LABEL} в 2022 к 2023 и в 2023 к 2022?", ""),
+])
+async def test_the_second_part_never_brings_the_calendar_back(question, expected):
+    cells = {"m": ("100", "125", "150"), "o": ("400", "500", "600")}
+    book = _book([_row("m", LABEL), _row("o", OTHER)], {key: [
+        observation(key, str(2022 + at), value, f"{column}{5 if key == "m" else 9}")
+        for at, (column, value) in enumerate(zip("BCD", values, strict=True))
+    ] for key, values in cells.items()})
+    snap, _ = await _ask(book, question)
+    draft = snap.values["draft"]
+    wrong = {"-20.00%", "+25.00%"} - {expected}
+    assert not any(sign in draft for sign in wrong), draft
+    assert expected in draft, draft
+    if not expected:
+        assert snap.values["gaps"] and not snap.values["satisfactory"]
