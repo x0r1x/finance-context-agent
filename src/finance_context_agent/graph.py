@@ -1474,7 +1474,10 @@ def build_graph(
                 if len(sided) == 2:
                     op_series = sided
                 else:
-                    logger.info("metric points skipped reason=period_roles metric=%s", metric)
+                    logger.warning(
+                        "metric points skipped reason=period_roles metric=%s role=%s spans=%d "
+                        "series=%d", metric, role, len(spans), len(op_series),
+                    )
                     op_series = []
             done_op = operation_outcome(
                 plan.operations, [metric], {metric: op_series}, {}, _rounded_value,
@@ -4851,8 +4854,11 @@ def build_graph(
                     if role != "listed" or not (scope.excluded_keys or scope.note) else series
                     for name, series in series_by_row.items()
                 }
-                logger.info("row operation periods first_role=%s rows=%d",
-                            role, len(operation_series))
+                unresolved = sum(1 for series in operation_series.values() if not series)
+                (logger.warning if unresolved else logger.info)(
+                    "row operation periods first_role=%s rows=%d unresolved=%d",
+                    role, len(operation_series), unresolved,
+                )
                 done_op = operation_outcome(
                     plan.operations,
                     list(subject_names),
@@ -14718,7 +14724,8 @@ def _compare_section(
         if len(ordered) != 2:
             role, ordered = "unclear", []
     if not ordered:
-        logger.info("compare period order outcome=unproved")
+        logger.warning("compare period order outcome=unproved role=%s spans=%d",
+                       role, len(spans))
         return _compare_skipped(metric, "compare_sides", "Уточните базу и второй период.")
     base_id, other_id = ordered
     by_id = {str(row.get("period_id")): row for row in picked}
