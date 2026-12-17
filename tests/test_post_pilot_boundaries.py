@@ -83,6 +83,8 @@ async def test_window_wire_confirms_subject_separately_from_proved_role(router, 
                 key = "row" if name == "kind" else "none"
             if name == "verify":
                 key = "yes" if mode == "half" else "no"
+            if name == "check_asked":
+                key = "other"
             if name == "window_source":
                 key = "none"
             if name == "window_subject":

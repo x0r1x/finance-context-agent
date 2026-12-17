@@ -171,15 +171,9 @@ def _verdict(
         lines.append(f"**Сходится: {', '.join(item[0] for item in good)}.**")
     if skipped:
         lines.append(f"Не проверено, нет всех значений: {', '.join(skipped)}.")
-    left = " ".join(
-        f"{'+' if term.sign > 0 else '-'} {_named(term)}" for term in terms if term.left
-    ).removeprefix("+ ")
-    right = " ".join(
-        f"{'+' if term.sign > 0 else '-'} {_named(term)}" for term in terms if not term.left
-    ).removeprefix("+ ")
     where = f" на листе {sheet}" if sheet else ""
     lines += [
-        f"Проверено{where}: {left} = {right}." + (f" Единицы: {unit}" if unit else ""),
+        f"Проверено{where}: {equation(terms)}." + (f" Единицы: {unit}" if unit else ""),
         *dict.fromkeys(notes),
     ]
     out.text = "\n\n".join([*lines, markdown_table(rows, order=list(rows[0])) or ""]).strip()
@@ -201,9 +195,86 @@ def _same_formula(
     return None
 
 
+def mixed_units(items: list[dict[str, Any]]) -> bool:
+    """Единицы ячеек разные, и привести их одну к другой нечем."""
+    filled = [item for item in items if item.get("value") not in (None, "")]
+    scales = {item.get("scale_factor") for item in filled}
+    money = {str((item.get("unit") or {}).get("currency") or "") for item in filled} - {""}
+    kinds = {str((item.get("unit") or {}).get("kind") or "") for item in filled} - {""}
+    return max(len(money), len(kinds)) > 1 or (None in scales and len(scales) > 2)
+
+
 def number_of(item: dict[str, Any], scaled: bool) -> Decimal | None:
     """Значение наблюдения: в шкале строки, если она у всех известна, иначе как в ячейке."""
     text = fold_decimal(item.get("value"))
     if text is None or item.get("value_status") in ("empty", "not_applicable", "error"):
         return None
     return Decimal(text) * (Decimal(str(item["scale_factor"])) if scaled else 1)
+
+
+# Обычные сверки финансовой модели. Роль - что за строка нужна (её подпись в книге выбирает CLM);
+# равенство - роль, знак, «на начало», слева. Новая сверка - новая запись, код общий.
+RECONCILIATIONS: dict[str, tuple[str, dict[str, str], tuple[tuple[str, int, bool, bool], ...]]] = {
+    "debt": (
+        "движение долга",
+        {
+            "balance": "Остаток долга (займов, кредитов) на конец периода, сумма.",
+            "inflow": "Получено новых займов и кредитов за период (привлечение, выборка), сумма.",
+            "outflow": "Погашено основного долга за период, сумма. Не проценты.",
+        },
+        (("balance", 1, True, True), ("inflow", 1, False, True), ("outflow", -1, False, True),
+         ("balance", 1, False, False)),
+    ),
+    "balance": (
+        "актив и пассив баланса",
+        {
+            "assets": "Итог активов баланса.",
+            "liabilities": "Итог пассивов баланса: капитал и обязательства вместе.",
+        },
+        (("assets", 1, False, True), ("liabilities", 1, False, False)),
+    ),
+    "cash": (
+        "движение денег",
+        {
+            "cash": "Остаток денежных средств на конец периода.",
+            "flow": "Чистое изменение денежных средств за период, итог по всем видам "
+                    "деятельности.",
+        },
+        (("cash", 1, True, True), ("flow", 1, False, True), ("cash", 1, False, False)),
+    ),
+    "profit": (
+        "переход от EBITDA к EBIT",
+        {
+            "ebitda": "EBITDA: прибыль до процентов, налогов и амортизации, сумма.",
+            "depreciation": "Амортизация за период, сумма.",
+            "ebit": "EBIT: операционная прибыль после амортизации, до процентов и налогов, сумма.",
+        },
+        (("ebitda", 1, False, True), ("depreciation", -1, False, True),
+         ("ebit", 1, False, False)),
+    ),
+}
+
+
+def reconciliation_terms(kind: str, labels: dict[str, str]) -> list[Term]:
+    return [
+        Term(labels[role], sign, opening, left)
+        for role, sign, opening, left in RECONCILIATIONS[kind][2]
+    ]
+
+
+def proven(verdict: Verdict) -> bool:
+    """Строки подобраны верно: равенство держится больше чем в половине периодов, минимум в двух.
+
+    Иначе расхождение говорит о неверной строке, а не об ошибке книги.
+    """
+    good = verdict.checked - len(verdict.broken)
+    return good >= 2 and good * 2 > verdict.checked
+
+
+def equation(terms: list[Term]) -> str:
+    """Равенство словами: его можно скопировать и задать вопросом."""
+    sides = [
+        " ".join(f"{'+' if t.sign > 0 else '-'} {_named(t)}" for t in terms if t.left is left)
+        .removeprefix("+ ") for left in (True, False)
+    ]
+    return " = ".join(sides)

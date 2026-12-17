@@ -654,6 +654,8 @@ class FakeRanker:
             "book_open": "data", "row_wanted": getattr(self, "row_wanted", "show"),
             "own_limit": getattr(self, "own_limit", "none"), "limit_change": "limit",
             "limit_named": "limit",
+            "check_asked": "check" if hasattr(self, "reconcile") else "other",
+            "reconcile": getattr(self, "reconcile", "other"),
             "enough": getattr(self, "enough", "other"),
             "extremum_kind": "unclear",
         }

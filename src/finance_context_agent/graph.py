@@ -8,6 +8,7 @@ import heapq
 import itertools
 import json
 import logging
+import math
 import re
 import time
 from collections import Counter, OrderedDict
@@ -340,7 +341,17 @@ from finance_context_agent.routing import (
     why_direction_text,
     without_nested_labels,
 )
-from finance_context_agent.row_identity import check_identity, number_of, parse_identity
+from finance_context_agent.row_identity import (
+    RECONCILIATIONS,
+    Term,
+    check_identity,
+    equation,
+    mixed_units,
+    number_of,
+    parse_identity,
+    proven,
+    reconciliation_terms,
+)
 from finance_context_agent.row_quantities import RowQuantities, prepare_row_quantities
 from finance_context_agent.row_windows import (
     RowWindow,
@@ -3980,7 +3991,7 @@ def build_graph(
         return _kept_observations(document, _OBSERVATION_PAGE)
 
     async def _axis_periods(
-        job_id: str, row_key: str, keys: list[str]
+        job_id: str, row_key: str, keys: list[str], *, depth: int = 1,
     ) -> tuple[list[dict[str, Any]], bool]:
         found: list[dict[str, Any]] = []
         cut = False
@@ -3990,7 +4001,7 @@ def build_graph(
                 job_id,
                 row_key=row_key,
                 period_ids=chunk,
-                precedent_depth=1,
+                precedent_depth=depth,
                 limit=len(chunk),
             )
             kept, piece_cut = _kept_observations(document, len(chunk))
@@ -9014,13 +9025,30 @@ def build_graph(
                     gaps=["row_places"], **place,
                 )
             logger.info("row identity rows sheets=%d terms=%d", len(by_sheet), len(terms))
+            sheet = next(iter(full))
+        except (ParserError, httpx.HTTPError) as exc:
+            logger.warning("row identity failed type=%s", type(exc).__name__)
+            return _spoken(
+                messages, "Парсер не отдал строки для проверки. Повторите позже.",
+                gaps=["rows_read_failed"], **place,
+            )
+        return await _identity_reply(
+            terms, {name: found[0] for name, found in rows.items()}, sheet, messages, place,
+        )
+
+    async def _identity_reply(
+        terms: list[Term], rows: dict[str, dict[str, Any]], sheet: str,
+        messages: list[dict[str, Any]], place: dict[str, Any], *, lead: str = "",
+    ) -> dict[str, Any]:
+        """Сверка выбранных строк одного листа; ``rows`` - строка по подписи слагаемого."""
+        job_id = str(place["job_id"])
+        try:
             axes = {str(axis.get("id")): axis for axis in await _book_axes(job_id)}
             shared = [
                 [str(point.get("period_key")) for point in axes[axis].get("periods") or []]
-                for axis in next(iter(rows.values()))[0]["axis_ids"]
-                if axis in axes and all(axis in found[0]["axis_ids"] for found in rows.values())
+                for axis in next(iter(rows.values()))["axis_ids"]
+                if axis in axes and all(axis in row["axis_ids"] for row in rows.values())
             ]
-            sheet = next(iter(full))
             periods = list(dict.fromkeys(shared[0])) if len(shared) == 1 else []
             # Годы и кварталы одной шкалы в один ряд не ставим: «на начало» взяло бы квартал.
             years = [key for key in periods if re.fullmatch(YEAR, key)]
@@ -9034,10 +9062,8 @@ def build_graph(
                     gaps=["period_axis_unavailable"], **place,
                 )
             items, cut = {}, False
-            for name, found in rows.items():
-                items[name], part_cut = await _axis_periods(
-                    job_id, str(found[0]["row_key"]), periods,
-                )
+            for name, row in rows.items():
+                items[name], part_cut = await _axis_periods(job_id, str(row["row_key"]), periods)
                 cut = cut or part_cut
         except (ParserError, httpx.HTTPError) as exc:
             logger.warning("row identity failed type=%s", type(exc).__name__)
@@ -9054,9 +9080,7 @@ def build_graph(
         read = [item for found in items.values() for item in found]
         filled = [item for item in read if item.get("value") not in (None, "")]
         scales = {item.get("scale_factor") for item in filled}
-        money = {str((item.get("unit") or {}).get("currency") or "") for item in filled} - {""}
-        kinds = {str((item.get("unit") or {}).get("kind") or "") for item in filled} - {""}
-        if max(len(money), len(kinds)) > 1 or (None in scales and len(scales) > 2):
+        if mixed_units(read):
             logger.warning("row identity stopped reason=mixed_units")
             return _spoken(
                 messages, "Единицы строк равенства разные и приводить их одну к другой нечем, "
@@ -9085,10 +9109,216 @@ def build_graph(
         )
         place["evidence"] += read
         place["steps"].append(tool_step("read_cells", asked_period=False, part=terms[0].label))
+        text = "\n\n".join(filter(None, (verdict.text, lead)))
         return _spoken(
-            messages, verdict.text, gaps=[] if verdict.checked else ["row_empty"],
-            calculations=[literals_calculation(verdict.text.splitlines())], **place,
+            messages, text, gaps=[] if verdict.checked else ["row_empty"],
+            calculations=[literals_calculation(text.splitlines())], **place,
         )
+
+    async def _reconcile_turn(
+        state: dict[str, Any], messages: list[dict[str, Any]], *, question: str, job_id: str,
+        book_name: str,
+    ) -> dict[str, Any] | None:
+        """«Сходится ли долг?»: строки выбирает CLM, а доказывает выбор само равенство.
+
+        Модель может взять чужую строку, тогда не сойдётся почти ничего. Поэтому «не сходится»
+        говорим только о равенстве, которое держится в большинстве лет (``proven``).
+        """
+        picked = _picked(state, _RECONCILE)
+        if ranker is None or (state.get("picked") and not picked):
+            logger.info("reconcile skipped reason=%s", "no_ranker" if ranker is None else "menu")
+            return None
+        if picked:
+            kind = picked.split("\n")[0]
+        # Сначала «просят ли проверку»: в одном меню с темами «Из чего складывается EBITDA»
+        # тянется к теме «прибыль».
+        elif await _closed_choice(_CHECK_ASKED, question, _CHECK_ASKED_MENU) != "check":
+            return None
+        else:
+            kind = await _closed_choice(_RECONCILE, question, _RECONCILE_MENU)
+        if kind not in RECONCILIATIONS:
+            return None
+        about, roles, _terms = RECONCILIATIONS[kind]
+        place = {
+            "steps": list(state.get("steps") or []), "job_id": job_id, "book_name": book_name,
+            "evidence": list(state.get("evidence") or []),
+        }
+        partial: list[str] = []
+        try:
+            years = {
+                str(axis.get("id")): [
+                    key for point in axis.get("periods") or []
+                    if re.fullmatch(YEAR, key := str(point.get("period_key")))
+                ] for axis in await _book_axes(job_id)
+            }
+            catalog = [
+                row for row in _plain_rows(await parser.list_rows(job_id))
+                if _influence_fact(row)
+                and any(years.get(str(axis)) for axis in row.get("axis_ids") or [])
+            ]
+            sheets = sheet_filter(question, catalog)
+            if sheets.sheets:
+                catalog = only_sheets(catalog, sheets)
+            if picked:
+                keys = picked.split("\n")[1:]
+                by_key = {str(row["row_key"]): row for row in catalog}
+                if len(keys) != len(roles) or any(key not in by_key for key in keys):
+                    return _choice_lost(_RECONCILE, messages, **place)
+                options = [dict(zip(roles, (by_key[key] for key in keys), strict=True))]
+            else:
+                async with asyncio.timeout(settings.reference_part_timeout()):
+                    options, partial = await _reconcile_rows(kind, catalog, years, job_id)
+        except ModelError as exc:
+            _note_clm_unavailable(_RECONCILE, exc)
+            logger.warning("reconcile failed kind=%s type=%s", kind, type(exc).__name__)
+            return _spoken(
+                messages, "Сервис выбора недоступен: не удалось подобрать строки для сверки. "
+                "Повторите позже.", gaps=[f"clm_unavailable:{_RECONCILE}"], **place,
+            )
+        except (ParserError, httpx.HTTPError, TimeoutError, _CutRead) as exc:
+            logger.warning("reconcile failed kind=%s type=%s", kind, type(exc).__name__)
+            return _spoken(
+                messages, "Не получилось подобрать строки для сверки. Повторите позже.",
+                gaps=["rows_read_failed"], **place,
+            )
+        if not options:
+            example = equation(reconciliation_terms(kind, dict(zip(roles, "АБВ", strict=False))))
+            return _spoken(
+                messages, f"Не смог уверенно подобрать строки книги, чтобы сверить {about}. "
+                f"Напишите равенство подписями строк: {example}.",
+                gaps=["row_not_found"], **place,
+            )
+        if len(options) > 1:
+            return _choice_payload(
+                state, messages, _RECONCILE, f"Нашёл несколько строк ({about}). Какую сверить?",
+                [{
+                    "value": "\n".join([kind, *(str(row["row_key"]) for row in rows.values())]),
+                    "label": str(next(iter(rows.values()))["label"]).strip(),
+                    "note": f"лист {next(iter(rows.values()))['sheet']}",
+                } for rows in options], **place,
+            )
+        labels = {role: str(row["label"]).strip() for role, row in options[0].items()}
+        return await _identity_reply(
+            reconciliation_terms(kind, labels),
+            {_folded(labels[role]): row for role, row in options[0].items()},
+            str(next(iter(options[0].values()))["sheet"]), messages, place,
+            lead="\n\n".join([
+                *(["Подобрал и другие строки, там сходится не всё: " + "; ".join(partial) + ". "
+                   "Это ошибка книги или не хватает слагаемого."] if partial else []),
+                "Строки подобрал сам. Нужны другие или не хватает слагаемого - напишите "
+                "равенство подписями строк.",
+            ]),
+        )
+
+    async def _reconcile_rows(
+        kind: str, catalog: list[dict[str, Any]], years: dict[str, list[str]], job_id: str,
+    ) -> tuple[list[dict[str, dict[str, Any]]], list[str]]:
+        """Наборы строк, на которых равенство держится: по одному на главную строку.
+
+        Второе - главные строки, где сошлось не всё, если рядом нашлись сошедшиеся целиком.
+        """
+        _about, roles, _terms = RECONCILIATIONS[kind]
+        labels = list(dict.fromkeys(str(row["label"]).strip() for row in catalog))
+        weight: dict[tuple[str, str], float] = {}
+        for at in range(0, len(labels), _RECONCILE_BATCH):
+            part = labels[at:at + _RECONCILE_BATCH]
+            menu = {**{str(i): label for i, label in enumerate(part)},
+                    "none": "Подходящей подписи нет."}
+            answers = await ranker.choose_many("Выбери строку финансовой модели.", {
+                role: (f"{text} Какая подпись подходит точно?", menu)
+                for role, text in roles.items()
+            })
+            if missing := set(roles) - set(answers):
+                logger.warning("reconcile roles unanswered roles=%s", ",".join(sorted(missing)))
+            for role in roles:
+                for i, label in enumerate(part):
+                    weight[role, label] = (
+                        answers[role].probabilities.get(str(i), 0.0) if role in answers else 0.0
+                    )
+        series: dict[str, list[dict[str, Any]]] = {}
+
+        async def read(row: dict[str, Any], periods: list[str]) -> list[dict[str, Any]]:
+            key = str(row["row_key"])
+            if key not in series:
+                series[key], cut = await _axis_periods(job_id, key, periods, depth=0)
+                if cut:
+                    logger.warning("reconcile read cut periods=%d", len(periods))
+                    raise _CutRead
+            return series[key]
+
+        best: dict[str, tuple[tuple[Any, ...], dict[str, dict[str, Any]]]] = {}
+        broken: dict[str, list[str]] = {}
+        tried = units = 0
+        for sheet in dict.fromkeys(str(row["sheet"]) for row in catalog):
+            pools = []
+            for role in roles:
+                found = [
+                    (weight[role, str(row["label"]).strip()], row) for row in catalog
+                    if str(row["sheet"]) == sheet
+                    and weight[role, str(row["label"]).strip()] >= _RECONCILE_FLOOR
+                ]
+                pools.append(sorted(found, key=lambda item: -item[0])[:_RECONCILE_TOP])
+            for combo in itertools.product(*pools):
+                rows = dict(zip(roles, (row for _p, row in combo), strict=True))
+                names = {role: str(row["label"]).strip() for role, row in rows.items()}
+                axes = [
+                    axis for axis in combo[0][1]["axis_ids"]
+                    if years.get(str(axis)) and all(axis in row["axis_ids"] for _p, row in combo)
+                ]
+                if len(axes) != 1 or len({_folded(name) for name in names.values()}) < len(rows):
+                    continue
+                tried += 1
+                periods = years[str(axes[0])]
+                terms = reconciliation_terms(kind, names)
+                cells = {name: await read(rows[role], periods) for role, name in names.items()}
+                together = [item for items in cells.values() for item in items]
+                if mixed_units(together):
+                    units += 1
+                    continue
+                scales = {i.get("scale_factor") for i in together if i.get("value") is not None}
+                scaled = len(scales) > 1 and None not in scales
+                values = {
+                    name: {
+                        str(item["period_id"]): number for item in items
+                        if (number := number_of(item, scaled)) is not None
+                    } for name, items in cells.items()
+                }
+                points = [values[term.label] for term in terms]
+                if not all(any(point.values()) for point in points):
+                    # Строка из одних нулей сходится с чем угодно и ничего не доказывает.
+                    continue
+                verdict = check_identity(terms, points, [{}] * len(terms), periods)
+                if not proven(verdict):
+                    continue
+                main = f"{_folded(names[next(iter(roles))])}|{sheet}"
+                score = (
+                    -len(verdict.broken) / verdict.checked, math.prod(p for p, _row in combo),
+                )
+                if main not in best or score > best[main][0]:
+                    best[main] = (score, rows)
+                    broken[main] = verdict.broken
+        ranked = [
+            (*best[main], broken[main])
+            for main in sorted(best, key=lambda main: best[main][0], reverse=True)
+        ]
+        # Те же строки в других ролях (EBIT - Амортизация = EBITDA) - то же равенство.
+        seen: set[frozenset[str]] = set()
+        ranked = [
+            item for item in ranked
+            if (same := frozenset(_folded(str(row["label"])) for row in item[1].values()))
+            not in seen and not seen.add(same)
+        ]
+        whole = [item for item in ranked if not item[0][0]]
+        logger.info(
+            "reconcile rows kind=%s labels=%d tried=%d units_differ=%d proven=%d whole=%d",
+            kind, len(labels), tried, units, len(ranked), len(whole),
+        )
+        partial = [
+            f"«{str(next(iter(rows.values()))['label']).strip()}» (лист "
+            f"{next(iter(rows.values()))['sheet']}) - не сходится {', '.join(periods)}"
+            for score, rows, periods in ranked if whole and score[0]
+        ]
+        return [rows for _score, rows, _periods in (whole or ranked)], partial
 
     async def _both_directions(
         state: dict[str, Any], messages: list[dict[str, Any]], labels: list[str], *,
@@ -13610,6 +13840,10 @@ def build_graph(
                 identity = await _identity_turn(
                     state, messages, question=question, job_id=job_id, book_name=book_name,
                 )
+                if identity is None and "=" not in question:
+                    identity = await _reconcile_turn(
+                        state, messages, question=question, job_id=job_id, book_name=book_name,
+                    )
                 if identity is not None:
                     return identity
             router_on = _router_on(state)
@@ -14359,6 +14593,10 @@ _RANGE_CHANGE_MENU = {
 
 
 _CLM_FAILURES: ContextVar[list[str] | None] = ContextVar("clm_failures", default=None)
+
+
+class _CutRead(Exception):
+    """Парсер отдал строку не целиком: сверка по ней была бы неполной."""
 
 
 def _reported_clm_failure(exc: ModelError) -> bool:
@@ -18404,6 +18642,26 @@ _LIMIT_NOTES = {
     "norm": "Много это или мало, по самой книге не решить: общего порога у показателя нет. "
             "Назовите свой, например «порог 3», и я отмечу годы выше и ниже него.",
 }
+_CHECK_ASKED = "check_asked"
+_CHECK_ASKED_MENU = {
+    "check": "Просят проверить правильность расчёта: сходится ли, бьётся ли, равны ли две "
+             "стороны, нет ли ошибки.",
+    "other": "Просят показать, посчитать, объяснить, сравнить или оценить показатель. "
+             "Проверить расчёт не просят.",
+}
+_RECONCILE = "reconcile"
+_RECONCILE_MENU = {
+    "debt": "Просят только проверить, сходится ли долг: остаток, получение и погашение кредитов.",
+    "balance": "Просят только проверить, сходится ли баланс: актив равен пассиву.",
+    "cash": "Просят только проверить, сходятся ли деньги: остаток на начало, поток, остаток "
+            "на конец.",
+    "profit": "Просят только проверить, сходится ли прибыль: EBITDA, амортизация, EBIT.",
+    "other": "Другое: показать, посчитать или объяснить показатель, хватает ли денег, большой "
+             "ли долг, сравнить, найти причину, либо кроме проверки просят ещё что-то.",
+}
+_RECONCILE_BATCH = 11
+_RECONCILE_FLOOR = 0.2
+_RECONCILE_TOP = 4
 _LIMIT_NAMED = "limit_named"
 _LIMIT_NAMED_MENU = {
     "limit": "Число - желаемый уровень, запас или норма, с которыми сравнивают показатель.",

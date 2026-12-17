@@ -1,9 +1,13 @@
 """Равенство из строк книги, написанное человеком: сходится ли оно по периодам."""
 
 import pytest
+from langgraph.types import Command
 
+from finance_context_agent.clients.llm import ModelError
+from finance_context_agent.clients.ranker import Choice
 from finance_context_agent.row_identity import parse_identity
-from tests.fakes import FakeParser, ScriptedModel, catalog_row, observation
+from finance_context_agent.turn import run_config
+from tests.fakes import FakeParser, FakeRanker, ScriptedModel, catalog_row, observation
 from tests.test_graph import _graph, _turn
 
 STOCK, IN, OUT = "Запас (склад)", "Поступило: - Всего", "Списано"
@@ -157,3 +161,115 @@ def test_only_a_fully_read_equation_is_checked():
     assert parse_identity(f"Чему равно {STOCK} - 2032?", labels) == []
     assert parse_identity(f"{STOCK} = ?", labels) == []
     assert parse_identity("Что делает формула =A1+B1?", labels) == []
+
+
+class _Picks(FakeRanker):
+    """Сверку долга просят всегда; подписи каждой роли заданы словарём ``roles``."""
+
+    reconcile = "debt"
+
+    def __init__(self, **roles):
+        super().__init__()
+        self.roles = roles
+
+    async def choose_many(self, state, questions):
+        if not set(questions) <= set(self.roles):
+            return await super().choose_many(state, questions)
+        return {
+            role: Choice("none", {
+                key: 0.9 if text in self.roles[role] else 0.01 for key, text in menu.items()
+            }) for role, (_head, menu) in questions.items()
+        }
+
+
+def _debt(balance, **extra):
+    return _store({
+        "Остаток кредита": balance, "Выборка": ("0", "5", "7"), "Возврат": ("0", "2", "5"),
+        "Чужая строка": ("9", "1", "4"), "Нули": ("0", "0", "0"), **extra,
+    })
+
+
+async def _ask_debt(parser, ranker, question="Сходится ли долг в модели?"):
+    graph = _graph(parser, ScriptedModel(), ranker)
+    return graph, (await _turn(graph, question)).values
+
+
+async def test_a_plain_question_finds_the_rows_and_names_the_broken_year():
+    parser = _debt(("10", "13", "15"))
+    parser.axes[0]["periods"].append({"period_key": "2034"})
+    for label, value in (("Остаток кредита", "99"), ("Выборка", "1"), ("Возврат", "1")):
+        parser.observations["job-1", f"Склад|{label}"].append(
+            observation(f"Склад|{label}", "2034", value, f"E{len(label)}", label=label))
+    _graph_, values = await _ask_debt(parser, _Picks(
+        balance=["Остаток кредита"], inflow=["Выборка", "Чужая строка"], outflow=["Возврат"],
+    ))
+    assert values["draft"].startswith("**Не сходится: 2034.**"), values["draft"]
+    assert "Остаток кредита на начало + Выборка - Возврат = Остаток кредита" in values["draft"]
+    assert "Строки подобрал сам" in values["draft"] and values["satisfactory"]
+
+
+@pytest.mark.parametrize("roles", [
+    # Чужая строка: почти ничего не сходится, значит неверен выбор, а не книга.
+    {"balance": ["Остаток кредита"], "inflow": ["Чужая строка"], "outflow": ["Возврат"]},
+    # Нули сойдутся с чем угодно и ничего не докажут.
+    {"balance": ["Нули"], "inflow": ["Нули"], "outflow": ["Нули"]},
+    {"balance": ["Остаток кредита"], "inflow": [], "outflow": ["Возврат"]},
+])
+async def test_unproven_rows_never_blame_the_book(roles):
+    _graph_, values = await _ask_debt(_debt(("10", "13", "15")), _Picks(**roles))
+    assert "Не сходится" not in values["draft"] and "Не смог уверенно" in values["draft"]
+    assert values["gaps"] == ["row_not_found"] and not values["satisfactory"]
+
+
+async def test_two_proven_balances_are_a_menu_and_the_choice_is_checked():
+    graph, values = await _ask_debt(
+        _debt(("10", "13", "15"), **{"Кредит банка": ("20", "23", "25")}),
+        _Picks(balance=["Остаток кредита", "Кредит банка"], inflow=["Выборка"],
+               outflow=["Возврат"]),
+    )
+    asked = values["user_question"]
+    assert "1. " in asked and "2. " in asked and "Кредит банка - лист Склад" in asked
+    number = "1" if asked.index("Кредит банка") < asked.index("Остаток кредита") else "2"
+    await graph.ainvoke(Command(resume=number), run_config("thread-1"), durability="sync")
+    draft = (await graph.aget_state(run_config("thread-1"))).values["draft"]
+    assert "**Сходится: 2032, 2033.**" in draft and "= Кредит банка." in draft, draft
+
+
+async def test_rows_in_different_units_are_not_offered():
+    parser = _debt(("10", "13", "15"), **{"Возврат, шт": ("0", "2", "5")})
+    for label, kind in (("Остаток кредита", "money"), ("Выборка", "money"), ("Возврат", "money"),
+                        ("Возврат, шт", "ratio")):
+        for item in parser.observations["job-1", f"Склад|{label}"]:
+            item["unit"] = {"kind": kind}
+    _graph_, values = await _ask_debt(parser, _Picks(
+        balance=["Остаток кредита"], inflow=["Выборка"], outflow=["Возврат, шт", "Возврат"],
+    ))
+    assert values["draft"].startswith("**Сходится: 2032, 2033.**"), values["draft"]
+    assert "Возврат, шт" not in values["draft"]
+
+
+async def test_a_broken_row_is_not_hidden_behind_a_whole_one():
+    parser = _debt(("10", "13", "15"), **{"Кредит банка": ("20", "23", "25")})
+    parser.axes[0]["periods"].append({"period_key": "2034"})
+    for label, value in (("Остаток кредита", "15"), ("Кредит банка", "99"), ("Выборка", "1"),
+                         ("Возврат", "1")):
+        parser.observations["job-1", f"Склад|{label}"].append(
+            observation(f"Склад|{label}", "2034", value, f"E{len(label)}", label=label))
+    _graph_, values = await _ask_debt(parser, _Picks(
+        balance=["Остаток кредита", "Кредит банка"], inflow=["Выборка"], outflow=["Возврат"],
+    ))
+    assert values["draft"].startswith("**Сходится: 2032, 2033, 2034.**"), values["draft"]
+    assert "«Кредит банка» (лист Склад) - не сходится 2034" in values["draft"]
+
+
+async def test_a_failed_choice_of_rows_is_named_as_such():
+    class Down(_Picks):
+        async def choose_many(self, state, questions):
+            if set(questions) <= set(self.roles):
+                raise ModelError("503", status=503)
+            return await super().choose_many(state, questions)
+
+    _graph_, values = await _ask_debt(
+        _debt(("10", "13", "15")), Down(balance=[], inflow=[], outflow=[]))
+    assert "Сервис выбора недоступен" in values["draft"]
+    assert any(gap.startswith("clm_unavailable") for gap in values["gaps"])
