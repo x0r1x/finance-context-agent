@@ -6445,8 +6445,10 @@ def build_graph(
         ) if duplicate_places else ("", [], "")
         if duplicate_places and not annual_year:
             label = str(matched[0].get("label") or "")
-            text = period_question(question, [label])
-            compared = compared_pair(text, period_spans(text))[0] == "compared"
+            text = sides_question(question, [label])
+            # Сравнение - любая роль, кроме перечня: «с 2024 к 2025» (база) и «2025 к 2024» одно и
+            # то же; неразобранные стороны тоже не повод читать все места одной подписи.
+            compared = compared_pair(text, period_spans(text))[0] != "listed"
             source_rows = source_catalog if source_catalog is not None else catalog
             sheet = sheet_filter(question, source_rows)
             pins_source = bool(

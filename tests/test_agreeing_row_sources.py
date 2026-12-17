@@ -306,3 +306,15 @@ async def test_agreement_keeps_grounded_comparison_context_across_fcb_wire(
         assert not snap.values["satisfactory"] and not snap.values["citations"]
         assert snap.values["ask"]["kind"] == "row_place"
     assert len(ranker.source_calls) == (0 if mode == "round" else 1)
+
+
+@pytest.mark.parametrize("question", [
+    "Операционная прибыль с 2022 к 2023, посчитай разницу",
+    "Операционная прибыль в 2023 к 2022, посчитай разницу",
+])
+@pytest.mark.parametrize("mode", ["semantic", "unavailable", "source"])
+async def test_any_proven_comparison_side_keeps_the_place_menu(question, mode):
+    _, _, graph = _setup(mode, False)
+    snap = await _turn(graph, question)
+    assert snap.values["ask"]["kind"] == "row_place", snap.values["draft"]
+    assert not snap.values["citations"]
