@@ -195,23 +195,10 @@ async def request_id_middleware(request: Request, call_next: Any) -> Response:
 app = create_app()
 
 
-# Логгеры, которые main() выводит в консоль на уровне INFO.
-_LOGGER_NAMES = (
-    "finance_context_agent.clients.ranker",
-    "finance_context_agent.clients.llm",
-    "finance_context_agent.graph",
-    # Приём файлов: чат и авторизация (api, api.auth), Open WebUI, разбор вложений, парсер.
-    "finance_context_agent.api",
-    "finance_context_agent.intake",
-    "finance_context_agent.clients.openwebui",
-    "finance_context_agent.clients.parser",
-    "finance_context_agent.clients.fas",
-    "finance_context_agent.clients.registry",
-    "finance_context_agent.tools",
-    "finance_context_agent.session",
-    "finance_context_agent.app",
-    "finance_context_agent.request_id",
-)
+# Корень пакета: main() выводит в консоль на уровне INFO его и все логгеры модулей
+# (``getLogger(__name__)`` передаёт записи родителю). Список модулей не ведём: новый модуль
+# раньше молчал, пока его не вписали сюда.
+_LOGGER_NAMES = ("finance_context_agent",)
 
 
 def configure_logging() -> None:
