@@ -42,6 +42,31 @@ async def test_minimum_with_unresolved_exclusion_never_publishes_values(router, 
     assert state["gaps"]
 
 
+@pytest.mark.parametrize("router", [False, True])
+@pytest.mark.parametrize("question", [
+    "Минимум PLX план за 2031–2033 во втором квартале?",
+    "Минимум PLX план за 2031–2033 только за второй квартал каждого года?",
+    "В каком году был минимум PLX план за 2031–2033 в Q4?",
+    "Минимум PLX план с 2031 по 2033 за первое полугодие?",
+    "Минимум PLX план за 2031–2033 в июне?",
+    "Минимум PLX план с 2031Q2 по 2033Q2?",
+    "Какой PLX план за 2032 в третьем квартале?",
+])
+async def test_a_part_of_the_year_is_never_answered_with_whole_years(router, question):
+    parser = _book()
+    graph = _graph(parser, ScriptedModel(), Choices(), Settings(router_enabled=router))
+    state = (await _turn(graph, question)).values
+    assert not state["satisfactory"] and not state["citations"], state["draft"]
+    assert state["gaps"]
+
+
+@pytest.mark.parametrize("words", ["", " за 4 квартала каждого года"])
+async def test_whole_years_are_still_answered(words):
+    graph = _graph(_book(), ScriptedModel(), Choices(), Settings(router_enabled=False))
+    state = (await _turn(graph, f"Минимум PLX план за 2031–2033{words}?")).values
+    assert state["satisfactory"] and state["citations"], state["draft"]
+
+
 def test_complete_exclusion_is_not_an_empty_success():
     from finance_context_agent.periods import allowed_annual_keys, annual_exclusion_scope
 

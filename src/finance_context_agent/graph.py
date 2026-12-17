@@ -11491,6 +11491,14 @@ def build_graph(
                     logger.info("coefficient period exclusion applied years=%d excluded=%d",
                                 len(allowed), len(keys) - len(allowed))
                     keys = allowed
+                if part_of_year_named(period_query):
+                    # Ключи здесь годовые: квартал, полугодие или месяц ими не заменяем.
+                    logger.info("coefficient period outcome=part_of_year years=%d", len(keys))
+                    return incomplete(
+                        "Этот коэффициент читаю по годам, а в вопросе назван квартал, полугодие "
+                        "или месяц. Уточните год или полный диапазон лет.",
+                        "coefficient_series_unproven",
+                    )
                 stage = "variant"
                 signed = coefficient.signed_conditions(question)
                 if signed:
