@@ -186,7 +186,13 @@ scripts/stack-smoke.sh path/to/book.xlsx
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml down
 ```
 
-Чат Open WebUI открывается на `http://localhost:3000` без входа: все, кто его открыл, — один пользователь с общими книгами. Чтобы агент его принял, задайте в `.env` `CLIENT_KEY_OPENWEBUI=local` (другой ключ передайте и Compose: `--env-file .env`). Чтобы прикреплять книги в чате, создайте ключ в Open WebUI (Настройки → Аккаунт → Ключи API), впишите его в `OPENWEBUI_API_KEY` и повторите `up -d`.
+Чат Open WebUI лежит в отдельном файле, поэтому команда выше поднимает только три сервиса и их хранилища. Чтобы добавить чат, передайте третий файл:
+
+```bash
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml -f deploy/docker-compose.openwebui.yml up -d --build --wait
+```
+
+Он открывается на `http://localhost:3000` без входа: все, кто его открыл, — один пользователь с общими книгами. Чтобы агент его принял, задайте в `.env` `CLIENT_KEY_OPENWEBUI=local` (другой ключ передайте и Compose: `--env-file .env`). Чтобы прикреплять книги в чате, создайте ключ в Open WebUI (Настройки → Аккаунт → Ключи API), впишите его в `OPENWEBUI_API_KEY` и повторите команду. Чтобы остановить всё, передайте те же три файла в `down`.
 
 `stack-smoke.sh` проверяет готовность трёх сервисов. С путём к `.xlsx` он ещё загружает книгу в парсер, ждёт задачу, загружает её в сервис анализа, печатает одну строку со сводкой книги и печатает `GET /v1/models` агента. `SMOKE_TIMEOUT_SEC` (по умолчанию 300) ограничивает каждое ожидание. Задача должна закончиться как `succeeded`; сервис анализа не загружает `degraded`.
 

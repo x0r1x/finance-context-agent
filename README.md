@@ -186,7 +186,13 @@ scripts/stack-smoke.sh path/to/book.xlsx
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml down
 ```
 
-The Open WebUI chat opens at `http://localhost:3000` without a login: everyone who opens it is one user with shared books. For the agent to accept it, set `CLIENT_KEY_OPENWEBUI=local` in `.env` (pass another key to Compose too: `--env-file .env`). To attach books in the chat, create a key in Open WebUI (Settings → Account → API keys), put it in `OPENWEBUI_API_KEY` and run `up -d` again.
+The Open WebUI chat lives in its own file, so the command above starts only the three services and their stores. To add the chat, pass the third file:
+
+```bash
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml -f deploy/docker-compose.openwebui.yml up -d --build --wait
+```
+
+It opens at `http://localhost:3000` without a login: everyone who opens it is one user with shared books. For the agent to accept it, set `CLIENT_KEY_OPENWEBUI=local` in `.env` (pass another key to Compose too: `--env-file .env`). To attach books in the chat, create a key in Open WebUI (Settings → Account → API keys), put it in `OPENWEBUI_API_KEY` and repeat the command. To stop everything, pass the same three files to `down`.
 
 `stack-smoke.sh` checks readiness of the three services. With an `.xlsx` it also uploads the book to the builder, waits for the job, loads it into the analysis service, prints a one-line book summary, and prints `GET /v1/models` of the agent. `SMOKE_TIMEOUT_SEC` (default 300) bounds each wait. The job must end as `succeeded`; the analysis service does not load a `degraded` one.
 
