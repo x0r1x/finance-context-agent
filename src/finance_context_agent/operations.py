@@ -429,9 +429,20 @@ def range_ends(question: str, kinds: list[str], series: Series) -> Series:
     Ряд не меняется, если промежуток не один, просят каждый шаг или конца в ряду нет.
     """
     years, bad = year_ranges(question)
+    spans = period_spans(question)
+    if (
+        _EACH_STEP.search(question) and len(spans) > 1 and set(kinds) <= _CHANGE_KINDS
+        and not re.search(
+            r"(?<!\w)(?:к|относительно|\w*сравнени\w*)(?!\w)",
+            question[spans[0][2]:spans[1][1]], re.IGNORECASE,
+        )
+    ):
+        # «В 2019 и в 2020 год к году» - два перехода, а года перед первым в ряду нет.
+        logger.info("operation range skipped reason=each_step periods=%d", len(series))
+        return []
     if (
         len(series) <= _TWO_PERIODS or bad or len(years) < _TWO_PERIODS
-        or len(period_spans(question)) != 1 or not set(kinds) <= _CHANGE_KINDS
+        or len(spans) != 1 or not set(kinds) <= _CHANGE_KINDS
         or _EACH_STEP.search(question)
     ):
         return series
@@ -477,7 +488,9 @@ def _change(
         _fail(
             out,
             f"{subject}: для изменения нужны ровно два периода, в вопросе их {len(series)}; "
-            "назовите начальный и конечный.",
+            "назовите начальный и конечный." if series else
+            f"{subject}: не понял, какие периоды сравнить и какой из них база; назовите их так: "
+            "«с … по …».",
             f"operation_periods:{len(series)}",
             literals=[str(len(series)), *periods],
         )

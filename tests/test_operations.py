@@ -190,9 +190,40 @@ async def test_the_ends_of_a_named_range_are_the_two_periods(question, shown):
         [_row("m", "Маржа по сегменту B")],
         {"m": _obs("m", [("2022", "100"), ("2023", "90"), ("2024", "130")])},
     )
-    snap, _ = await _ask(parser, question)
+    ranker = _ranker(("values", VALUES))
+    if shown:
+        ranker.push_answers({"range_change": ("total", {"total": 0.95})})
+    snap = await _turn(_graph(parser, ScriptedModel(), ranker), question)
     assert snap.values["gaps"] == ([] if shown else ["operation_periods:3"])
     assert shown in snap.values["draft"]
+
+
+@pytest.mark.parametrize("answer", [
+    ("steps", {"steps": 0.95}), ("total", {"total": 0.5, "steps": 0.49}),
+])
+async def test_steps_asked_in_other_words_never_become_one_total(answer):
+    parser = _book(
+        [_row("m", "Маржа по сегменту B")],
+        {"m": _obs("m", [("2022", "100"), ("2023", "90"), ("2024", "130")])},
+    )
+    ranker = _ranker(("values", VALUES)).push_answers({"range_change": answer})
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "На сколько процентов росла Маржа по сегменту B от года к году с 2022 по 2024?",
+    )
+    assert "+30.00%" not in snap.values["draft"]
+    assert snap.values["gaps"] == ["operation_periods:3"]
+
+
+async def test_two_yearly_steps_are_not_the_change_between_the_named_years():
+    parser = _book(
+        [_row("m", "Маржа по сегменту B")],
+        {"m": _obs("m", [("2023", "100"), ("2024", "130")])},
+    )
+    snap, _ = await _ask(
+        parser, "На сколько процентов росла Маржа по сегменту B в 2023 и в 2024 год к году?",
+    )
+    assert "+30.00%" not in snap.values["draft"] and snap.values["gaps"]
 
 
 def test_a_repeated_first_year_is_not_both_ends_of_a_range():

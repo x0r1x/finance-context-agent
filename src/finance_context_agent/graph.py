@@ -1324,7 +1324,9 @@ def build_graph(
             # Операция над рядом показателя (изменение между двумя периодами): тот же расчёт, что
             # у строки; доля и разность двух показателей считаются путём строк.
             op_series, _op_reasons = _ask_series(rows, shown, targets, unconfirmed, metric)
-            op_series = range_ends(period_text, plan.operations, op_series)
+            op_series = (await _range_series(
+                question, period_text, plan.operations, {metric: op_series},
+            ))[metric]
             done_op = operation_outcome(
                 plan.operations, [metric], {metric: op_series}, {}, _rounded_value
             )
@@ -4148,6 +4150,38 @@ def build_graph(
         return reply
 
 
+    async def _range_series(
+        question: str, period_text: str, kinds: list[str], series: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Ряды для изменения: концы промежутка, только если спрошен итог за весь срок.
+
+        «С 2019 по 2021» бывает и про каждый год: решает CLM, не уверена - ряд остаётся целым, и
+        ответ просит назвать два периода.
+        """
+        ends = {name: range_ends(period_text, kinds, values) for name, values in series.items()}
+        if ends == series or not any(ends.values()):
+            return ends
+        if ranker is None:
+            logger.warning("operation range outcome=undecided reason=no_model")
+            return series
+        try:
+            answers = await ranker.choose_many(
+                question, {_RANGE_CHANGE: (
+                    "Вопрос о росте по шагам или сразу за весь срок?", _RANGE_CHANGE_MENU,
+                )},
+            )
+        except ModelError as exc:
+            logger.warning("operation range outcome=undecided reason=%s", type(exc).__name__)
+            _note_clm_unavailable(_RANGE_CHANGE, exc)
+            return series
+        choice = answers.get(_RANGE_CHANGE)
+        decision = decide_margin(
+            choice.probabilities, set(_RANGE_CHANGE_MENU), menu_open=False, margins=margins
+        ) if choice is not None else {}
+        taken = decision.get("key") if decision.get("act") == "take" else ""
+        logger.info("operation range outcome=%s", taken or "undecided")
+        return ends if taken == "total" else series
+
     async def _read_row(
         rows: list[dict[str, Any]],
         messages: list[dict[str, Any]],
@@ -4281,6 +4315,8 @@ def build_graph(
         dropped: list[str] = []
         period_miss: list[str] = []
         unit_by_row: dict[str, str] = {}
+        # Периоды без единицы, которую расчёт взял у остальных периодов той же строки.
+        scale_notes: list[str] = []
         subject_names: dict[str, str] = {}
         subject_sheets: dict[str, str] = {}
         subject_inputs: dict[str, dict[str, frozenset[str]]] = {}
@@ -4398,7 +4434,15 @@ def build_graph(
                         quarter_notes.append(f"{row_place}, {quarter}: нет данных.")
             if plan.aggregates or plan.condition is not None or plan.operations:
                 name = _subject_key(row, rows)
-                series_by_row[name] = _row_series(stamped, keys if _own_axis(row) else [])
+                whole, unscaled = _one_scale(stamped)
+                if unscaled:
+                    logger.info("row scale assumed periods=%d", len(unscaled))
+                    scale_notes.append(
+                        f"«{row.get('label') or row_key}»: за {', '.join(unscaled)} единица в "
+                        "книге не указана, взята как у остальных периодов строки "
+                        f"({_series_unit(stamped)})."
+                    )
+                series_by_row[name] = _row_series(whole, keys if _own_axis(row) else [])
                 unit_by_row[name] = _series_unit(stamped)
                 label = str(row.get("label") or row_key)
                 subject_names[name] = name if " / " in name else label
@@ -4555,10 +4599,9 @@ def build_graph(
                 done_op = operation_outcome(
                     plan.operations,
                     list(subject_names),
-                    series_by_row if of_rows else {
-                        name: range_ends(period_text, plan.operations, values)
-                        for name, values in series_by_row.items()
-                    },
+                    series_by_row if of_rows else await _range_series(
+                        question, period_text, plan.operations, series_by_row,
+                    ),
                     unit_by_row,
                     _rounded_value,
                     roles=await _operand_roles(
@@ -4586,6 +4629,9 @@ def build_graph(
                     plan_required.extend(
                         _operation_plan_required(done_op.operation_required, job_id)
                     )
+            if scale_notes:
+                shown = "\n\n".join([shown, *scale_notes])
+                ask_calcs.append(literals_calculation(scale_notes))
             gaps: list[str] = [*scope.gaps, *quarter_gaps, *ask_gaps]
             if uncached_gap:
                 gaps.append(uncached_gap)
@@ -4802,6 +4848,9 @@ def build_graph(
                 axes = await _book_axes(job_id)
                 period_keys = axis_keys(axes, [str(a) for a in row.get("axis_ids") or []])
                 items, _cut = await _axis_periods(job_id, row_key, period_keys)
+                if _one_scale(items)[1]:
+                    logger.info("condition threshold book empty kind=mixed_scale")
+                    return "empty", None, label, "у части её периодов не указана единица"
                 limits = {
                     period: value
                     for period, value in _row_series(items, period_keys)
@@ -10588,6 +10637,13 @@ def build_graph(
     return builder.compile(checkpointer=checkpointer)
 
 
+_RANGE_CHANGE = "range_change"
+_RANGE_CHANGE_MENU = {
+    "steps": "По шагам: год к году, ежегодно, каждый год, к предыдущему году.",
+    "total": "Сразу за весь срок: с первого года по последний.",
+}
+
+
 _CLM_FAILURES: ContextVar[list[str] | None] = ContextVar("clm_failures", default=None)
 
 
@@ -12717,6 +12773,29 @@ def _row_series(
         found[period] = None if _observation_blank(item) else fold_decimal(shown)
     ordered = [*keys, *[period for period in found if period not in keys]]
     return [(period, found.get(period)) for period in ordered]
+
+
+def _one_scale(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Ряд в одной шкале и периоды, где её не было: в книге у части ячеек строки нет единицы.
+
+    ``normalized_value`` такой ячейки - голое число, у соседних оно уже умножено на тысячу: рост
+    между ними вышел бы в тысячу раз больше. Шкалы известных ячеек разные - ряд не меняется.
+    """
+    valued = [item for item in items if not _observation_blank(item)]
+    known = {item["scale_factor"] for item in valued if item.get("scale_factor")}
+    bare = [
+        item for item in valued
+        if not item.get("scale_factor") and fold_decimal(item.get("value")) is not None
+    ]
+    if len(known) != 1 or known == {1} or not bare:
+        return items, []
+    factor = Decimal(str(next(iter(known))))
+    marked = {id(item) for item in bare}
+    return [
+        {**item, "normalized_value": str(Decimal(fold_decimal(item["value"])) * factor)}
+        if id(item) in marked else item
+        for item in items
+    ], [str(item.get("period_id")) for item in bare]
 
 
 def _series_unit(items: list[dict[str, Any]]) -> str:
