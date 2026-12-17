@@ -13735,7 +13735,7 @@ def _compare_section(
         if len(written_keys) == 2 and set(written_keys) == set(keys):
             keys = written_keys
         else:
-            role = "listed"
+            role = "unclear"  # стороны названы, но к ключам не привязались: не угадываем
     ordered = period_pair_order(role, keys)
     if not ordered:
         logger.info("compare period order outcome=unproved")
