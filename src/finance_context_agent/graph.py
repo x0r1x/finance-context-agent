@@ -182,6 +182,7 @@ from finance_context_agent.period_ask import (
     period_question,
     period_scope,
     plan_ask,
+    sides_question,
 )
 from finance_context_agent.periods import (
     PERIOD_TOKEN,
@@ -1454,25 +1455,24 @@ def build_graph(
             # Операция над рядом показателя (изменение между двумя периодами): тот же расчёт, что
             # у строки; доля и разность двух показателей считаются путём строк.
             op_series, _op_reasons = _ask_series(rows, shown, targets, unconfirmed, metric)
-            written = period_spans(period_text)
-            role, spans = compared_pair(period_text, written)
+            sides = sides_question(meaning, subjects)
+            written = period_spans(sides)
+            role, spans = compared_pair(sides, written)
             if written and (len(op_series) == 2 or (role != "listed" and len(op_series) > 2)):
-                labels = [span[0] for span in spans]
-                if len(spans) == 1:
-                    labels = year_ranges(period_text)[0]
-                by_target = {_period_key(label): ids for label, ids in targets}
-                ids = [by_target.get(_period_key(label), []) for label in labels]
-                series_by_period = dict(op_series)
+                # Стороны ищутся по ключам периодов (``_sided_series``), а не по тексту фразы:
+                # «Q3 2025» и «31.12.2025» - это ключи 2025Q3 и 2025.
                 occurrences = Counter(str(row.get("period_id")) for row in shown)
-                if (len(ids) == 2 and all(len(group) == 1 for group in ids)
-                        and (
-                            {group[0] for group in ids} == set(series_by_period)
-                            or role != "listed"
-                            and {group[0] for group in ids} <= set(series_by_period)
-                        )
-                        and all(occurrences[period] <= 1 for period in series_by_period)):
-                    keys = period_pair_order(role, [group[0] for group in ids])
-                    op_series = [(key, series_by_period[key]) for key in keys]
+                sided: list[tuple[str, Any]] = []
+                if any(occurrences[str(period)] > 1 for period, _ in op_series):
+                    sided = []
+                elif role == "listed":
+                    by_period = dict(op_series)
+                    sided = [(key, by_period[key])
+                             for key in period_pair_order(role, list(by_period))]
+                else:
+                    sided = _sided_series(op_series, role, spans)
+                if len(sided) == 2:
+                    op_series = sided
                 else:
                     logger.info("metric points skipped reason=period_roles metric=%s", metric)
                     op_series = []
@@ -1542,7 +1542,7 @@ def build_graph(
             else:
                 pair = _compare_section(
                     metric,
-                    period_text,
+                    sides_question(meaning, subjects),
                     targets=targets,
                     computed=computed,
                     shown=shown,
@@ -4404,7 +4404,7 @@ def build_graph(
             ranker is not None and not operation and plan.operations == [OP_CHANGE_NOUN]
             and len(rows) == 1
         ):
-            written = period_question(question, subjects)
+            written = sides_question(question, subjects)
             if compared_pair(written, period_spans(written))[0] != "listed":
                 choices = {k: OPERATION_CRITERIA[k] for k in (
                     "change", "change_percent", "ratio", "none",
@@ -4844,7 +4844,8 @@ def build_graph(
             if plan.operations:
                 # Таблица остаётся в порядке оси. Основание изменения задаёт порядок периодов в
                 # вопросе, как в сравнении показателя, у каждой прочитанной строки.
-                role, spans = compared_pair(period_text, period_spans(period_text))
+                sides = sides_question(question, subjects)
+                role, spans = compared_pair(sides, period_spans(sides))
                 operation_series = {
                     name: _sided_series(series, role, spans)
                     if role != "listed" or not (scope.excluded_keys or scope.note) else series
@@ -14055,6 +14056,14 @@ def _period_key(raw: str) -> str:
     return re.sub(r"[-_\s]", "", raw.casefold())
 
 
+def _span_period(phrase: str) -> str:
+    """Фраза периода как ключ: «Q3 2025» — 2025Q3, «на 31.12.2026» — 2026; иначе сама фраза."""
+    found = period_mentions(phrase)
+    if len(found) == 1 and found[0].key:
+        return found[0].key.removesuffix("-end")
+    return phrase
+
+
 def _sided_series(
     series: list[tuple[str, Any]], role: str, spans: list[tuple[str, int, int]],
 ) -> list[tuple[str, Any]]:
@@ -14069,7 +14078,7 @@ def _sided_series(
     observations = [{"period_id": period} for period in values]
     order: list[str] = []
     for phrase, _, _ in spans:
-        candidates = _periods_in_question(phrase, observations)
+        candidates = _periods_in_question(_span_period(phrase), observations)
         if len(candidates) != 1 or len(candidates[0][1]) != 1:
             order = []
             break
@@ -14699,15 +14708,13 @@ def _compare_section(
             [literals_calculation(keys)],
         )
     role, spans = compared_pair(question, period_spans(question))
-    if role != "listed":
-        by_label = {_period_key(label): str(row.get("period_id"))
-                    for (label, _), row in zip(named, picked, strict=True)}
-        written_keys = [by_label.get(_period_key(label), "") for label, _, _ in spans]
-        if len(written_keys) == 2 and set(written_keys) == set(keys):
-            keys = written_keys
-        else:
-            role = "unclear"  # стороны названы, но к ключам не привязались: не угадываем
-    ordered = period_pair_order(role, keys)
+    if role == "listed":
+        ordered = period_pair_order(role, keys)
+    else:
+        # Стороны - по ключам периодов, как у ряда строки; не привязались - не угадываем.
+        ordered = [key for key, _ in _sided_series([(key, key) for key in keys], role, spans)]
+        if len(ordered) != 2:
+            role, ordered = "unclear", []
     if not ordered:
         logger.info("compare period order outcome=unproved")
         return _compare_skipped(metric, "compare_sides", "Уточните базу и второй период.")

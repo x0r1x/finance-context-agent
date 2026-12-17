@@ -815,3 +815,28 @@ async def test_metric_points_follow_period_roles_not_wire_order(router, reverse,
     else:
         assert snap.values["satisfactory"] is True, snap.values["draft"]
         assert f"{delta} п.п." in snap.values["draft"]
+
+
+@pytest.mark.parametrize(("ids", "periods", "delta"), [
+    (("2024Q3", "2025Q3"), "Q3 2025 к Q3 2024", "+5.00"),
+    (("2024Q3", "2025Q3"), "Q3 2024 к Q3 2025", "-5.00"),
+    (("2025Q3", "2025Q4"), "Q4 2025 к Q3 2025", "+5.00"),
+])
+async def test_metric_points_find_a_quarter_or_a_half_by_its_key_not_its_wording(
+    ids, periods, delta,
+):
+    first, second = ids
+    analysis = _analysis([
+        _ratio(first, 0.51), _ratio(second, 0.56, cell_ids=["Outputs!V14", "Outputs!V22"]),
+    ])
+    analysis["citations"] = [
+        _citation("Outputs!U14", "51", first), _citation("Outputs!U22", "100", first),
+        _citation("Outputs!V14", "56", second), _citation("Outputs!V22", "100", second),
+    ]
+    parser = _book()
+    parser.axes = [{"id": "forecast", "grain": "quarter",
+                    "periods": [{"period_key": key} for key in ids]}]
+    graph = _graph(_fas(analysis).add_metric("dscr", unit="ratio"), _ranker(), parser=parser)
+    snap = await _turn(graph, f"На сколько процентных пунктов изменился DSCR {periods}?")
+    assert f"{delta} п.п." in snap.values["draft"], snap.values["draft"]
+    assert snap.values["satisfactory"] is True
