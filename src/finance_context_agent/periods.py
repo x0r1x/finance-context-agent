@@ -923,7 +923,7 @@ def period_spans(folded: str) -> list[tuple[str, int, int]]:
 _COMPARISON_NOUN = r"(?:сравнени|сопоставлени)"
 _COMPARISON_LINK = (
     rf"(?:по\s+{_COMPARISON_NOUN}ю|в\s+{_COMPARISON_NOUN}и)\s+со?"
-    r"|по\s+отношению\s+к|относительно"
+    r"|по\s+отношению\s+к|относительно|против"
 )
 # Слово сравнения между периодами есть, а роли не разобраны: порядок дат их не заменяет.
 _COMPARISON_MARK = re.compile(

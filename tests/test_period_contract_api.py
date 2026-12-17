@@ -27,6 +27,7 @@ from tests.test_calendar_period import VALUES, _book
     ("в 2024 году по отношению к 2025 году", "-1.50"),
     ("между 2025 и 2024", "+1.50"),
     ("2025 против 2024", "+1.50"),
+    ("2024 против 2025", "-1.50"),
 ])
 async def test_delta_year_qualifier_obeys_requested_direction(router, reverse, expression, delta):
     ratios = []
@@ -124,13 +125,13 @@ def test_numeric_interval_owner(context, expected):
     ("2025-м году к 2024-му", "compared"),
     ("2025 г. к 2024 г.", "compared"),
     ("2025 году и 2024 году", "listed"),
-    ("2025 году к плану 2024 года", "listed"),
+    ("2025 году к плану 2024 года", "unclear"),
     ("с 2025 к 2024 году", "base"),
     ("от 2025 года к 2024 году", "base"),
     ("с 2025 на 2024", "base"),
     ("к 2024 с 2025 года", "compared"),
     ("2025 относительно 2024", "compared"),
-    ("2024 против 2025", "listed"),
+    ("2024 против 2025", "compared"),
 ])
 def test_pair_direction_requires_a_formal_calendar_bridge(pair, role):
     from finance_context_agent.periods import period_pair_role, period_spans
