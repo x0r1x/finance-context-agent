@@ -87,9 +87,8 @@ from finance_context_agent.operations import (
     OP_RATIO,
     OP_SHARE,
     RolePlan,
+    change_outcome,
     operand_hints,
-    operation_outcome,
-    range_ends,
 )
 from finance_context_agent.parts import (
     BOOK_PROBLEMS,
@@ -1320,15 +1319,20 @@ def build_graph(
             calculations.append(literals_calculation([scope.note]))
         operation_items: list[dict[str, Any]] = []
         operations_required: list[dict[str, Any]] = []
-        if plan.operations:
+        unit_block = ""
+        if plan.operations or plan.aggregates or plan.condition is not None or compare:
+            unit_block = await _metric_unit_block(job_id, shown, analysis.get("citations"))
+        if unit_block:
+            said = f"{metric}: {unit_block}. Периоды между собой не сравниваю."
+            text += "\n\n" + said
+            calculations.append(literals_calculation([said]))
+            ask_gaps.append(f"metric_units_unproven:{metric}")
+        if plan.operations and not unit_block:
             # Операция над рядом показателя (изменение между двумя периодами): тот же расчёт, что
             # у строки; доля и разность двух показателей считаются путём строк.
             op_series, _op_reasons = _ask_series(rows, shown, targets, unconfirmed, metric)
-            op_series = (await _range_series(
-                question, period_text, plan.operations, {metric: op_series},
-            ))[metric]
-            done_op = operation_outcome(
-                plan.operations, [metric], {metric: op_series}, {}, _rounded_value
+            done_op = change_outcome(
+                period_text, plan.operations, [metric], {metric: op_series}, {}, _rounded_value
             )
             steps.extend(
                 tool_step("calculate", operation=kinds, operands=list(operands))
@@ -1344,10 +1348,10 @@ def build_graph(
             operations_required = _operation_plan_required(
                 done_op.operation_required, job_id, metric
             )
-        if plan.aggregates or (
+        if not unit_block and (plan.aggregates or (
             plan.condition is not None
             and (plan.condition.threshold or plan.limits is not None)
-        ):
+        )):
             series, reasons = _ask_series(rows, shown, targets, unconfirmed, metric)
             outcome = answer_ask(plan, metric, series, _rounded_value, reasons)
             if plan.condition is not None and outcome.checked:
@@ -1362,7 +1366,7 @@ def build_graph(
             ]
             ask_gaps.extend(outcome.gaps)
         why_gaps: list[str] = []
-        if compare:
+        if compare and not unit_block:
             # Имя открытой книги среди названных — не «другая» книга.
             others = list(
                 dict.fromkeys(
@@ -3665,6 +3669,55 @@ def build_graph(
             cut = cut or piece_cut
         return found, cut
 
+    async def _metric_unit_block(
+        job_id: str, shown: list[dict[str, Any]], citations: Any,
+    ) -> str:
+        """Почему периоды показателя нельзя сравнивать: единицы его ячеек разные или не видны.
+
+        Сервис анализа считает по приведённым числам и единиц периодов не сверяет. Смотрим сами
+        ячейки в книге; не прочитали - сравнения нет.
+        """
+        cells = {str(cell) for row in shown for cell in row.get("cell_ids") or []}
+        periods: dict[str, list[str]] = {}
+        cited: dict[str, list[dict[str, Any]]] = {}
+        for item in citations or []:
+            if str(item.get("cell_id")) in cells and item.get("row_key"):
+                cited.setdefault(str(item["row_key"]), []).append(item)
+                keys = periods.setdefault(str(item["row_key"]), [])
+                if (period := str(item.get("period_id") or "")) and period not in keys:
+                    keys.append(period)
+        logger.info("metric units rows=%d", len(periods))
+        try:
+            for row_key, keys in periods.items():
+                if len(keys) < 2:
+                    continue
+                items, cut = await _axis_periods(job_id, row_key, keys)
+                if cut or len(items) < len(keys):
+                    # Ячейки не прочитаны: шкалу периода видно по цитате - приведённое число
+                    # к исходному. Валюту так не проверить.
+                    factors = {
+                        Decimal(normalized) / Decimal(value)
+                        for item in cited[row_key]
+                        if (value := fold_decimal(item.get("value")))
+                        and (normalized := fold_decimal(item.get("normalized_value")))
+                        and Decimal(value)
+                    }
+                    logger.warning("metric units partly unseen cells=%d of=%d scales=%d",
+                                   len(items), len(keys), len(factors))
+                    if len(factors) > 1:
+                        return "шкала его ячеек разная по периодам"
+                    continue
+                _items, assumed, block = _one_scale(items)
+                if assumed:
+                    block = f"за {', '.join(assumed)} единица в книге не указана"
+                if block:
+                    logger.warning("metric units unproven periods=%d", len(keys))
+                    return block
+        except (ParserError, httpx.HTTPError) as exc:
+            logger.warning("metric units unread error=%s", type(exc).__name__)
+            return "единицы ячеек прочитать не удалось"
+        return ""
+
     async def _operand_roles(
         question: str,
         kinds: list[str],
@@ -4150,38 +4203,6 @@ def build_graph(
         return reply
 
 
-    async def _range_series(
-        question: str, period_text: str, kinds: list[str], series: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Ряды для изменения: концы промежутка, только если спрошен итог за весь срок.
-
-        «С 2019 по 2021» бывает и про каждый год: решает CLM, не уверена - ряд остаётся целым, и
-        ответ просит назвать два периода.
-        """
-        ends = {name: range_ends(period_text, kinds, values) for name, values in series.items()}
-        if ends == series or not any(ends.values()):
-            return ends
-        if ranker is None:
-            logger.warning("operation range outcome=undecided reason=no_model")
-            return series
-        try:
-            answers = await ranker.choose_many(
-                question, {_RANGE_CHANGE: (
-                    "Вопрос о росте по шагам или сразу за весь срок?", _RANGE_CHANGE_MENU,
-                )},
-            )
-        except ModelError as exc:
-            logger.warning("operation range outcome=undecided reason=%s", type(exc).__name__)
-            _note_clm_unavailable(_RANGE_CHANGE, exc)
-            return series
-        choice = answers.get(_RANGE_CHANGE)
-        decision = decide_margin(
-            choice.probabilities, set(_RANGE_CHANGE_MENU), menu_open=False, margins=margins
-        ) if choice is not None else {}
-        taken = decision.get("key") if decision.get("act") == "take" else ""
-        logger.info("operation range outcome=%s", taken or "undecided")
-        return ends if taken == "total" else series
-
     async def _read_row(
         rows: list[dict[str, Any]],
         messages: list[dict[str, Any]],
@@ -4317,6 +4338,7 @@ def build_graph(
         unit_by_row: dict[str, str] = {}
         # Периоды без единицы, которую расчёт взял у остальных периодов той же строки.
         scale_notes: list[str] = []
+        unit_gaps: list[str] = []
         subject_names: dict[str, str] = {}
         subject_sheets: dict[str, str] = {}
         subject_inputs: dict[str, dict[str, frozenset[str]]] = {}
@@ -4434,7 +4456,14 @@ def build_graph(
                         quarter_notes.append(f"{row_place}, {quarter}: нет данных.")
             if plan.aggregates or plan.condition is not None or plan.operations:
                 name = _subject_key(row, rows)
-                whole, unscaled = _one_scale(stamped)
+                whole, unscaled, unit_block = _one_scale(stamped)
+                if unit_block:
+                    logger.warning("row units unproven periods=%d", len(stamped))
+                    scale_notes.append(
+                        f"«{row_label}»: {unit_block}. Периоды между собой не сравниваю."
+                    )
+                    unit_gaps.append(f"row_units_unproven:{row_label}")
+                    whole = []
                 if unscaled:
                     logger.info("row scale assumed periods=%d", len(unscaled))
                     scale_notes.append(
@@ -4442,7 +4471,8 @@ def build_graph(
                         "книге не указана, взята как у остальных периодов строки "
                         f"({_series_unit(stamped)})."
                     )
-                series_by_row[name] = _row_series(whole, keys if _own_axis(row) else [])
+                if not unit_block:
+                    series_by_row[name] = _row_series(whole, keys if _own_axis(row) else [])
                 unit_by_row[name] = _series_unit(stamped)
                 label = str(row.get("label") or row_key)
                 subject_names[name] = name if " / " in name else label
@@ -4593,15 +4623,14 @@ def build_graph(
                     shown = f"{shown}\n\n{outcome.text}"
                     ask_calcs += [*outcome.calculations, literals_calculation(outcome.literals)]
                     ask_gaps += outcome.gaps
-            if plan.operations:
+            if plan.operations and (series_by_row or not unit_gaps):
                 # «Во сколько раз» у двух строк сравнивает строки, а не концы ряда.
                 of_rows = len(series_by_row) > 1 and OP_RATIO in plan.operations
-                done_op = operation_outcome(
+                done_op = change_outcome(
+                    "" if of_rows else period_text,
                     plan.operations,
-                    list(subject_names),
-                    series_by_row if of_rows else await _range_series(
-                        question, period_text, plan.operations, series_by_row,
-                    ),
+                    [name for name in subject_names if name in series_by_row],
+                    series_by_row,
                     unit_by_row,
                     _rounded_value,
                     roles=await _operand_roles(
@@ -4632,7 +4661,7 @@ def build_graph(
             if scale_notes:
                 shown = "\n\n".join([shown, *scale_notes])
                 ask_calcs.append(literals_calculation(scale_notes))
-            gaps: list[str] = [*scope.gaps, *quarter_gaps, *ask_gaps]
+            gaps: list[str] = [*scope.gaps, *quarter_gaps, *ask_gaps, *unit_gaps]
             if uncached_gap:
                 gaps.append(uncached_gap)
             if blank_gap:
@@ -4848,7 +4877,7 @@ def build_graph(
                 axes = await _book_axes(job_id)
                 period_keys = axis_keys(axes, [str(a) for a in row.get("axis_ids") or []])
                 items, _cut = await _axis_periods(job_id, row_key, period_keys)
-                if _one_scale(items)[1]:
+                if any(_one_scale(items)[1:]):
                     logger.info("condition threshold book empty kind=mixed_scale")
                     return "empty", None, label, "у части её периодов не указана единица"
                 limits = {
@@ -10637,13 +10666,6 @@ def build_graph(
     return builder.compile(checkpointer=checkpointer)
 
 
-_RANGE_CHANGE = "range_change"
-_RANGE_CHANGE_MENU = {
-    "steps": "По шагам: год к году, ежегодно, каждый год, к предыдущему году.",
-    "total": "Сразу за весь срок: с первого года по последний.",
-}
-
-
 _CLM_FAILURES: ContextVar[list[str] | None] = ContextVar("clm_failures", default=None)
 
 
@@ -12775,27 +12797,58 @@ def _row_series(
     return [(period, found.get(period)) for period in ordered]
 
 
-def _one_scale(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
-    """Ряд в одной шкале и периоды, где её не было: в книге у части ячеек строки нет единицы.
+def _one_scale(
+    items: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str], str]:
+    """Ряд в одной шкале, периоды, где её не было, и причина, по которой ряд сравнивать нельзя.
 
-    ``normalized_value`` такой ячейки - голое число, у соседних оно уже умножено на тысячу: рост
-    между ними вышел бы в тысячу раз больше. Шкалы известных ячеек разные - ряд не меняется.
+    ``scale_factor`` нет - единицы в книге не нашли: ``normalized_value`` там голое число, а у
+    соседних оно уже умножено на тысячу. Шкалу соседей берём, только если её подтверждает
+    величина самих чисел; иначе это догадка, и расчёта между периодами нет. Разные валюты
+    несравнимы при любой шкале.
     """
     valued = [item for item in items if not _observation_blank(item)]
-    known = {item["scale_factor"] for item in valued if item.get("scale_factor")}
+    currencies = {str((item.get("unit") or {}).get("currency") or "") for item in valued} - {""}
+    if len(currencies) > 1:
+        return items, [], f"значения в разных валютах ({', '.join(sorted(currencies))})"
+    known = [item for item in valued if item.get("scale_factor")]
     bare = [
         item for item in valued
         if not item.get("scale_factor") and fold_decimal(item.get("value")) is not None
     ]
-    if len(known) != 1 or known == {1} or not bare:
-        return items, []
-    factor = Decimal(str(next(iter(known))))
+    if not known or not bare:
+        return items, [], ""
+    periods = [str(item.get("period_id")) for item in bare]
+    factors = {item["scale_factor"] for item in known}
+    factor = next(iter(factors))
+    if len(factors) > 1 or not _same_magnitude(bare, known, factor):
+        return items, [], (
+            f"за {', '.join(periods)} единица в книге не указана, и из остальных периодов её "
+            "не вывести"
+        )
+    if factor == 1:
+        return items, [], ""
     marked = {id(item) for item in bare}
     return [
-        {**item, "normalized_value": str(Decimal(fold_decimal(item["value"])) * factor)}
+        {**item, "normalized_value": str(Decimal(fold_decimal(item["value"])) * Decimal(factor))}
         if id(item) in marked else item
         for item in items
-    ], [str(item.get("period_id")) for item in bare]
+    ], periods, ""
+
+
+def _same_magnitude(
+    bare: list[dict[str, Any]], known: list[dict[str, Any]], factor: int,
+) -> bool:
+    """Числа без единицы ближе к числам соседей как есть, чем через множитель шкалы."""
+    sizes = [abs(Decimal(n)) for item in known if (n := fold_decimal(item.get("value")))]
+    sizes = [size for size in sizes if size]
+    # Граница - посередине между «та же шкала» и «шкала в factor раз другая» (у рублей - тысяча).
+    border = Decimal(factor if factor > 1 else 1000).sqrt()
+    return all(
+        not (own := abs(Decimal(fold_decimal(item["value"]))))
+        or any(size / border < own < size * border for size in sizes)
+        for item in bare
+    )
 
 
 def _series_unit(items: list[dict[str, Any]]) -> str:

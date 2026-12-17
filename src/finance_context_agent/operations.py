@@ -22,6 +22,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
+from itertools import pairwise
 from typing import Any
 
 from finance_context_agent.aggregates import CALC_CAP, Outcome, Series, _decimal, _record
@@ -419,14 +420,15 @@ def _fail(out: Outcome, text: str, gap: str, *, literals: list[str] | None = Non
 
 
 _CHANGE_KINDS = frozenset({OP_CHANGE, OP_CHANGE_PERCENT, OP_RATIO})
-# shortcut: узкий список слов; другие слова о каждом шаге дадут изменение за весь срок.
+# shortcut: узкий список слов. Другие слова о каждом шаге не теряют шагов: они посчитаны всегда,
+# но пустой год между концами тогда не станет пробелом ответа.
 _EACH_STEP = re.compile(r"(?<!\w)(?:кажд|ежегодн|по\s+годам|год\s+к\s+году)", re.IGNORECASE)
 
 
 def range_ends(question: str, kinds: list[str], series: Series) -> Series:
     """«На сколько вырос с 2019 по 2021»: концы названного промежутка - те самые два периода.
 
-    Ряд не меняется, если промежуток не один, просят каждый шаг или конца в ряду нет.
+    Ряд не меняется, если промежуток не один или конца в ряду нет.
     """
     years, bad = year_ranges(question)
     spans = period_spans(question)
@@ -443,7 +445,6 @@ def range_ends(question: str, kinds: list[str], series: Series) -> Series:
     if (
         len(series) <= _TWO_PERIODS or bad or len(years) < _TWO_PERIODS
         or len(spans) != 1 or not set(kinds) <= _CHANGE_KINDS
-        or _EACH_STEP.search(question)
     ):
         return series
     ends = sorted(item for item in series if item[0] in (years[0], years[-1]))
@@ -453,6 +454,50 @@ def range_ends(question: str, kinds: list[str], series: Series) -> Series:
         return series
     logger.info("operation range ends_of=%d", len(series))
     return ends
+
+
+def change_outcome(
+    question: str,
+    kinds: list[str],
+    names: list[str],
+    series: dict[str, Series],
+    units: dict[str, str],
+    rounded: Rounded,
+    **options: Any,
+) -> Outcome:
+    """Операции над рядами; изменение за промежуток лет - за весь срок и по каждому его году.
+
+    «С 2019 по 2021» бывает вопросом и про итог, и про каждый год. Ответ называет оба числа с их
+    годами и не выбирает за человека. Пробел в середине промежутка мешает ответу, только если
+    шаги названы прямо («за каждый год»).
+    """
+    ends = {name: range_ends(question, kinds, values) for name, values in series.items()}
+    out = operation_outcome(kinds, names, ends, units, rounded, **options)
+    each = bool(_EACH_STEP.search(question))
+    years = year_ranges(question)[0]
+    lines: list[str] = []
+    for name in names:
+        if not ends.get(name) or ends[name] == series[name]:
+            continue
+        values = dict(series[name])
+        for pair in pairwise(years):
+            step = operation_outcome(
+                kinds, [name], {name: [(year, values.get(year)) for year in pair]}, units, rounded,
+                **options,
+            )
+            lines.append(step.text)
+            out.calculations.extend(step.calculations)
+            out.literals.extend(step.literals)
+            if step.gaps:
+                logger.warning("operation step not_computed gaps=%d asked=%s", len(step.gaps), each)
+            if each:
+                out.gaps.extend(gap for gap in step.gaps if gap not in out.gaps)
+                out.operation_facts.extend(step.operation_facts)
+                out.operation_required.extend(step.operation_required)
+    if lines:
+        out.text = "\n".join([out.text, "По годам:", *lines])
+        logger.info("operation range steps=%d asked=%s", len(lines), each)
+    return out
 
 
 def _change(

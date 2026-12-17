@@ -179,40 +179,45 @@ async def test_an_empty_value_is_named_not_computed():
     assert snap.values["gaps"] == ["operation_value_missing:2023"]
 
 
-@pytest.mark.parametrize(("question", "shown"), [
-    ("На сколько выросла Маржа по сегменту B с 2022 по 2024?", "+30.00"),
-    ("На сколько процентов выросла Маржа по сегменту B за 2022-2024?", "+30.00%"),
-    ("На сколько выросла Маржа по сегменту B в 2022, 2023 и 2024?", ""),
-    ("На сколько выросла Маржа по сегменту B за каждый год с 2022 по 2024?", ""),
-])
-async def test_the_ends_of_a_named_range_are_the_two_periods(question, shown):
-    parser = _book(
+def _three_years(middle="90"):
+    return _book(
         [_row("m", "Маржа по сегменту B")],
-        {"m": _obs("m", [("2022", "100"), ("2023", "90"), ("2024", "130")])},
+        {"m": _obs("m", [("2022", "100"), ("2023", middle), ("2024", "130")])},
     )
-    ranker = _ranker(("values", VALUES))
-    if shown:
-        ranker.push_answers({"range_change": ("total", {"total": 0.95})})
-    snap = await _turn(_graph(parser, ScriptedModel(), ranker), question)
-    assert snap.values["gaps"] == ([] if shown else ["operation_periods:3"])
-    assert shown in snap.values["draft"]
 
 
-@pytest.mark.parametrize("answer", [
-    ("steps", {"steps": 0.95}), ("total", {"total": 0.5, "steps": 0.49}),
+@pytest.mark.parametrize("words", [
+    "выросла Маржа по сегменту B с 2022 по 2024", "выросла Маржа по сегменту B за 2022-2024",
+    "росла Маржа по сегменту B год за годом с 2022 по 2024",
+    "росла Маржа по сегменту B за каждый год с 2022 по 2024",
 ])
-async def test_steps_asked_in_other_words_never_become_one_total(answer):
-    parser = _book(
-        [_row("m", "Маржа по сегменту B")],
-        {"m": _obs("m", [("2022", "100"), ("2023", "90"), ("2024", "130")])},
+async def test_a_named_range_gives_the_whole_change_and_every_year(words):
+    """Итог и шаги названы рядом: вопрос о каждом годе не получает один общий процент."""
+    snap, ranker = await _ask(_three_years(), f"На сколько процентов {words}?")
+    draft = snap.values["draft"]
+    assert snap.values["satisfactory"] and not snap.values["gaps"], draft
+    total, steps = draft.split("По годам:")
+    assert "с 2022 по 2024 изменение в процентах +30.00%" in total
+    assert "с 2022 по 2023 изменение в процентах -10.00%" in steps
+    assert "с 2023 по 2024 изменение в процентах +44.44%" in steps
+
+
+async def test_listed_years_are_not_a_range():
+    snap, _ = await _ask(
+        _three_years(), "На сколько выросла Маржа по сегменту B в 2022, 2023 и 2024?",
     )
-    ranker = _ranker(("values", VALUES)).push_answers({"range_change": answer})
-    snap = await _turn(
-        _graph(parser, ScriptedModel(), ranker),
-        "На сколько процентов росла Маржа по сегменту B от года к году с 2022 по 2024?",
-    )
-    assert "+30.00%" not in snap.values["draft"]
     assert snap.values["gaps"] == ["operation_periods:3"]
+
+
+@pytest.mark.parametrize(("words", "whole"), [("", True), ("за каждый год ", False)])
+async def test_an_empty_year_inside_the_range_is_a_gap_only_for_the_steps(words, whole):
+    snap, _ = await _ask(
+        _three_years(""),
+        f"На сколько процентов выросла Маржа по сегменту B {words}с 2022 по 2024?",
+    )
+    draft = snap.values["draft"]
+    assert "+30.00%" in draft and "нет значения за 2023" in draft, draft
+    assert ("operation_value_missing:2023" not in snap.values["gaps"]) is whole
 
 
 async def test_two_yearly_steps_are_not_the_change_between_the_named_years():
@@ -390,11 +395,21 @@ async def test_an_operation_word_in_the_row_label_is_a_row_not_an_operation():
 
 
 async def test_a_metric_with_a_growth_word_gets_the_change_not_only_the_table():
-    from tests.test_compare_periods import _ask as ask_metric
     from tests.test_compare_periods import _fas, _then_compare
+    from tests.test_compare_periods import _graph as metric_graph
+    from tests.test_metric_turn import _turn as metric_turn
 
-    snap = await ask_metric(
-        _fas(), "На сколько процентов вырос DSCR с 2026 по 2027?", _then_compare(then="")
+    # Ячейки входов в книге: единицы периодов проверяются до расчёта.
+    parser = FakeParser()
+    for number in (1, 2):
+        key = f"Model|{number}|Model!r1"
+        parser.observations["job-1", key] = [
+            observation(key, period, str(100 * number), f"{column}{number}")
+            for period, column in (("2026", "C"), ("2027", "D"))
+        ]
+    snap = await metric_turn(
+        metric_graph(_then_compare(then=""), _fas(), parser=parser),
+        "На сколько процентов вырос DSCR с 2026 по 2027?",
     )
     text = snap.values["draft"]
     assert "изменение в процентах +25.00%" in text

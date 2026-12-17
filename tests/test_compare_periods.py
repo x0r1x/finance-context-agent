@@ -94,8 +94,9 @@ def _graph(
     model: ScriptedModel | None = None,
     *,
     lock_ttl_sec: int = 900,
+    parser: FakeParser | None = None,
 ):
-    parser = FakeParser()
+    parser = parser or FakeParser()
     parser.rows[JOB] = [catalog_row("traffic", "Traffic Evolution")]
     return build_graph(
         parser,
