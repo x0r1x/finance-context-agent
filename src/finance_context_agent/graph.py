@@ -191,6 +191,7 @@ from finance_context_agent.periods import (
     exclusion_spans,
     expand_quarter_series,
     narrow_period_focus,
+    part_of_year_named,
     period_mentions,
     period_pair_role,
     period_spans,
@@ -317,7 +318,6 @@ from finance_context_agent.row_windows import (
     complete_sum,
     row_formula_terms,
     row_window,
-    unique_quarter_place,
     window_label,
     window_points,
 )
@@ -4174,7 +4174,8 @@ def build_graph(
         window = ""
         if annual:
             year = annual[0]
-            if len(keys) != 1:
+            if len(keys) != 1 or part_of_year_named(written):
+                logger.info("row year window outcome=unsupported years=%d", len(keys))
                 window = "unsupported"
         else:
             for (first, _, end), (last, last_start, _) in zip(spans[:-1], spans[1:], strict=True):
@@ -6460,20 +6461,9 @@ def build_graph(
                 or ("!" in question and _CELL_REF.search(question))
             )
             slices: dict[str, tuple[list[dict[str, Any]], bool]] = {}
-            quarter_keys = tuple(state.get("_quarter_series_keys") or ())
-            if quarter_keys and not pins_source and len({_row_scenarios(r) for r in matched}) != 1:
-                logger.info("row quarter place skipped reason=scenario_mismatch")
-            elif quarter_keys and not pins_source:
-                try:
-                    place = unique_quarter_place(matched, await _book_axes(job_id), quarter_keys)
-                except (ParserError, httpx.HTTPError, ValueError) as exc:
-                    logger.warning("row quarter place failed type=%s", type(exc).__name__)
-                else:
-                    if place is not None:
-                        matched = [place]
-                        logger.info("row quarter place outcome=unique_axis periods=4")
-                    else:
-                        logger.info("row quarter place outcome=not_unique")
+            # Кварталы есть только у одной строки - это не доказывает, что спрошена она: другая
+            # может быть отдельной отчётностью, а эта консолидированной. Решает человек в меню.
+            quarters = bool(state.get("_quarter_series_keys")) and not pins_source
             if not pins_source and len(matched) > 1 and (found_via == "meaning" or compared):
                 matched = await _verified_row_place(question, matched, job_id, slices)
             if len(_row_places(matched)) > 1:
@@ -6500,7 +6490,10 @@ def build_graph(
                             matched = ordered
                 if reason:
                     logger.info("row sources proof outcome=unresolved reason=%s", reason)
-                if not agreed and (strict_places or (compared and not pins_source) or reason):
+                if not agreed and (
+                    strict_places or quarters or (compared and not pins_source) or reason
+                ):
+                    logger.info("row places ask quarters=%s", quarters)
                     return _places_ask(
                         matched, "ask" if found_via == "menu" else "sure", state, messages,
                         question=question, steps=steps,
