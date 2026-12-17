@@ -233,6 +233,25 @@ async def test_a_second_row_named_in_another_case_is_not_lost(verdict, both):
     assert "100" in snap.values["draft"] and "55" not in snap.values["draft"]
 
 
+async def test_a_silent_model_is_asked_once_and_every_named_row_stays(caplog):
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка"), _row("k", "Выручка")],
+        {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")]),
+         "k": _obs("k", [("2022", "55")])},
+    )
+    ranker = _ranker().fail()
+    ranker.push("values", VALUES)
+    with caplog.at_level(logging.WARNING):
+        snap = await _turn(
+            _graph(parser, ScriptedModel(), ranker),
+            "Покажи Маржа по сегменту B, складскую наценку и выручку в 2022",
+        )
+    assert all(value in snap.values["draft"] for value in ("100", "77", "55"))
+    assert sum("also_named" in (call.get("questions") or {}) for call in ranker.calls) <= 1
+    assert "row also named undecided=2 kept=yes no_model=True" in caplog.text
+    assert ranker.unused() == []
+
+
 async def test_a_noun_form_over_two_periods_is_a_change_and_over_many_is_a_plain_series():
     snap, _ = await _ask(_segment_book(), "Рост Маржа по сегменту B с 2022 по 2023")
     assert "+25.00" in snap.values["draft"]

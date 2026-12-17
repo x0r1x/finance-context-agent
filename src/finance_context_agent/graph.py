@@ -5168,6 +5168,11 @@ def build_graph(
                 also = await _also_named(
                     find_text, catalog, by_meaning, roles,
                 ) if outcome == "sure" else []
+                if also and len(_row_places(by_meaning)) > 1:
+                    # Меню мест потеряло бы вторую строку: показываем все места с их подписями.
+                    logger.warning("row places shown=%d reason=second_row", len(
+                        _row_places(by_meaning)
+                    ))
                 if outcome == "sure" and not also and len(_row_places(by_meaning)) > 1:
                     year, _ = await _annual_quarter_year(
                         question, by_meaning, job_id, _route_operation(state),
@@ -5887,11 +5892,14 @@ def build_graph(
         ]
         labels = list(dict.fromkeys(str(row["label"]) for row in extra))
         unsure = 0
+        failed = ranker is None
         for at, label in enumerate(labels):
             state = f"{question}\nСтрока книги: «{label.strip()}»."
             verdict = await _closed_choice(
                 _ALSO_NAMED, state, _ALSO_NAMED_MENU,
-            ) if ranker is not None and at < _ALSO_NAMED_CHECKS else ""
+            ) if not failed and at < _ALSO_NAMED_CHECKS else ""
+            # Модель не ответила: следующий кандидат ждал бы тот же таймаут.
+            failed = failed or verdict is None
             unsure += not verdict
             own = [row for row in extra if str(row["label"]) == label]
             # Названный раздел или лист сужает строку так же, как при точной подписи.
@@ -5903,19 +5911,22 @@ def build_graph(
                 or verdict != "no" and (not narrowed or str(row.get("row_key")) in narrowed)
             ]
         if unsure:
-            logger.warning("row also named undecided=%d kept=yes", unsure)
+            logger.warning(
+                "row also named undecided=%d kept=yes no_model=%s over_limit=%d",
+                unsure, failed, max(0, len(labels) - _ALSO_NAMED_CHECKS),
+            )
         logger.info("row also named candidates=%d kept=%d", len(labels), len(
             {str(row["label"]) for row in extra}
         ))
         return extra
 
-    async def _closed_choice(slot: str, state: str, menu: dict[str, str]) -> str:
-        """Ключ уверенного выбора CLM в одном закрытом меню; иначе пусто, причина в логе."""
+    async def _closed_choice(slot: str, state: str, menu: dict[str, str]) -> str | None:
+        """Ключ уверенного выбора CLM; не уверена - пусто, не ответила - ``None``."""
         try:
             answers = await ranker.choose_many(state, {slot: ("Что верно для вопроса?", menu)})
         except ModelError as exc:
             _note_clm_unavailable(slot, exc)
-            return ""
+            return None
         choice = answers.get(slot)
         decision = decide_margin(
             choice.probabilities, set(menu), menu_open=False, margins=margins
