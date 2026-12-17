@@ -28,6 +28,7 @@ from tests.test_calendar_period import VALUES, _book
     ("между 2025 и 2024", "+1.50"),
     ("2025 против 2024", "+1.50"),
     ("2024 против 2025", "-1.50"),
+    ("в 2024 к 2025, и покажи значение за 2025", "-1.50"),
 ])
 async def test_delta_year_qualifier_obeys_requested_direction(router, reverse, expression, delta):
     ratios = []
