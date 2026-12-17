@@ -190,9 +190,40 @@ async def test_the_ends_of_a_named_range_are_the_two_periods(question, shown):
         [_row("m", "Маржа по сегменту B")],
         {"m": _obs("m", [("2022", "100"), ("2023", "90"), ("2024", "130")])},
     )
-    snap, _ = await _ask(parser, question)
+    ranker = _ranker(("values", VALUES))
+    if shown:
+        ranker.push_answers({"range_change": ("total", {"total": 0.95})})
+    snap = await _turn(_graph(parser, ScriptedModel(), ranker), question)
     assert snap.values["gaps"] == ([] if shown else ["operation_periods:3"])
     assert shown in snap.values["draft"]
+
+
+@pytest.mark.parametrize("answer", [
+    ("steps", {"steps": 0.95}), ("total", {"total": 0.5, "steps": 0.49}),
+])
+async def test_steps_asked_in_other_words_never_become_one_total(answer):
+    parser = _book(
+        [_row("m", "Маржа по сегменту B")],
+        {"m": _obs("m", [("2022", "100"), ("2023", "90"), ("2024", "130")])},
+    )
+    ranker = _ranker(("values", VALUES)).push_answers({"range_change": answer})
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "На сколько процентов росла Маржа по сегменту B от года к году с 2022 по 2024?",
+    )
+    assert "+30.00%" not in snap.values["draft"]
+    assert snap.values["gaps"] == ["operation_periods:3"]
+
+
+async def test_two_yearly_steps_are_not_the_change_between_the_named_years():
+    parser = _book(
+        [_row("m", "Маржа по сегменту B")],
+        {"m": _obs("m", [("2023", "100"), ("2024", "130")])},
+    )
+    snap, _ = await _ask(
+        parser, "На сколько процентов росла Маржа по сегменту B в 2023 и в 2024 год к году?",
+    )
+    assert "+30.00%" not in snap.values["draft"] and snap.values["gaps"]
 
 
 async def test_a_named_section_narrows_the_second_row_too():
@@ -238,6 +269,50 @@ async def test_a_second_row_named_in_another_case_is_not_lost(verdict, both):
     )
     assert ("77" in snap.values["draft"]) is both
     assert "100" in snap.values["draft"] and "55" not in snap.values["draft"]
+
+
+@pytest.mark.parametrize("asked", ["Транш 2412", "транш 2412"])
+def test_a_number_in_a_label_is_a_name_not_an_ending(asked):
+    rows = [_row("m", "Маржа"), _row("t", "Транш 2411")]
+    assert rows_in_other_case(f"Маржа и {asked} за 2022", rows, rows[:1]) == []
+
+
+async def test_a_list_marker_does_not_make_the_same_label_a_second_row():
+    parser = _book([_row("m", "Складская наценка"), _row("n", "– Складская наценка")],
+                   {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")])})
+    snap, _ = await _ask(parser, "Складская наценка за 2022")
+    assert "Возможно, спрошено" not in snap.values["draft"]
+
+
+async def test_an_undecided_row_is_named_in_the_answer_without_its_number():
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка")],
+        {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")])},
+    )
+    ranker = _ranker().push_answers({"also_named": ("no", {"yes": 0.49, "no": 0.51})})
+    ranker.push("values", VALUES)
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "Покажи Маржа по сегменту B в 2022, складскую наценку не показывай",
+    )
+    draft = snap.values["draft"]
+    assert "100" in draft and "77" not in draft and "«Складская наценка»" in draft
+    assert snap.values["gaps"] == ["rows_not_shown:Складская наценка"]
+
+
+async def test_an_undecided_row_is_named_when_the_turn_ends_before_the_table():
+    parser = _book([_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка")],
+                   {"n": _obs("n", [("2022", "77")])})
+    ranker = _ranker().push_answers({"also_named": ("no", {"yes": 0.49, "no": 0.51})})
+    ranker.push("values", VALUES)
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "Покажи Маржа по сегменту B в 2022, складскую наценку не показывай",
+    )
+    assert "«Складская наценка»" in snap.values["draft"] and "77" not in snap.values["draft"]
+    assert snap.values["gaps"] == [
+        "row_empty", "rows_not_shown:Складская наценка",
+    ]
 
 
 async def test_a_noun_form_over_two_periods_is_a_change_and_over_many_is_a_plain_series():

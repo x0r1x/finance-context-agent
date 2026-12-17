@@ -647,6 +647,24 @@ def blank_quarter_lists(text: str) -> str:
     return text
 
 
+def part_of_year_named(text: str) -> bool:
+    """Рядом с годом названы квартал, полугодие или месяц без года: спрошен не весь год.
+
+    Итог за все двенадцать месяцев на такой вопрос - не ответ. Исключения («кроме Q3») ловит
+    ``exclusion_spans``: ``period_question`` убирает их из текста раньше.
+    «4 кварталов» и «за 4 квартала» - количество, день месяца - дата на конец периода.
+    """
+    quarters = any(
+        not _is_quarter_count(match)
+        and not (match["end"] == "ов" and re.fullmatch(r"\d+", match["list"]))
+        for match in _YEARLESS_QUARTER.finditer(text)
+    )
+    return (
+        quarters or any(not match["day"] for match in _MONTH_LIST.finditer(text))
+        or bool(re.search(r"(?<!\w)(?:полугоди\w*|h[12](?!\w))", text, re.IGNORECASE))
+    )
+
+
 def excluded_phrases(text: str) -> list[str]:
     """Исключения из периода («без 3 квартала», «кроме первого полугодия»): их доли не спрошены."""
     return [text[start:end] for start, end in exclusion_spans(text)]
@@ -1000,7 +1018,7 @@ _YEAR_UNIT = r"(?:год(?:а|у|е|ом|ы|ов)?|гг?\.?)"
 _COMPARISON_NOUN = r"(?:сравнени|сопоставлени)"
 _COMPARISON_LINK = (
     rf"(?:по\s+{_COMPARISON_NOUN}ю|в\s+{_COMPARISON_NOUN}и)\s+со?"
-    r"|по\s+отношению\s+к|относительно"
+    r"|по\s+отношению\s+к|относительно|против"
 )
 # Слово сравнения между периодами есть, а роли не разобраны: порядок дат их не заменяет.
 _COMPARISON_MARK = re.compile(

@@ -8,7 +8,6 @@ from langgraph.types import Command
 from finance_context_agent.clients.ranker import Choice
 from finance_context_agent.coefficient_rows import families
 from finance_context_agent.periods import expand_quarter_series
-from finance_context_agent.row_windows import unique_quarter_place
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import run_config
 from tests.fakes import FakeParser, ScriptedModel, catalog_row, observation
@@ -181,7 +180,8 @@ class RawRowRanker(Choices):
 @pytest.mark.parametrize(("asked", "expected"), [
     ("за 2037Q1 и 2037Q2 на листе Груз", {"C4", "D4"}),
     ("по кварталам 2037 на листе Груз", {"C4", "D4", "E4", "F4"}),
-    ("по кварталам 2037", {"C4", "D4", "E4", "F4"}),
+    # Кварталы есть только на одном листе, но это не доказывает, что нужен он: спрашиваем место.
+    ("по кварталам 2037", None),
 ])
 async def test_dimensional_acronym_does_not_enter_coefficient_menu(router, asked, expected):
     p = FakeParser()
@@ -212,6 +212,9 @@ async def test_dimensional_acronym_does_not_enter_coefficient_menu(router, asked
     g = _graph(p, ScriptedModel(), ranker, Settings(router_enabled=router))
     out = (await _turn(g, f"Покажи WPC {asked}")).values
     assert not ranker.series_seen
+    if expected is None:
+        assert out["gaps"] == ["row_places"] and not out["citations"]
+        return
     assert out["satisfactory"] and not out["gaps"]
     assert {c["cell"].split("!")[-1] for c in out["citations"]} == expected
     assert "998" not in out["draft"]
@@ -222,21 +225,6 @@ async def test_dimensional_acronym_does_not_enter_coefficient_menu(router, asked
 ])
 def test_quarter_breakdown_does_not_replace_other_period_intents(text):
     assert expand_quarter_series(text) == text
-
-
-@pytest.mark.parametrize("other", ["year", "partial", "duplicate", "unknown"])
-def test_only_structurally_excluded_places_leave_a_unique_quarter_source(other):
-    keys = tuple(f"2037Q{k}" for k in range(1, 5))
-    a = {"row_key": "a", "sheet": "Груз", "axis_ids": ["one"]}
-    b = {"row_key": "b", "sheet": "Отчёт", "axis_ids": ["two"]}
-    axes = [{"id": "one", "sheet": "Груз", "grain": "quarter",
-             "periods": [{"period_key": p} for p in keys]}]
-    if other != "unknown":
-        points = {"year": ["2037"], "partial": keys[:2], "duplicate": keys}[other]
-        axes.append({"id": "two", "sheet": "Отчёт",
-                     "grain": "year" if other == "year" else "quarter",
-                     "periods": [{"period_key": p} for p in points]})
-    assert unique_quarter_place([a, b], axes, keys) == (a if other == "year" else None)
 
 
 def test_swapped_payments_are_not_a_distinct_definition():

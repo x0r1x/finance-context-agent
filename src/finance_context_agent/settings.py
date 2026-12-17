@@ -319,9 +319,6 @@ class Settings(BaseSettings):
         # Потолок рассчитан на RANKER_TIMEOUT_SEC=60 и растёт вместе с ним: CLM бывает медленной.
         return max(min(50.0, self.ranker_timeout_sec), self.ranker_timeout_sec * 5 / 6)
 
-    def reference_parts_worst(self) -> float:
-        return self.compare_books_worst(0) + 4 * self.reference_part_timeout()
-
     def compare_books_limit(self, *, catalog_cold: bool = True, router_steps: int = 2) -> int:
         """Действующий лимит других книг: наибольшее n до ``compare_books_max``, при котором
         худший случай короче блокировки чата. 0 — сравнение книг выключено."""

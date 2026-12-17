@@ -205,6 +205,7 @@ from finance_context_agent.periods import (
     exclusion_spans,
     expand_quarter_series,
     narrow_period_focus,
+    part_of_year_named,
     period_mentions,
     period_pair_order,
     period_pair_role,
@@ -336,7 +337,6 @@ from finance_context_agent.row_windows import (
     complete_sum,
     row_formula_terms,
     row_window,
-    unique_quarter_place,
     window_label,
     window_points,
 )
@@ -1503,7 +1503,9 @@ def build_graph(
                     logger.info("metric points skipped reason=period_roles metric=%s", metric)
                     op_series = []
             else:
-                op_series = range_ends(period_text, plan.operations, op_series)
+                op_series = (await _range_series(
+                    question, period_text, plan.operations, {metric: op_series},
+                ))[metric]
             done_op = operation_outcome(
                 plan.operations, [metric], {metric: op_series}, {}, _rounded_value,
                 points_units={metric: points_unit},
@@ -4220,7 +4222,8 @@ def build_graph(
         window = ""
         if annual:
             year = annual[0]
-            if len(keys) != 1:
+            if len(keys) != 1 or part_of_year_named(written):
+                logger.info("row year window outcome=unsupported years=%d", len(keys))
                 window = "unsupported"
         else:
             for (first, _, end), (last, last_start, _) in zip(spans[:-1], spans[1:], strict=True):
@@ -4394,6 +4397,38 @@ def build_graph(
         )
         return reply
 
+
+    async def _range_series(
+        question: str, period_text: str, kinds: list[str], series: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Ряды для изменения: концы промежутка, только если спрошен итог за весь срок.
+
+        «С 2019 по 2021» бывает и про каждый год: решает CLM, не уверена - ряд остаётся целым, и
+        ответ просит назвать два периода.
+        """
+        ends = {name: range_ends(period_text, kinds, values) for name, values in series.items()}
+        if ends == series or not any(ends.values()):
+            return ends
+        if ranker is None:
+            logger.warning("operation range outcome=undecided reason=no_model")
+            return series
+        try:
+            answers = await ranker.choose_many(
+                question, {_RANGE_CHANGE: (
+                    "Вопрос о росте по шагам или сразу за весь срок?", _RANGE_CHANGE_MENU,
+                )},
+            )
+        except ModelError as exc:
+            logger.warning("operation range outcome=undecided reason=%s", type(exc).__name__)
+            _note_clm_unavailable(_RANGE_CHANGE, exc)
+            return series
+        choice = answers.get(_RANGE_CHANGE)
+        decision = decide_margin(
+            choice.probabilities, set(_RANGE_CHANGE_MENU), menu_open=False, margins=margins
+        ) if choice is not None else {}
+        taken = decision.get("key") if decision.get("act") == "take" else ""
+        logger.info("operation range outcome=%s", taken or "undecided")
+        return ends if taken == "total" else series
 
     async def _read_row(
         rows: list[dict[str, Any]],
@@ -5031,7 +5066,9 @@ def build_graph(
             ask_calcs: list[dict[str, Any]] = (
                 [literals_calculation(quarter_notes)] if quarter_notes else []
             )
-            ask_gaps = list(failed_window_gaps)
+            ask_gaps = [
+                *failed_window_gaps,
+            ]
             if failed_window_note:
                 shown = f"{shown}\n\n{failed_window_note}"
             for label, quantities in quantities_by_row.items():
@@ -5063,13 +5100,14 @@ def build_graph(
             if plan.operations:
                 operation_series = series_by_row if (
                     len(series_by_row) > 1 and OP_RATIO in plan.operations
-                ) else {
-                    name: range_ends(period_text, plan.operations, values)
-                    for name, values in series_by_row.items()
-                }
+                ) else await _range_series(
+                    question, period_text, plan.operations, series_by_row,
+                )
                 # Таблица остаётся в порядке оси. Для явно названной пары основание задаёт
                 # порядок периодов в вопросе, как в сравнении показателя.
-                if len(series_by_row) == 1 and not (scope.excluded_keys or scope.note):
+                if len(series_by_row) == 1 and any(operation_series.values()) and not (
+                    scope.excluded_keys or scope.note
+                ):
                     name, series = next(iter(series_by_row.items()))
                     values = dict(series)
                     observations = [{"period_id": period} for period in values]
@@ -6099,6 +6137,25 @@ def build_graph(
 
 
     async def _row_turn(
+        state: dict[str, Any], messages: list[dict[str, Any]], **options: Any,
+    ) -> dict[str, Any] | None:
+        """Ход строки книги; неподтверждённая вторая строка названа на любом его выходе."""
+        unsure: list[str] = []
+        out = await _row_turn_found({**state, "_unsure_rows": unsure}, messages, **options)
+        if not unsure or out is None or out.get("row_not_found"):
+            return out
+        shown = unsure[:_ALSO_NAMED_CHECKS]
+        more = f" и ещё {len(unsure) - len(shown)}" if len(unsure) > len(shown) else ""
+        names = ", ".join(f"«{label}»" for label in shown) + more
+        logger.warning("row also named not shown count=%d", len(unsure))
+        return first_with_note(
+            out, messages,
+            f"Возможно, спрошено и другое: {names}. Подтвердить не смог, поэтому не показал: "
+            "назовите строку точно, как в книге.",
+            f"rows_not_shown:{', '.join(shown)}", labels=[names],
+        )
+
+    async def _row_turn_found(
         state: dict[str, Any],
         messages: list[dict[str, Any]],
         *,
@@ -6288,7 +6345,9 @@ def build_graph(
             )
         matched = labels_named(find_text, catalog, roles)
         if matched:
-            matched += await _also_named(find_text, catalog, matched, roles)
+            also, unsure = await _also_named(find_text, catalog, matched, roles)
+            matched += also
+            state["_unsure_rows"].extend(unsure)
         found_via = "labels"
         if not matched and catalog:
             matched = _named_section_children(find_text, catalog)
@@ -6331,9 +6390,9 @@ def build_graph(
             if isinstance(meaning, tuple):
                 outcome, by_meaning, nearest = meaning
                 if outcome == "sure":
-                    matched = by_meaning + await _also_named(
-                        find_text, catalog, by_meaning, roles,
-                    )
+                    also, unsure = await _also_named(find_text, catalog, by_meaning, roles)
+                    matched = by_meaning + also
+                    state["_unsure_rows"].extend(unsure)
                     found_via = "meaning"
                 elif outcome == _MEANING_TRANSLATE_REJECTED:
                     rejected_keys = {str(r["row_key"]) for r in by_meaning}
@@ -6705,6 +6764,17 @@ def build_graph(
         payload["gaps"] = ["row_places"]
         return payload
 
+    def _choice_lost(
+        slot: str, messages: list[dict[str, Any]], *, steps: list[dict[str, Any]], job_id: str,
+        book_name: str, evidence: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Выбранного в меню в книге уже нет: соседний вариант вместо него не берём."""
+        logger.warning("choice stale slot=%s", slot)
+        return _spoken(
+            messages, "Выбранной строки в книге больше нет. Повторите вопрос.", steps=steps,
+            job_id=job_id, book_name=book_name, evidence=evidence, gaps=["row_place_missing"],
+        )
+
     def _choice_payload(
         state: dict[str, Any],
         messages: list[dict[str, Any]],
@@ -6875,20 +6945,9 @@ def build_graph(
                 or ("!" in question and _CELL_REF.search(question))
             )
             slices: dict[str, tuple[list[dict[str, Any]], bool]] = {}
-            quarter_keys = tuple(state.get("_quarter_series_keys") or ())
-            if quarter_keys and not pins_source and len({_row_scenarios(r) for r in matched}) != 1:
-                logger.info("row quarter place skipped reason=scenario_mismatch")
-            elif quarter_keys and not pins_source:
-                try:
-                    place = unique_quarter_place(matched, await _book_axes(job_id), quarter_keys)
-                except (ParserError, httpx.HTTPError, ValueError) as exc:
-                    logger.warning("row quarter place failed type=%s", type(exc).__name__)
-                else:
-                    if place is not None:
-                        matched = [place]
-                        logger.info("row quarter place outcome=unique_axis periods=4")
-                    else:
-                        logger.info("row quarter place outcome=not_unique")
+            # Кварталы есть только у одной строки - это не доказывает, что спрошена она: другая
+            # может быть отдельной отчётностью, а эта консолидированной. Решает человек в меню.
+            quarters = bool(state.get("_quarter_series_keys")) and not pins_source
             if not pins_source and len(matched) > 1 and (found_via == "meaning" or compared):
                 matched = await _verified_row_place(question, matched, job_id, slices)
             if len(_row_places(matched)) > 1:
@@ -6915,7 +6974,10 @@ def build_graph(
                             matched = ordered
                 if reason:
                     logger.info("row sources proof outcome=unresolved reason=%s", reason)
-                if not agreed and (strict_places or (compared and not pins_source) or reason):
+                if not agreed and (
+                    strict_places or quarters or (compared and not pins_source) or reason
+                ):
+                    logger.info("row places ask quarters=%s", quarters)
                     return _places_ask(
                         matched, "ask" if found_via == "menu" else "sure", state, messages,
                         question=question, steps=steps,
@@ -7129,7 +7191,13 @@ def build_graph(
                 seen.add(key)
                 facts.append(row)
         chosen = _picked(state, _INFLUENCE_ROW)
-        facts = [row for row in facts if str(row["row_key"]) == chosen] or facts
+        if chosen:
+            facts = [row for row in facts if str(row["row_key"]) == chosen]
+            if not facts:
+                return _choice_lost(
+                    _INFLUENCE_ROW, messages, steps=steps, job_id=job_id, book_name=book_name,
+                    evidence=evidence,
+                )
         link: list[tuple[str, str]] = []
         if len(facts) > 1 and wants_link(question, _op_labels(state)):
             ordered = _link_rows(question, catalog)
@@ -8337,6 +8405,8 @@ def build_graph(
         }
         chosen = _picked(state, _INFLUENCE_ROW)
         origin = chosen if chosen in known or chosen in inside else ""
+        if chosen and not origin:
+            return _choice_lost(_INFLUENCE_ROW, messages, **place), catalog
         if not origin and len(facts) == 1 and not headers:
             origin = str(facts[0].get("row_key") or "")
         link: list[tuple[str, str]] = []
@@ -8443,7 +8513,7 @@ def build_graph(
         if read is None or read.get("ask") or read.get("row_not_found"):
             logger.warning(
                 "book row beside metric skipped reason=%s",
-                "no_reply" if read is None else "menu" if read.get("ask") else "row_not_found",
+                "no-reply" if read is None else "menu" if read.get("ask") else "row_not_found",
             )
             return metric_reply
         logger.info("book row beside metric shown")
@@ -8462,28 +8532,32 @@ def build_graph(
     async def _also_named(
         question: str, catalog: list[dict[str, Any]], named: list[dict[str, Any]],
         roles: dict[str, str] | None,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], list[str]]:
         """«Сравни A и чистую прибыль»: вторая строка в другом падеже не пропадает молча.
 
-        CLM может только отклонить кандидата: лишняя строка в ответе лучше потерянной.
+        Добавляем только подтверждённую CLM строку. Неподтверждённые подписи - вторым значением:
+        ответ называет их, но чужих чисел не показывает.
         """
         known = [str(row.get("label") or "").strip() for row in named]
         if not any(known) or detect_conditions(operator_text(question, known)):
             # «Выше порога X»: строка порога - граница условия, а не предмет ответа.
             logger.info("row also named skipped reason=condition_or_no_label")
-            return []
+            return [], []
+        # «- Проценты» и «Проценты» - одна подпись: маркер списка имени не меняет.
+        names = {" ".join(re.findall(r"\w+", label.casefold())) for label in known}
         extra = [
             row for row in rows_in_other_case(question, catalog, named)
-            if str(row.get("label") or "").strip() not in known
+            if " ".join(re.findall(r"\w+", str(row.get("label") or "").casefold())) not in names
         ]
         labels = list(dict.fromkeys(str(row["label"]) for row in extra))
-        unsure = 0
+        unsure: list[str] = []
         for at, label in enumerate(labels):
             state = f"{question}\nСтрока книги: «{label.strip()}»."
             verdict = await _closed_choice(
                 _ALSO_NAMED, state, _ALSO_NAMED_MENU,
             ) if ranker is not None and at < _ALSO_NAMED_CHECKS else ""
-            unsure += not verdict
+            if not verdict:
+                unsure.append(label.strip())
             own = [row for row in extra if str(row["label"]) == label]
             # Названный раздел или лист сужает строку так же, как при точной подписи.
             narrowed = {
@@ -8491,14 +8565,14 @@ def build_graph(
             }
             extra = [
                 row for row in extra if str(row["label"]) != label
-                or verdict != "no" and (not narrowed or str(row.get("row_key")) in narrowed)
+                or verdict == "yes" and (not narrowed or str(row.get("row_key")) in narrowed)
             ]
         if unsure:
-            logger.warning("row also named undecided=%d kept=yes", unsure)
+            logger.warning("row also named undecided=%d kept=no", len(unsure))
         logger.info("row also named candidates=%d kept=%d", len(labels), len(
             {str(row["label"]) for row in extra}
         ))
-        return extra
+        return extra, unsure
 
     async def _closed_choice(slot: str, state: str, menu: dict[str, str]) -> str:
         """Ключ уверенного выбора CLM в одном закрытом меню; иначе пусто, причина в логе."""
@@ -8532,6 +8606,11 @@ def build_graph(
         ]
         chosen = _picked(state, _INFLUENCE_ROW)
         origin = next((row for row in facts if str(row["row_key"]) == chosen), None)
+        if chosen and origin is None:
+            return _choice_lost(
+                _INFLUENCE_ROW, messages, steps=list(state.get("steps") or []), job_id=job_id,
+                book_name=book_name, evidence=list(state.get("evidence") or []),
+            )
         if origin is None and len(facts) > 1:
             return _influence_rows_ask(
                 facts, state, messages, steps=list(state.get("steps") or []), job_id=job_id,
@@ -9216,13 +9295,15 @@ def build_graph(
         if parts and followed is not None:
             if (
                 route.kind != "row" or route.kind_decision.get("act") != "take"
-                or settings.reference_parts_worst() >= settings.lock_ttl_sec
             ):
                 return None, prior, Continuation(
                     clarify="Назовите строки и периоды каждой части отдельно.",
                     gaps=["part_slot_ambiguous:prior_context"],
                 )
             scoped = []
+            # Время занимают только предстоящие шаги: чтение каждой части и, если период в ней
+            # не назван, его подбор. Часть, которой времени не хватает, названа в ответе.
+            spent, step = settings.compare_books_worst(0), settings.reference_part_timeout()
             for label, clause in parts:
                 declined, excluded = reference_period_polarity(clause, [label])
                 if declined:
@@ -9230,6 +9311,13 @@ def build_graph(
                     continue
                 clause = blank_spans(clause, excluded)
                 explicit = tuple(periods_of(clause, [label]))
+                cost = step if explicit else 2 * step
+                if spent + cost >= settings.lock_ttl_sec:
+                    logger.warning("reference part skipped reason=lock_budget spent=%g cost=%g",
+                                   spent, cost)
+                    scoped.append(ScopedReference(label, clause, gap="part_time_budget"))
+                    continue
+                spent += cost
                 if explicit:
                     scoped.append(ScopedReference(label, clause, explicit))
                     continue
@@ -9619,6 +9707,7 @@ def build_graph(
                 "period_axis_unavailable": "ось периодов недоступна",
                 "rows_read_failed": "строку не удалось прочитать",
                 "part_slot_ambiguous": "период не подтверждён",
+                "part_time_budget": "на эту часть не хватило времени хода, спросите её отдельно",
             }
             for label, gap in skipped:
                 out = first_with_note(
@@ -13682,6 +13771,13 @@ def build_graph(
     builder.add_edge("tools", "model")
     builder.add_edge("check", END)
     return builder.compile(checkpointer=checkpointer)
+
+
+_RANGE_CHANGE = "range_change"
+_RANGE_CHANGE_MENU = {
+    "steps": "По шагам: год к году, ежегодно, каждый год, к предыдущему году.",
+    "total": "Сразу за весь срок: с первого года по последний.",
+}
 
 
 _CLM_FAILURES: ContextVar[list[str] | None] = ContextVar("clm_failures", default=None)
@@ -17750,7 +17846,8 @@ _ALSO_NAMED = "also_named"
 _ALSO_NAMED_CHECKS = 5
 _ALSO_NAMED_MENU = {
     "yes": "Вопрос спрашивает и про эту строку: её показатель назван среди нужных.",
-    "no": "Вопрос не про эту строку: слово совпало случайно или значит другое.",
+    "no": "Вопрос не про эту строку: слово совпало случайно, значит другое или её просят "
+          "не показывать.",
 }
 
 # Сколько строк прошлого вопроса предлагаем как предмет нового.

@@ -143,3 +143,13 @@ async def test_a_sheet_without_the_row_does_not_take_the_row_of_another_sheet() 
     snap = await _ask(_off(parser), f"На что влияет {LABEL} на листе Assumptions?")
     assert parser.trace_calls == []
     assert "такой строки нет; она есть на: Model" in snap.values["draft"]
+
+
+async def test_a_vanished_choice_is_asked_again_not_replaced_by_its_neighbour() -> None:
+    parser = _book(_fact(TWIN, LABEL, "Memo", "Notes"))
+    graph = _off(parser)
+    await _ask(graph, f"На что влияет {LABEL}?")
+    parser.rows[JOB] = [row for row in parser.rows[JOB] if row["row_key"] != ORIGIN]
+    snap = await _reply(graph, "2")
+    assert _traced(parser) == []
+    assert "больше нет" in snap.values["draft"] and not snap.values["satisfactory"]
