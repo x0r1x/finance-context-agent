@@ -32,6 +32,7 @@ from finance_context_agent.aggregates import (
     KIND_MIN,
     KIND_SUM,
     SOURCE_BOOK,
+    detect_conditions,
     period_amount_projection,
     which_without_extremum,
 )
@@ -110,6 +111,7 @@ from finance_context_agent.operations import (
     operand_hints,
     operation_outcome,
     percentage_points_expression,
+    range_ends,
 )
 from finance_context_agent.parts import (
     BOOK_PROBLEMS,
@@ -361,6 +363,7 @@ from finance_context_agent.select import (
     labels_named,
     markdown_table,
     rows_for_phrase,
+    rows_in_other_case,
     rows_labeled,
     summary_text,
     without_file_names,
@@ -1498,6 +1501,8 @@ def build_graph(
                 else:
                     logger.info("metric points skipped reason=period_roles metric=%s", metric)
                     op_series = []
+            else:
+                op_series = range_ends(period_text, plan.operations, op_series)
             done_op = operation_outcome(
                 plan.operations, [metric], {metric: op_series}, {}, _rounded_value,
                 points_units={metric: points_unit},
@@ -5032,7 +5037,12 @@ def build_graph(
                     ask_calcs += [*outcome.calculations, literals_calculation(outcome.literals)]
                     ask_gaps += outcome.gaps
             if plan.operations:
-                operation_series = series_by_row
+                operation_series = series_by_row if (
+                    len(series_by_row) > 1 and OP_RATIO in plan.operations
+                ) else {
+                    name: range_ends(period_text, plan.operations, values)
+                    for name, values in series_by_row.items()
+                }
                 # Таблица остаётся в порядке оси. Для явно названной пары основание задаёт
                 # порядок периодов в вопросе, как в сравнении показателя.
                 if len(series_by_row) == 1 and not (scope.excluded_keys or scope.note):
@@ -6245,6 +6255,8 @@ def build_graph(
                 evidence=evidence, gaps=["row_role_unconfirmed"],
             )
         matched = labels_named(find_text, catalog, roles)
+        if matched:
+            matched += await _also_named(find_text, catalog, matched, roles)
         found_via = "labels"
         if not matched and catalog:
             matched = _named_section_children(find_text, catalog)
@@ -6287,7 +6299,9 @@ def build_graph(
             if isinstance(meaning, tuple):
                 outcome, by_meaning, nearest = meaning
                 if outcome == "sure":
-                    matched = by_meaning
+                    matched = by_meaning + await _also_named(
+                        find_text, catalog, by_meaning, roles,
+                    )
                     found_via = "meaning"
                 elif outcome == _MEANING_TRANSLATE_REJECTED:
                     rejected_keys = {str(r["row_key"]) for r in by_meaning}
@@ -8356,6 +8370,47 @@ def build_graph(
             return "", [], rows
         key = await _closed_choice(_BOOK_FORMULA, question, _BOOK_FORMULA_MENU)
         return key if key in ("formula", "used", "both") else "", labels, rows
+
+    async def _also_named(
+        question: str, catalog: list[dict[str, Any]], named: list[dict[str, Any]],
+        roles: dict[str, str] | None,
+    ) -> list[dict[str, Any]]:
+        """«Сравни A и чистую прибыль»: вторая строка в другом падеже не пропадает молча.
+
+        CLM может только отклонить кандидата: лишняя строка в ответе лучше потерянной.
+        """
+        known = [str(row.get("label") or "").strip() for row in named]
+        if not any(known) or detect_conditions(operator_text(question, known)):
+            # «Выше порога X»: строка порога - граница условия, а не предмет ответа.
+            logger.info("row also named skipped reason=condition_or_no_label")
+            return []
+        extra = [
+            row for row in rows_in_other_case(question, catalog, named)
+            if str(row.get("label") or "").strip() not in known
+        ]
+        labels = list(dict.fromkeys(str(row["label"]) for row in extra))
+        unsure = 0
+        for at, label in enumerate(labels):
+            state = f"{question}\nСтрока книги: «{label.strip()}»."
+            verdict = await _closed_choice(
+                _ALSO_NAMED, state, _ALSO_NAMED_MENU,
+            ) if ranker is not None and at < _ALSO_NAMED_CHECKS else ""
+            unsure += not verdict
+            own = [row for row in extra if str(row["label"]) == label]
+            # Названный раздел или лист сужает строку так же, как при точной подписи.
+            narrowed = {
+                str(row.get("row_key")) for row in labels_named(f"{question} {label}", own, roles)
+            }
+            extra = [
+                row for row in extra if str(row["label"]) != label
+                or verdict != "no" and (not narrowed or str(row.get("row_key")) in narrowed)
+            ]
+        if unsure:
+            logger.warning("row also named undecided=%d kept=yes", unsure)
+        logger.info("row also named candidates=%d kept=%d", len(labels), len(
+            {str(row["label"]) for row in extra}
+        ))
+        return extra
 
     async def _closed_choice(slot: str, state: str, menu: dict[str, str]) -> str:
         """Ключ уверенного выбора CLM в одном закрытом меню; иначе пусто, причина в логе."""
@@ -17546,6 +17601,13 @@ _BOOK_FORMULA_MENU = {
         "либо вывод о показателе."
     ),
     "other": "Другое или нельзя уверенно сказать.",
+}
+
+_ALSO_NAMED = "also_named"
+_ALSO_NAMED_CHECKS = 5
+_ALSO_NAMED_MENU = {
+    "yes": "Вопрос спрашивает и про эту строку: её показатель назван среди нужных.",
+    "no": "Вопрос не про эту строку: слово совпало случайно или значит другое.",
 }
 
 # Сколько строк прошлого вопроса предлагаем как предмет нового.

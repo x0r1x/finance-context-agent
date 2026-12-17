@@ -22,6 +22,7 @@ from finance_context_agent.operations import (
     detect_operations,
 )
 from finance_context_agent.parts import operator_text
+from finance_context_agent.select import rows_in_other_case
 from finance_context_agent.settings import Settings
 from tests.fakes import FakeParser, ScriptedModel, catalog_row, observation
 from tests.test_graph import _graph, _ranker, _turn
@@ -178,13 +179,65 @@ async def test_an_empty_value_is_named_not_computed():
     assert snap.values["gaps"] == ["operation_value_missing:2023"]
 
 
-async def test_three_periods_are_not_a_change():
+@pytest.mark.parametrize(("question", "shown"), [
+    ("На сколько выросла Маржа по сегменту B с 2022 по 2024?", "+30.00"),
+    ("На сколько процентов выросла Маржа по сегменту B за 2022-2024?", "+30.00%"),
+    ("На сколько выросла Маржа по сегменту B в 2022, 2023 и 2024?", ""),
+    ("На сколько выросла Маржа по сегменту B за каждый год с 2022 по 2024?", ""),
+])
+async def test_the_ends_of_a_named_range_are_the_two_periods(question, shown):
     parser = _book(
         [_row("m", "Маржа по сегменту B")],
-        {"m": _obs("m", [("2022", "1"), ("2023", "2"), ("2024", "3")])},
+        {"m": _obs("m", [("2022", "100"), ("2023", "90"), ("2024", "130")])},
     )
-    snap, _ = await _ask(parser, "На сколько выросла Маржа по сегменту B с 2022 по 2024?")
-    assert snap.values["gaps"] == ["operation_periods:3"]
+    snap, _ = await _ask(parser, question)
+    assert snap.values["gaps"] == ([] if shown else ["operation_periods:3"])
+    assert shown in snap.values["draft"]
+
+
+async def test_a_named_section_narrows_the_second_row_too():
+    rows = [
+        catalog_row(key, label, sheet="Факт_2023", axis=["A!r1"], concept=None,
+                    label_path=[section, label])
+        for key, label, section in (
+            ("m", "Маржа по сегменту B", "Восток"),
+            ("n", "Складская наценка", "Север"), ("s", "Складская наценка", "Восток"),
+        )
+    ]
+    parser = _book(rows, {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")]),
+                          "s": _obs("s", [("2022", "66")])})
+    ranker = _ranker().push_answers({"also_named": ("yes", {"yes": 0.95})})
+    ranker.push("values", VALUES)
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "Покажи Маржа по сегменту B и складскую наценку Восток в 2022",
+    )
+    assert "66" in snap.values["draft"] and "77" not in snap.values["draft"]
+
+
+def test_rows_in_another_case_are_whole_labels_and_the_longest_ones():
+    labels = ["Маржа", "Складская наценка", "Наценка", "Выручка", "Складская наценка сети"]
+    rows = [_row(str(i), label) for i, label in enumerate(labels)]
+    found = rows_in_other_case("Сравни Маржа, складскую наценку и выручку", rows, rows[:1])
+    assert [row["label"] for row in found] == ["Складская наценка", "Выручка"]
+    assert rows_in_other_case("Покажи Маржа за 2022", rows, rows[:1]) == []
+
+
+@pytest.mark.parametrize(("verdict", "both"), [("yes", True), ("no", False)])
+async def test_a_second_row_named_in_another_case_is_not_lost(verdict, both):
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка"), _row("k", "Наценка")],
+        {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")]),
+         "k": _obs("k", [("2022", "55")])},
+    )
+    ranker = _ranker().push_answers({"also_named": (verdict, {verdict: 0.95})})
+    ranker.push("values", VALUES)
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "Покажи Маржа по сегменту B и складскую наценку в 2022",
+    )
+    assert ("77" in snap.values["draft"]) is both
+    assert "100" in snap.values["draft"] and "55" not in snap.values["draft"]
 
 
 async def test_a_noun_form_over_two_periods_is_a_change_and_over_many_is_a_plain_series():
@@ -413,7 +466,7 @@ async def test_a_failed_operation_is_not_marked_as_done():
         [_row("m", "Маржа по сегменту B")],
         {"m": _obs("m", [("2022", "1"), ("2023", "2"), ("2024", "3")])},
     )
-    snap, _ = await _ask(parser, "На сколько выросла Маржа по сегменту B с 2022 по 2024?")
+    snap, _ = await _ask(parser, "На сколько выросла Маржа по сегменту B в 2022, 2023 и 2024?")
     assert snap.values["gaps"] == ["operation_periods:3"]
     assert not any(s.get("operation") for s in snap.values["steps"])
 

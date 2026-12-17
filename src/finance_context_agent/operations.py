@@ -26,6 +26,7 @@ from typing import Any
 
 from finance_context_agent.aggregates import CALC_CAP, Outcome, Series, _decimal, _record
 from finance_context_agent.calculate import calculate
+from finance_context_agent.periods import period_spans, year_ranges
 from finance_context_agent.text_numbers import scale_divisor
 
 logger = logging.getLogger(__name__)
@@ -438,6 +439,31 @@ def _fail(out: Outcome, text: str, gap: str, *, literals: list[str] | None = Non
     out.text = "\n".join(part for part in (out.text, text) if part)
     out.gaps.append(gap)
     out.literals.extend(literals or [])
+
+
+_CHANGE_KINDS = frozenset({OP_CHANGE, OP_CHANGE_PERCENT, OP_CHANGE_POINTS, OP_RATIO})
+# shortcut: узкий список слов; другие слова о каждом шаге дадут изменение за весь срок.
+_EACH_STEP = re.compile(r"(?<!\w)(?:кажд|ежегодн|по\s+годам|год\s+к\s+году)", re.IGNORECASE)
+
+
+def range_ends(question: str, kinds: list[str], series: Series) -> Series:
+    """«На сколько вырос с 2019 по 2021»: концы названного промежутка - те самые два периода.
+
+    Ряд не меняется, если промежуток не один, просят каждый шаг или конца в ряду нет.
+    """
+    years, bad = year_ranges(question)
+    if (
+        len(series) <= _TWO_PERIODS or bad or len(years) < _TWO_PERIODS
+        or len(period_spans(question)) != 1 or not set(kinds) <= _CHANGE_KINDS
+        or _EACH_STEP.search(question)
+    ):
+        return series
+    ends = [item for item in series if item[0] in (years[0], years[-1])]
+    if len(ends) != _TWO_PERIODS:
+        logger.info("operation range skipped reason=no_ends found=%d", len(ends))
+        return series
+    logger.info("operation range ends_of=%d", len(series))
+    return sorted(ends)
 
 
 def _change(
