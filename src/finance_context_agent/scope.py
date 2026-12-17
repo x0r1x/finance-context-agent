@@ -27,9 +27,17 @@ _BOOK_ASKS = (
 )
 
 
+# Тема видна по началу ответа, а таблица на тысячи строк не помещается в запрос к CLM.
+PRIOR_CHARS = 8_000
+
+
 def topic_query(question: str, book_name: str, prior: str) -> str:
+    prior = prior.strip()
+    if len(prior) > PRIOR_CHARS:
+        logger.info("topic scope prior cut chars=%d limit=%d", len(prior), PRIOR_CHARS)
+        prior = prior[:PRIOR_CHARS]
     book = f"Открыта книга {book_name}." if book_name else "Книга не открыта."
-    previous = f" Прошлый ответ: {prior.strip()}" if prior.strip() else ""
+    previous = f" Прошлый ответ: {prior}" if prior else ""
     return f"{question.strip()}\n{book}{previous}"
 
 
