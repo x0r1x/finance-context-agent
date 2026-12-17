@@ -86,6 +86,7 @@ except ValidationError as _exc:
     raise SystemExit(2) from _exc
 
 from finance_context_agent.clients.fas import FasClient
+from finance_context_agent.clients.gateway import model_tls_context
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.ranker import Margins, RankerClient
 from finance_context_agent.graph import load_metrics, metrics_limit, prior_follows, route_question
@@ -884,8 +885,12 @@ async def evaluate(
         settings.ranker_model,
         margins=margins,
         timeout=settings.ranker_timeout_sec,
+        tls_context=model_tls_context(settings.tls_cert_path),
     )
-    fas = FasClient(settings.resolved_fas_base_url()) if settings.fas_base_url else None
+    fas = (
+        FasClient(settings.resolved_fas_base_url(), api_key=settings.fas_api_key)
+        if settings.fas_base_url else None
+    )
     try:
         return await run_routes(
             records,

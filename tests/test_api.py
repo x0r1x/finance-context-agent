@@ -893,3 +893,27 @@ async def test_turn_deadline_cancels_the_graph_and_releases_the_thread(
         monkeypatch.setattr(graph, "ainvoke", original)
         retried = await client.post("/v1/chat/completions", json=_payload(MODEL_QUESTION))
         assert retried.status_code == 200
+
+
+
+@pytest.mark.parametrize("user", ["alice.demo", "alice.demo@example.com"])
+@pytest.mark.asyncio
+async def test_gateway_user_id_preserves_dot_and_at(user: str) -> None:
+    parser = FakeParser()
+    _ready(parser)
+    app, graph = _app(parser, ScriptedModel().push_text("OK."), _auth_settings())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await _chat(client, _bearer(KEY_OWUI, user=user))
+    assert response.status_code == 200
+    state = await graph.aget_state(run_config(dialog_key("openwebui", user, THREAD)))
+    assert state.values["question"] == MODEL_QUESTION
+
+
+@pytest.mark.asyncio
+async def test_gateway_user_id_rejects_colon() -> None:
+    app, _graph = _app(FakeParser(), ScriptedModel(), _auth_settings())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await _chat(client, _bearer(KEY_OWUI, user="alice:demo"))
+    assert response.status_code == 400
+    assert response.json() == {"error": "bad_user_id"}
+

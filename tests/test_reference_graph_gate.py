@@ -218,3 +218,39 @@ async def test_full_new_arithmetic_ignores_previously_confirmed_operands():
     assert "20.00%" in snap.values["draft"]
     assert "410" not in snap.values["draft"] and "270" not in snap.values["draft"]
     assert snap.values["satisfactory"]
+
+
+async def test_a_part_without_time_is_named_and_the_affordable_one_is_answered():
+    """Времени хватает на одно чтение: первая часть с числом, вторая названа."""
+    parser = _book(
+        [_row("sales", "Оборот"), _row("costs", "Расходы")],
+        {
+            "sales": _obs("sales", [("2028", "41"), ("2029", "74")], cells="CD"),
+            "costs": _obs("costs", [("2028", "17"), ("2029", "99")], cells="FG"),
+        },
+    )
+    parser.axes[0]["periods"] = [{"period_key": year} for year in ("2028", "2029")]
+    ranker = FakeRanker()
+    ordinary = ranker.choose_many
+
+    async def choose_many(question, menu):
+        if set(menu) == {"follow"}:
+            return {"follow": Choice("yes", {"yes": 0.99})}
+        if "kind" in menu:
+            values = {"kind": "row", "then": "none", "operation": "none"}
+            return {slot: Choice(values[slot], {values[slot]: 0.99})
+                    for slot in menu if slot in values}
+        return await ordinary(question, menu)
+
+    ranker.choose_many = choose_many
+    common = {"router_enabled": True, "reference_semantic_menu_enabled": True,
+              "reference_crosscheck_enabled": True, "ranker_timeout_sec": 60}
+    probe = Settings(_env_file=None, lock_ttl_sec=3000, **common)
+    lock = int(probe.compare_books_worst(0) + 1.5 * probe.reference_part_timeout())
+    graph = _graph(parser, ScriptedModel(), ranker,
+                   Settings(_env_file=None, lock_ttl_sec=lock, **common))
+    await _turn(graph, "Оборот покажи за 2028")
+    values = (await _turn(graph, "Оборот за 2029; Расходы за тот же период")).values
+    assert "74" in values["draft"] and "99" not in values["draft"], values["draft"]
+    assert {item["cell"] for item in values["citations"]} == {"D5"}
+    assert "part_time_budget:Расходы" in values["gaps"] and not values["satisfactory"]
