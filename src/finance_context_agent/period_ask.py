@@ -464,6 +464,8 @@ class AskPlan:
     book_phrase: str = ""
     limits: dict[str, str] | None = None
     limit_label: str = ""
+    # «Хватает ли»: слова вывода для периодов, где условие выполнено и где нет.
+    words: tuple[str, str] = ("", "")
 
     def __bool__(self) -> bool:
         return bool(self.aggregates or self.condition or self.operations or self.reply)
@@ -607,6 +609,7 @@ def answer_ask(
             condition_outcome(
                 subject, cond.op, cond.threshold or "", series, rounded, reasons,
                 source=cond.source, unit=unit, limits=plan.limits, limit_label=plan.limit_label,
+                words=plan.words,
             )
         )
     if OP_FIRST in plan.operations and pieces and plan.condition is not None:

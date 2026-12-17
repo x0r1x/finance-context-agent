@@ -566,6 +566,9 @@ def _holds(op: str, number: Decimal, limit: Decimal) -> bool:
     return number >= limit
 
 
+_REST_SHOWN = 12
+
+
 def condition_outcome(
     subject: str,
     op: str,
@@ -578,6 +581,7 @@ def condition_outcome(
     unit: str = "",
     limits: dict[str, str] | None = None,
     limit_label: str = "",
+    words: tuple[str, str] = ("", ""),
 ) -> Outcome:
     """Периоды ряда, где ``значение op порог``, с их значениями; «таких нет» с проверенным
     диапазоном; периоды без значения названы отдельно. Строгость — по оператору.
@@ -612,6 +616,9 @@ def condition_outcome(
         out.literals = [threshold, *missing]
         return out
     hits = [(p, full) for p, number, full in values if _holds(op, number, limit)]
+    if op == OP_GT and any(number == limit for _p, number, _f in values):
+        # Ровно на пороге денег хватает, а «выше» не выполнено: слова вывода были бы неверны.
+        words = ("", "")
     periods = [p for p, _n, _f in values]
     low = min(values, key=lambda item: item[1])[2]
     high = max(values, key=lambda item: item[1])[2]
@@ -627,14 +634,28 @@ def condition_outcome(
     head = f"{subject} {threshold_text(op, threshold)}"
     if limit_label:
         head += f" (порог — «{limit_label}» из книги)"
+    rest = [(p, full) for p, number, full in values if not _holds(op, number, limit)]
     if hits:
         body = "; ".join(f"{p} — {rounded(full)}" for p, full in hits)
-        text = f"{head}: {body} (проверено {len(values)}; {span})."
+        checked = f"проверено {len(values)}; {span}"
+        text = (
+            f"**{words[0]}:** {body} ({head}; {checked})." if words[0]
+            else f"{head}: {body} ({checked})."
+        )
+        if 0 < len(rest) <= _REST_SHOWN:
+            # Вывод по каждому периоду: где условие не выполнено, тоже видно без таблицы.
+            other = f"**{words[1]}:**" if words[1] else f"Не {threshold_text(op, threshold)}:"
+            text += f"\n\n{other} " + "; ".join(f"{p} — {rounded(v)}" for p, v in rest) + "."
+            for _p, full in rest:
+                out.calculations.extend(_record(full, rounded))
         for _p, full in hits:
             out.calculations.extend(_record(full, rounded))
     else:
+        where = "там, где есть значения" if missing else "во всех периодах"
+        lead = f"**{words[1]} {where}.** " if words[1] else ""
         text = (
-            f"{head}: таких периодов нет (проверено {len(values)}: {_span(periods)}; {span})."
+            f"{lead}{head}: таких периодов нет "
+            f"(проверено {len(values)}: {_span(periods)}; {span})."
         )
     out.calculations.extend([*_record(low, rounded), *_record(high, rounded)])
     out.literals = [threshold, str(len(hits)), str(len(values)), *periods, *missing]

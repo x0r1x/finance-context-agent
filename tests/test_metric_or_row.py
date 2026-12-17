@@ -235,7 +235,8 @@ async def test_a_catalog_that_does_not_load_is_a_warning_and_the_metric_answers(
 
     parser.list_rows = broken  # type: ignore[method-assign]
     snap = await _ask(_graph(_router(), fas=_fas(), parser=parser), ASK_ROW)
-    assert snap.values["draft"].startswith("dscr\n\n| Период | Значение |")
+    assert snap.values["draft"].startswith("dscr: минимум — 1.88 (период: 2016).")
+    assert "\n\ndscr\n\n| Период | Значение |" in snap.values["draft"]
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert (
         "router metric_or_row skipped reason=rows_unavailable status=500 code=internal "
@@ -271,7 +272,8 @@ async def test_choosing_the_metric_answers_with_that_metric_without_asking_the_c
     await _ask(graph, ASK_ROW)
     before = _calls(ranker)
     snap = await _reply(graph, "1")
-    assert snap.values["draft"].startswith("dscr\n\n| Период | Значение |")
+    assert snap.values["draft"].startswith("dscr: минимум — 1.88 (период: 2016).")
+    assert "\n\ndscr\n\n| Период | Значение |" in snap.values["draft"]
     assert "1.88" in snap.values["draft"]
     assert _calls(ranker) == before
     assert snap.values["ask"] == {}
@@ -290,7 +292,8 @@ async def test_the_metric_by_its_name_is_a_choice() -> None:
     graph = _graph(_router(), fas=_fas(), parser=_book(DSCR_ROW))
     await _ask(graph, ASK_ROW)
     snap = await _reply(graph, "dscr")
-    assert snap.values["draft"].startswith("dscr\n\n| Период | Значение |")
+    assert snap.values["draft"].startswith("dscr: минимум — 1.88 (период: 2016).")
+    assert "\n\ndscr\n\n| Период | Значение |" in snap.values["draft"]
 
 
 async def test_zero_closes_the_menu_like_the_path_menu() -> None:
@@ -591,7 +594,8 @@ async def test_a_raw_network_error_of_the_catalog_is_a_warning_and_the_metric_an
 
     parser.list_rows = broken  # type: ignore[method-assign]
     snap = await _ask(_graph(_router(), fas=_fas(), parser=parser), ASK_ROW)
-    assert snap.values["draft"].startswith("dscr\n\n| Период | Значение |")
+    assert snap.values["draft"].startswith("dscr: минимум — 1.88 (период: 2016).")
+    assert "\n\ndscr\n\n| Период | Значение |" in snap.values["draft"]
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert (
         f"router metric_or_row skipped reason=rows_unavailable error={type(error).__name__} "

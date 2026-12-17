@@ -6,7 +6,7 @@ import pytest
 
 from tests.fakes import FakeParser, catalog_row, observation
 from tests.test_bound_row_commands_api import _chat, _ranker, _series
-from tests.test_metric_turn import JOB, _analysis, _fas, _graph, _ratio, _turn
+from tests.test_metric_turn import JOB, _analysis, _citation, _fas, _graph, _ratio, _turn
 from tests.test_metric_turn import _ranker as _metric_ranker
 
 
@@ -28,6 +28,16 @@ def _book(*rows: tuple[str, str]) -> FakeParser:
     return parser
 
 
+def _years(**ratios: float):
+    """Показатель сервиса по годам; у каждого года свои ячейки, значения подтверждены."""
+    found, cited = [], []
+    for (year, value), column in zip(ratios.items(), "UVW", strict=False):
+        cell = f"Outputs!{column}14"
+        found.append(_ratio(year.strip("y"), value, cell_ids=[cell]))
+        cited.append(_citation(cell, "1", year.strip("y")))
+    return _fas(_analysis(found, citations=cited))
+
+
 async def _answer(parser: FakeParser, question: str, fas=None):
     fas = fas or _fas(_analysis([_ratio("2015", 1.88)]))
     return (await _turn(_graph(fas, _metric_ranker(), parser=parser), question)).values
@@ -40,6 +50,40 @@ async def test_the_book_value_stands_next_to_the_service_value() -> None:
     assert "В книге есть своя строка «Покрытие (DSCR)» (лист Model)" in draft
     assert values["satisfactory"] is True, values["gaps"]
     assert {"C3", "U14"} <= {item["cell"] for item in values["citations"]}
+
+
+async def test_both_conclusions_come_before_any_table() -> None:
+    """Сначала вывод по книге и по сервису, потом таблицы: итог не ищут между ними."""
+    fas = _years(y2015=1.88, y2016=0.9, y2017=1.5)
+    values = await _answer(
+        _book(("cover", "Покрытие (DSCR)")), "В какие годы DSCR меньше 1?", fas=fas,
+    )
+    draft = values["draft"]
+    lead = draft[:draft.index("|")]
+    assert lead.startswith("**По строке книги «Покрытие (DSCR)»** (лист Model).")
+    assert "2015 — 0.70; 2016 — 0.40" in lead and "Не ниже 1: 2017 — 1.30." in lead
+    assert "2016 — 0.90" in lead and "Не ниже 1: 2015 — 1.88; 2017 — 1.50." in lead
+    assert draft.count("2016 — 0.40") == draft.count("2016 — 0.90") == 1
+    assert values["satisfactory"] is True, values["gaps"]
+
+
+@pytest.mark.parametrize(("question", "verdict", "lead"), [
+    ("Хватает ли денег на платежи? Где DSCR меньше 1?", "enough", "**Не хватает:** 2016 — 0.90"),
+    ("Хватает ли денег на платежи? Где DSCR больше 1?", "enough", "**Хватает:** 2015 — 1.88"),
+    ("Где DSCR меньше 1?", "other", "dscr ниже 1: 2016 — 0.90"),
+    # Порог не 1: «хватает» не скажем, даже если о нём спросили.
+    ("Хватает ли денег на платежи? Где DSCR меньше 2?", "enough", "dscr ниже 2: 2015 — 1.88"),
+])
+async def test_enough_is_said_only_when_it_is_asked_and_the_limit_is_one(
+    question, verdict, lead,
+) -> None:
+    ranker = _metric_ranker()
+    ranker.enough = verdict
+    fas = _years(y2015=1.88, y2016=0.9)
+    values = (await _turn(
+        _graph(fas, ranker, parser=_book(("x", "Выручка"))), question
+    )).values
+    assert values["draft"].startswith(lead), values["draft"][:200]
 
 
 @pytest.mark.parametrize("rows", [

@@ -119,6 +119,8 @@ class ConditionResult:
     subject: str
     periods: tuple[str, ...]
     checked: int
+    # Вывод, с которого начинается ответ.
+    text: str = ""
 
 
 # Последний итог условия хода: (messages хода, итог). Ход узнаётся по объекту ``messages``, а не по
@@ -138,6 +140,12 @@ def record_condition(messages: Any, result: ConditionResult) -> None:
         "condition result recorded hits=%d checked=%d", len(result.periods), result.checked
     )
     _CONDITION_RESULT.set((messages, result))
+
+
+def condition_text(messages: Any) -> str:
+    """Вывод последнего условия этого хода; нет условия - пусто."""
+    stored = _CONDITION_RESULT.get()
+    return stored[1].text if stored is not None and stored[0] is messages else ""
 
 
 def reference_periods(

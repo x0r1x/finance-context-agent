@@ -651,6 +651,7 @@ class FakeRanker:
             return {name: Choice("no", {"no": 0.99, "yes": 0.01}) for name in questions}
         quiet = {
             "book_formula": "value", "prior_subject": "own", "named_row": "unclear",
+            "enough": getattr(self, "enough", "other"),
             "extremum_kind": "unclear",
         }
         if len(questions) == 1 and (slot := next(iter(questions))) in quiet and not (

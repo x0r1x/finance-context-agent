@@ -223,7 +223,13 @@ def test_the_aggregate_text_passes_the_number_check() -> None:
 
 def test_condition_returns_hits_with_values_and_the_checked_range() -> None:
     out = condition_outcome("DSCR", OP_LT, "1.2", YEARS, _round)
-    assert "2027 — 1.05" in out.text and "2029 — 1.05" in out.text and "2028" not in out.text
+    held, rest = out.text.split("\n\n")
+    assert "2027 — 1.05" in held and "2029 — 1.05" in held and "2028" not in held
+    assert rest == "Не ниже 1.2: 2026 — 1.50; 2028 — 1.31; 2030 — 2.00."
+    at_limit = condition_outcome(
+        "DSCR", OP_GT, "1", [("A", "1"), ("B", "2")], _round, words=("Хватает", "Не хватает")
+    )
+    assert "хватает" not in at_limit.text.casefold()
     none = condition_outcome("DSCR", OP_LT, "1", YEARS, _round)
     assert "таких периодов нет" in none.text and "2026, 2027, 2028, 2029, 2030" in none.text
 

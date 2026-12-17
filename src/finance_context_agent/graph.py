@@ -32,7 +32,10 @@ from finance_context_agent.aggregates import (
     KIND_MAX,
     KIND_MIN,
     KIND_SUM,
+    OP_GT,
+    OP_LT,
     SOURCE_BOOK,
+    Condition,
     detect_conditions,
     period_amount_projection,
     which_without_extremum,
@@ -129,6 +132,7 @@ from finance_context_agent.parts import (
     book_problem_note,
     carried_reply,
     carried_when_closed,
+    condition_text,
     first_with_note,
     has_book_sign,
     in_book,
@@ -1529,12 +1533,14 @@ def build_graph(
             and (plan.condition.threshold or plan.limits is not None)
         ):
             series, reasons = _ask_series(rows, shown, targets, unconfirmed, metric)
+            plan.words = await _enough_words(question, metric, plan.condition)
             outcome = answer_ask(plan, metric, series, _rounded_value, reasons)
             if plan.condition is not None and outcome.checked:
-                record_condition(
-                    messages, ConditionResult(metric, tuple(outcome.hits), outcome.checked)
-                )
-            text += "\n\n" + outcome.text
+                record_condition(messages, ConditionResult(
+                    metric, tuple(outcome.hits), outcome.checked, outcome.text,
+                ))
+            # Сначала вывод, потом таблица, из которой он получен.
+            text = "\n\n".join(filter(None, (outcome.text, text)))
             calculations = [
                 *calculations,
                 *outcome.calculations,
@@ -5071,6 +5077,11 @@ def build_graph(
             ]
             if failed_window_note:
                 shown = f"{shown}\n\n{failed_window_note}"
+            leads: list[str] = []
+            if len(quantities_by_row) == 1:
+                plan.words = await _enough_words(
+                    question, next(iter(quantities_by_row)), plan.condition,
+                )
             for label, quantities in quantities_by_row.items():
                 if quantities.gap:
                     logger.warning("row aggregate skipped reason=quantity gap=%s", quantities.gap)
@@ -5090,13 +5101,15 @@ def build_graph(
                     quantities.unit,
                 )
                 if plan.condition is not None and outcome.checked:
-                    record_condition(
-                        messages, ConditionResult(label, tuple(outcome.hits), outcome.checked)
-                    )
+                    record_condition(messages, ConditionResult(
+                        label, tuple(outcome.hits), outcome.checked, outcome.text,
+                    ))
                 if outcome.text:
-                    shown = f"{shown}\n\n{outcome.text}"
+                    leads.append(outcome.text)
                     ask_calcs += [*outcome.calculations, literals_calculation(outcome.literals)]
                     ask_gaps += outcome.gaps
+            # Сначала вывод, потом таблица, из которой он получен.
+            shown = "\n\n".join(filter(None, (*leads, shown)))
             if plan.operations:
                 operation_series = series_by_row if (
                     len(series_by_row) > 1 and OP_RATIO in plan.operations
@@ -8496,6 +8509,7 @@ def build_graph(
             return metric_reply
         label = str(rows[0]["label"]).strip()
         place = dict(zip(("sheet", "section"), _row_place_key(rows[0], label), strict=True))
+        service_lead = condition_text(messages)
         try:
             read = await _row_turn(
                 {
@@ -8517,6 +8531,27 @@ def build_graph(
             )
             return metric_reply
         logger.info("book row beside metric shown")
+        book_lead = condition_text(messages)
+        ordered = bool(service_lead and book_lead) and (
+            metric_reply["draft"].startswith(service_lead) and read["draft"].startswith(book_lead)
+        )
+        if service_lead and not ordered:
+            # Вывод прошлой части или вывод не в начале: порядок частей не меняем.
+            logger.info("book row beside metric lead skipped reason=not_first")
+        if ordered:
+            # Оба вывода в начале, таблицы после них: читатель не ищет итог между таблицами.
+            leads = [
+                f"**По строке книги «{label}»** (лист {rows[0].get('sheet')}). {book_lead}",
+                f"**По расчёту сервиса анализа**, у него своя формула. {service_lead}",
+            ]
+            draft = metric_reply["draft"].removeprefix(service_lead).strip()
+            metric_reply = {
+                **metric_reply, "draft": "\n\n".join([*leads, draft]),
+                "calculations": [
+                    *metric_reply.get("calculations", []), literals_calculation(leads),
+                ],
+            }
+            read = {**read, "draft": read["draft"].removeprefix(book_lead).strip()}
         note = (
             f"Выше - расчёт сервиса анализа по его определению. В книге есть своя строка «{label}» "
             f"(лист {rows[0].get('sheet')}), у неё своя формула, поэтому числа могут отличаться:"
@@ -8588,6 +8623,22 @@ def build_graph(
         key = str(decision.get("key") or "") if decision.get("act") == "take" else ""
         logger.info("closed choice slot=%s outcome=%s", slot, key or "undecided")
         return key
+
+    async def _enough_words(
+        question: str, subject: str, condition: Condition | None,
+    ) -> tuple[str, str]:
+        """«Хватает ли денег»: слова вывода. Только при пороге 1: там деньги равны платежам."""
+        if condition is None or condition.op not in (OP_LT, OP_GT) or (
+            fold_decimal(condition.threshold) != "1"
+        ):
+            return "", ""
+        if ranker is None:
+            logger.info("enough words skipped reason=no_ranker")
+            return "", ""
+        state = f"{question}\nПоказатель, который сравнивают с 1: «{subject}»."
+        if await _closed_choice(_ENOUGH, state, _ENOUGH_MENU) != "enough":
+            return "", ""
+        return ("Не хватает", "Хватает") if condition.op == OP_LT else ("Хватает", "Не хватает")
 
     async def _both_directions(
         state: dict[str, Any], messages: list[dict[str, Any]], labels: list[str], *,
@@ -17796,6 +17847,11 @@ _INFLUENCE_ROW = "influence_row"
 _ROW_ASPECT = "row_aspect"
 # Вопросы к CLM с закрытым меню (``_closed_choice``).
 _BOOK_FORMULA = "book_formula"
+_ENOUGH = "enough"
+_ENOUGH_MENU = {
+    "enough": "Хватает ли денег или прибыли на платежи, покрываются ли они.",
+    "other": "Только значения или годы выше и ниже порога, о нехватке не спрашивают.",
+}
 _NAMED_ROW = "named_row"
 _NAMED_ROW_MENU = {
     "row": "Спрашивают об одной из этих строк: её значении, формуле, входах или влиянии.",
