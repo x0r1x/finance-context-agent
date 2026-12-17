@@ -99,7 +99,7 @@ GAP_KINDS: dict[str, str] = {
     **_kinds(WHAT_PART, """
         then_unanswered metrics_not_shown rows_not_shown metrics_unclear metric_unchosen
         metric_unavailable metric_declined declined part_book_unsupported_mode
-        part_slot_ambiguous row_place_unanswered second_not_taken rows_read_failed
+        part_slot_ambiguous part_time_budget row_place_unanswered second_not_taken rows_read_failed
         rows_catalog_failed compare_rows"""),
     **_kinds(SUBJECT, """
         row_empty row_value_uncached

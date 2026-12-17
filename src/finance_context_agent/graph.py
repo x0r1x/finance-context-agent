@@ -7188,13 +7188,15 @@ def build_graph(
         if parts and followed is not None:
             if (
                 route.kind != "row" or route.kind_decision.get("act") != "take"
-                or settings.reference_parts_worst() >= settings.lock_ttl_sec
             ):
                 return None, prior, Continuation(
                     clarify="Назовите строки и периоды каждой части отдельно.",
                     gaps=["part_slot_ambiguous:prior_context"],
                 )
             scoped = []
+            # Время занимают только предстоящие шаги: чтение каждой части и, если период в ней
+            # не назван, его подбор. Часть, которой времени не хватает, названа в ответе.
+            spent, step = settings.compare_books_worst(0), settings.reference_part_timeout()
             for label, clause in parts:
                 declined, excluded = reference_period_polarity(clause, [label])
                 if declined:
@@ -7202,6 +7204,13 @@ def build_graph(
                     continue
                 clause = blank_spans(clause, excluded)
                 explicit = tuple(periods_of(clause, [label]))
+                cost = step if explicit else 2 * step
+                if spent + cost >= settings.lock_ttl_sec:
+                    logger.warning("reference part skipped reason=lock_budget spent=%g cost=%g",
+                                   spent, cost)
+                    scoped.append(ScopedReference(label, clause, gap="part_time_budget"))
+                    continue
+                spent += cost
                 if explicit:
                     scoped.append(ScopedReference(label, clause, explicit))
                     continue
@@ -7591,6 +7600,7 @@ def build_graph(
                 "period_axis_unavailable": "ось периодов недоступна",
                 "rows_read_failed": "строку не удалось прочитать",
                 "part_slot_ambiguous": "период не подтверждён",
+                "part_time_budget": "на эту часть не хватило времени хода, спросите её отдельно",
             }
             for label, gap in skipped:
                 out = first_with_note(
