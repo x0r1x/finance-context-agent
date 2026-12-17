@@ -16,7 +16,7 @@ from finance_context_agent.anchors import (
 )
 from finance_context_agent.calculate import calculate
 from finance_context_agent.catalog import compact_row
-from finance_context_agent.citations import direct_precedents
+from finance_context_agent.citations import direct_precedents, formula_text_of
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.periods import periods_from_question, resolve_periods
 from finance_context_agent.select import book_key
@@ -587,7 +587,7 @@ def _public_observation(item: dict[str, Any]) -> dict[str, Any]:
     cleaned = _without_concept(item)
     if isinstance(cleaned, dict):
         cleaned["formula"] = {
-            "text": str(formula.get("text") or ""),
+            "text": formula_text_of(item),
             "precedents": direct_precedents(list(formula.get("precedents") or [])),
         }
         cleaned.pop("concept_id", None)
