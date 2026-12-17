@@ -111,8 +111,47 @@ def test_every_logger_of_main_prints_the_id() -> None:
             log.propagate = propagate
 
 
-def test_the_request_id_logger_is_switched_on_in_main() -> None:
-    assert "finance_context_agent.request_id" in app_module._LOGGER_NAMES
+def test_every_module_logger_of_the_package_prints_info_with_the_id() -> None:
+    """Любой модуль пакета, и новый тоже, пишет в лог контейнера: список модулей не ведём."""
+    import importlib
+    import pkgutil
+
+    import finance_context_agent
+
+    names = [
+        info.name for info in pkgutil.walk_packages(
+            finance_context_agent.__path__, "finance_context_agent."
+        )
+    ]
+    for name in names:
+        importlib.import_module(name)
+    package = logging.getLogger("finance_context_agent")
+    saved = (package.level, list(package.handlers), package.propagate)
+    package.handlers.clear()
+    try:
+        app_module.configure_logging()
+        stream = io.StringIO()
+        for handler in package.handlers:
+            handler.setStream(stream)
+        bind_request_id("rid-7")
+        unseen = []
+        for name in names:
+            log = logging.getLogger(name)
+            if log.handlers or not log.isEnabledFor(logging.INFO):
+                unseen.append(name)
+                continue
+            log.info("probe")
+            if stream.getvalue() != "INFO rid=rid-7 probe\n":  # ровно одна строка
+                unseen.append(name)
+            stream.seek(0)
+            stream.truncate()
+        assert unseen == []
+        assert len(names) > 20
+    finally:
+        clear_request_id()
+        package.setLevel(saved[0])
+        package.handlers[:] = saved[1]
+        package.propagate = saved[2]
 
 
 async def test_the_fas_client_sends_the_current_id_and_nothing_without_one() -> None:
