@@ -310,8 +310,10 @@ from finance_context_agent.select import (
     is_summary,
     labels_named,
     markdown_table,
+    numbers_absent,
     rows_for_phrase,
     rows_in_other_case,
+    rows_inside,
     rows_labeled,
     summary_text,
     without_file_names,
@@ -4932,19 +4934,25 @@ def build_graph(
     ) -> dict[str, Any] | None:
         """Ход строки книги; неподтверждённая вторая строка названа на любом его выходе."""
         unsure: list[str] = []
-        out = await _row_turn_found({**state, "_unsure_rows": unsure}, messages, **options)
+        # Решение о второй строке нужно и чтению: план строк строится по вопросу заново.
+        out = await _row_turn_found(
+            {**state, "_unsure_rows": unsure, "_second_rows": {}}, messages, **options
+        )
         if not unsure or out is None or out.get("row_not_found"):
             return out
         shown = unsure[:_ALSO_NAMED_CHECKS]
         more = f" и ещё {len(unsure) - len(shown)}" if len(unsure) > len(shown) else ""
         names = ", ".join(f"«{label}»" for label in shown) + more
         logger.warning("row also named not shown count=%d", len(unsure))
-        return first_with_note(
+        noted = first_with_note(
             out, messages,
             f"Возможно, спрошено и другое: {names}. Подтвердить не смог, поэтому не показал: "
             "назовите строку точно, как в книге.",
             f"rows_not_shown:{', '.join(shown)}", labels=[names],
         )
+        # Номер в имени («Транш 2412») - не число без источника.
+        noted["calculations"] = [*(out.get("calculations") or []), literals_calculation(shown)]
+        return noted
 
     async def _row_turn_found(
         state: dict[str, Any],
@@ -5145,8 +5153,17 @@ def build_graph(
             roles.update(explicit_roles(find_text, catalog))
         matched = labels_named(find_text, catalog, roles)
         if matched:
-            also, unsure = await _also_named(find_text, catalog, matched, roles)
-            matched += also
+            matched, also, unsure = await _also_named(find_text, catalog, matched, roles)
+            if not matched and not also:
+                # Названа только длинная подпись, и она не подтверждена: дальше поиск по смыслу.
+                logger.info("row also named left=0 next=meaning")
+                unsure = []
+            state["_second_rows"].update(
+                kept={str(row.get("row_key")) for row in also},
+                dropped={str(row.get("row_key")) for row in labels_named(find_text, catalog, roles)}
+                - {str(row.get("row_key")) for row in matched},
+            )
+            matched = matched + also
             state["_unsure_rows"].extend(unsure)
         found_via = "labels"
         if not matched and catalog:
@@ -5186,9 +5203,10 @@ def build_graph(
             meaning_failed = meaning == _MEANING_FAILED
             if isinstance(meaning, tuple):
                 outcome, by_meaning, nearest = meaning
-                also, unsure = await _also_named(
+                kept, also, unsure = await _also_named(
                     find_text, catalog, by_meaning, roles,
-                ) if outcome == "sure" else ([], [])
+                ) if outcome == "sure" else (by_meaning, [], [])
+                by_meaning = kept if kept or also else by_meaning
                 state["_unsure_rows"].extend(unsure)
                 if also and len(_row_places(by_meaning)) > 1:
                     # Меню мест потеряло бы вторую строку: показываем все места с их подписями.
@@ -5573,6 +5591,10 @@ def build_graph(
             request.operations or request.aggregates or request.condition or request.reply
         )
         named = labels_named(original, catalog) if straightforward and not planned_row_parts else []
+        second = state.get("_second_rows") or {}
+        named = [
+            row for row in named if str(row.get("row_key")) not in second.get("dropped", ())
+        ]
         named_keys: dict[str, set[str]] = {}
         for row in named:
             if row.get("row_key") and _own_axis(row):
@@ -5612,6 +5634,7 @@ def build_graph(
         # to name it and explain why it cannot satisfy a period-scoped request.
         scoped_matches = [
             row for row in matched if str(row.get("row_key")) in scoped or not _own_axis(row)
+            or str(row.get("row_key")) in second.get("kept", ())
         ]
         if scoped and scoped_matches and len(scoped_matches) < len(matched):
             logger.warning(
@@ -5898,9 +5921,11 @@ def build_graph(
     async def _also_named(
         question: str, catalog: list[dict[str, Any]], named: list[dict[str, Any]],
         roles: dict[str, str] | None,
-    ) -> tuple[list[dict[str, Any]], list[str]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
         """«Сравни A и чистую прибыль»: вторая строка в другом падеже не пропадает молча.
 
+        Первым - названные строки без тех, чья подпись стоит только внутри второй («прибыль» в
+        «чистую прибыль»): её число было бы ответом не на тот вопрос.
         Добавляем только подтверждённую CLM строку. Неподтверждённые подписи - вторым значением:
         ответ называет их, но чужих чисел не показывает.
         """
@@ -5908,7 +5933,7 @@ def build_graph(
         if not any(known) or detect_conditions(operator_text(question, known)):
             # «Выше порога X»: строка порога - граница условия, а не предмет ответа.
             logger.info("row also named skipped reason=condition_or_no_label")
-            return [], []
+            return named, [], []
         # «- Проценты» и «Проценты» - одна подпись: маркер списка имени не меняет.
         names = {" ".join(re.findall(r"\w+", label.casefold())) for label in known}
         extra = [
@@ -5917,6 +5942,7 @@ def build_graph(
         ]
         labels = list(dict.fromkeys(str(row["label"]) for row in extra))
         unsure: list[str] = []
+        inner: set[int] = set()
         failed = ranker is None
         for at, label in enumerate(labels):
             state = f"{question}\nСтрока книги: «{label.strip()}»."
@@ -5927,6 +5953,8 @@ def build_graph(
             failed = failed or verdict is None
             if not verdict:
                 unsure.append(label.strip())
+            if verdict != "no":
+                inner |= {id(row) for row in rows_inside(question, named, label)}
             own = [row for row in extra if str(row["label"]) == label]
             # Названный раздел или лист сужает строку так же, как при точной подписи.
             narrowed = {
@@ -5944,7 +5972,13 @@ def build_graph(
         logger.info("row also named candidates=%d kept=%d", len(labels), len(
             {str(row["label"]) for row in extra}
         ))
-        return extra, unsure
+        kept = [row for row in named if id(row) not in inner]
+        if inner:
+            logger.info("row also named dropped_inside=%d", len(named) - len(kept))
+        absent = numbers_absent(question, catalog)
+        if absent:
+            logger.warning("row also named absent=%d reason=other_number", len(absent))
+        return kept, extra, [*unsure, *absent]
 
     async def _closed_choice(slot: str, state: str, menu: dict[str, str]) -> str | None:
         """Ключ уверенного выбора CLM; не уверена - пусто, не ответила - ``None``."""
