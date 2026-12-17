@@ -280,8 +280,13 @@ def additive_formula(text: Any) -> bool:
 
 
 def formula_text_of(item: Any) -> str:
+    """Формула самой ячейки. Пустой ``class`` без входов — шаблон строки у введённого числа."""
     formula = item.get("formula") if isinstance(item, dict) else None
-    text = formula.get("text") if isinstance(formula, dict) else None
+    if not isinstance(formula, dict):
+        return ""
+    if "class" in formula and not formula["class"] and not formula.get("precedents"):
+        return ""
+    text = formula.get("text")
     return text if isinstance(text, str) else ""
 
 

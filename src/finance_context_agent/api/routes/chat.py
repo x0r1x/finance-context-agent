@@ -70,6 +70,9 @@ router = APIRouter()
 logger = logging.getLogger("finance_context_agent.api")
 
 _TURN_LOCK_GRACE_SEC = 5.0
+# Своих строк хода у модели нет: после этой паузы говорим, что вопрос принят.
+_THINKING_AFTER_SEC = 3.0
+_THINKING = "Думаю над ответом…"
 _UPSTREAM_ERRORS = (
     ModelError, ParserError, FasError, OpenWebUIError, httpx.HTTPError, RedisError,
     GraphRecursionError,
@@ -244,7 +247,13 @@ async def _run(
                 )
                 # После запуска задаче принадлежат и дедлайн, и блокировка, даже без HTTP-клиента.
                 handed = True
-                first = await queue.get()
+                # До паузы ошибка ещё уходит своим HTTP-кодом, а быстрый ответ - без лишней строки.
+                try:
+                    async with asyncio.timeout(_THINKING_AFTER_SEC):
+                        first = await queue.get()
+                except TimeoutError:
+                    logger.info("stream thinking shown after_sec=%s", _THINKING_AFTER_SEC)
+                    first = _THINKING
             if first is end_marker():
                 result = await task
                 if isinstance(result, dict):
@@ -343,20 +352,25 @@ async def _relay(
             item = await queue.get()
             if item is end_marker():
                 break
-            sent.append(str(item))
-            yield _frame(base, {"content": str(item)}, None)
+            line = str(item)
+            if line == sent[-1]:
+                continue
+            sent.append(line)
+            yield _frame(base, {"content": f"\n\n{line}"}, None)
         result = await task
         if not isinstance(result, dict):
             code = result.code if isinstance(result, _StreamError) else "upstream_unavailable"
             yield f"data: {json.dumps({'error': code}, ensure_ascii=False)}\n\n"
             return
         message = result["choices"][0]["message"]["content"]
+        # Продолжение последней строки хода дописываем к ней, остальное - с нового абзаца.
+        gap = "" if message.startswith(sent[-1]) else "\n\n"
         for earlier in reversed(sent):
             if earlier and message.startswith(earlier):
                 message = message[len(earlier):]
                 break
         if message:
-            yield _frame(base, {"content": message}, None)
+            yield _frame(base, {"content": gap + message}, None)
         yield _frame(base, {}, "stop")
         yield "data: [DONE]\n\n"
     finally:

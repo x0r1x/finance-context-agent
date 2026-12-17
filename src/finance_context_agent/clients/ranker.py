@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import logging
 import re
+import ssl
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
-from finance_context_agent.clients.llm import ModelError
+from finance_context_agent.clients.gateway import GatewayAuth
+from finance_context_agent.clients.llm import ModelError, post_model
 from finance_context_agent.settings import Settings, field_default
 
 HOLD_FLOOR = 0.80
@@ -86,13 +88,19 @@ class RankerClient:
         *,
         margins: Margins,
         timeout: float | None = None,
+        tls_context: ssl.SSLContext | None = None,
     ) -> None:
         self._margins = margins
         self._url = base_url.rstrip("/")
         self._model = model
-        self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        self._gateway = GatewayAuth(api_key)
         seconds = field_default("parser_timeout_sec") if timeout is None else timeout
-        self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(float(seconds)))
+        if client is not None and tls_context is not None:
+            raise ValueError("Configure TLS on the supplied HTTP client")
+        self._client = client or httpx.AsyncClient(
+            timeout=httpx.Timeout(float(seconds)),
+            verify=tls_context if tls_context is not None else True,
+        )
         self._owns_client = client is None
 
     async def aclose(self) -> None:
@@ -174,7 +182,7 @@ class RankerClient:
                 type(exc).__name__,
                 getattr(exc, "status", None),
                 exc,
-                _detail(exc),
+                self._gateway.redact(_detail(exc)),
             )
             raise
         logger.info("ranker post %s %s", self._url, "+".join(questions))
@@ -182,24 +190,23 @@ class RankerClient:
 
     async def _post(self, state: str, questions: dict[str, Any]) -> Any:
         payload = {"model": self._model, "state": state, "questions": questions}
-        try:
-            response = await self._client.post(self._url, json=payload, headers=self._headers)
-        except httpx.HTTPError as exc:
-            raise ModelError(str(exc)) from exc
-        if response.status_code >= 400:
+        response = await post_model(self._client, self._url, payload, self._gateway)
+        if not response.is_success:
             raise ModelError(
                 str(response.status_code),
                 status=response.status_code,
-                body=response.text[:300],
+                body=self._gateway.response_body(response.text),
             )
         try:
             return response.json()
-        except ValueError as exc:
+        except ValueError:
             # Тело не JSON (страница прокси, обрезанный ответ): это сбой CLM, а не ошибка агента.
             logger.warning("ranker bad json status=%d", response.status_code)
             raise ModelError(
-                "ranker bad json", status=response.status_code, body=response.text[:300]
-            ) from exc
+                "ranker bad json",
+                status=response.status_code,
+                body=self._gateway.response_body(response.text),
+            ) from None
 
 
 _SAFE = re.compile(r"[\w.\-]{1,40}")

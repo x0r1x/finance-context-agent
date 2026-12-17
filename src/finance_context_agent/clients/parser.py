@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 import httpx
 
 from finance_context_agent.catalog import compact_row
+from finance_context_agent.clients.gateway import GatewayAuth
 from finance_context_agent.settings import field_default
 
 logger = logging.getLogger(__name__)
@@ -41,8 +42,10 @@ class ParserClient:
         client: httpx.AsyncClient | None = None,
         *,
         timeout: float | None = None,
+        api_key: str = "",
     ) -> None:
         self._base = base_url.rstrip("/")
+        self._gateway = GatewayAuth(api_key)
         seconds = field_default("parser_timeout_sec") if timeout is None else timeout
         self._timeout = float(seconds)
         self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(self._timeout))
@@ -54,8 +57,23 @@ class ParserClient:
         if self._owns_client:
             await self._client.aclose()
 
+    async def _request(
+        self, method: str, url: str, *, headers: dict[str, str] | None = None, **kwargs: Any,
+    ) -> httpx.Response:
+        try:
+            return await self._client.request(
+                method,
+                url,
+                headers={**(headers or {}), **self._gateway.headers()},
+                follow_redirects=False,
+                **kwargs,
+            )
+        except httpx.TransportError as exc:
+            # Тип сетевого сбоя нужен вызывающим, текст исходит от HTTP-клиента/прокси.
+            raise type(exc)(self._gateway.redact(str(exc))) from None
+
     async def ready(self) -> bool:
-        response = await self._client.get(f"{self._base}/readyz")
+        response = await self._request("GET", f"{self._base}/readyz")
         return response.status_code == 200
 
     async def list_jobs(
@@ -76,8 +94,8 @@ class ParserClient:
 
     async def create_job(self, filename: str, data: bytes) -> dict[str, Any]:
         """Загрузить книгу: ``POST /v1/context-jobs``. Повтор того же файла даёт тот же job_id."""
-        response = await self._client.post(
-            f"{self._base}/v1/context-jobs", files={"file": (filename, data)}
+        response = await self._request(
+            "POST", f"{self._base}/v1/context-jobs", files={"file": (filename, data)}
         )
         try:
             self._raise_for_status(response)
@@ -107,7 +125,7 @@ class ParserClient:
         """Статус одной джобы. Не кешируется: статус меняется."""
         started = time.monotonic()
         path = f"/v1/context-jobs/{job_id}"
-        response = await self._client.get(f"{self._base}{path}")
+        response = await self._request("GET", f"{self._base}{path}")
         try:
             self._raise_for_status(response)
         except ParserError as exc:
@@ -139,10 +157,16 @@ class ParserClient:
         from finance_context_agent.pending_op import follow_sse, is_event_stream
 
         async def open_stream(last_id: str) -> AsyncIterator[str]:
-            headers = {"Last-Event-ID": last_id} if last_id else {}
+            headers = self._gateway.headers()
+            if last_id:
+                headers["Last-Event-ID"] = last_id
             url = f"{self._base}/v1/context-jobs/{job_id}/events"
-            async with self._client.stream("GET", url, headers=headers) as response:
-                if not is_event_stream(response.headers.get("content-type", "")):
+            async with self._client.stream(
+                "GET", url, headers=headers, follow_redirects=False,
+            ) as response:
+                if not response.is_success or not is_event_stream(
+                    response.headers.get("content-type", ""),
+                ):
                     return
                 async for line in response.aiter_lines():
                     yield line
@@ -158,7 +182,7 @@ class ParserClient:
     async def get_context(self, job_id: str) -> dict[str, Any]:
         """Whole context document. Too large to keep in the slice cache."""
         url = f"{self._base}/v1/context-jobs/{job_id}/context.json"
-        response = await self._client.get(url)
+        response = await self._request("GET", url)
         self._raise_for_status(response)
         body = response.json()
         if not isinstance(body, dict):
@@ -167,7 +191,7 @@ class ParserClient:
 
     async def head_catalog_etag(self, job_id: str) -> str:
         url = self._full(f"/v1/context-jobs/{job_id}/catalog", [("limit", "1")])
-        response = await self._client.request("HEAD", url)
+        response = await self._request("HEAD", url)
         self._raise_for_status(response)
         etag = response.headers.get("etag") or ""
         return etag
@@ -277,7 +301,7 @@ class ParserClient:
         cached_etag = self._etags.get(url)
         if url in self._bodies and cached_etag:
             headers["If-None-Match"] = cached_etag
-        response = await self._client.get(url, headers=headers)
+        response = await self._request("GET", url, headers=headers)
         if response.status_code == 304:
             return self._bodies[url], cached_etag or ""
         self._raise_for_status(response)
@@ -294,9 +318,8 @@ class ParserClient:
             return f"{self._base}{path}"
         return f"{self._base}{path}?{query}"
 
-    @staticmethod
-    def _raise_for_status(response: httpx.Response) -> None:
-        if response.status_code < 400:
+    def _raise_for_status(self, response: httpx.Response) -> None:
+        if response.is_success:
             return
         code = "parser_error"
         try:
@@ -304,5 +327,5 @@ class ParserClient:
         except ValueError:
             payload = None
         if isinstance(payload, dict) and isinstance(payload.get("error"), str):
-            code = payload["error"]
+            code = self._gateway.redact(payload["error"])
         raise ParserError(response.status_code, code)
