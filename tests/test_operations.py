@@ -20,6 +20,7 @@ from finance_context_agent.operations import (
     OP_RATIO,
     OP_SHARE,
     detect_operations,
+    range_ends,
 )
 from finance_context_agent.parts import operator_text
 from finance_context_agent.settings import Settings
@@ -192,6 +193,11 @@ async def test_the_ends_of_a_named_range_are_the_two_periods(question, shown):
     snap, _ = await _ask(parser, question)
     assert snap.values["gaps"] == ([] if shown else ["operation_periods:3"])
     assert shown in snap.values["draft"]
+
+
+def test_a_repeated_first_year_is_not_both_ends_of_a_range():
+    series = [("2022", Decimal(1)), ("2022", Decimal(1)), ("2023", Decimal(2))]
+    assert range_ends("На сколько вырос с 2022 по 2024", ["change"], series) == series
 
 
 async def test_a_noun_form_over_two_periods_is_a_change_and_over_many_is_a_plain_series():

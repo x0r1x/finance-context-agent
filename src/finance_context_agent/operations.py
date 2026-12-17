@@ -435,12 +435,13 @@ def range_ends(question: str, kinds: list[str], series: Series) -> Series:
         or _EACH_STEP.search(question)
     ):
         return series
-    ends = [item for item in series if item[0] in (years[0], years[-1])]
-    if len(ends) != _TWO_PERIODS:
+    ends = sorted(item for item in series if item[0] in (years[0], years[-1]))
+    # Дубль одного года - не два конца: изменение вышло бы ложным нулём.
+    if [item[0] for item in ends] != [years[0], years[-1]]:
         logger.info("operation range skipped reason=no_ends found=%d", len(ends))
         return series
     logger.info("operation range ends_of=%d", len(series))
-    return sorted(ends)
+    return ends
 
 
 def _change(
