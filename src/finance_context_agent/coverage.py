@@ -122,7 +122,8 @@ GAP_KINDS: dict[str, str] = {
         why_findings_failed why_influence why_period_without_trace missing_trace_cells trace
         trace_chain trace_incomplete link_absent link_metric link_unresolved link_unverified
         report_not_ready not_found not_owner not_ready not_loaded no_book no_cells no_payload
-        brief_failed book_not_in_registry compare_failed compare_blocked input_absent
+        brief_failed book_unavailable book_not_in_registry
+        compare_failed compare_blocked input_absent
         aggregate_empty aggregate_extremum_missing aggregate_not_computed
         aggregate_not_for_aspect aggregate_rows_missing aspect_empty condition_ambiguous
         condition_direction condition_empty condition_threshold_axes condition_threshold_book

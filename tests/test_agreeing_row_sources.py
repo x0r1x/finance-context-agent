@@ -252,8 +252,10 @@ async def test_unresolved_sources_show_two_real_places_in_chat_api(router):
         ))
     assert response.status_code == 200
     answer = response.json()["choices"][0]["message"]["content"]
-    assert "1. лист Ledger" in answer and "2. лист Summary" in answer
-    assert "91.25" not in answer and len(ranker.source_calls) == 1
+    ledger, summary = (line for line in answer.splitlines() if line[:3] in ("1. ", "2. "))
+    assert ledger.startswith("1. лист Ledger: ячейка ") and "2023 = " in ledger
+    assert summary.startswith("2. лист Summary: ячейка ") and "2023 = " in summary
+    assert len(ranker.source_calls) == 1
 
 class CatalogAgreement(ChooseSources):
     async def choose_many(self, state, questions):

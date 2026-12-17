@@ -148,3 +148,19 @@ def test_a_shown_formula_is_cited_by_its_cell(shown, cells) -> None:
     )
     assert [citation["cell"] for citation in reply["citations"]] == cells
     assert reply["satisfactory"] is bool(cells)
+
+
+def test_the_formula_is_also_told_in_numbers_a_share_in_percent() -> None:
+    text = formula_regimes([
+        _cell("C5", "2015", "0.185", "B5-1%", [_input("B5", 5, "Отдача", "2014",
+                                                      "0.19500000000000001")]),
+        _cell("D5", "2016", "0.175", "C5-1%", [_input("C5", 5, "Отдача", "2015", "0.185")]),
+        _cell("E5", "2017", "0.5", "(E1-E2+E3)/E4", [
+            _input("E1", 1, "Сбор", "2017", "30000"), _input("E2", 2, "Вклад", "2017", "-10000"),
+            _input("E3", 3, "Взнос", "2017", "0"), _input("E4", 4, "Счёт", "2017", "80000")]),
+    ])
+    assert "Числами: 2015: B5 (19.5%) - 1% = 18.5%; 2016: C5 (18.5%) - 1% = 17.5%" in text
+    assert "Числами: 2017: (30 000 - (-10 000) + 0) / 80 000 = 0.5" in text
+    # Вход прочитан не тот: выкладку, которая не сходится с книгой, не показываем.
+    wrong = _cell("D5", "2016", "9", "D1-1", [_input("D1", 1, "Сбор", "2016", "20")])
+    assert "Числами" not in formula_regimes([wrong, wrong | {"period_id": "2017"}])

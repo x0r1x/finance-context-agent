@@ -1001,6 +1001,30 @@ def book_spans(question: str, names: list[str]) -> list[SlotValue]:
     return sorted(found, key=lambda item: item.start)
 
 
+def named_books(question: str, names: list[str]) -> tuple[list[str], bool, str]:
+    """Книги, названные в вопросе: ``(имена, точно ли, вопрос без них)``.
+
+    Самое длинное имя на месте закрывает короткие внутри него. Без расширения имя точное, только
+    если в нём несколько слов: «План» бывает и обычным словом вопроса, такую книгу предлагает меню.
+    """
+    by_text: dict[str, list[str]] = {}
+    for name in dict.fromkeys(names):
+        for text in {name, name.rsplit(".", 1)[0]}:
+            by_text.setdefault(text, []).append(name)
+    spans = sorted(book_spans(question, list(by_text)), key=lambda s: (s.start, -s.end))
+    haystack, found, exact, end = _words(question), [], True, 0
+    rest = ""
+    for span in spans:
+        if span.start < end:
+            continue
+        rest += haystack[end:span.start] + " "
+        end = span.end
+        found.extend(by_text[span.text])
+        exact = exact and (span.text in names or len(_words(span.text).split()) > 1)
+    rest = " ".join((rest + haystack[end:]).split())
+    return list(dict.fromkeys(found)), exact, rest.strip(" .,:;!?«»\"'()-")
+
+
 def period_values(question: str) -> list[SlotValue]:
     """Периоды вопроса (годы, кварталы, диапазоны лет) с местом: значения слота «период»."""
     return [SlotValue(text, start, end) for text, start, end in period_spans(_words(question))]

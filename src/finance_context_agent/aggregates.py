@@ -635,6 +635,21 @@ def condition_outcome(
     if limit_label:
         head += f" (порог — «{limit_label}» из книги)"
     rest = [(p, full) for p, number, full in values if not _holds(op, number, limit)]
+    # «Хватает ли»: ноль - ни то ни другое, платежей или денег в этом периоде могло ещё не быть.
+    zeros = [p for p, number, _f in values if not number] if words[0] and limit else []
+    if zeros and len(zeros) == len(values):
+        logger.info("condition skipped reason=all_zero op=%s checked=%d", op, len(values))
+        out.hits, out.gaps = [], ["condition_empty"]
+        out.text = (
+            f"{subject}: во всех периодах ноль ({_span(zeros)}), вывода нет. "
+            "В расчёте нет денег или нет платежей."
+        )
+        out.literals = [*zeros, *missing]
+        return out
+    if zeros:
+        out.hits = [p for p in out.hits if p not in zeros]
+        hits = [item for item in hits if item[0] not in zeros]
+        rest = [item for item in rest if item[0] not in zeros]
     if hits:
         body = "; ".join(f"{p} — {rounded(full)}" for p, full in hits)
         checked = f"проверено {len(values)}; {span}"
@@ -648,14 +663,21 @@ def condition_outcome(
             text += f"\n\n{other} " + "; ".join(f"{p} — {rounded(v)}" for p, v in rest) + "."
             for _p, full in rest:
                 out.calculations.extend(_record(full, rounded))
+        elif not rest and words[1]:
+            text += f"\n\n**{words[1]}:** таких периодов нет."
         for _p, full in hits:
             out.calculations.extend(_record(full, rounded))
     else:
-        where = "там, где есть значения" if missing else "во всех периодах"
+        where = "там, где есть значения" if missing or zeros else "во всех периодах"
         lead = f"**{words[1]} {where}.** " if words[1] else ""
         text = (
             f"{lead}{head}: таких периодов нет "
             f"(проверено {len(values)}: {_span(periods)}; {span})."
+        )
+    if zeros:
+        text += (
+            f"\n\n**Ноль, вывода нет:** {_span(zeros)}. "
+            "В расчёте тогда нет денег или ещё нет платежей."
         )
     out.calculations.extend([*_record(low, rounded), *_record(high, rounded)])
     out.literals = [threshold, str(len(hits)), str(len(values)), *periods, *missing]

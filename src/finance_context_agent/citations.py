@@ -15,6 +15,7 @@ from finance_context_agent.text_numbers import (
     fold_decimal,
     scale_display,
     scale_factor_is_unit,
+    without_binary_tail,
 )
 
 logger = logging.getLogger(__name__)
@@ -341,6 +342,9 @@ _WRITTEN = re.compile(r"(?<![\w.$])\d+(?:\.\d+)?%?(?![\w.])")
 # Слагаемое целиком: множитель, степень и процент вкладом в сумму не измеряются.
 _ADDED_INTEGER = r"(?:(?<=[+\-(])|^){}(?=[+\-)]|$)"
 _RANGE_LABELS = 6
+_INPUT_MARK = rf"{_SUMMED.pattern}|[\ue000-\uf8ff]"
+# До стольких ссылок формула в числах показывает адреса и все периоды, длиннее - один период.
+_SHORT_FORMULA = 2
 
 
 def _references(item: dict[str, Any]) -> tuple[str, list[tuple[str, list[dict[str, Any]]]]]:
@@ -417,8 +421,8 @@ def _formula_words(item: dict[str, Any]) -> tuple[str, list[str], list[str]]:
     return text, labels, [number for number in _WRITTEN.findall(body) if number != "1"]
 
 
-def _without_number(item: dict[str, Any], number: str) -> str:
-    """Значение ячейки без вписанного слагаемого; пусто, если формула не воспроизвела книгу."""
+def _expression(item: dict[str, Any]) -> tuple[str, dict[str, dict[str, Any]], str]:
+    """Формула для счёта: имена вместо ссылок, входы по именам и исходная запись со знаками."""
     body, found = _references(item)
     cells: dict[str, dict[str, Any]] = {}
 
@@ -431,12 +435,56 @@ def _without_number(item: dict[str, Any], number: str) -> str:
         # Пустую ячейку парсер среди входов не отдаёт; ошибку поймает сверка со значением книги.
         return f"({'+'.join(names) or '0'})"
 
-    text = re.sub(rf"{_SUMMED.pattern}|[\ue000-\uf8ff]", value, body, flags=re.IGNORECASE)
-    less, count = re.subn(_ADDED_INTEGER.format(re.escape(number)), "0", text)
+    return re.sub(_INPUT_MARK, value, body, flags=re.IGNORECASE), cells, body
+
+
+def _reproduces(text: str, cells: dict[str, dict[str, Any]], item: dict[str, Any]) -> bool:
+    """Счёт по входам дал то же число, что лежит в книге."""
     own, book = calculate(text, cells), fold_decimal(item.get("value"))
-    if not count or not own["ok"] or book is None or abs(
+    return own["ok"] and book is not None and abs(
         Decimal(own["result"]) - Decimal(book)
-    ) > abs(Decimal(book)) * Decimal("1e-6"):
+    ) <= abs(Decimal(book)) * Decimal("1e-6")
+
+
+def _in_numbers(item: dict[str, Any]) -> str:
+    """Та же формула со значениями входов: «Y5 (19.5%) - 1% = 18.5%». Пусто, если не сошлась."""
+    text, cells, body = _expression(item)
+    _, found = _references(item)
+    # «Ячейка - 1%»: сама ячейка тоже доля, её показываем в процентах.
+    share = bool(re.search(r"[+\-]\d+(?:\.\d+)?%", body))
+    counted = re.sub(r"(\d+(?:\.\d+)?)%", r"(\1/100)", text)
+    if not cells or not _reproduces(counted, cells, item):
+        logger.info(
+            "formula in numbers skipped reason=%s period=%s",
+            "not_reproduced" if cells else "no_inputs", item.get("period_id"),
+        )
+        return ""
+
+    def face(number: Any) -> str:
+        value = Decimal(str(number))
+        return f"{plain_number(value * 100)}%" if share else plain_number(value)
+
+    def shown(match: re.Match[str]) -> str:
+        address, inputs = found[ord(match[0][-1 if len(match[0]) == 1 else -2]) - 0xE000]
+        total = sum(
+            (Decimal(fold_decimal(node.get("value")) or 0) for node in inputs), Decimal(0)
+        )
+        number = face(total)
+        if len(found) <= _SHORT_FORMULA and ":" not in address:
+            return f"{address} ({number})"
+        return f"({number})" if total < 0 else number
+
+    typed = re.sub(r"(?<![\w.$])\d{5,}(?![\w.])", lambda m: plain_number(m[0]), body)
+    line = re.sub(_INPUT_MARK, shown, typed.replace("++", "+"), flags=re.IGNORECASE)
+    line = re.sub(r"(?<=[\w)%])([+\-*/])(?=[\w($'])", r" \1 ", line).replace("*", "×")
+    return f"{line} = {face(fold_decimal(item.get('value')))}"
+
+
+def _without_number(item: dict[str, Any], number: str) -> str:
+    """Значение ячейки без вписанного слагаемого; пусто, если формула не воспроизвела книгу."""
+    text, cells, _ = _expression(item)
+    less, count = re.subn(_ADDED_INTEGER.format(re.escape(number)), "0", text)
+    if not count or not _reproduces(text, cells, item):
         logger.info(
             "typed number effect skipped reason=%s period=%s",
             "not_a_term" if not count else "not_reproduced", item.get("period_id"),
@@ -446,6 +494,7 @@ def _without_number(item: dict[str, Any], number: str) -> str:
     if not result["ok"]:
         logger.info("typed number effect skipped reason=without_number")
         return ""
+    book = str(fold_decimal(item.get("value")))
     return f"{item['period_id']} - {_brief(result['result'])} вместо {_brief(book)}"
 
 
@@ -457,6 +506,12 @@ def _brief(number: str) -> str:
     return f"{value:.{max(2, 2 - value.adjusted())}f}"
 
 
+def plain_number(number: Any) -> str:
+    """Число для чтения: разряды через пробел, без хвоста двоичной дроби."""
+    text = f"{Decimal(_brief(str(number))):,f}".replace(",", " ")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
 def _way_notes(
     run: list[dict[str, Any]], previous: list[dict[str, Any]] | None
 ) -> list[str]:
@@ -466,6 +521,13 @@ def _way_notes(
         return []
     when = f" (за {run[0]['period_id']})" if len(run) > 1 else ""
     notes = [f"Словами{when}: {words}"]
+    short = len(_references(run[0])[1]) <= _SHORT_FORMULA
+    sums = [
+        f"{item['period_id']}: {line}" for item in (run if short else run[:1])
+        if (line := _in_numbers(item))
+    ]
+    if sums:
+        notes.append(f"Числами: {'; '.join(sums)}")
     _, old_labels, old_numbers = _formula_words(previous[0]) if previous else ("", [], [])
     if not old_labels:
         return notes
@@ -784,6 +846,8 @@ def _allow(allowed: set[str], raw: Any) -> None:
     normalized = fold_decimal(raw)
     if normalized is not None:
         allowed.add(normalized)
+        # В таблице то же число стоит без хвоста двоичной дроби.
+        allowed.add(str(fold_decimal(without_binary_tail(raw))))
     if isinstance(raw, str) and raw.strip():
         allowed.add(raw.strip())
 

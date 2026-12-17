@@ -651,6 +651,9 @@ class FakeRanker:
             return {name: Choice("no", {"no": 0.99, "yes": 0.01}) for name in questions}
         quiet = {
             "book_formula": "value", "prior_subject": "own", "named_row": "unclear",
+            "book_open": "data", "row_wanted": getattr(self, "row_wanted", "show"),
+            "own_limit": getattr(self, "own_limit", "none"), "limit_change": "limit",
+            "limit_named": "limit",
             "enough": getattr(self, "enough", "other"),
             "extremum_kind": "unclear",
         }

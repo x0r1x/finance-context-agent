@@ -287,8 +287,12 @@ async def _open(parser: Any, registry: Any, owner: str, filename: str) -> dict[s
             len(hits),
         )
         return {"result": {"matches": [item["source_filename"] for item in hits]}}
-    job = hits[0]
-    job_id = job["job_id"]
+    return await open_job(parser, registry, owner, hits[0])
+
+
+async def open_job(parser: Any, registry: Any, owner: str, job: dict[str, Any]) -> dict[str, Any]:
+    """Открывает одну уже выбранную готовую книгу владельца."""
+    job_id = str(job["job_id"])
     logger.info("book open owner=%s outcome=opened matches=1 job_id=%s", owner, job_id)
     summary, _etag = await parser.get_summary(job_id)
     catalog, _book = await parser.get_axes(job_id)
@@ -356,7 +360,9 @@ def _match_jobs(
                 hits.append({"job_id": str(job.get("job_id") or ""), "source_filename": name})
         elif needle == folded or needle in folded or folded in needle:
             hits.append({"job_id": str(job.get("job_id") or ""), "source_filename": name})
-    return hits
+    # Точное имя важнее совпадения по части: «План.xls» целиком лежит внутри «План.xlsx».
+    exact = [hit for hit in hits if book_key(hit["source_filename"]) == book_key(filename)]
+    return exact or hits
 
 
 def _periods(axes: list[dict[str, Any]]) -> list[dict[str, Any]]:

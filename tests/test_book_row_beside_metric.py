@@ -135,3 +135,79 @@ async def test_empty_edges_of_the_axis_are_not_gaps_of_the_row(empty, found) -> 
     assert body["satisfactory"] is found, (answer, body["gaps"])
     assert ("минимум —" in answer) is found
 
+
+
+@pytest.mark.parametrize(("kind", "values", "lead"), [
+    ("cover", {"y2015": 1.88, "y2016": 0.9}, "**Не хватает:** 2016 — 0.90"),
+    ("cover", {"y2015": 1.88, "y2016": 1}, "**Хватает во всех периодах.**"),
+    # Ноль не называем нехваткой: платежей в этом году могло ещё не быть.
+    ("cover", {"y2015": 0, "y2016": 1.2}, "**Хватает там, где есть значения.**"),
+    ("cover", {"y2015": 0, "y2016": 0.5}, "**Не хватает:** 2016 — 0.50"),
+    ("sign", {"y2015": 5, "y2016": -2}, "**В минусе:** 2016 — -2.00"),
+    ("norm", {"y2015": 5, "y2016": 2}, "Много это или мало, по самой книге не решить"),
+])
+async def test_a_limit_nobody_named_comes_from_the_meaning_and_is_disclosed(
+    kind, values, lead,
+) -> None:
+    ranker = _metric_ranker()
+    ranker.own_limit = kind
+    state = (await _turn(
+        _graph(_years(**values), ranker, parser=_book(("x", "Выручка"))), "Как дела с DSCR?",
+    )).values
+    draft = state["draft"]
+    assert draft.startswith(lead), draft[:300]
+    assert draft.index("апишите" if kind != "norm" else "Назовите свой") < draft.index("|")
+    assert ("Ноль, вывода нет:** 2015" in draft) is (values["y2015"] == 0)
+    assert state["satisfactory"] is True, state["gaps"]
+
+
+async def test_a_new_limit_alone_repeats_the_question_with_it() -> None:
+    ranker = _metric_ranker()
+    ranker.own_limit = "cover"
+    graph = _graph(_years(y2015=1.88, y2016=0.9), ranker, parser=_book(("x", "Выручка")))
+    first = (await _turn(graph, "Хватает ли денег на платежи, какой DSCR?")).values
+    assert first["last_limit"]["threshold"] == "1"
+    # Второй ход спрашивает то же самое: тема, вид вопроса, показатель.
+    same = _metric_ranker()
+    ranker._queue, same._queue = same._queue, []
+    again = (await _turn(graph, "порог 2")).values
+    assert "**Не хватает:** 2015 — 1.88; 2016 — 0.90 (dscr ниже 2" in again["draft"], again["draft"]
+
+
+@pytest.mark.parametrize(("kind", "values", "asked", "lead"), [
+    # Число при «хватает ли» без слов «ниже» и «выше» - порог человека, а не умолчание.
+    ("cover", {"y2015": 1.1, "y2016": 2}, "Как дела с DSCR, нужен запас 1,2?",
+     "**Не хватает:** 2015 — 1.10"),
+    ("norm", {"y2015": 5, "y2016": 2}, "Как дела с DSCR, норма 3?", "dscr выше 3: 2015 — 5.00"),
+    # Ноль прибыли - граница, а не «ещё нет платежей».
+    ("sign", {"y2015": 0, "y2016": -2}, "Как дела с DSCR?", "**В минусе:** 2016 — -2.00"),
+])
+async def test_a_number_in_the_question_is_the_limit(kind, values, asked, lead) -> None:
+    ranker = _metric_ranker()
+    ranker.own_limit = kind
+    draft = (await _turn(
+        _graph(_years(**values), ranker, parser=_book(("x", "Выручка"))), asked,
+    )).values["draft"]
+    assert draft.startswith(lead), draft[:300]
+    assert ("не назвали" in draft) is (kind == "sign")
+    assert "Ноль, вывода нет" not in draft
+
+
+async def test_only_zeros_give_no_conclusion_and_the_new_limit_keeps_words_and_years() -> None:
+    ranker = _metric_ranker()
+    ranker.own_limit = "cover"
+    graph = _graph(_years(y2015=0, y2016=0), ranker, parser=_book(("x", "Выручка")))
+    state = (await _turn(graph, "Хватает ли денег, какой DSCR?")).values
+    assert "во всех периодах ноль" in state["draft"] and "condition_empty" in state["gaps"]
+    assert "Хватает" not in state["draft"]
+
+    ranker = _metric_ranker()
+    ranker.own_limit = "cover"
+    graph = _graph(_years(y2015=0, y2016=1.5), ranker, parser=_book(("x", "Выручка")))
+    await _turn(graph, "Хватает ли денег с 2015 по 2016, какой DSCR?")
+    same = _metric_ranker()
+    ranker._queue, same._queue = same._queue, []
+    again = (await _turn(graph, "порог 2")).values
+    assert "с 2015 по 2016" in again["last_limit"]["question"]
+    assert again["draft"].startswith("**Не хватает:** 2016 — 1.50"), again["draft"][:300]
+    assert "Ноль, вывода нет:** 2015" in again["draft"]

@@ -34,8 +34,11 @@ from finance_context_agent.aggregates import (
     KIND_SUM,
     OP_GT,
     OP_LT,
+    OP_WORDS,
     SOURCE_BOOK,
+    SOURCE_QUESTION,
     Condition,
+    Outcome,
     detect_conditions,
     period_amount_projection,
     which_without_extremum,
@@ -67,6 +70,7 @@ from finance_context_agent.citations import (
     formula_text_of,
     gap_kinds,
     ground_reply,
+    plain_number,
     satisfactory_of,
     wants_influence,
 )
@@ -313,6 +317,7 @@ from finance_context_agent.routing import (
     metric_or_row_labels,
     metric_or_row_text,
     metric_then,
+    named_books,
     path_menu_ask,
     path_menu_text,
     pick_words_criteria,
@@ -389,11 +394,13 @@ from finance_context_agent.text_numbers import (
     fold_decimal,
     observation_unit_text,
     scale_display,
+    without_binary_tail,
 )
 from finance_context_agent.tools import (
     _periods,
     _scalar_figures,
     find_own_book,
+    open_job,
     own_ready_books,
     run_tool,
     tool_schemas,
@@ -497,6 +504,8 @@ class AgentState(TypedDict, total=False):
     # Место строки, которое человек выбрал в меню: {"job_id", "label", "sheet", "section"}.
     # Живёт дольше хода, его берёт только вопрос о той же строке (``_prior_subject``).
     chosen_place: dict[str, str]
+    # Последний вопрос с порогом: «порог 2» следующим сообщением меняет только порог.
+    last_limit: dict[str, str]
     # Выбранные варианты меню ``choice``: ``{slot: value}``, один ход.
     picked: dict[str, str]
     # Слоты из прошлого хода, пережившие паузу: из них заново строится ``TurnPlan.carried``.
@@ -646,6 +655,97 @@ def build_graph(
             }
         reply = ", ".join(names) if names else "Книга не найдена."
         return {"reply": reply, "steps": steps, "job_id": job_id, "book_name": book_name}
+
+    async def _book_gate(
+        state: dict[str, Any], owner: str,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Книга хода до всех путей: выбранная в меню или названная своим именем.
+
+        Возвращает состояние с открытой книгой и готовый ответ, если ход на этом закончен: имя
+        подходит нескольким книгам (меню) или просили только открыть книгу.
+        """
+        question = str(state.get("question") or "")
+        chosen = _picked(state, _BOOK)
+        active = str(state.get("job_id") or "")
+        if active and not chosen and not first_xlsx(question):
+            return state, None
+        books, failed = await _read_ready_books(owner)
+        if not books:
+            logger.info("book gate skipped books=0 failed=%s", failed or "-")
+            return {**state, "_own_books": books, "_own_books_failed": failed}, None
+        state = {**state, "_own_books": books}
+        names = [str(book.get("source_filename") or "") for book in books]
+        named, exact, rest = named_books(question, [name for name in names if name])
+        if active and not chosen and rest:
+            # Книга открыта, а в вопросе есть и другое имя: это слот «книга» части вопроса.
+            return state, None
+        if chosen:
+            found = [book for book in books if str(book.get("job_id") or "") == chosen]
+        elif named and exact:
+            # Названы несколько книг - открываем первую, остальные берёт слот «книга».
+            keys = {book_key(named[0])} if first_xlsx(question) else set(map(book_key, named))
+            found = [b for b in books if book_key(str(b.get("source_filename") or "")) in keys]
+        elif named:
+            found = [b for b in books if str(b.get("source_filename") or "") in named]
+        else:
+            logger.info("book gate skipped reason=not_named")
+            return state, None
+        messages = _with_question(state)
+        if not found:
+            logger.warning("book gate skipped reason=chosen_book_gone")
+            return state, _books_ask(
+                state, messages, books, "Этой книги больше нет. Какую открыть?", question=question,
+            )
+        if len(found) > 1 or not (chosen or exact):
+            return state, _books_ask(
+                state, messages, found, "Какую книгу открыть?", question=question,
+            )
+        name = str(found[0].get("source_filename") or "")
+        try:
+            opened = await open_job(parser, registry, owner, found[0])
+        except (ParserError, *_BOOK_READ_ERRORS) as exc:
+            logger.warning("book gate open failed error=%s", type(exc).__name__)
+            why = "error" if isinstance(exc, ParserError) else "down"
+            return state, _spoken(
+                messages, _book_unavailable_text(name, why) + ".",
+                steps=list(state.get("steps") or []), job_id=active,
+                book_name=str(state.get("book_name") or ""), gaps=["book_unavailable"],
+            )
+        state = {
+            **state, "job_id": opened["job_id"], "book_name": name,
+            "steps": [*(state.get("steps") or []), tool_step("open_book")],
+        }
+        only_open = not rest or is_book_list(rest)
+        if not only_open and ranker is not None:
+            only_open = await _closed_choice(_BOOK_OPEN, rest, _BOOK_OPEN_MENU) == "open"
+        logger.info("book gate opened via=%s only=%s", "menu" if chosen else "name", only_open)
+        if not only_open:
+            return state, None
+        return state, _spoken(
+            messages, f"Открыта книга «{name}». Что в ней посмотреть?", steps=state["steps"],
+            job_id=state["job_id"], book_name=name,
+        )
+
+    def _books_ask(
+        state: dict[str, Any], messages: list[dict[str, Any]], books: list[dict[str, Any]],
+        head: str, *, question: str = "",
+    ) -> dict[str, Any]:
+        """Меню книг. ``question`` пуст - просили только список: выбранную просто открываем."""
+        names = [str(book.get("source_filename") or "") for book in books]
+        options = []
+        for at, (book, name) in enumerate(zip(books, names, strict=True)):
+            # Список идёт от последней использованной: одинаковые имена различает только это.
+            same = names.count(name) > 1
+            note = ("с ней работали последней" if names.index(name) == at else "более ранняя")
+            options.append({
+                "value": str(book.get("job_id") or ""), "label": name,
+                "question": question or name, **({"note": note} if same else {}),
+            })
+        return _choice_payload(
+            state, messages, _BOOK, head, options, steps=list(state.get("steps") or []),
+            job_id=str(state.get("job_id") or ""), book_name=str(state.get("book_name") or ""),
+            evidence=list(state.get("evidence") or []),
+        )
 
     def _spoken(
         messages: list[dict[str, Any]],
@@ -1375,6 +1475,8 @@ def build_graph(
             if not (why or compare)
             else plan_ask("")
         )
+        if not (why or compare):
+            plan = await _own_limit(plan, question, metric, definition)
         plan = await _with_book_threshold(plan, job_id)
         scope = Scope(keys=continued, asked=True) if continued else await period_scope(
             meaning,
@@ -1534,8 +1636,10 @@ def build_graph(
             and (plan.condition.threshold or plan.limits is not None)
         ):
             series, reasons = _ask_series(rows, shown, targets, unconfirmed, metric)
-            plan.words = await _enough_words(question, metric, plan.condition)
+            if not any(plan.words):
+                plan.words = await _enough_words(question, metric, plan.condition)
             outcome = answer_ask(plan, metric, series, _rounded_value, reasons)
+            _note_limit(outcome, plan, metric)
             if plan.condition is not None and outcome.checked:
                 record_condition(messages, ConditionResult(
                     metric, tuple(outcome.hits), outcome.checked, outcome.text,
@@ -1548,6 +1652,10 @@ def build_graph(
                 literals_calculation(outcome.literals),
             ]
             ask_gaps.extend(outcome.gaps)
+        elif plan.limit_note:
+            _LAST_LIMIT.set(_LAST_LIMIT.get() or (metric, OP_GT, "", ""))
+            text = f"{plan.limit_note}\n\n{text}"
+            calculations = [*calculations, literals_calculation([plan.limit_note])]
         why_gaps: list[str] = []
         if compare:
             # Имя открытой книги среди названных — не «другая» книга.
@@ -4541,6 +4649,8 @@ def build_graph(
                     plan.gaps = plan.gaps or ["operation_kind_unconfirmed"]
 
 
+        if aspect in ("values", "reading") and len(rows) == 1 and not range_extremum:
+            plan = await _own_limit(plan, question, str(rows[0].get("label") or "").strip(), "")
         plan = await _with_book_threshold(plan, job_id)
         if continuation_periods:
             scope = Scope(keys=continuation_periods, asked=True)
@@ -5079,7 +5189,14 @@ def build_graph(
             if failed_window_note:
                 shown = f"{shown}\n\n{failed_window_note}"
             leads: list[str] = []
-            if len(quantities_by_row) == 1:
+            if plan.limit_note and plan.condition is None:
+                _LAST_LIMIT.set(
+                    # Без порога величины строки не готовятся: имя берём у самой строки.
+                    _LAST_LIMIT.get() or (str(rows[0].get("label") or ""), OP_GT, "", "")
+                )
+                leads.append(plan.limit_note)
+                ask_calcs.append(literals_calculation([plan.limit_note]))
+            if len(quantities_by_row) == 1 and not any(plan.words):
                 plan.words = await _enough_words(
                     question, next(iter(quantities_by_row)), plan.condition,
                 )
@@ -5101,6 +5218,7 @@ def build_graph(
                     _row_reasons(series),
                     quantities.unit,
                 )
+                _note_limit(outcome, plan, label)
                 if plan.condition is not None and outcome.checked:
                     record_condition(messages, ConditionResult(
                         label, tuple(outcome.hits), outcome.checked, outcome.text,
@@ -6362,6 +6480,8 @@ def build_graph(
             also, unsure = await _also_named(find_text, catalog, matched, roles)
             matched += also
             state["_unsure_rows"].extend(unsure)
+            if also:
+                matched = await _shown_rows(find_text, matched, state, job_id)
         found_via = "labels"
         if not matched and catalog:
             matched = _named_section_children(find_text, catalog)
@@ -6759,14 +6879,19 @@ def build_graph(
         держит gap ``row_places``, ответ после неё его не наследует.
         """
         label = str(rows[0].get("label") or "").strip()
-        places = sorted(
-            {_row_place_key(row, label) for row in rows},
-        )
+        at_place: dict[tuple[str, str], list[str]] = {}
+        for row in rows:
+            at_place.setdefault(_row_place_key(row, label), []).append(str(row.get("row_key")))
+        places = sorted(at_place)
         logger.info("row meaning ambiguous places=%d outcome=%s", len(places), outcome)
         ask = {
             **row_place_ask(label, places, cap=margins.menu_cap),
             "row_request": question, "row_request_job": job_id,
         }
+        for option in ask["options"]:
+            keys = at_place[option["sheet"], option["section"]]
+            if len(keys) == 1:
+                option["row_key"] = keys[0]
         payload = _ask_payload(
             {**state, "steps": steps, "evidence": evidence},
             messages,
@@ -6777,6 +6902,59 @@ def build_graph(
         )
         payload["gaps"] = ["row_places"]
         return payload
+
+    async def _with_menu_cells(payload: dict[str, Any], question: str) -> dict[str, Any]:
+        """К пунктам меню строк дописывает ячейку и число: место само варианты не объясняет.
+
+        Период берётся из вопроса, не назван - первый и последний. Меню без чисел тоже рабочее,
+        поэтому сбой чтения ход не роняет.
+        """
+        ask = payload.get("ask") or {}
+        rows = {
+            str(item.get("n")): str(item.get("row_key") or item.get("value") or "")
+            for item in ask.get("options") or []
+            if ask.get("kind") == ROW_PLACE_ASK or ask.get("slot") == _INFLUENCE_ROW
+        }
+        rows = {number: key for number, key in rows.items() if key}
+        if not rows:
+            return payload
+        job_id = str(payload.get("job_id") or "")
+
+        async def sample(row: dict[str, Any]) -> str:
+            keys, _, _ = await _period_keys(question, [row], job_id)
+            ends = list(dict.fromkeys([*keys[:1], *keys[-1:]]))
+            if not ends:
+                return ""
+            items, _ = await _axis_periods(job_id, str(row["row_key"]), ends)
+            cells = [
+                f"{_cell_body(item['source'])}, {item['period_id']} = "
+                f"{plain_number(text)} {observation_unit_text(item, require_currency=True)}".strip()
+                for item in items
+                if (text := fold_decimal(_shown_value(item))) is not None
+                and (item.get("source") or {}).get("cell")
+            ]
+            return f"ячейка {'; '.join(cells)}" if cells else ""
+
+        try:
+            async with asyncio.timeout(settings.reference_part_timeout()):
+                catalog = {
+                    str(row.get("row_key") or ""): row
+                    for row in _plain_rows(await parser.list_rows(job_id))
+                }
+                found = await asyncio.gather(*(
+                    sample(catalog[key]) for key in rows.values() if key in catalog
+                ))
+        except (ParserError, httpx.HTTPError, TimeoutError, ValueError) as exc:
+            logger.warning("menu cells skipped error=%s", type(exc).__name__)
+            return payload
+        notes = dict(zip([n for n, key in rows.items() if key in catalog], found, strict=True))
+        logger.info("menu cells options=%d shown=%d", len(rows), sum(map(bool, found)))
+        lines = str(payload.get("user_question") or "").split("\n")
+        text = "\n".join(
+            f"{line}: {note}" if (note := notes.get(line.partition(". ")[0])) else line
+            for line in lines
+        )
+        return {**payload, "user_question": text}
 
     def _choice_lost(
         slot: str, messages: list[dict[str, Any]], *, steps: list[dict[str, Any]], job_id: str,
@@ -8541,9 +8719,16 @@ def build_graph(
             logger.info("book row beside metric lead skipped reason=not_first")
         if ordered:
             # Оба вывода в начале, таблицы после них: читатель не ищет итог между таблицами.
+            # Пояснение о пороге у выводов общее: один раз после обоих.
+            note = next((n for n in _LIMIT_NOTES.values() if n in service_lead), "")
+            said = [
+                lead.replace(note, "").strip() if note else lead
+                for lead in (book_lead, service_lead)
+            ]
             leads = [
-                f"**По строке книги «{label}»** (лист {rows[0].get('sheet')}). {book_lead}",
-                f"**По расчёту сервиса анализа**, у него своя формула. {service_lead}",
+                f"**По строке книги «{label}»** (лист {rows[0].get('sheet')}). {said[0]}",
+                f"**По расчёту сервиса анализа**, у него своя формула. {said[1]}",
+                *([note] if note else []),
             ]
             draft = metric_reply["draft"].removeprefix(service_lead).strip()
             metric_reply = {
@@ -8610,11 +8795,50 @@ def build_graph(
         ))
         return extra, unsure
 
+    async def _shown_rows(
+        question: str, matched: list[dict[str, Any]], state: dict[str, Any], job_id: str,
+    ) -> list[dict[str, Any]]:
+        """«Покажи A, которая входит в B»: B названа для пояснения, её строки не показываем.
+
+        Место, которое человек выбрал для одной из названных строк, действует и на соседние:
+        они из того же раздела. Нет в нём какой-то строки - её места не сужаем.
+        """
+        labels = list(dict.fromkeys(str(row.get("label") or "") for row in matched))
+        place = state.get("chosen_place") or {}
+        if place.get("job_id") == job_id and _folded(place.get("label") or "-") in map(
+            _folded, labels
+        ):
+            here = (str(place.get("sheet") or ""), str(place.get("section") or ""))
+            kept = []
+            for label in labels:
+                own = [row for row in matched if str(row.get("label") or "") == label]
+                kept += [r for r in own if _row_place_key(r, label.strip()) == here] or own
+            logger.info("row place kept rows=%d of=%d", len(kept), len(matched))
+            matched = kept
+        if ranker is None or not 1 < len(labels) <= _ALSO_NAMED_CHECKS:
+            return matched
+        names = "; ".join(f"«{label.strip()}»" for label in labels)
+        aside = [
+            label for label in labels
+            if await _closed_choice(
+                _ROW_WANTED,
+                f"{question}\nСтроки книги в вопросе: {names}.\nО какой строке речь: "
+                f"«{label.strip()}».",
+                _ROW_WANTED_MENU,
+            ) == "context"
+        ]
+        if aside:
+            logger.info("row named only as context count=%d of=%d", len(aside), len(labels))
+        if aside and len(aside) < len(labels):
+            matched = [row for row in matched if str(row.get("label") or "") not in aside]
+        return matched
+
     async def _closed_choice(slot: str, state: str, menu: dict[str, str]) -> str:
         """Ключ уверенного выбора CLM в одном закрытом меню; иначе пусто, причина в логе."""
         try:
             answers = await ranker.choose_many(state, {slot: ("Что верно для вопроса?", menu)})
         except ModelError as exc:
+            logger.warning("closed choice slot=%s failed error=%s", slot, type(exc).__name__)
             _note_clm_unavailable(slot, exc)
             return ""
         choice = answers.get(slot)
@@ -8624,6 +8848,91 @@ def build_graph(
         key = str(decision.get("key") or "") if decision.get("act") == "take" else ""
         logger.info("closed choice slot=%s outcome=%s", slot, key or "undecided")
         return key
+
+    async def _own_limit(
+        plan: AskPlan, question: str, subject: str, definition: str,
+    ) -> AskPlan:
+        """«Хватает ли денег на долг?» без числа: порог из смысла отношения или суммы.
+
+        1 и 0 - не норматив: при 1 денег ровно столько, сколько платежей, ниже 0 - убыток.
+        Других порогов сами не берём: просим человека назвать свой.
+        """
+        # «В какие годы DSCR не хватает?»: слова похожи на экстремум без направления.
+        which = plan.gaps == ["aggregate_extremum_missing"]
+        if plan and not which or plan.book_phrase or ranker is None:
+            if plan.condition and _COVER_KEPT.get() and not any(plan.words):
+                plan.words = _COVER_WORDS
+            return plan
+        about = f" {definition[:300]}" if definition else ""
+        key = await _closed_choice(
+            _OWN_LIMIT, f"{question}\nПоказатель: «{subject}».{about}", _OWN_LIMIT_MENU,
+        )
+        if key not in _LIMIT_NOTES:
+            return plan
+        logger.info("own limit taken kind=%s", key)
+        if which:
+            plan.reply, plan.gaps = "", []
+        plan.limit_note = _LIMIT_NOTES[key]
+        # «…если нужен запас 1,2»: число есть, слов «ниже» или «выше» при нём нет.
+        periods = periods_of(question)
+        numbers = [
+            n for n in NUMBER.findall(question.replace(subject, " "))
+            if not any(n in period for period in periods)
+        ]
+        if numbers:
+            named = await _closed_choice(
+                _LIMIT_NAMED, f"{question}\nЧисла: {', '.join(numbers)}.", _LIMIT_NAMED_MENU,
+            ) if len(numbers) == 1 else ""
+            if named == "limit":
+                plan.limit_note = ""
+                plan.words = _COVER_WORDS if key == "cover" else ("", "")
+                plan.condition = Condition(
+                    OP_GT if key == "norm" else OP_LT, str(fold_decimal(numbers[0])),
+                    SOURCE_QUESTION,
+                )
+                return plan
+            logger.info("own limit number unclear count=%d", len(numbers))
+            plan.limit_note = plan.limit_note.replace(
+                "Порог вы не назвали", "Какой порог нужен, я не понял"
+            )
+        if key == "norm":
+            return plan
+        threshold, plan.words = {
+            "cover": ("1", _COVER_WORDS), "sign": ("0", ("В минусе", "В плюсе")),
+        }[key]
+        plan.condition = Condition(OP_LT, threshold, SOURCE_QUESTION)
+        return plan
+
+    async def _limit_gate(state: dict[str, Any]) -> dict[str, Any]:
+        """«Порог 2» после вопроса с порогом: тот же вопрос с новым числом."""
+        last = state.get("last_limit") or {}
+        question = str(state.get("question") or "")
+        numbers = NUMBER.findall(question)
+        if (
+            ranker is None or not last.get("subject")
+            or last.get("job_id") != str(state.get("job_id") or "")
+            or len(numbers) != 1 or (number := fold_decimal(numbers[0])) is None
+            or periods_of(question) or state.get("picked") or state.get("route")
+        ):
+            return state
+        if await _closed_choice(
+            _LIMIT_CHANGE,
+            f"Прошлый вопрос: {last['question']}\n"
+            f"Порог в нём: {last['threshold'] or 'не назван'}.\n"
+            f"Новое сообщение: {question}",
+            _LIMIT_CHANGE_MENU,
+        ) != "limit":
+            return state
+        # Периоды прошлого вопроса остаются: меняют только число.
+        periods = [
+            f"за {p}" if p[:1].isdigit() else p for p in periods_of(last["question"])
+        ] or period_phrases(last["question"])
+        _COVER_KEPT.set(bool(last.get("cover")))
+        logger.info("limit change op=%s cover=%s periods=%d",
+                    last["op"], _COVER_KEPT.get(), len(periods))
+        return {**state, "question": " ".join([
+            f"В какие годы {last['subject']} {OP_WORDS[last['op']]} {number}", *periods,
+        ]) + "?"}
 
     async def _enough_words(
         question: str, subject: str, condition: Condition | None,
@@ -9833,7 +10142,12 @@ def build_graph(
         поэтому допущение кладётся сюда, а ``model_node`` дописывает его в итоговое состояние.
         ``rules_gap``: режим, который путь не выполнил (см. ``_follow``).
         """
+        # Список книг ход уже мог прочитать до выбора пути: второй раз его не читаем.
         rows_cache: dict[str, Any] = {}
+        if state.get("_own_books_failed"):
+            rows_cache["books_failed"] = state["_own_books_failed"]
+        elif state.get("_own_books") is not None:
+            rows_cache["books"] = state["_own_books"]
         try:
             route, prior, cont = await _route(
                 question,
@@ -12141,6 +12455,20 @@ def build_graph(
                 },
             }
         was_open = bool(state.get("what_if_open"))
+        opened_book: dict[str, Any] = {}
+        limit_changed = False
+        _LAST_LIMIT.set(None)
+        _COVER_KEPT.set(False)
+        if not state.get("turn_messages") and not state.get("nudged"):
+            before = str(state.get("job_id") or "")
+            state, early = await _book_gate(state, _owner(config))
+            if early is not None:
+                return _attach_pending_line(early, pending_line, op)
+            if str(state.get("job_id") or "") != before:
+                opened_book = {key: state[key] for key in ("job_id", "book_name", "steps")}
+            asked_before = state.get("question")
+            state = await _limit_gate(state)
+            limit_changed = state.get("question") != asked_before
         if state.get("operator_labels") is None and not state.get("turn_messages"):
             found_labels, found_metrics = await _turn_labels(state, _owner(config))
             state = {
@@ -12168,6 +12496,22 @@ def build_graph(
         # Один план на ход: вторые части и вид операции роутера пишутся в него, а не в списки.
         turn_plan = planned if planned is not None else TurnPlan()
         payload = await _model_step(state, config, assumed, llm_gap, answered, turn_plan)
+        # Цикл модели книгу в ответе не называет: открытая до него не теряется.
+        payload = {**opened_book, **payload}
+        if limit := _LAST_LIMIT.get():
+            payload["last_limit"] = {
+                **dict(zip(("subject", "op", "threshold", "cover"), limit, strict=True)),
+                "question": str(state.get("question") or ""),
+                "job_id": str(payload.get("job_id") or state.get("job_id") or ""),
+            }
+        else:
+            payload["last_limit"] = {}
+            if limit_changed and payload.get("ask"):
+                # После меню ход начнётся заново: «порог 2» там уже не разобрать.
+                payload["question"] = state["question"]
+        payload = await _with_menu_cells(
+            payload, turn_plan.question or str(state.get("question") or ""),
+        )
         # Подписи хода едут с состоянием: пауза и следующий вход в модель их не ищут заново.
         payload["operator_labels"] = carried_labels
         payload["operator_metrics"] = carried_metrics
@@ -12649,6 +12993,10 @@ def build_graph(
                 requested_periods = periods_of(period_query)
                 if continuing:
                     operation = previous["operation"]
+                elif formal.condition:
+                    # «В какие годы ниже 1,3» - отбор периодов: его делает обычный путь.
+                    logger.info("coefficient operation outcome=ordinary source=condition")
+                    return None
                 elif (
                     formal.aggregates in ([KIND_ARGMIN], [KIND_MIN]) and not formal.operations
                     and not formal.condition and not formal.reply
@@ -13337,6 +13685,17 @@ def build_graph(
                         messages, SCOPE_SOCIAL_REPLY, steps=list(state.get("steps") or []),
                         job_id=job_id, book_name=book_name,
                     )
+                if not job_id and state.get("_own_books") and not (
+                    is_greeting(question) or first_xlsx(question)
+                ):
+                    # Без книги данных нет: вместо отказа предлагаем свои книги.
+                    listing = is_book_list(question)
+                    return _books_ask(
+                        state, messages, state["_own_books"],
+                        "Ваши книги. Какую открыть?" if listing
+                        else "Книга не открыта, а отвечаю я только по книгам. Какую открыть?",
+                        question="" if listing else question,
+                    )
                 if scope_choice is ScopeChoice.OTHER and job_id:
                     try:
                         async with asyncio.timeout(settings.reference_part_timeout()):
@@ -13371,6 +13730,21 @@ def build_graph(
                             gaps=["clm_unavailable:scope_review"],
                         )
                     if scope_choice is ScopeChoice.UNDECIDED:
+                        # «Хватает ли прибыли на проценты?» не называет строк книги. Решает
+                        # обычный поиск показателя и строки: у него своя проверка. Не нашёл
+                        # уверенно - уточняем, меню и цикл модели здесь не нужны.
+                        tried = await _rules_turn(
+                            state, messages, question=question, job_id=job_id,
+                            book_name=book_name, prior_user=prior_user,
+                            prior_answer=prior_answer, owner=owner, config=config,
+                            catalog=scope_catalog,
+                        )
+                        found = bool(
+                            tried and tried.get("evidence") and not tried.get("ask")
+                        )
+                        logger.info("topic scope undecided found=%s", found)
+                        if found:
+                            return tried
                         return _spoken(
                             messages, SCOPE_CLARIFY, steps=list(state.get("steps") or []),
                             job_id=job_id, book_name=book_name, gaps=["scope_unresolved"],
@@ -13600,8 +13974,14 @@ def build_graph(
             }
         text = _drop_offer(spoken.strip())
         empty_answer = False
-        files = _listed_files(turn)
+        shown = _listed_books(turn)
+        files = None if shown is None else [book["source_filename"] for book in shown]
         listed = _listed_reply(text, files, state.get("steps") or [])
+        if listed is not None and shown and len(shown) > 1:
+            return {
+                **_books_ask(state, messages, shown, "Ваши книги. Какую открыть?"),
+                "turn_messages": turn,
+            }
         if listed is not None:
             text = listed
         elif not text and files is not None:
@@ -17496,7 +17876,7 @@ def _value_records(
 
 def _table_display_value(item: dict[str, Any]) -> Any:
     """Валюта относится к значению конкретного наблюдения, а не ко всей таблице."""
-    value = _shown_value(item)
+    value = without_binary_tail(_shown_value(item))
     unit = observation_unit_text(item, require_currency=True)
     return f"{value} {unit}" if unit and fold_decimal(value) is not None else value
 
@@ -17554,7 +17934,7 @@ def _source_piece(label: str, precedents: list[dict[str, Any]], face: Any) -> st
 
 def _one_source(label: str, precedent: dict[str, Any]) -> str:
     cell = _cell_body(precedent)
-    shown = str(_shown_value(precedent)).strip()
+    shown = str(without_binary_tail(_shown_value(precedent))).strip()
     if cell and shown:
         return f"{label} {cell} = {shown}"
     if cell:
@@ -17935,8 +18315,8 @@ def _drop_offer(text: str) -> str:
     return _OFFER.sub("", text).strip()
 
 
-def _listed_files(turn: list[dict[str, Any]]) -> list[str] | None:
-    found: list[str] | None = None
+def _listed_books(turn: list[dict[str, Any]]) -> list[dict[str, str]] | None:
+    found: list[dict[str, str]] | None = None
     for message in turn:
         if message.get("role") != "tool":
             continue
@@ -17956,7 +18336,7 @@ def _listed_files(turn: list[dict[str, Any]]) -> list[str] | None:
                 continue
             name = str(item.get("source_filename") or "").strip()
             if name:
-                found.append(name)
+                found.append({"job_id": str(item.get("job_id") or ""), "source_filename": name})
     return found
 
 
@@ -17990,14 +18370,49 @@ def _executed_carried(state: dict[str, Any]) -> dict[str, list[str]]:
 
 
 # Шаги, чьи варианты спрашивает меню ``choice``.
+_BOOK = "book"
 _INFLUENCE_ROW = "influence_row"
 _ROW_ASPECT = "row_aspect"
 # Вопросы к CLM с закрытым меню (``_closed_choice``).
 _BOOK_FORMULA = "book_formula"
+_BOOK_OPEN = "book_open"
+_BOOK_OPEN_MENU = {
+    "open": "Просят только открыть, выбрать или сменить книгу, чтобы потом с ней работать.",
+    "data": "Просят что-то показать, посчитать, объяснить, сравнить или пересказать.",
+}
 _ENOUGH = "enough"
 _ENOUGH_MENU = {
     "enough": "Хватает ли денег или прибыли на платежи, покрываются ли они.",
     "other": "Только значения или годы выше и ниже порога, о нехватке не спрашивают.",
+}
+_OWN_LIMIT = "own_limit"
+_OWN_LIMIT_MENU = {
+    "cover": "Спрашивают, хватает ли денег или прибыли на платежи, покрываются ли они, а "
+             "показатель - отношение денег к платежам. Граница по смыслу - 1.",
+    "sign": "Спрашивают, есть ли убыток, минус, нехватка денег, а показатель - сумма денег. "
+            "Граница по смыслу - 0.",
+    "norm": "Просят оценить: много или мало, нормально ли, не опасно ли, а границы по смыслу "
+            "показателя нет.",
+    "none": "Оценки не просят: нужны значения, формула, сравнение, изменение, причина или "
+            "что-то другое.",
+}
+_LIMIT_NOTES = {
+    "cover": "Порог вы не назвали, взял 1: денег ровно столько, сколько платежей. Нужен запас - "
+             "напишите свой, например «порог 2».",
+    "sign": "Порог вы не назвали, взял 0: ниже него убыток. Нужен другой - напишите, "
+            "например «порог 1000».",
+    "norm": "Много это или мало, по самой книге не решить: общего порога у показателя нет. "
+            "Назовите свой, например «порог 3», и я отмечу годы выше и ниже него.",
+}
+_LIMIT_NAMED = "limit_named"
+_LIMIT_NAMED_MENU = {
+    "limit": "Число - желаемый уровень, запас или норма, с которыми сравнивают показатель.",
+    "other": "Число обозначает другое: год, сумму, номер, количество.",
+}
+_LIMIT_CHANGE = "limit_change"
+_LIMIT_CHANGE_MENU = {
+    "limit": "Меняют только порог прошлого вопроса на другое число, остальное то же.",
+    "other": "Новый вопрос или другое уточнение: число здесь не порог прошлого вопроса.",
 }
 _NAMED_ROW = "named_row"
 _NAMED_ROW_MENU = {
@@ -18051,6 +18466,14 @@ _ALSO_NAMED_MENU = {
     "yes": "Вопрос спрашивает и про эту строку: её показатель назван среди нужных.",
     "no": "Вопрос не про эту строку: слово совпало случайно, значит другое или её просят "
           "не показывать.",
+}
+
+_ROW_WANTED = "row_wanted"
+_ROW_WANTED_MENU = {
+    "show": "Просят показать саму эту строку: её значения, формулу, изменение или сравнение.",
+    "context": "Строка названа только для пояснения: в её расчёте участвует другая строка, "
+               "которую и просят показать. Саму эту строку показать не просят.",
+    "unclear": "Нельзя уверенно сказать.",
 }
 
 # Сколько строк прошлого вопроса предлагаем как предмет нового.
@@ -18113,6 +18536,36 @@ def _own_rows(steps: Any, catalog: list[dict[str, Any]]) -> list[dict[str, Any]]
         row for row in catalog
         if _influence_fact(row) and row.get("axis_ids") and row.get("label") in labels
     ]
+
+
+# Порог этого хода: (предмет, оператор, число); числа нет - агент попросил его назвать.
+_LAST_LIMIT: ContextVar[tuple[str, str, str, str] | None] = ContextVar("last_limit", default=None)
+# Прошлый вопрос был «хватает ли»: вывод с новым порогом - теми же словами.
+_COVER_KEPT: ContextVar[bool] = ContextVar("cover_kept", default=False)
+_COVER_WORDS = ("Не хватает", "Хватает")
+
+
+def _note_limit(outcome: Outcome, plan: AskPlan, subject: str) -> None:
+    """К выводу по порогу, который взял агент, - пояснение; любой порог ход запоминает."""
+    if plan.condition is not None and plan.condition.op in OP_WORDS and plan.condition.threshold:
+        _LAST_LIMIT.set(
+            _LAST_LIMIT.get() or (
+                subject, plan.condition.op, plan.condition.threshold,
+                "yes" if plan.words == _COVER_WORDS else "",
+            )
+        )
+    if plan.limit_note and outcome.text:
+        outcome.text = f"{outcome.text}\n\n{plan.limit_note}"
+        outcome.literals = [*outcome.literals, plan.limit_note]
+
+
+def _with_question(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Сообщения диалога, последнее из них - вопрос этого хода."""
+    messages, question = list(state.get("messages") or []), str(state.get("question") or "")
+    last = messages[-1] if messages else {}
+    if last.get("role") == "user" and last.get("content") == question:
+        return messages
+    return [*messages, {"role": "user", "content": question}]
 
 
 def _picked(state: dict[str, Any], slot: str) -> str:

@@ -466,6 +466,8 @@ class AskPlan:
     limit_label: str = ""
     # «Хватает ли»: слова вывода для периодов, где условие выполнено и где нет.
     words: tuple[str, str] = ("", "")
+    # Порога в вопросе не было: что взял агент и как назвать свой. Идёт сразу после вывода.
+    limit_note: str = ""
 
     def __bool__(self) -> bool:
         return bool(self.aggregates or self.condition or self.operations or self.reply)
