@@ -8,7 +8,10 @@ from tests.test_year_rows_42 import YearBasis, _parsed
 
 @pytest.mark.parametrize("router", [False, True])
 @pytest.mark.parametrize("mode", ["flow", "cumulative"])
-@pytest.mark.parametrize("restriction", ["кроме Q3", "без 3 кв.", "без 3 квартала"])
+@pytest.mark.parametrize("restriction", [
+    "кроме Q3", "без 3 кв.", "без 3 квартала", "не включая Q3", "только за Q1 и Q2",
+    "только первые два квартала", "кроме июля",
+])
 async def test_quarter_exclusion_cannot_publish_full_year(router, mode, restriction):
     parser = _parsed(mode, reverse=False)
     ranker = YearBasis(mode)
@@ -35,3 +38,14 @@ def test_numeral_near_nonperiod_condition_is_not_an_exclusion():
     from finance_context_agent.periods import excluded_phrases
 
     assert not excluded_phrases("Коэффициент без дофинансирования за 2035Q3?")
+
+
+@pytest.mark.parametrize(("text", "named"), [
+    ("за 2035 год по Q1 и Q2", True), ("за 2035 год, второе полугодие", True),
+    ("за 2035 год без июля", True), ("за 2035 год", False), ("сумма 4 кварталов 2035", False),
+    ("на 31 декабря 2035", False),
+])
+def test_a_part_of_the_year_is_not_the_whole_year(text, named):
+    from finance_context_agent.periods import part_of_year_named
+
+    assert part_of_year_named(text) is named

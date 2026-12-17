@@ -39,30 +39,6 @@ def window_label(label: str) -> str:
     return re.sub(r"^\s*[-–—•]\s+", "", label).strip()
 
 
-def unique_quarter_place(
-    rows: list[dict[str, Any]], axes: list[dict[str, Any]], keys: tuple[str, ...],
-) -> dict[str, Any] | None:
-    """Единственное полное место, если остальные доказуемо вне запрошенных кварталов."""
-    if len(keys) != 4 or len(set(keys)) != 4:
-        return None
-    available = []
-    for row in rows:
-        ids = row.get("axis_ids") or ()
-        own = [a for a in axes if a.get("id") in ids]
-        if (
-            len(ids) != 1 or len(own) != 1 or not own[0].get("periods")
-            or own[0].get("sheet") not in (None, "", row.get("sheet"))
-        ):
-            return None
-        axis = own[0]
-        if covers_quarters(axis, keys):
-            available.append(row)
-        elif any(point.get("period_key") in keys for point in axis["periods"]):
-            # Частичная/противоречивая ось остаётся альтернативой, не отбрасываем.
-            return None
-    return available[0] if len(available) == 1 else None
-
-
 def window_points(
     keys: tuple[str, ...], items: list[dict[str, Any]], axis: str, row: str, sheet: str,
 ) -> list[dict[str, Any]]:

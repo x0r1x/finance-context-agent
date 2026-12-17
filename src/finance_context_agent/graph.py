@@ -194,7 +194,9 @@ from finance_context_agent.periods import (
     exclusion_spans,
     expand_quarter_series,
     narrow_period_focus,
+    part_of_year_named,
     period_mentions,
+    period_pair_order,
     period_pair_role,
     period_spans,
     periods_from_question,
@@ -320,7 +322,6 @@ from finance_context_agent.row_windows import (
     complete_sum,
     row_formula_terms,
     row_window,
-    unique_quarter_place,
     window_label,
     window_points,
 )
@@ -1456,7 +1457,7 @@ def build_graph(
             # Операция над рядом показателя (изменение между двумя периодами): тот же расчёт, что
             # у строки; доля и разность двух показателей считаются путём строк.
             op_series, _op_reasons = _ask_series(rows, shown, targets, unconfirmed, metric)
-            if OP_CHANGE_POINTS in plan.operations and len(op_series) == 2:
+            if len(op_series) == 2 and period_spans(period_text):
                 spans = period_spans(period_text)
                 labels = [span[0] for span in spans]
                 if len(spans) == 1:
@@ -1468,9 +1469,10 @@ def build_graph(
                 if (len(ids) == 2 and all(len(group) == 1 for group in ids)
                         and {group[0] for group in ids} == set(series_by_period)
                         and all(occurrences[period] <= 1 for period in series_by_period)):
-                    op_series = [(group[0], series_by_period[group[0]]) for group in ids]
-                    if period_pair_role(period_text, spans) == "compared":
-                        op_series.reverse()
+                    keys = period_pair_order(
+                        period_pair_role(period_text, spans), [group[0] for group in ids],
+                    )
+                    op_series = [(key, series_by_period[key]) for key in keys]
                 else:
                     logger.info("metric points skipped reason=period_roles metric=%s", metric)
                     op_series = []
@@ -1540,7 +1542,7 @@ def build_graph(
             else:
                 pair = _compare_section(
                     metric,
-                    meaning,
+                    period_text,
                     targets=targets,
                     computed=computed,
                     shown=shown,
@@ -4177,7 +4179,8 @@ def build_graph(
         window = ""
         if annual:
             year = annual[0]
-            if len(keys) != 1:
+            if len(keys) != 1 or part_of_year_named(written):
+                logger.info("row year window outcome=unsupported years=%d", len(keys))
                 window = "unsupported"
         else:
             for (first, _, end), (last, last_start, _) in zip(spans[:-1], spans[1:], strict=True):
@@ -4403,7 +4406,7 @@ def build_graph(
         ):
             written = period_question(question, subjects)
             spans = period_spans(written)
-            if period_pair_role(written, spans) == "compared":
+            if period_pair_role(written, spans) != "listed":
                 choices = {k: OPERATION_CRITERIA[k] for k in (
                     "change", "change_percent", "ratio", "none",
                 )}
@@ -4857,9 +4860,8 @@ def build_graph(
                     else:
                         if len(order) == 2 and len(values) == 2 and set(order) == set(values):
                             role = period_pair_role(period_text, spans)
-                            if role == "compared":
-                                order.reverse()
-                            logger.info("row operation periods order=question first_role=%s", role)
+                            order = period_pair_order(role, order)
+                            logger.info("row operation periods first_role=%s", role)
                             operation_series = {name: [(key, values[key]) for key in order]}
                 done_op = operation_outcome(
                     plan.operations,
@@ -6463,20 +6465,9 @@ def build_graph(
                 or ("!" in question and _CELL_REF.search(question))
             )
             slices: dict[str, tuple[list[dict[str, Any]], bool]] = {}
-            quarter_keys = tuple(state.get("_quarter_series_keys") or ())
-            if quarter_keys and not pins_source and len({_row_scenarios(r) for r in matched}) != 1:
-                logger.info("row quarter place skipped reason=scenario_mismatch")
-            elif quarter_keys and not pins_source:
-                try:
-                    place = unique_quarter_place(matched, await _book_axes(job_id), quarter_keys)
-                except (ParserError, httpx.HTTPError, ValueError) as exc:
-                    logger.warning("row quarter place failed type=%s", type(exc).__name__)
-                else:
-                    if place is not None:
-                        matched = [place]
-                        logger.info("row quarter place outcome=unique_axis periods=4")
-                    else:
-                        logger.info("row quarter place outcome=not_unique")
+            # Кварталы есть только у одной строки - это не доказывает, что спрошена она: другая
+            # может быть отдельной отчётностью, а эта консолидированной. Решает человек в меню.
+            quarters = bool(state.get("_quarter_series_keys")) and not pins_source
             if not pins_source and len(matched) > 1 and (found_via == "meaning" or compared):
                 matched = await _verified_row_place(question, matched, job_id, slices)
             if len(_row_places(matched)) > 1:
@@ -6503,7 +6494,10 @@ def build_graph(
                             matched = ordered
                 if reason:
                     logger.info("row sources proof outcome=unresolved reason=%s", reason)
-                if not agreed and (strict_places or (compared and not pins_source) or reason):
+                if not agreed and (
+                    strict_places or quarters or (compared and not pins_source) or reason
+                ):
+                    logger.info("row places ask quarters=%s", quarters)
                     return _places_ask(
                         matched, "ask" if found_via == "menu" else "sure", state, messages,
                         question=question, steps=steps,
@@ -15156,15 +15150,6 @@ _COMPARE_NO_MARKER = "без маркера"
 _COMPARE_NO_VARIANT = "без варианта"
 
 
-def _label_position(question: str, label: str) -> int:
-    """Где в вопросе первый раз названо это обозначение периода; нет — в конец."""
-    key = _period_key(label)
-    for match in re.finditer(r"\w+(?:[.\-]\w+)*", question):
-        if _period_key(match.group(0)) == key:
-            return match.start()
-    return len(question)
-
-
 def _compare_skipped(
     metric: str, reason: str, text: str, extra: list[dict[str, Any]] | None = None,
     *, gap: str = "",
@@ -15361,14 +15346,10 @@ def _compare_section(
 ) -> dict[str, Any]:
     """Разница показателя за два названных периода: ``text``, ``calculations``, ``gaps``, ``step``.
 
-    База — период, названный в вопросе первым (по позиции в тексте). Разницу считает
-    ``calculate`` по значениям строк, а не код. Не вышло выбрать пару или периоды несравнимы —
-    значения уже показаны таблицей, здесь только причина и gap.
+    База следует из доказанной связи; иначе используем хронологию календарных ключей.
+    Если сравнение не доказано, значения уже показаны таблицей, здесь причина и gap.
     """
-    named = sorted(targets, key=lambda item: _label_position(question, item[0]))
-    if len(named) == 2 and period_pair_role(question, period_spans(question)) == "compared":
-        named.reverse()
-        logger.info("compare periods base=explicit_second")
+    named = targets
     have = list(dict.fromkeys(str(row.get("period_id")) for row in computed))
     if len(named) != 2:
         reason = f"periods_named_{len(named)}"
@@ -15416,16 +15397,33 @@ def _compare_section(
             " ".join(many),
             [literals_calculation([*have, *(label for label, _ids in named)])],
         )
-    base, other = picked
-    base_id, other_id = str(base.get("period_id")), str(other.get("period_id"))
-    if base_id == other_id:
+    keys = [str(row.get("period_id")) for row in picked]
+    if len(keys) == 2 and keys[0] == keys[1]:
         # Оба названия (год и его единственный квартал) указали на одну строку.
         return _compare_skipped(
             metric,
             "same_period",
-            f"Оба названия указывают на один период ({base_id}): назовите два разных.",
-            [literals_calculation([base_id])],
+            f"Оба названия указывают на один период ({keys[0]}): назовите два разных.",
+            [literals_calculation(keys)],
         )
+    spans = period_spans(question)
+    role = period_pair_role(question, spans)
+    if role != "listed":
+        by_label = {_period_key(label): str(row.get("period_id"))
+                    for (label, _), row in zip(named, picked, strict=True)}
+        written_keys = [by_label.get(_period_key(label), "") for label, _, _ in spans]
+        if len(written_keys) == 2 and set(written_keys) == set(keys):
+            keys = written_keys
+        else:
+            role = "unclear"  # стороны названы, но к ключам не привязались: не угадываем
+    ordered = period_pair_order(role, keys)
+    if not ordered:
+        logger.info("compare period order outcome=unproved")
+        return _compare_skipped(metric, "compare_sides", "Уточните базу и второй период.")
+    base_id, other_id = ordered
+    by_id = {str(row.get("period_id")): row for row in picked}
+    base, other = by_id[base_id], by_id[other_id]
+    logger.info("compare periods first_role=%s base=%s", role, base_id)
     weak = [
         period for period in (base_id, other_id) if f"unconfirmed:{metric}:{period}" in unconfirmed
     ]
