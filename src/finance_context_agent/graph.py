@@ -14684,16 +14684,20 @@ def _influence_subjects(
     ]
     if _SECTION_MARK.search(question):
         rest = folded
-        for row in headers:
-            rest = rest.replace(_core_label(str(row.get("label") or "")), " ")
-        # Подпись, которая звучит только внутри имени раздела («Расчет CFADS»), - не предмет.
+        for name in sorted({_core_label(str(row.get("label") or "")) for row in headers},
+                           key=len, reverse=True):
+            # «Sweep в разделе Sweep»: имя раздела уходит один раз, предмет остаётся.
+            if name not in kept or rest.count(name) > 1:
+                rest = rest.replace(name, " ", 1)
+        # Подпись, которая звучит только внутри имени раздела («Расчет CFADS»), - не предмет, даже
+        # если другого предмета в каталоге нет: тогда человек выбирает строку раздела сам.
         outside = [
             row for row in facts if bounded_label(rest, _folded(str(row.get("label") or "")))
         ]
         if len(outside) != len(facts):
             logger.info("influence section labels inside=%d outside=%d",
                         len(facts) - len(outside), len(outside))
-        facts = outside or facts
+        facts = outside
         inside = {str(row.get("row_key") or "") for row in _children_of(headers, catalog)}
         placed = [row for row in facts if str(row.get("row_key") or "") in inside]
         if placed:

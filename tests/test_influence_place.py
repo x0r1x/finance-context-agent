@@ -66,6 +66,32 @@ async def test_a_label_heard_only_inside_the_section_name_is_not_the_subject() -
     assert _traced(parser) == [(INSIDE, "dependents")]
 
 
+@pytest.mark.parametrize("subject", ["Fees", "комиссии банка"])
+async def test_a_subject_missing_from_the_book_is_not_replaced_by_the_section(subject) -> None:
+    """Строка названа не как в книге («Fees, total»): строка-тёзка раздела её не подменяет."""
+    parser = _book(
+        _header("Sweep plan", "Model"),
+        _fact("Model|95|Model!r1", "Sweep", "Model", "Sweep plan"),
+        _fact(INSIDE, "Fees, total", "Model", "Sweep plan"),
+    )
+    graph = _off(parser)
+    snap = await _ask(graph, f"На что влияет {subject} в разделе «Sweep plan» на листе Model?")
+    assert parser.trace_calls == [], snap.values["draft"]
+    assert "Fees, total" in snap.values["user_question"]
+    await _reply(graph, "Fees, total")
+    assert _traced(parser) == [(INSIDE, "dependents")]
+
+
+@pytest.mark.parametrize("section", ["Sweep", "Sweep plan"])
+async def test_a_row_named_like_its_section_is_still_the_subject(section) -> None:
+    parser = _book(
+        _header(section, "Model"), _fact("Model|95|Model!r1", "Sweep", "Model", section),
+        _fact(INSIDE, "Fees", "Model", section),
+    )
+    await _ask(_off(parser), f"На что влияет Sweep в разделе «{section}» на листе Model?")
+    assert _traced(parser) == [("Model|95|Model!r1", "dependents")]
+
+
 async def test_a_row_and_a_header_without_the_section_word_stay_two_subjects() -> None:
     parser = _book(_header("Cash flow", "Model"))
     graph = _off(parser)
