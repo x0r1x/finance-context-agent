@@ -10,12 +10,14 @@ import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from finance_context_agent.api.routes.chat import _relay
 from finance_context_agent.clients.lock import MemoryThreadLock
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.pending_op import (
     PENDING_KIND,
     decide_pending,
     elapsed_phrase,
+    end_marker,
     expired,
     follow_sse,
     make_op,
@@ -797,3 +799,75 @@ async def test_cancel_posts_once_after_confirm_and_refuse_leaves_the_op() -> Non
     snap = await graph.aget_state(config)
     assert snap.values.get("pending_op") in ({}, None)
     assert fas.cancel_calls == ["op-1"]
+
+
+@pytest.mark.parametrize(("lines", "final", "shown"), [
+    (["в очереди", "в очереди", "читаю файл"], "Ответ.", "в очереди\n\nчитаю файл\n\nОтвет."),
+    (["в очереди", "читаю файл"], "читаю файл. Книга a.", "в очереди\n\nчитаю файл. Книга a."),
+    (["читаю файл"], "читаю файл", "читаю файл"),
+    (["в очереди", "читаю файл"], "в очереди", "в очереди\n\nчитаю файл"),
+])
+@pytest.mark.asyncio
+async def test_progress_lines_do_not_stick_together_in_a_stream(
+    lines: list[str], final: str, shown: str
+) -> None:
+    """Клиент склеивает кадры в один текст: каждая строка хода и итог идут отдельным абзацем."""
+    async def turn() -> dict:
+        return {"choices": [{"message": {"content": final}}]}
+
+    queue: asyncio.Queue = asyncio.Queue()
+    for item in [*lines[1:], end_marker()]:
+        queue.put_nowait(item)
+    frames = [frame async for frame in _relay(lines[0], queue, asyncio.create_task(turn()), {})]
+    texts = [
+        json.loads(frame.removeprefix("data: "))["choices"][0]["delta"].get("content", "")
+        for frame in frames
+        if frame.strip() != "data: [DONE]"
+    ]
+    assert "".join(texts) == shown
+
+
+@pytest.mark.parametrize(("delay", "fails", "shown", "status"), [
+    (0.0, False, "Ответ.", 200),
+    (0.3, False, "Думаю над ответом…\n\nОтвет.", 200),
+    (0.0, True, "", 503),
+    (0.3, True, "Думаю над ответом…", 200),
+])
+@pytest.mark.asyncio
+async def test_a_silent_turn_says_it_is_thinking_after_a_pause(
+    monkeypatch, delay: float, fails: bool, shown: str, status: int
+) -> None:
+    """Думает модель, строк хода нет: чат видит, что вопрос принят. Быстрый ход - без строки."""
+    from finance_context_agent.api.routes import chat
+    from finance_context_agent.clients.parser import ParserError
+    from tests.fakes import ScriptedModel
+    from tests.test_file_intake import KEY_LC, _bearer
+
+    async def turn(*_args, **_kwargs) -> dict:
+        await asyncio.sleep(delay)
+        if fails:
+            raise ParserError(502, "boom")
+        return chat.message_completion("Ответ.", thread_id=THREAD)
+
+    monkeypatch.setattr(chat, "_run_locked", turn)
+    monkeypatch.setattr(chat, "_THINKING_AFTER_SEC", 0.1)
+    app, _graph = _app(FakeParser(), ScriptedModel(), _settings())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "stream": True, "model": "finance-context-agent", "thread_id": THREAD,
+                "messages": [{"role": "user", "content": "Какой DSCR?"}],
+            },
+            headers=_bearer(KEY_LC),
+        )
+    assert response.status_code == status
+    if status != 200:
+        assert response.json()["error"] == "upstream_unavailable"
+        return
+    frames = [json.loads(line[6:]) for line in response.text.splitlines()
+              if line.startswith("data: ") and "[DONE]" not in line]
+    texts = [f["choices"][0]["delta"].get("content", "") for f in frames if f.get("choices")]
+    assert "".join(texts) == shown
+    assert ("[DONE]" in response.text) is not fails
+    assert any(f.get("error") == "upstream_unavailable" for f in frames) is fails
