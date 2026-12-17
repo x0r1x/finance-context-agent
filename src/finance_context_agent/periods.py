@@ -546,10 +546,13 @@ def exclusion_spans(text: str) -> list[tuple[int, int]]:
 
 # Привязка исключения делается к уже подтверждённому годовому окну.
 # Именованное ограничение на показатель («без дофинансирования») не год.
+# Список берётся целиком («кроме 2032 и первого года»): часть списка, которую не разобрали,
+# делает исключение неприменимым, а не теряется.
 _ANNUAL_EXCLUSION = re.compile(
     rf"(?:{_EXCLUSION_WORDS.pattern}|(?<!\w)(?:без|не)(?!\w))\s+"
-    rf"(?:(?P<year>{YEAR})(?![\w/.-])(?:\s+(?:год\w*|г\.(?!\w)))?"
-    rf"|(?P<ordinal>[\w-]+(?:\s+и\s+[\w-]+)*)\s+(?:год\w*|лет)(?!\w))",
+    rf"(?:(?P<ordinal>[\w-]+(?:\s*(?:,|\s+и)\s+[\w-]+)*)\s+(?:год\w*|лет)(?!\w)"
+    rf"|(?P<year>{YEAR}(?![\w/.-])(?:\s*(?:,|\s+и)\s+{YEAR}(?![\w/.-]))*)"
+    rf"(?:\s+(?:год\w*|г\.(?!\w)))?)",
     re.IGNORECASE,
 )
 
@@ -575,10 +578,8 @@ def annual_exclusion_scope(text: str) -> tuple[str, tuple[str, ...], bool]:
     selectors = []
     for match in list(_ANNUAL_EXCLUSION.finditer(masked)):
         positive = _blanked(positive, *match.span())
-        if match["year"]:
-            selectors.append(match["year"])
-        else:
-            selectors.extend(re.split(r"\s+и\s+", match["ordinal"].casefold()))
+        listed = match["year"] or match["ordinal"]
+        selectors.extend(re.split(r"\s*,\s*|\s+и\s+", listed.casefold()))
         masked = _blanked(masked, *match.span())
     conflict |= bool(_EXCLUSION_LEFT.search(masked))
     return positive, tuple(selectors), conflict

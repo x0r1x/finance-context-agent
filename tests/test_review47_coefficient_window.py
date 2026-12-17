@@ -15,6 +15,9 @@ from tests.test_graph import _graph, _turn
     ("кроме 2032 года", ["2031", "2033"], "2031", "1"),
     ("без последнего года", ["2031", "2032"], "2031", "1"),
     ("без первого и последнего года", ["2032"], "2032", "2"),
+    # Список исключений берётся целиком: хвост «и первого года» не теряется.
+    ("кроме 2032 и первого года", ["2033"], "2033", "3"),
+    ("кроме 2032 и 2033 года", ["2031"], "2031", "1"),
 ])
 async def test_minimum_keeps_only_included_years(router, restriction, years, winner, value):
     parser = _book()
@@ -33,6 +36,7 @@ async def test_minimum_keeps_only_included_years(router, restriction, years, win
 @pytest.mark.parametrize("restriction", [
     "без четвёртого года", "кроме 2030 года", "без Q3",
     "без первых двух лет", "не считая последних двух лет", "не включая начальный год",
+    "кроме 2032 и 2030 года", "кроме 2032 и начального года",
 ])
 async def test_minimum_with_unresolved_exclusion_never_publishes_values(router, restriction):
     parser = _book()
