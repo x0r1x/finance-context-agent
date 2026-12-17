@@ -186,6 +186,14 @@ scripts/stack-smoke.sh path/to/book.xlsx
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml down
 ```
 
+The Open WebUI chat lives in its own file, so the command above starts only the three services and their stores. To add the chat, pass the third file:
+
+```bash
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml -f deploy/docker-compose.openwebui.yml up -d --build --wait
+```
+
+It opens at `http://localhost:3000` without a login: everyone who opens it is one user with shared books. For the agent to accept it, set `CLIENT_KEY_OPENWEBUI=local` in `.env` (pass another key to Compose too: `--env-file .env`). To attach books in the chat, create a key in Open WebUI (Settings → Account → API keys), put it in `OPENWEBUI_API_KEY` and repeat the command. To stop everything, pass the same three files to `down`.
+
 `stack-smoke.sh` checks readiness of the three services. With an `.xlsx` it also uploads the book to the builder, waits for the job, loads it into the analysis service, prints a one-line book summary, and prints `GET /v1/models` of the agent. `SMOKE_TIMEOUT_SEC` (default 300) bounds each wait. The job must end as `succeeded`; the analysis service does not load a `degraded` one.
 
 Without bank models, the optional `local-models` profile adds `clm`, an emulator of the CLM choice model on top of Ollama on the host (`gpt-oss:20b` by default; a dev stand-in, not the bank CLM). The `clm` service reads `.env` in this repo (`OLLAMA_BASE_URL`, `CLM_EMULATOR_*`; see `.env.example`; `OLLAMA_BASE_URL` is a container address, `host.docker.internal`); see `deploy/clm-emulator/README.md`. The analysis service maps rows only when an embedding or rerank model is set; `bge-m3` in Ollama works (`ollama pull bge-m3`). The first request to a cold model waits while Ollama loads it from disk: `gpt-oss:20b` took 84–163 s. The agent waits 60 s by default (`LLM_TIMEOUT_SEC`, `RANKER_TIMEOUT_SEC`), the analysis service even less (embed 2 s, CLM 10 s). If the client disconnects first, Ollama aborts the load, and the next request starts it again. So the examples below raise the timeouts.
