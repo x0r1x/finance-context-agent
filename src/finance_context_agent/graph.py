@@ -5500,6 +5500,17 @@ def build_graph(
         payload["gaps"] = ["row_places"]
         return payload
 
+    def _choice_lost(
+        slot: str, messages: list[dict[str, Any]], *, steps: list[dict[str, Any]], job_id: str,
+        book_name: str, evidence: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Выбранного в меню в книге уже нет: соседний вариант вместо него не берём."""
+        logger.warning("choice stale slot=%s", slot)
+        return _spoken(
+            messages, "Выбранной строки в книге больше нет. Повторите вопрос.", steps=steps,
+            job_id=job_id, book_name=book_name, evidence=evidence, gaps=["row_place_missing"],
+        )
+
     def _choice_payload(
         state: dict[str, Any],
         messages: list[dict[str, Any]],
@@ -5791,10 +5802,13 @@ def build_graph(
                 seen.add(key)
                 facts.append(row)
         chosen = _picked(state, _INFLUENCE_ROW)
-        picked_rows = [row for row in facts if str(row["row_key"]) == chosen]
-        if chosen and not picked_rows:
-            logger.warning("choice stale slot=%s rows=%d", _INFLUENCE_ROW, len(facts))
-        facts = picked_rows or facts
+        if chosen:
+            facts = [row for row in facts if str(row["row_key"]) == chosen]
+            if not facts:
+                return _choice_lost(
+                    _INFLUENCE_ROW, messages, steps=steps, job_id=job_id, book_name=book_name,
+                    evidence=evidence,
+                )
         link: list[tuple[str, str]] = []
         if len(facts) > 1 and wants_link(question, _op_labels(state)):
             ordered = _link_rows(question, catalog)
@@ -6757,7 +6771,7 @@ def build_graph(
         chosen = _picked(state, _INFLUENCE_ROW)
         origin = chosen if chosen in known or chosen in inside else ""
         if chosen and not origin:
-            logger.warning("choice stale slot=%s rows=%d", _INFLUENCE_ROW, len(facts))
+            return _choice_lost(_INFLUENCE_ROW, messages, **place), catalog
         if not origin and len(facts) == 1 and not headers:
             origin = str(facts[0].get("row_key") or "")
         link: list[tuple[str, str]] = []
@@ -14669,6 +14683,17 @@ def _influence_subjects(
         if not _covered(folded, _core_label(str(row.get("label") or "")), kept)
     ]
     if _SECTION_MARK.search(question):
+        rest = folded
+        for row in headers:
+            rest = rest.replace(_core_label(str(row.get("label") or "")), " ")
+        # Подпись, которая звучит только внутри имени раздела («Расчет CFADS»), - не предмет.
+        outside = [
+            row for row in facts if bounded_label(rest, _folded(str(row.get("label") or "")))
+        ]
+        if len(outside) != len(facts):
+            logger.info("influence section labels inside=%d outside=%d",
+                        len(facts) - len(outside), len(outside))
+        facts = outside or facts
         inside = {str(row.get("row_key") or "") for row in _children_of(headers, catalog)}
         placed = [row for row in facts if str(row.get("row_key") or "") in inside]
         if placed:

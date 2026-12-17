@@ -55,6 +55,17 @@ async def test_the_named_section_picks_the_row_and_is_not_a_second_subject() -> 
     assert _traced(parser) == [(ORIGIN, "dependents")]
 
 
+async def test_a_label_heard_only_inside_the_section_name_is_not_the_subject() -> None:
+    # «Sweep» - своя строка раздела «Sweep plan»; спрошен другой ряд того же раздела.
+    parser = _book(
+        _header("Sweep plan", "Model"),
+        _fact("Model|95|Model!r1", "Sweep", "Model", "Sweep plan"),
+        _fact(INSIDE, "Fees", "Model", "Sweep plan"),
+    )
+    await _ask(_off(parser), "На что влияет Fees в разделе «Sweep plan» на листе Model?")
+    assert _traced(parser) == [(INSIDE, "dependents")]
+
+
 async def test_a_row_and_a_header_without_the_section_word_stay_two_subjects() -> None:
     parser = _book(_header("Cash flow", "Model"))
     graph = _off(parser)
@@ -132,3 +143,13 @@ async def test_a_sheet_without_the_row_does_not_take_the_row_of_another_sheet() 
     snap = await _ask(_off(parser), f"На что влияет {LABEL} на листе Assumptions?")
     assert parser.trace_calls == []
     assert "такой строки нет; она есть на: Model" in snap.values["draft"]
+
+
+async def test_a_vanished_choice_is_asked_again_not_replaced_by_its_neighbour() -> None:
+    parser = _book(_fact(TWIN, LABEL, "Memo", "Notes"))
+    graph = _off(parser)
+    await _ask(graph, f"На что влияет {LABEL}?")
+    parser.rows[JOB] = [row for row in parser.rows[JOB] if row["row_key"] != ORIGIN]
+    snap = await _reply(graph, "2")
+    assert _traced(parser) == []
+    assert "больше нет" in snap.values["draft"] and not snap.values["satisfactory"]
