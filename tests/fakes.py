@@ -400,6 +400,8 @@ class FakeRanker:
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
+        # Проверки «тот же предмет» (``same_subject_checks``), которые тест не задал.
+        self.subject_checks: list[str] = []
         self._queue: list[Any] = []
         # «Больше нет» после шагов ``push_route``: цикл мог его не спросить, очередь он не занимает.
         self._auto_none = 0
@@ -648,6 +650,16 @@ class FakeRanker:
         ):
             # Existing scripted routing tests model a confirmed continuation with no explicit
             # change. Dedicated reference tests supply yes/no/unclear/transport explicitly.
+            return {name: Choice("no", {"no": 0.99, "yes": 0.01}) for name in questions}
+        if (
+            questions and all(name.isdigit() for name in questions)
+            and "нужны те же, что в прошлом запросе" in questions["0"][0]
+            and not (self._queue and isinstance(self._queue[0], dict)
+                     and set(questions) <= self._queue[0].keys())
+        ):
+            # Как у проверок выше: тест, не знающий о реплике, получает «нет» — новый предмет
+            # (так ход шёл до проверки). Вызов записан: тест видит, что он был.
+            self.subject_checks.append(state)
             return {name: Choice("no", {"no": 0.99, "yes": 0.01}) for name in questions}
         if _is_row_meaning(questions) and not _scripted_for_rows(self._queue, questions):
             # Строка по смыслу (фаза 6б): ответ на неё тест задаёт явно (``push_answers``).

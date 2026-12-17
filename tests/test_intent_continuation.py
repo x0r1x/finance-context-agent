@@ -335,3 +335,90 @@ async def test_a_turn_without_a_calculation_pays_no_extra_check():
     await talk.say("Покажи Отгрузки за 2022")
     await talk.say("Сделай так же для 2023")
     assert talk.repeats == []
+
+
+# --- реплика без нового предмета ----------------------------------------------------------------
+
+
+class _Remark:
+    """Прошлый ход - изменение одной строки за промежуток. CLM решает, тот ли это предмет."""
+
+    def __init__(self, verdict: str = "yes", keep: str = "yes") -> None:
+        self.parser = _book(
+            [_row("p", "Отгрузки"), _row("f", "Возвраты")],
+            {"p": _obs("p", [("2022", "40"), ("2023", "48"), ("2024", "50")], cells="CDE"),
+             "f": _obs("f", [("2022", "64"), ("2023", "70"), ("2024", "40")], cells="FGH")},
+        )
+        self.asked: list[str] = []
+        self.ranker = FakeRanker()
+        ordinary = self.ranker.choose_many
+
+        async def choose_many(question: str, menu: dict) -> dict:
+            if set(menu) == {"follow"}:
+                return {"follow": Choice("yes", {"yes": 0.99, "no": 0.01})}
+            if "0" in menu and "те же, что в прошлом запросе" in menu["0"][0]:
+                self.asked.append(menu["0"][0])
+                if verdict == "boom":
+                    raise TimeoutError
+                said = {"0": verdict, "1": keep}
+                return {k: Choice(said[k], {said[k]: 0.99}) for k in menu}
+            if "0" in menu:
+                return {k: Choice("yes", {"yes": 0.99}) for k in menu}
+            if "kind" in menu:
+                picks = {"kind": "row", "then": "none", "operation": "none"}
+                return {k: Choice(v, {v: 0.99}) for k, v in picks.items() if k in menu}
+            return await ordinary(question, menu)
+
+        self.ranker.choose_many = choose_many
+        settings = Settings(_env_file=None, router_enabled=True, reference_crosscheck_enabled=True)
+        self.graph = _graph(
+            self.parser, ScriptedModel().push_text("Не получилось."), self.ranker, settings
+        )
+
+    async def say(self, question: str) -> Any:
+        return (await _turn(self.graph, question)).values
+
+
+RANGE = "На сколько процентов выросли Отгрузки с 2022 по 2024?"
+
+
+@pytest.mark.parametrize("question", ["а по шагам?", "А пошагово?", "покажи подробнее"])
+async def test_a_remark_without_a_new_subject_keeps_the_row_and_its_years(question):
+    talk = _Remark()
+    first = await talk.say(RANGE)
+    assert "+25.00%" in first["draft"], first["draft"]
+    again = await talk.say(question)
+    assert len(talk.asked) == 1
+    assert "+20.00%" in again["draft"] and "+4.17%" in again["draft"], again["draft"]
+    assert "64" not in again["draft"] and again["satisfactory"], again["gaps"]
+
+
+async def test_a_remark_the_model_does_not_tie_to_the_row_keeps_no_old_numbers():
+    talk = _Remark("no")
+    await talk.say(RANGE)
+    again = await talk.say("а по шагам?")
+    assert len(talk.asked) == 1
+    assert "+20.00%" not in again["draft"] and not again["satisfactory"]
+
+
+async def test_a_remark_that_changes_the_request_is_not_the_old_request():
+    talk = _Remark(keep="no")
+    await talk.say(RANGE)
+    again = await talk.say("а в среднем за год?")
+    assert len(talk.asked) == 1
+    assert "+20.00%" not in again["draft"] and not again["satisfactory"]
+
+
+async def test_a_failed_check_of_the_remark_is_said():
+    talk = _Remark("boom")
+    await talk.say(RANGE)
+    again = await talk.say("а по шагам?")
+    assert any(gap.startswith("clm_unavailable") for gap in again["gaps"]), again["gaps"]
+    assert "+20.00%" not in again["draft"]
+
+
+async def test_a_named_row_needs_no_check_of_the_remark():
+    talk = _Remark()
+    await talk.say(RANGE)
+    await talk.say("а Возвраты?")
+    assert talk.asked == []

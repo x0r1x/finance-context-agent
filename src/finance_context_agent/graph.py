@@ -206,6 +206,7 @@ from finance_context_agent.prior_context import (
     repeat_roles,
     repeated_periods,
     resolve_reference,
+    same_subject_checks,
     with_period,
 )
 from finance_context_agent.prompts import (
@@ -7174,6 +7175,32 @@ def build_graph(
                     logger.info("prior repeat checked confirmed=%s", "yes" if confirmed else "no")
                 else:
                     logger.info("prior repeat skipped reason=check_unavailable")
+            same = False
+            if (
+                # Повтор уже проверен (``repeat``) — второй вызов CLM не нужен и не по бюджету.
+                not named and not repeat and followed.get("status") == "confirmed"
+                and names_other_subject(question, labels or [])
+            ):
+                # Слова, которых код не знает («по шагам», «подробнее»): новый это предмет или
+                # прежний, решает CLM, а не вычёркивание слов.
+                if (
+                    settings.reference_crosscheck_enabled
+                    and settings.reference_worst() < settings.lock_ttl_sec
+                ):
+                    verdict = await confirm_reference(
+                        ranker, question, same_subject_checks(followed), margins,
+                        context=str(followed.get("question") or ""),
+                    )
+                    if verdict == "error":
+                        logger.warning("prior subject check failed fallback=clarify")
+                        return None, prior, Continuation(
+                            clarify="Сервис выбора недоступен, повторите позже.",
+                            gaps=["clm_unavailable:continuation"],
+                        )
+                    same = verdict == "yes"
+                    logger.info("prior subject checked same=%s", "yes" if same else "no")
+                else:
+                    logger.warning("prior subject check skipped reason=check_unavailable")
             # Вопрос прошлого хода, который сам называет строки и действие, выполняется заново
             # целиком (``continue_question``); операция над прошлыми значениями — по операндам.
             if confirmed and calculation_of(followed):
@@ -7228,7 +7255,7 @@ def build_graph(
                     subject_named=named,
                     names={key: metric_name(criteria, key) for key in criteria},
                     structured_period=experimental and followed.get("status") == "confirmed",
-                    same_request=confirmed,
+                    same_request=confirmed or same,
                 )
             if cont.clarify:
                 return None, prior, cont

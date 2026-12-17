@@ -424,6 +424,7 @@ async def test_a_row_clarification_is_found_by_meaning_with_the_prior_turn() -> 
     ranker.push_answers({"row": ("Increased rate", {"Increased rate": 0.9})})
     ranker.push_answers({"verify": ("yes", {"yes": 0.9, "no": 0.1})})
     snap = await _ask(graph, "а повышенная?")
+    assert len(ranker.subject_checks) == 1  # Новый ли предмет, решает CLM, а не код.
     assert "| 9 |" in snap.values["draft"] or "9" in snap.values["draft"]
     assert snap.values["prior_turns"][-1]["row"] == "Increased rate"
     meaning = [
