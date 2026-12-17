@@ -4928,6 +4928,25 @@ def build_graph(
         return str(result.get("content") or "").strip()
 
     async def _row_turn(
+        state: dict[str, Any], messages: list[dict[str, Any]], **options: Any,
+    ) -> dict[str, Any] | None:
+        """Ход строки книги; неподтверждённая вторая строка названа на любом его выходе."""
+        unsure: list[str] = []
+        out = await _row_turn_found({**state, "_unsure_rows": unsure}, messages, **options)
+        if not unsure or out is None or out.get("row_not_found"):
+            return out
+        shown = unsure[:_ALSO_NAMED_CHECKS]
+        more = f" и ещё {len(unsure) - len(shown)}" if len(unsure) > len(shown) else ""
+        names = ", ".join(f"«{label}»" for label in shown) + more
+        logger.warning("row also named not shown count=%d", len(unsure))
+        return first_with_note(
+            out, messages,
+            f"Возможно, спрошено и другое: {names}. Подтвердить не смог, поэтому не показал: "
+            "назовите строку точно, как в книге.",
+            f"rows_not_shown:{', '.join(shown)}", labels=[names],
+        )
+
+    async def _row_turn_found(
         state: dict[str, Any],
         messages: list[dict[str, Any]],
         *,
@@ -5126,7 +5145,9 @@ def build_graph(
             roles.update(explicit_roles(find_text, catalog))
         matched = labels_named(find_text, catalog, roles)
         if matched:
-            matched += await _also_named(find_text, catalog, matched, roles)
+            also, unsure = await _also_named(find_text, catalog, matched, roles)
+            matched += also
+            state["_unsure_rows"].extend(unsure)
         found_via = "labels"
         if not matched and catalog:
             matched = _named_section_children(find_text, catalog)
@@ -5165,9 +5186,10 @@ def build_graph(
             meaning_failed = meaning == _MEANING_FAILED
             if isinstance(meaning, tuple):
                 outcome, by_meaning, nearest = meaning
-                also = await _also_named(
+                also, unsure = await _also_named(
                     find_text, catalog, by_meaning, roles,
-                ) if outcome == "sure" else []
+                ) if outcome == "sure" else ([], [])
+                state["_unsure_rows"].extend(unsure)
                 if also and len(_row_places(by_meaning)) > 1:
                     # Меню мест потеряло бы вторую строку: показываем все места с их подписями.
                     logger.warning("row places shown=%d reason=second_row", len(
@@ -5876,22 +5898,25 @@ def build_graph(
     async def _also_named(
         question: str, catalog: list[dict[str, Any]], named: list[dict[str, Any]],
         roles: dict[str, str] | None,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], list[str]]:
         """«Сравни A и чистую прибыль»: вторая строка в другом падеже не пропадает молча.
 
-        CLM может только отклонить кандидата: лишняя строка в ответе лучше потерянной.
+        Добавляем только подтверждённую CLM строку. Неподтверждённые подписи - вторым значением:
+        ответ называет их, но чужих чисел не показывает.
         """
         known = [str(row.get("label") or "").strip() for row in named]
         if not any(known) or detect_conditions(operator_text(question, known)):
             # «Выше порога X»: строка порога - граница условия, а не предмет ответа.
             logger.info("row also named skipped reason=condition_or_no_label")
-            return []
+            return [], []
+        # «- Проценты» и «Проценты» - одна подпись: маркер списка имени не меняет.
+        names = {" ".join(re.findall(r"\w+", label.casefold())) for label in known}
         extra = [
             row for row in rows_in_other_case(question, catalog, named)
-            if str(row.get("label") or "").strip() not in known
+            if " ".join(re.findall(r"\w+", str(row.get("label") or "").casefold())) not in names
         ]
         labels = list(dict.fromkeys(str(row["label"]) for row in extra))
-        unsure = 0
+        unsure: list[str] = []
         failed = ranker is None
         for at, label in enumerate(labels):
             state = f"{question}\nСтрока книги: «{label.strip()}»."
@@ -5900,7 +5925,8 @@ def build_graph(
             ) if not failed and at < _ALSO_NAMED_CHECKS else ""
             # Модель не ответила: следующий кандидат ждал бы тот же таймаут.
             failed = failed or verdict is None
-            unsure += not verdict
+            if not verdict:
+                unsure.append(label.strip())
             own = [row for row in extra if str(row["label"]) == label]
             # Названный раздел или лист сужает строку так же, как при точной подписи.
             narrowed = {
@@ -5908,17 +5934,17 @@ def build_graph(
             }
             extra = [
                 row for row in extra if str(row["label"]) != label
-                or verdict != "no" and (not narrowed or str(row.get("row_key")) in narrowed)
+                or verdict == "yes" and (not narrowed or str(row.get("row_key")) in narrowed)
             ]
         if unsure:
             logger.warning(
-                "row also named undecided=%d kept=yes no_model=%s over_limit=%d",
-                unsure, failed, max(0, len(labels) - _ALSO_NAMED_CHECKS),
+                "row also named undecided=%d kept=no no_model=%s over_limit=%d",
+                len(unsure), failed, max(0, len(labels) - _ALSO_NAMED_CHECKS),
             )
         logger.info("row also named candidates=%d kept=%d", len(labels), len(
             {str(row["label"]) for row in extra}
         ))
-        return extra
+        return extra, unsure
 
     async def _closed_choice(slot: str, state: str, menu: dict[str, str]) -> str | None:
         """Ключ уверенного выбора CLM; не уверена - пусто, не ответила - ``None``."""
@@ -10661,7 +10687,8 @@ _ALSO_NAMED = "also_named"
 _ALSO_NAMED_CHECKS = 5
 _ALSO_NAMED_MENU = {
     "yes": "Вопрос спрашивает и про эту строку: её показатель назван среди нужных.",
-    "no": "Вопрос не про эту строку: слово совпало случайно или значит другое.",
+    "no": "Вопрос не про эту строку: слово совпало случайно, значит другое или её просят "
+          "не показывать.",
 }
 
 

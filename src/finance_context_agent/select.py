@@ -237,6 +237,8 @@ def rows_in_other_case(
     words = re.findall(r"\w+|\|", text)
 
     def same(word: str, own: str) -> bool:
+        if re.search(r"\d", word + own):
+            return word == own  # «2412» и «2411» - разные имена, а не окончания
         common = len(os.path.commonprefix([word, own]))
         return word == own or common >= max(3, min(len(word), len(own)) - 2)
 
