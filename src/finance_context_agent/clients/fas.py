@@ -21,6 +21,7 @@ from urllib.parse import quote
 
 import httpx
 
+from finance_context_agent.clients.gateway import GatewayAuth
 from finance_context_agent.request_id import HEADER as REQUEST_ID_HEADER
 from finance_context_agent.request_id import current_request_id
 from finance_context_agent.settings import field_default
@@ -409,11 +410,13 @@ class FasClient:
         client: httpx.AsyncClient | None = None,
         *,
         timeout: float | None = None,
+        api_key: str = "",
         wait: float | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         op_wait: float | None = None,
     ) -> None:
         self._base = base_url.rstrip("/")
+        self._gateway = GatewayAuth(api_key)
         seconds = field_default("fas_timeout_sec") if timeout is None else timeout
         self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(float(seconds)))
         self._owns_client = client is None
@@ -1674,6 +1677,7 @@ class FasClient:
 
         async def open_stream(last_id: str) -> AsyncIterator[str]:
             headers = {
+                **self._gateway.headers(),
                 "Accept": "text/event-stream", "X-User-Id": user, "X-Client-Id": CLIENT_ID,
             }
             if rid := current_request_id():
@@ -1681,8 +1685,10 @@ class FasClient:
             if last_id:
                 headers["Last-Event-ID"] = last_id
             url = f"{self._base}{path}/events"
-            async with self._client.stream("GET", url, headers=headers) as res:
-                if res.is_error or not is_event_stream(res.headers.get("content-type", "")):
+            async with self._client.stream(
+                "GET", url, headers=headers, follow_redirects=False,
+            ) as res:
+                if not res.is_success or not is_event_stream(res.headers.get("content-type", "")):
                     logger.warning(
                         "fas events unavailable path=%s status=%s", path, res.status_code
                     )
@@ -1871,7 +1877,7 @@ class FasClient:
         request_started = time.monotonic()
         limit = deadline - reserve if retry else request_started
         idem = None if key is None else key[:8]
-        headers = {"X-User-Id": user, "X-Client-Id": CLIENT_ID}
+        headers = {**self._gateway.headers(), "X-User-Id": user, "X-Client-Id": CLIENT_ID}
         rid = current_request_id()
         if rid is not None:
             headers[REQUEST_ID_HEADER] = rid
@@ -1888,7 +1894,8 @@ class FasClient:
             started = time.monotonic()
             try:
                 response = await self._client.request(
-                    method, f"{self._base}{path}", headers=headers, params=params, content=content
+                    method, f"{self._base}{path}", headers=headers, params=params, content=content,
+                    follow_redirects=False,
                 )
             except httpx.TimeoutException as exc:
                 # Сервис держит запрос, пока грузит книгу: таймаут — «ещё занят», а не «недоступен».
@@ -1897,12 +1904,12 @@ class FasClient:
                     logger.warning(
                         "fas connect failed method=%s path=%s reason=timeout", method, path
                     )
-                    raise FasConnectFailed(maybe_sent) from exc
+                    raise FasConnectFailed(maybe_sent) from None
                 # Таймаут чтения или записи: запрос мог дойти.
                 maybe_sent = True
                 if time.monotonic() >= limit:
                     self._log_pending(method, path, request_started, "timeout")
-                    raise FasPending(504, "timeout") from exc
+                    raise FasPending(504, "timeout") from None
                 continue
             except httpx.HTTPError as exc:
                 self._log(method, path, "error", started, attempt, idem=idem)
@@ -1915,13 +1922,14 @@ class FasClient:
                 if key is not None:
                     # Запрос с ключом: ConnectError — не дошёл, остальное — мог дойти.
                     if isinstance(exc, httpx.ConnectError):
-                        raise FasConnectFailed(maybe_sent) from exc
-                    raise FasTransportError() from exc
-                raise FasError(503, "unavailable", unavailable=True) from exc
-            if response.status_code < 400:
+                        raise FasConnectFailed(maybe_sent) from None
+                    raise FasTransportError() from None
+                raise FasError(503, "unavailable", unavailable=True) from None
+            if response.is_success:
                 self._log(method, path, response.status_code, started, attempt, idem=idem)
                 return response
             code, retryable, retry_after = _problem_code(response)
+            safe_code = self._gateway.redact(code)
             if response.status_code in (503, 504) or (
                 response.status_code == 409 and code == "request_in_progress"
             ):
@@ -1945,11 +1953,11 @@ class FasClient:
             )
             if waiting:
                 if time.monotonic() + delay > limit:
-                    last = f"{response.status_code}:{code}"
+                    last = f"{response.status_code}:{safe_code}"
                     self._log_pending(method, path, request_started, last)
                     if response.status_code == 503:
-                        raise FasError(503, code, unavailable=True)
-                    pending = FasPending(response.status_code, code)
+                        raise FasError(503, safe_code, unavailable=True)
+                    pending = FasPending(response.status_code, safe_code)
                     pending.maybe_sent = maybe_sent
                     raise pending
                 await self._sleep(delay)
@@ -1961,7 +1969,7 @@ class FasClient:
                 method,
                 path,
                 response.status_code,
-                code,
+                safe_code,
             )
             if (
                 method == "POST"
@@ -1972,7 +1980,7 @@ class FasClient:
                 problem = _recorded_decision_problem(response)
                 if problem is not None:
                     raise problem
-            raise FasError(response.status_code, code, unavailable=unavailable)
+            raise FasError(response.status_code, safe_code, unavailable=unavailable)
 
     def _log_pending(self, method: str, path: str, started: float, last: str) -> None:
         """Итог ожидания: срок вызова вышел, а сервис ещё занят."""

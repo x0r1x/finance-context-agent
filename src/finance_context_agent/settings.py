@@ -11,6 +11,8 @@ from urllib.parse import urlsplit, urlunsplit
 from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from finance_context_agent.clients.gateway import normalize_gateway_key
+
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 _BLANK_INTS = (
     "port",
@@ -67,10 +69,10 @@ _BLANK_STRINGS = (
     "parser_base_url",
     "fas_base_url",
     "llm_base_url",
+    "tls_cert_path",
     "llm_model",
     "host",
     "ranker_base_url",
-    "ranker_api_key",
     "ranker_model",
     "client_key_openwebui",
     "client_key_librechat",
@@ -133,13 +135,15 @@ def rewrite_loopback_host(url: str, *, rewrite_loopback_to: str | None = None) -
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     redis_url: str = "redis://localhost:6379/0"
     parser_base_url: str = "http://127.0.0.1:8080"
+    parser_api_key: str = Field(default="", repr=False)
     parser_timeout_sec: float = Field(default=15, gt=0)
     # Сервис анализа. Пустой адрес: сервис выключен, агент отвечает только по строкам книги.
     fas_base_url: str = ""
+    fas_api_key: str = Field(default="", repr=False)
     # Один HTTP-запрос и общий срок вызова с повторами (ожидание загрузки книги), секунды.
     # Сервис держит запрос до 10 с (SYNC_DEADLINE_MS), а анализ до 20 с (LOAD_SYNC_SEC):
     # таймаут запроса должен быть больше, иначе httpx оборвёт ожидание раньше ответа 504.
@@ -151,7 +155,9 @@ class Settings(BaseSettings):
     # LOCK_TTL_SEC, действует урезанный ``compare_books_limit()``, агент всё равно стартует.
     compare_books_max: int = Field(default=4, ge=1)
     llm_base_url: str = "http://127.0.0.1:1234/v1"
-    llm_api_key: str = ""
+    llm_api_key: str = Field(default="", repr=False)
+    # PEM с доверенными CA только для двух модельных клиентов.
+    tls_cert_path: str = ""
     llm_model: str = "local"
     llm_timeout_sec: float = Field(default=60, gt=0)
     llm_temperature: float = Field(default=0, ge=0, le=2)
@@ -177,7 +183,7 @@ class Settings(BaseSettings):
     dependent_observation_limit: int = Field(default=8, ge=1, le=48)
     langgraph_strict_msgpack: bool = True
     ranker_base_url: str = "http://127.0.0.1:8700/v1/systemone"
-    ranker_api_key: str = ""
+    ranker_api_key: str = Field(default="", repr=False)
     ranker_model: str = "clm-latest"
     ranker_timeout_sec: float = Field(default=60, gt=0)
     # Пороги решений по ответу CLM (docs/architecture.md §8): ручки поведения, подстраиваются
@@ -251,6 +257,11 @@ class Settings(BaseSettings):
     # Сколько помним pending_op. Ровно этот срок ещё не истёк (сравнение строгое).
     pending_op_ttl_sec: int = Field(default=86400, ge=1)
 
+    @field_validator("parser_api_key", "fas_api_key", "llm_api_key", "ranker_api_key")
+    @classmethod
+    def validate_gateway_key(cls, value: str) -> str:
+        return normalize_gateway_key(value)
+
     @field_validator(*_BLANK_STRINGS, mode="before")
     @classmethod
     def blank_string_keeps_default(cls, value: object, info: ValidationInfo) -> object:
@@ -305,10 +316,13 @@ class Settings(BaseSettings):
 
     def reference_part_timeout(self) -> float:
         """A narrow row part gets one capped resolution and one capped reading."""
-        return min(50.0, self.ranker_timeout_sec)
+        # Потолок рассчитан на RANKER_TIMEOUT_SEC=60 и растёт вместе с ним: CLM бывает медленной.
+        return max(min(50.0, self.ranker_timeout_sec), self.ranker_timeout_sec * 5 / 6)
 
-    def reference_parts_worst(self) -> float:
-        return self.compare_books_worst(0) + 4 * self.reference_part_timeout()
+    def row_agreement_timeout(self) -> float:
+        """Малое меню CLM: одно решение."""
+        # Потолок рассчитан на RANKER_TIMEOUT_SEC=60 и растёт вместе с ним: CLM бывает медленной.
+        return max(min(20.0, self.ranker_timeout_sec), self.ranker_timeout_sec / 3)
 
     def compare_books_limit(self, *, catalog_cold: bool = True, router_steps: int = 2) -> int:
         """Действующий лимит других книг: наибольшее n до ``compare_books_max``, при котором
@@ -357,10 +371,6 @@ class Settings(BaseSettings):
             + self.fas_wait_sec
             + self.parser_timeout_sec
         )
-
-    def row_agreement_timeout(self) -> float:
-        """Малое меню применимости: одно пакетное решение на 2–3 места."""
-        return min(20.0, self.ranker_timeout_sec)
 
     def periods_worst(self, phrases: int, parts: int) -> float:
         """Добавка за периоды словами (фаза 6в, шаги 3–5), секунды.
