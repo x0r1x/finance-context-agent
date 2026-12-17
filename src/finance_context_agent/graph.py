@@ -4598,6 +4598,8 @@ def build_graph(
         dropped: list[str] = []
         period_miss: list[str] = []
         unit_by_row: dict[str, str] = {}
+        # Периоды без единицы, которую расчёт взял у остальных периодов той же строки.
+        scale_notes: list[str] = []
         quantities_by_row: dict[str, RowQuantities] = {}
         points_units: dict[str, str] = {}
         subject_names: dict[str, str] = {}
@@ -4836,11 +4838,19 @@ def build_graph(
                         quarter_notes.append(f"{row_place}, {quarter}: нет данных.")
             if plan.aggregates or plan.condition is not None or plan.operations:
                 name = _subject_key(row, rows)
+                whole, unscaled = _one_scale(stamped)
+                if unscaled and plan.operations:
+                    logger.info("row scale assumed periods=%d", len(unscaled))
+                    scale_notes.append(
+                        f"«{row_label}»: за {', '.join(unscaled)} единица в книге не указана, "
+                        f"взята как у остальных периодов строки ({_series_unit(stamped)})."
+                    )
                 series_by_row[name] = _row_series(
-                    stamped, [*keys, *absent] if _own_axis(row) else [],
+                    whole, [*keys, *absent] if _own_axis(row) else [],
                 )
                 unit_by_row[name] = _series_unit(stamped)
-                if plan.condition is not None and (
+                # Порог из книги при неполных единицах строки не сравниваем: ниже будет отказ.
+                if plan.condition is not None and not unscaled and (
                     plan.limits is not None or plan.condition.source == SOURCE_BOOK
                 ):
                     # Порог из другой строки уже сформирован в нормализованной шкале.
@@ -5100,7 +5110,8 @@ def build_graph(
                     ),
                 ]
                 if done_op.text:
-                    shown = f"{shown}\n\n{done_op.text}"
+                    shown = "\n\n".join([shown, done_op.text, *scale_notes])
+                    ask_calcs.append(literals_calculation(scale_notes))
                 ask_calcs += [*done_op.calculations, literals_calculation(done_op.literals)]
                 ask_gaps += done_op.gaps
                 if plan_items is not None:
@@ -5369,6 +5380,9 @@ def build_graph(
                 axes = await _book_axes(job_id)
                 period_keys = axis_keys(axes, [str(a) for a in row.get("axis_ids") or []])
                 items, _cut = await _axis_periods(job_id, row_key, period_keys)
+                if _one_scale(items)[1]:
+                    logger.info("condition threshold book empty kind=mixed_scale")
+                    return "empty", None, label, "у части её периодов не указана единица"
                 limits = {
                     period: value
                     for period, value in _row_series(items, period_keys)
@@ -15859,6 +15873,29 @@ def _row_series(
     return [(period, found.get(period)) for period in ordered]
 
 
+def _one_scale(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Ряд в одной шкале и периоды, где её не было: в книге у части ячеек строки нет единицы.
+
+    ``normalized_value`` такой ячейки - голое число, у соседних оно уже умножено на тысячу: рост
+    между ними вышел бы в тысячу раз больше. Шкалы известных ячеек разные - ряд не меняется.
+    """
+    valued = [item for item in items if not _observation_blank(item)]
+    known = {item["scale_factor"] for item in valued if item.get("scale_factor")}
+    bare = [
+        item for item in valued
+        if not item.get("scale_factor") and fold_decimal(item.get("value")) is not None
+    ]
+    if len(known) != 1 or known == {1} or not bare:
+        return items, []
+    factor = Decimal(str(next(iter(known))))
+    marked = {id(item) for item in bare}
+    return [
+        {**item, "normalized_value": str(Decimal(fold_decimal(item["value"])) * factor)}
+        if id(item) in marked else item
+        for item in items
+    ], [str(item.get("period_id")) for item in bare]
+
+
 def _series_unit(items: list[dict[str, Any]]) -> str:
     """Единицы значений ряда («тыс.», «млн.»), если в данных строки шкала не единичная.
 
@@ -16391,7 +16428,7 @@ def _compare_section(
         if len(written_keys) == 2 and set(written_keys) == set(keys):
             keys = written_keys
         else:
-            role = "listed"
+            role = "unclear"  # стороны названы, но к ключам не привязались: не угадываем
     ordered = period_pair_order(role, keys)
     if not ordered:
         logger.info("compare period order outcome=unproved")
@@ -17932,6 +17969,17 @@ def _influence_subjects(
         if not _covered(folded, _core_label(str(row.get("label") or "")), kept)
     ]
     if _SECTION_MARK.search(question):
+        rest = folded
+        for row in headers:
+            rest = rest.replace(_core_label(str(row.get("label") or "")), " ")
+        # Подпись, которая звучит только внутри имени раздела («Расчет CFADS»), - не предмет.
+        outside = [
+            row for row in facts if bounded_label(rest, _folded(str(row.get("label") or "")))
+        ]
+        if len(outside) != len(facts):
+            logger.info("influence section labels inside=%d outside=%d",
+                        len(facts) - len(outside), len(outside))
+        facts = outside or facts
         inside = {str(row.get("row_key") or "") for row in _children_of(headers, catalog)}
         placed = [row for row in facts if str(row.get("row_key") or "") in inside]
         if placed:

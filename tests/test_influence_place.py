@@ -55,6 +55,17 @@ async def test_the_named_section_picks_the_row_and_is_not_a_second_subject() -> 
     assert _traced(parser) == [(ORIGIN, "dependents")]
 
 
+async def test_a_label_heard_only_inside_the_section_name_is_not_the_subject() -> None:
+    # «Sweep» - своя строка раздела «Sweep plan»; спрошен другой ряд того же раздела.
+    parser = _book(
+        _header("Sweep plan", "Model"),
+        _fact("Model|95|Model!r1", "Sweep", "Model", "Sweep plan"),
+        _fact(INSIDE, "Fees", "Model", "Sweep plan"),
+    )
+    await _ask(_off(parser), "На что влияет Fees в разделе «Sweep plan» на листе Model?")
+    assert _traced(parser) == [(INSIDE, "dependents")]
+
+
 async def test_a_row_and_a_header_without_the_section_word_stay_two_subjects() -> None:
     parser = _book(_header("Cash flow", "Model"))
     graph = _off(parser)

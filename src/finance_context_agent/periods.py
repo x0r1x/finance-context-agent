@@ -567,6 +567,16 @@ _ANNUAL_EXCLUSION_GROUPS = re.compile(
     rf"(?:{_QUARTER_SEP}{_EXCLUDE_YEAR_ITEM})*){_EXCLUDE_YEAR_ENDING}|{_EXCLUDE_ORDINAL})",
     re.IGNORECASE,
 )
+# Исключение периода, которое точные формы выше не взяли («без первых двух лет», «не включая Q3»):
+# предлог между ними значит, что исключают не период («без субсидий за 2021»).
+# Год после существительного («без НДС 2023») - год показателя, после прилагательного - исключённый.
+_EXCLUSION_LEFT = re.compile(
+    rf"(?:{_EXCLUSION_WORDS.pattern}|(?<!\w)(?:без|не\s+\w+[ая]я)(?!\w))\s+(?:"
+    rf"(?:(?!(?:за|в|во|с|со|по|на|к|и|{YEAR})\s)[\w-]+\s+){{0,3}}"
+    r"(?:год\w*|лет|квартал\w*|месяц\w*|полугоди\w*)"
+    rf"|(?:[\w-]+(?:[ыои]й|[ое]го|[ыи]х)\s+)?(?:{YEAR}|[QH][1-4]))(?!\w)",
+    re.IGNORECASE,
+)
 _EXCLUDE_YEAR_TAIL = re.compile(
     rf"\s*(?:по\s+{YEAR}|[-–—]\s*{YEAR}|{_QUARTER_SEP}(?:{YEAR}|{_QUARTER_ORDINAL}"
     rf"\s+(?:квартал\w*|полугоди\w*)))",
@@ -585,7 +595,7 @@ def annual_exclusion_scope(
     positive = text
     selectors = []
     pattern = _ANNUAL_EXCLUSION_GROUPS if grouped_years else _ANNUAL_EXCLUSION
-    for match in pattern.finditer(masked):
+    for match in list(pattern.finditer(masked)):
         positive = _blanked(positive, *match.span())
         if match["year"]:
             if grouped_years:
@@ -600,6 +610,8 @@ def annual_exclusion_scope(
                 selectors.append(match["year"])
         else:
             selectors.extend(re.split(r"\s+и\s+", match["ordinal"].casefold()))
+        masked = _blanked(masked, *match.span())
+    conflict |= bool(_EXCLUSION_LEFT.search(masked))
     return positive, tuple(selectors), conflict
 
 
@@ -990,10 +1002,16 @@ _COMPARISON_LINK = (
     rf"(?:по\s+{_COMPARISON_NOUN}ю|в\s+{_COMPARISON_NOUN}и)\s+со?"
     r"|по\s+отношению\s+к|относительно"
 )
+# Слово сравнения между периодами есть, а роли не разобраны: порядок дат их не заменяет.
+_COMPARISON_MARK = re.compile(
+    rf"(?<!\w)(?:{_COMPARISON_NOUN}\w*|отношени\w*|относительно|против|минус|чем|к|от)(?!\w)",
+    re.IGNORECASE,
+)
 
 
 def period_pair_role(text: str, spans: list[tuple[str, int, int]]) -> str:
-    """Роль первого члена: источник перехода, сравниваемый период или не доказана."""
+    """Роль первого члена: источник перехода, сравниваемый период, простой перечень (``listed``)
+    или сравнение, стороны которого не разобраны (``unclear``)."""
     if len(spans) != 2 or spans[0][2] > spans[1][1]:
         return "listed"
     first, start, end = spans[0]
@@ -1003,7 +1021,9 @@ def period_pair_role(text: str, spans: list[tuple[str, int, int]]) -> str:
         rf"{unit}\s+(?P<direction>к|на|до|со?|от|(?P<reference>{_COMPARISON_LINK}))\s+",
         bridge, re.I,
     )):
-        return "listed"
+        # «за 2022 и прибыль от продаж за 2023» - перечень двух предметов, а не сравнение.
+        unread = _COMPARISON_MARK.search(bridge) and not re.search(r"(?<!\w)и(?!\w)", bridge, re.I)
+        return "unclear" if unread else "listed"
     prefix = re.search(r"(?<!\w)(со?|от|к)\s*$", text[:start], re.I)
     side = prefix[1].casefold() if prefix else ""
     relation = link["direction"].casefold()
@@ -1022,6 +1042,8 @@ def period_pair_order(role: str, keys: list[str]) -> list[str]:
         return keys
     if role == "compared":
         return keys[::-1]
+    if role == "unclear":
+        return []
     shapes = [
         re.fullmatch(rf"({YEAR})(?:-?([QH])[1-4]|(-\d{{2}})(-\d{{2}})?)?", key, re.I)
         for key in keys
