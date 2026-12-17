@@ -335,6 +335,7 @@ from finance_context_agent.routing import (
     why_direction_text,
     without_nested_labels,
 )
+from finance_context_agent.row_identity import check_identity, number_of, parse_identity
 from finance_context_agent.row_quantities import RowQuantities, prepare_row_quantities
 from finance_context_agent.row_windows import (
     RowWindow,
@@ -8640,6 +8641,146 @@ def build_graph(
             return "", ""
         return ("Не хватает", "Хватает") if condition.op == OP_LT else ("Хватает", "Не хватает")
 
+    async def _identity_turn(
+        state: dict[str, Any], messages: list[dict[str, Any]], *, question: str, job_id: str,
+        book_name: str,
+    ) -> dict[str, Any] | None:
+        """Равенство из строк книги, которое написал человек: сходится ли оно по периодам."""
+        if "=" not in question:
+            return None
+        place = {
+            "steps": list(state.get("steps") or []), "job_id": job_id, "book_name": book_name,
+            "evidence": list(state.get("evidence") or []),
+        }
+        try:
+            catalog = [
+                row for row in _plain_rows(await parser.list_rows(job_id))
+                if _influence_fact(row) and row.get("axis_ids")
+            ]
+            terms = parse_identity(question, [str(row.get("label") or "") for row in catalog])
+            if terms is None:
+                return _spoken(
+                    messages, "Не все части равенства узнал. Напишите подписи строк точно как в "
+                    "книге, между ними - знаки + и -, перед итогом - знак =.",
+                    gaps=["row_not_found"], **place,
+                )
+            if not terms:
+                logger.info("row identity skipped reason=no_equation")
+                return None
+            sheets = sheet_filter(question, catalog)
+            if sheets.sheets:
+                catalog = only_sheets(catalog, sheets)
+            names = {_folded(term.label) for term in terms}
+            by_sheet: dict[str, dict[str, list[dict[str, Any]]]] = {}
+            for row in catalog:
+                name = _folded(str(row.get("label") or ""))
+                if name in names:
+                    by_sheet.setdefault(str(row.get("sheet")), {}).setdefault(name, []).append(row)
+            # Строки с разных листов не сверяем: движение там показывают по-разному.
+            full = {sheet: rows for sheet, rows in by_sheet.items() if len(rows) == len(names)}
+            if len(full) != 1:
+                logger.info("row identity ask sheets=%d", len(full))
+                return _spoken(
+                    messages, "Все строки равенства есть на нескольких листах, добавьте в вопрос "
+                    f"один из них: {', '.join(full)}." if full else
+                    "Нет листа, где есть все строки этого равенства.",
+                    gaps=["row_places"], **place,
+                )
+            rows = next(iter(full.values()))
+            if any(len(found) > 1 for found in rows.values()):
+                # Одна подпись в двух разделах: берём раздел, где есть все строки равенства.
+                by_section: dict[str, dict[str, list[dict[str, Any]]]] = {}
+                for name, found in rows.items():
+                    for row in found:
+                        section = _row_place_key(row, str(row.get("label") or "").strip())[1]
+                        by_section.setdefault(section, {}).setdefault(name, []).append(row)
+                whole = [part for part in by_section.values() if len(part) == len(names)]
+                rows = whole[0] if len(whole) == 1 else rows
+            doubled = [found[0]["label"] for found in rows.values() if len(found) > 1]
+            if doubled:
+                logger.info("row identity ask reason=same_label rows=%d", len(doubled))
+                return _spoken(
+                    messages, "На листе несколько строк с подписью "
+                    f"«{'», «'.join(doubled)}», какая нужна, не знаю.",
+                    gaps=["row_places"], **place,
+                )
+            logger.info("row identity rows sheets=%d terms=%d", len(by_sheet), len(terms))
+            axes = {str(axis.get("id")): axis for axis in await _book_axes(job_id)}
+            shared = [
+                [str(point.get("period_key")) for point in axes[axis].get("periods") or []]
+                for axis in next(iter(rows.values()))[0]["axis_ids"]
+                if axis in axes and all(axis in found[0]["axis_ids"] for found in rows.values())
+            ]
+            sheet = next(iter(full))
+            periods = list(dict.fromkeys(shared[0])) if len(shared) == 1 else []
+            # Годы и кварталы одной шкалы в один ряд не ставим: «на начало» взяло бы квартал.
+            years = [key for key in periods if re.fullmatch(YEAR, key)]
+            periods = years or periods
+            if not periods:
+                logger.warning("row identity stopped reason=axes shared=%d", len(shared))
+                return _spoken(
+                    messages, "У строк равенства несколько общих шкал периодов, по какой "
+                    "сверять, не знаю." if shared else
+                    "У строк равенства нет общей шкалы периодов.",
+                    gaps=["period_axis_unavailable"], **place,
+                )
+            items, cut = {}, False
+            for name, found in rows.items():
+                items[name], part_cut = await _axis_periods(
+                    job_id, str(found[0]["row_key"]), periods,
+                )
+                cut = cut or part_cut
+        except (ParserError, httpx.HTTPError) as exc:
+            logger.warning("row identity failed type=%s", type(exc).__name__)
+            return _spoken(
+                messages, "Парсер не отдал строки для проверки. Повторите позже.",
+                gaps=["rows_read_failed"], **place,
+            )
+        if cut:
+            logger.warning("row identity stopped reason=cut periods=%d", len(periods))
+            return _spoken(
+                messages, "Парсер отдал строки не целиком, проверка была бы неполной.",
+                gaps=["rows_read_failed"], **place,
+            )
+        read = [item for found in items.values() for item in found]
+        filled = [item for item in read if item.get("value") not in (None, "")]
+        scales = {item.get("scale_factor") for item in filled}
+        money = {str((item.get("unit") or {}).get("currency") or "") for item in filled} - {""}
+        kinds = {str((item.get("unit") or {}).get("kind") or "") for item in filled} - {""}
+        if max(len(money), len(kinds)) > 1 or (None in scales and len(scales) > 2):
+            logger.warning("row identity stopped reason=mixed_units")
+            return _spoken(
+                messages, "Единицы строк равенства разные и приводить их одну к другой нечем, "
+                "сверить не могу.", gaps=["operation_units_differ"], **place,
+            )
+        # Одна шкала - числа как в ячейках; разные известные - приводим к одной.
+        scaled = len(scales) > 1 and None not in scales
+        units = {observation_unit_text(item) for item in filled} - {""}
+        values, formulas = [], []
+        for term in terms:
+            points = items[_folded(term.label)]
+            values.append({
+                str(item["period_id"]): number for item in points
+                if (number := number_of(item, scaled)) is not None
+            })
+            formulas.append({str(item["period_id"]): _formula_of(item) for item in points})
+        unit = next(iter(units)) if len(units) == 1 and not scaled else ""
+        if unit and None in scales:
+            # Чужая шкала у неподписанной ячейки даст расхождение, а не ложное «сходится».
+            logger.info("row identity units partly_known")
+            unit += " (подписаны не у всех ячеек, сверены числа как в книге)"
+        verdict = check_identity(terms, values, formulas, periods, unit=unit, sheet=sheet)
+        logger.info(
+            "row identity checked terms=%d periods=%d broken=%d",
+            len(terms), verdict.checked, len(verdict.broken),
+        )
+        place["evidence"] += read
+        place["steps"].append(tool_step("read_cells", asked_period=False, part=terms[0].label))
+        return _spoken(
+            messages, verdict.text, gaps=[] if verdict.checked else ["row_empty"],
+            calculations=[literals_calculation(verdict.text.splitlines())], **place,
+        )
+
     async def _both_directions(
         state: dict[str, Any], messages: list[dict[str, Any]], labels: list[str], *,
         question: str, job_id: str, book_name: str, owner: str, catalog: list[dict[str, Any]],
@@ -13117,6 +13258,12 @@ def build_graph(
                 if operation:
                     plan.route_operation = plan.route_operation or operation
                 state = {**state, "route": {**forced, "operation": operation}}
+            if not forced_kind and job_id:
+                identity = await _identity_turn(
+                    state, messages, question=question, job_id=job_id, book_name=book_name,
+                )
+                if identity is not None:
+                    return identity
             router_on = _router_on(state)
             # Правила по словам идут после проверки темы; выбор роутера или человека их заменяет.
             use_rules = True
