@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import unicodedata
 from typing import Any, Literal
@@ -221,6 +222,37 @@ def rows_for_phrase(
         return []
     top = max(size for size, _row in found)
     return _unique(rows, [row for size, row in found if size == top])
+
+
+def rows_in_other_case(
+    question: str, rows: list[dict[str, Any]], named: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Строки, чью подпись вопрос склоняет («чистую прибыль»), рядом с названными дословно.
+
+    Только кандидаты: слова подписи идут подряд и отличаются окончанием, решает вызывающий.
+    """
+    text = _plain(question)
+    for label in sorted({_label_core(str(row.get("label") or "")) for row in named}, key=len)[::-1]:
+        text = re.sub(rf"(?<!\w){re.escape(label)}(?!\w)", " | ", text) if label else text
+    words = re.findall(r"\w+|\|", text)
+
+    def same(word: str, own: str) -> bool:
+        common = len(os.path.commonprefix([word, own]))
+        return word == own or common >= max(3, min(len(word), len(own)) - 2)
+
+    found: list[tuple[range, dict[str, Any]]] = []
+    for row in rows:
+        own = re.findall(r"\w+", _label_core(str(row.get("label") or "")))
+        if not own or row.get("hidden") is True or not _value_row(row):
+            continue
+        found += [
+            (range(at, at + len(own)), row) for at in range(len(words) - len(own) + 1)
+            if all(map(same, words[at:at + len(own)], own))
+        ]
+    return _unique(rows, [
+        row for place, row in found
+        if not any(len(other) > len(place) and set(place) <= set(other) for other, _ in found)
+    ])
 
 
 def rows_labeled(rows: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:

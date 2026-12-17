@@ -24,7 +24,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from redis.exceptions import RedisError
 
-from finance_context_agent.aggregates import KIND_SUM, SOURCE_BOOK
+from finance_context_agent.aggregates import KIND_SUM, SOURCE_BOOK, detect_conditions
 from finance_context_agent.anchors import (
     Anchor,
     AnchorChoice,
@@ -311,6 +311,7 @@ from finance_context_agent.select import (
     labels_named,
     markdown_table,
     rows_for_phrase,
+    rows_in_other_case,
     rows_labeled,
     summary_text,
     without_file_names,
@@ -5124,6 +5125,8 @@ def build_graph(
         if catalog:
             roles.update(explicit_roles(find_text, catalog))
         matched = labels_named(find_text, catalog, roles)
+        if matched:
+            matched += await _also_named(find_text, catalog, matched, roles)
         found_via = "labels"
         if not matched and catalog:
             matched = _named_section_children(find_text, catalog)
@@ -5162,7 +5165,10 @@ def build_graph(
             meaning_failed = meaning == _MEANING_FAILED
             if isinstance(meaning, tuple):
                 outcome, by_meaning, nearest = meaning
-                if outcome == "sure" and len(_row_places(by_meaning)) > 1:
+                also = await _also_named(
+                    find_text, catalog, by_meaning, roles,
+                ) if outcome == "sure" else []
+                if outcome == "sure" and not also and len(_row_places(by_meaning)) > 1:
                     year, _ = await _annual_quarter_year(
                         question, by_meaning, job_id, _route_operation(state),
                     )
@@ -5181,7 +5187,7 @@ def build_graph(
                             evidence=evidence,
                         )
                 if outcome == "sure":
-                    matched = by_meaning
+                    matched = by_meaning + also
                     found_via = "meaning"
                 elif outcome == "ask":
                     ask = row_verify_ask(nearest)
@@ -5861,6 +5867,62 @@ def build_graph(
         if narrowed and outcome == "absent":
             return _MEANING_UNCONFIRMED
         return outcome, by_label[leader], leader
+
+    async def _also_named(
+        question: str, catalog: list[dict[str, Any]], named: list[dict[str, Any]],
+        roles: dict[str, str] | None,
+    ) -> list[dict[str, Any]]:
+        """«Сравни A и чистую прибыль»: вторая строка в другом падеже не пропадает молча.
+
+        CLM может только отклонить кандидата: лишняя строка в ответе лучше потерянной.
+        """
+        known = [str(row.get("label") or "").strip() for row in named]
+        if not any(known) or detect_conditions(operator_text(question, known)):
+            # «Выше порога X»: строка порога - граница условия, а не предмет ответа.
+            logger.info("row also named skipped reason=condition_or_no_label")
+            return []
+        extra = [
+            row for row in rows_in_other_case(question, catalog, named)
+            if str(row.get("label") or "").strip() not in known
+        ]
+        labels = list(dict.fromkeys(str(row["label"]) for row in extra))
+        unsure = 0
+        for at, label in enumerate(labels):
+            state = f"{question}\nСтрока книги: «{label.strip()}»."
+            verdict = await _closed_choice(
+                _ALSO_NAMED, state, _ALSO_NAMED_MENU,
+            ) if ranker is not None and at < _ALSO_NAMED_CHECKS else ""
+            unsure += not verdict
+            own = [row for row in extra if str(row["label"]) == label]
+            # Названный раздел или лист сужает строку так же, как при точной подписи.
+            narrowed = {
+                str(row.get("row_key")) for row in labels_named(f"{question} {label}", own, roles)
+            }
+            extra = [
+                row for row in extra if str(row["label"]) != label
+                or verdict != "no" and (not narrowed or str(row.get("row_key")) in narrowed)
+            ]
+        if unsure:
+            logger.warning("row also named undecided=%d kept=yes", unsure)
+        logger.info("row also named candidates=%d kept=%d", len(labels), len(
+            {str(row["label"]) for row in extra}
+        ))
+        return extra
+
+    async def _closed_choice(slot: str, state: str, menu: dict[str, str]) -> str:
+        """Ключ уверенного выбора CLM в одном закрытом меню; иначе пусто, причина в логе."""
+        try:
+            answers = await ranker.choose_many(state, {slot: ("Что верно для вопроса?", menu)})
+        except ModelError as exc:
+            _note_clm_unavailable(slot, exc)
+            return ""
+        choice = answers.get(slot)
+        decision = decide_margin(
+            choice.probabilities, set(menu), menu_open=False, margins=margins
+        ) if choice is not None else {}
+        key = str(decision.get("key") or "") if decision.get("act") == "take" else ""
+        logger.info("closed choice slot=%s outcome=%s", slot, key or "undecided")
+        return key
 
     async def _phrase_choices(
         text: str, catalog: list[dict[str, Any]]
@@ -10582,6 +10644,14 @@ def build_graph(
 
 
 _CLM_FAILURES: ContextVar[list[str] | None] = ContextVar("clm_failures", default=None)
+
+
+_ALSO_NAMED = "also_named"
+_ALSO_NAMED_CHECKS = 5
+_ALSO_NAMED_MENU = {
+    "yes": "Вопрос спрашивает и про эту строку: её показатель назван среди нужных.",
+    "no": "Вопрос не про эту строку: слово совпало случайно или значит другое.",
+}
 
 
 def _note_clm_unavailable(step: str, exc: ModelError) -> None:
