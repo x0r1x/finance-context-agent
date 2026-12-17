@@ -179,3 +179,24 @@ async def test_a_vanished_choice_is_asked_again_not_replaced_by_its_neighbour() 
     snap = await _reply(graph, "2")
     assert _traced(parser) == []
     assert "больше нет" in snap.values["draft"] and not snap.values["satisfactory"]
+
+
+@pytest.mark.parametrize(("label", "section"), [
+    ("EBITDA", "EBIT"), ("Taxation", "Tax"), (f"{LABEL} total", "Sweep"),
+])
+async def test_the_section_name_is_cut_only_as_a_whole_word_outside_the_subject(label, section):
+    # Имя раздела вырезается целым словом и не внутри подписи предмета: «EBIT» - не кусок «EBITDA».
+    parser = _book(_header(section, "Model"), _fact(INSIDE, label, "Model", section))
+    await _ask(_off(parser), f"На что влияет {label} в разделе «{section}» на листе Model?")
+    assert _traced(parser) == [(INSIDE, "dependents")]
+
+
+async def test_a_section_places_its_own_row_and_keeps_the_other_subject() -> None:
+    # Раздел выбирает место одной подписи; другая названная строка не выбрасывается.
+    parser = _book(_header("Sweep plan", "Model"), _fact(INSIDE, "Fees", "Model", "Sweep plan"))
+    snap = await _ask(
+        _off(parser), "На что влияет Fees и Optional prepayment в разделе «Sweep plan»?",
+    )
+    assert parser.trace_calls == [], snap.values["draft"]
+    assert "Optional prepayment" in snap.values["user_question"]
+    assert "Fees" in snap.values["user_question"]

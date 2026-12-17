@@ -257,6 +257,7 @@ from finance_context_agent.routing import (
     RouteChoice,
     asks_methodology,
     bounded_label,
+    bounded_spans,
     build_roles,
     build_route,
     check_roles,
@@ -14686,9 +14687,19 @@ def _influence_subjects(
         rest = folded
         for name in sorted({_core_label(str(row.get("label") or "")) for row in headers},
                            key=len, reverse=True):
-            # «Sweep в разделе Sweep»: имя раздела уходит один раз, предмет остаётся.
-            if name not in kept or rest.count(name) > 1:
-                rest = rest.replace(name, " ", 1)
+            # Имя раздела уходит один раз и только целым словом вне подписи предмета: «EBIT» - не
+            # кусок «EBITDA», «Sweep» внутри «Cash available for sweep» - предмет. «Sweep в
+            # разделе Sweep»: одно вхождение остаётся предметом.
+            inside = [span for label in kept if len(label) > len(name)
+                      for span in bounded_spans(rest, label)]
+            free = [(start, end) for start, end in bounded_spans(rest, name)
+                    if not any(s <= start and end <= e for s, e in inside)]
+            if free and (name not in kept or len(free) > 1):
+                start, end = free[-1]
+                rest = rest[:start] + " " * (end - start) + rest[end:]
+            else:
+                logger.info("influence section name kept reason=%s",
+                            "inside_subject" if not free else "only_subject")
         # Подпись, которая звучит только внутри имени раздела («Расчет CFADS»), - не предмет, даже
         # если другого предмета в каталоге нет: тогда человек выбирает строку раздела сам.
         outside = [
@@ -14699,10 +14710,19 @@ def _influence_subjects(
                         len(facts) - len(outside), len(outside))
         facts = outside
         inside = {str(row.get("row_key") or "") for row in _children_of(headers, catalog)}
-        placed = [row for row in facts if str(row.get("row_key") or "") in inside]
-        if placed:
-            logger.info("influence section rows=%d of=%d", len(placed), len(facts))
+        # Раздел выбирает место каждой своей подписи; подпись без строки в разделе остаётся
+        # предметом со всеми местами («Fees и Optional prepayment в разделе Sweep»).
+        placed_labels = {book_key(str(row.get("label") or "")) for row in facts
+                         if str(row.get("row_key") or "") in inside}
+        if placed_labels:
+            placed = [row for row in facts
+                      if str(row.get("row_key") or "") in inside
+                      or book_key(str(row.get("label") or "")) not in placed_labels]
+            logger.info("influence section rows=%d of=%d labels=%d",
+                        len(placed), len(facts), len(placed_labels))
             return placed, []
+        logger.info("influence section ignored reason=no_label_inside headers=%d facts=%d",
+                    len(headers), len(facts))
     return facts, _with_shared_headers(facts, headers, catalog)
 
 
