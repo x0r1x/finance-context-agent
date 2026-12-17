@@ -178,13 +178,20 @@ async def test_an_empty_value_is_named_not_computed():
     assert snap.values["gaps"] == ["operation_value_missing:2023"]
 
 
-async def test_three_periods_are_not_a_change():
+@pytest.mark.parametrize(("question", "shown"), [
+    ("На сколько выросла Маржа по сегменту B с 2022 по 2024?", "+30.00"),
+    ("На сколько процентов выросла Маржа по сегменту B за 2022-2024?", "+30.00%"),
+    ("На сколько выросла Маржа по сегменту B в 2022, 2023 и 2024?", ""),
+    ("На сколько выросла Маржа по сегменту B за каждый год с 2022 по 2024?", ""),
+])
+async def test_the_ends_of_a_named_range_are_the_two_periods(question, shown):
     parser = _book(
         [_row("m", "Маржа по сегменту B")],
-        {"m": _obs("m", [("2022", "1"), ("2023", "2"), ("2024", "3")])},
+        {"m": _obs("m", [("2022", "100"), ("2023", "90"), ("2024", "130")])},
     )
-    snap, _ = await _ask(parser, "На сколько выросла Маржа по сегменту B с 2022 по 2024?")
-    assert snap.values["gaps"] == ["operation_periods:3"]
+    snap, _ = await _ask(parser, question)
+    assert snap.values["gaps"] == ([] if shown else ["operation_periods:3"])
+    assert shown in snap.values["draft"]
 
 
 async def test_a_noun_form_over_two_periods_is_a_change_and_over_many_is_a_plain_series():
@@ -413,7 +420,7 @@ async def test_a_failed_operation_is_not_marked_as_done():
         [_row("m", "Маржа по сегменту B")],
         {"m": _obs("m", [("2022", "1"), ("2023", "2"), ("2024", "3")])},
     )
-    snap, _ = await _ask(parser, "На сколько выросла Маржа по сегменту B с 2022 по 2024?")
+    snap, _ = await _ask(parser, "На сколько выросла Маржа по сегменту B в 2022, 2023 и 2024?")
     assert snap.values["gaps"] == ["operation_periods:3"]
     assert not any(s.get("operation") for s in snap.values["steps"])
 

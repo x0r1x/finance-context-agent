@@ -89,6 +89,7 @@ from finance_context_agent.operations import (
     RolePlan,
     operand_hints,
     operation_outcome,
+    range_ends,
 )
 from finance_context_agent.parts import (
     BOOK_PROBLEMS,
@@ -1323,6 +1324,7 @@ def build_graph(
             # Операция над рядом показателя (изменение между двумя периодами): тот же расчёт, что
             # у строки; доля и разность двух показателей считаются путём строк.
             op_series, _op_reasons = _ask_series(rows, shown, targets, unconfirmed, metric)
+            op_series = range_ends(period_text, plan.operations, op_series)
             done_op = operation_outcome(
                 plan.operations, [metric], {metric: op_series}, {}, _rounded_value
             )
@@ -4548,10 +4550,15 @@ def build_graph(
                     ask_calcs += [*outcome.calculations, literals_calculation(outcome.literals)]
                     ask_gaps += outcome.gaps
             if plan.operations:
+                # «Во сколько раз» у двух строк сравнивает строки, а не концы ряда.
+                of_rows = len(series_by_row) > 1 and OP_RATIO in plan.operations
                 done_op = operation_outcome(
                     plan.operations,
                     list(subject_names),
-                    series_by_row,
+                    series_by_row if of_rows else {
+                        name: range_ends(period_text, plan.operations, values)
+                        for name, values in series_by_row.items()
+                    },
                     unit_by_row,
                     _rounded_value,
                     roles=await _operand_roles(
