@@ -36,7 +36,7 @@ async def test_minimum_keeps_only_included_years(router, restriction, years, win
 @pytest.mark.parametrize("restriction", [
     "без четвёртого года", "кроме 2030 года", "без Q3",
     "без первых двух лет", "не считая последних двух лет", "не включая начальный год",
-    "кроме 2032 и 2030 года", "кроме 2032 и начального года",
+    "кроме 2032 и 2030 года", "кроме 2032 и начального года", "кроме 2032 и первого",
 ])
 async def test_minimum_with_unresolved_exclusion_never_publishes_values(router, restriction):
     parser = _book()

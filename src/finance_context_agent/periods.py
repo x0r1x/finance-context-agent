@@ -580,6 +580,13 @@ def annual_exclusion_scope(text: str) -> tuple[str, tuple[str, ...], bool]:
         positive = _blanked(positive, *match.span())
         listed = match["year"] or match["ordinal"]
         selectors.extend(re.split(r"\s*,\s*|\s+и\s+", listed.casefold()))
+        # «Кроме 2032 и первого» без слова «год»: хвост списка не разобран - не применяем молча.
+        if match["year"] and re.match(
+            r"\s*(?:,|\s+и)\s+[\w-]+(?:ого|его|ый|ий|ой)(?!\w)", masked[match.end():],
+            re.IGNORECASE,
+        ):
+            _logger.warning("annual exclusion tail unparsed")
+            conflict = True
         masked = _blanked(masked, *match.span())
     conflict |= bool(_EXCLUSION_LEFT.search(masked))
     return positive, tuple(selectors), conflict
