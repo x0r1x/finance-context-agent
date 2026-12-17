@@ -474,7 +474,9 @@ def _change(
         _fail(
             out,
             f"{subject}: для изменения нужны ровно два периода, в вопросе их {len(series)}; "
-            "назовите начальный и конечный.",
+            "назовите начальный и конечный." if series else
+            f"{subject}: не понял, какие периоды сравнить и какой из них база; назовите их так: "
+            "«с … по …».",
             f"operation_periods:{len(series)}",
             literals=[str(len(series)), *periods],
         )
