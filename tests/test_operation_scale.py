@@ -3,6 +3,7 @@
 import pytest
 
 from finance_context_agent.clients.parser import ParserError
+from finance_context_agent.operations import range_ends
 from tests import test_metric_turn as metric
 from tests.fakes import observation
 from tests.test_compare_periods import _graph as _compare_graph
@@ -152,10 +153,50 @@ async def test_a_share_is_not_computed_from_a_row_in_unproven_units():
     assert f"row_units_unproven:{LABEL}" in snap.values["gaps"]
 
 
-@pytest.mark.parametrize(("first", "shown"), [
-    (("16664156", None, None), "шкала его ячеек разная по периодам"),
-    (("100", 1000, "RUB"), "+50.00%"),
+@pytest.mark.parametrize("question", [
+    "Во сколько раз {} меньше Итого по компании за 2022 и 2023?",
+    "На сколько Итого по компании больше {} за 2022 и 2023?",
 ])
-async def test_unseen_cells_are_judged_by_the_scale_of_their_citations(first, shown):
+async def test_an_operation_of_two_rows_is_not_done_on_the_one_left(question):
+    # Строка выпала по единицам: операция двух строк не считается по оставшейся одной.
+    book = _cells(("100000", None, None), ("125", 1000, "RUB"))
+    book.rows["job-1"].append(_row("t", "Итого по компании"))
+    book.observations["job-1", "t"] = [
+        observation("t", str(year), value, f"{cell}9", scale_factor=1000, scale="k",
+                    normalized=f"{value}000") for year, cell, value in ((2022, "B", "500"),
+                                                                          (2023, "C", "600"))
+    ]
+    snap, _ = await _ask(book, question.format(LABEL))
+    draft = snap.values["draft"]
+    assert " раз" not in draft and "+100" not in draft and "%" not in draft, draft
+    assert "Действие над строками не посчитано" in draft, draft
+    assert f"row_units_unproven:{LABEL}" in snap.values["gaps"]
+    assert not snap.values["satisfactory"]
+
+
+@pytest.mark.parametrize(("first", "why"), [
+    (("16664156", None, None), "шкала его ячеек разная по периодам"),
+    (("100", 1000, "RUB"), "единицы части его ячеек в книге не прочитаны"),
+])
+async def test_a_metric_with_unread_cells_is_not_compared(first, why):
+    # Ячейка периода не прочитана: единицу не доказать ни шкалой цитаты, ни валютой - отказ.
     values = await _metric(METRIC_QUESTIONS[0], first, ("150", 1000, "RUB"), seen=1)
-    assert shown in values["draft"], values["draft"]
+    assert why in values["draft"] and "%" not in values["draft"], values["draft"]
+    assert "metric_units_unproven:dscr" in values["gaps"] and not values["satisfactory"]
+
+
+@pytest.mark.parametrize("words", ["по каждой строке", "по каждому показателю"])
+async def test_each_row_is_not_each_year(words):
+    # «Каждая строка» - не «каждый год»: два названных года остаются концами изменения.
+    snap, _ = await _ask(
+        _cells(("100", 1000, "RUB"), ("125", 1000, "RUB")),
+        f"На сколько процентов выросла {LABEL} в 2022 и 2023 {words}?",
+    )
+    assert "+25.00%" in snap.values["draft"], snap.values["draft"]
+    assert not any(gap.startswith("operation_periods") for gap in snap.values["gaps"])
+
+
+@pytest.mark.parametrize("words", ["по каждому кварталу", "за каждый из периодов", "каждый год"])
+def test_each_period_step_is_still_a_step(words):
+    series = [("2022", "100"), ("2023", "125")]
+    assert range_ends(f"Как выросла маржа в 2022 и 2023 {words}?", ["change_percent"], series) == []

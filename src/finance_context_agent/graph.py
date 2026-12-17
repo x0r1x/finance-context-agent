@@ -3693,9 +3693,10 @@ def build_graph(
                 if len(keys) < 2:
                     continue
                 items, cut = await _axis_periods(job_id, row_key, keys)
-                if cut or len(items) < len(keys):
-                    # Ячейки не прочитаны: шкалу периода видно по цитате - приведённое число
-                    # к исходному. Валюту так не проверить.
+                _items, assumed, block = _one_scale(items)
+                if not block and (cut or len(items) < len(keys)):
+                    # Ячейка периода не прочитана: её единицу не доказать (шкала цитаты не
+                    # говорит о валюте) - сравнения нет. Разная шкала цитат - причина точнее.
                     factors = {
                         Decimal(normalized) / Decimal(value)
                         for item in cited[row_key]
@@ -3705,10 +3706,8 @@ def build_graph(
                     }
                     logger.warning("metric units partly unseen cells=%d of=%d scales=%d",
                                    len(items), len(keys), len(factors))
-                    if len(factors) > 1:
-                        return "шкала его ячеек разная по периодам"
-                    continue
-                _items, assumed, block = _one_scale(items)
+                    return ("шкала его ячеек разная по периодам" if len(factors) > 1
+                            else "единицы части его ячеек в книге не прочитаны")
                 if assumed:
                     block = f"за {', '.join(assumed)} единица в книге не указана"
                 if block:
@@ -4624,7 +4623,14 @@ def build_graph(
                     shown = f"{shown}\n\n{outcome.text}"
                     ask_calcs += [*outcome.calculations, literals_calculation(outcome.literals)]
                     ask_gaps += outcome.gaps
-            if plan.operations and (series_by_row or not unit_gaps):
+            if plan.operations and unit_gaps and len(subject_names) > 1:
+                # Операция над несколькими строками без одной из них - другой вопрос: не считаем.
+                logger.warning("row operation skipped reason=units_unproven rows=%d blocked=%d",
+                               len(subject_names), len(unit_gaps))
+                scale_notes.append(
+                    "Действие над строками не посчитано: у одной из них единицы не доказаны."
+                )
+            elif plan.operations and (series_by_row or not unit_gaps):
                 # «Во сколько раз» у двух строк сравнивает строки, а не концы ряда.
                 of_rows = len(series_by_row) > 1 and OP_RATIO in plan.operations
                 done_op = change_outcome(

@@ -422,7 +422,12 @@ def _fail(out: Outcome, text: str, gap: str, *, literals: list[str] | None = Non
 _CHANGE_KINDS = frozenset({OP_CHANGE, OP_CHANGE_PERCENT, OP_RATIO})
 # shortcut: узкий список слов. Другие слова о каждом шаге не теряют шагов: они посчитаны всегда,
 # но пустой год между концами тогда не станет пробелом ответа.
-_EACH_STEP = re.compile(r"(?<!\w)(?:кажд|ежегодн|по\s+годам|год\s+к\s+году)", re.IGNORECASE)
+# «По каждой строке» и «по каждому показателю» - не шаги по годам: нужен сам год.
+_EACH_STEP = re.compile(
+    r"(?<!\w)(?:кажд\w*\s+(?:из\s+)?(?:год|лет|квартал|полугод|месяц|период)|ежегодн"
+    r"|по\s+годам|год\s+к\s+году)",
+    re.IGNORECASE,
+)
 
 
 def range_ends(question: str, kinds: list[str], series: Series) -> Series:

@@ -738,6 +738,33 @@ class FakeRanker:
         )
 
 
+def cells_from_citations(parser: FakeParser, fas: FakeFas, job_ids: list[str]) -> None:
+    """Ячейки книги, на которые ссылается сервис анализа, - в книге подделки парсера.
+
+    Агент доказывает единицы показателя по самим ячейкам; книга без процитированных ячеек
+    нереальна. Ячейки, уже записанные тестом, не трогаем.
+    """
+    scales = {None: "", 1: "unit", 1000: "k", 1000000: "m"}
+    # Ответ после решения человека (``after_decision``) цитирует те же ячейки книги.
+    sources = [(job, analysis) for job in job_ids
+               for analysis in [*fas.analyses.values(), *fas.after_decision.values()]]
+    sources += [(job, analysis) for (job, _name), analysis in fas.job_analyses.items()]
+    added: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+    for job, analysis in sources:
+        for item in (analysis or {}).get("citations") or []:
+            key = (job, str(item.get("row_key") or ""))
+            if not key[1] or key in parser.observations:
+                continue
+            factor = item.get("scale_factor")
+            added.setdefault(key, {})[str(item.get("period_id"))] = observation(
+                key[1], str(item.get("period_id")), str(item.get("value")),
+                str(item.get("cell") or ""), scale_factor=factor,
+                scale=scales.get(factor, ""), normalized=item.get("normalized_value"),
+            )
+    for key, items in added.items():
+        parser.observations[key] = list(items.values())
+
+
 class FakeFas:
     """Сервис анализа: заданные ответы и запись вызовов.
 

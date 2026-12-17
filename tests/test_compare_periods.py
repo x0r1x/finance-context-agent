@@ -15,7 +15,14 @@ from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
-from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel, catalog_row
+from tests.fakes import (
+    FakeFas,
+    FakeParser,
+    FakeRanker,
+    ScriptedModel,
+    catalog_row,
+    cells_from_citations,
+)
 
 JOB = "job-1"
 METRIC = "dscr"
@@ -98,6 +105,7 @@ def _graph(
 ):
     parser = parser or FakeParser()
     parser.rows[JOB] = [catalog_row("traffic", "Traffic Evolution")]
+    cells_from_citations(parser, fas, [JOB])
     return build_graph(
         parser,
         model or ScriptedModel(),
