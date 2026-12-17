@@ -94,8 +94,9 @@ def _graph(
     model: ScriptedModel | None = None,
     *,
     lock_ttl_sec: int = 900,
+    parser: FakeParser | None = None,
 ):
-    parser = FakeParser()
+    parser = parser or FakeParser()
     parser.rows[JOB] = [catalog_row("traffic", "Traffic Evolution")]
     return build_graph(
         parser,
@@ -828,3 +829,18 @@ async def test_the_compare_kind_and_the_metric_with_then_compare_answer_the_same
     assert first.values["gaps"] == second.values["gaps"]
     assert first.values["assumptions"] == second.values["assumptions"]
     assert first.values["satisfactory"] is second.values["satisfactory"]
+
+
+@pytest.mark.parametrize(("question", "shown"), [
+    ("Как изменился DSCR на 31.12.2027 к 31.12.2026?", "dscr: 2027 к 2026 — +0.45"),
+    ("Как изменился DSCR на 31.12.2026 к 31.12.2027?", "dscr: 2026 к 2027 — -0.45"),
+])
+async def test_the_sides_named_by_a_date_are_found_by_its_year(question, shown) -> None:
+    parser = FakeParser()
+    parser.axes = [{"id": "Model!r1", "grain": "year",
+                    "periods": [{"period_key": key} for key in VALUES]}]
+    graph = _graph(_then_compare(), _fas(), parser=parser)
+    await graph.ainvoke(new_turn_input(question, JOB), run_config("t"), durability="sync")
+    snap = await graph.aget_state(run_config("t"))
+    assert shown in snap.values["draft"], snap.values["draft"]
+    assert snap.values["satisfactory"] is True
