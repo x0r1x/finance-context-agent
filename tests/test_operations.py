@@ -835,3 +835,89 @@ async def test_two_prior_confirmed_rows_use_only_formula_for_the_same_period(
     else:
         assert "row_formula_missing" in snap.values["gaps"]
         assert not snap.values["satisfactory"]
+
+
+async def test_a_meaning_pick_inside_an_unsure_longer_label_is_not_answered(caplog):
+    # По смыслу выбрана «Наценка», а вопрос называет «складскую наценку», в которой CLM не уверена:
+    # короткую строку не возвращаем, длинную называем.
+    caplog.set_level(logging.INFO, logger="finance_context_agent")
+    parser = _book([_row("n", "Складская наценка"), _row("k", "Наценка")],
+                   {"n": _obs("n", [("2022", "77")]), "k": _obs("k", [("2022", "999")])})
+    ranker = _ranker()
+    ranker.push_answers({"row": ("Наценка", {"Наценка": 0.9})})
+    ranker.push_answers({"verify": ("yes", {"yes": 0.9, "no": 0.1})})
+    ranker.push_answers({"also_named": ("yes", {"yes": 0.5, "no": 0.49})})
+    model = ScriptedModel().push_text("нет")
+    snap = await _turn(_graph(parser, model, ranker), "Покажи складскую наценку за 2022")
+    text = f"{snap.values['draft']} {snap.values.get('user_question')}"
+    assert any(r.getMessage().startswith("row meaning pick dropped reason=inside_unsure")
+               for r in caplog.records)
+    assert "999" not in text and not snap.values["satisfactory"], text
+    assert "Складская наценка" in text, text
+
+
+@pytest.mark.parametrize(("asked", "found"), [
+    ("долг", []), ("долгосрочного кредита", ["Долгосрочный кредит"]), ("кредиту", []),
+])
+def test_a_word_stem_counts_both_words(asked, found):
+    rows = [_row("m", "Маржа"), _row("d", "Долгосрочный кредит"), _row("c", "Кредиторская")]
+    got = rows_in_other_case(f"Маржа и {asked} за 2022", rows, rows[:1])
+    assert [row["label"] for row in got] == found
+
+
+@pytest.mark.parametrize(("question", "absent"), [
+    ("Сравни Маржа и Транш 1,5 за 2024", ["Транш 1,5"]),
+    ("Сравни Маржа и Транш 2411 при ставке 1.5", []),
+    # Два номера через запятую - не дробь: «2411» - строка книги.
+    ("Сравни Маржа и Транш 2411,2412", []),
+])
+def test_a_decimal_number_is_one_word(question, absent):
+    rows = [_row("m", "Маржа"), _row("t", "Транш 2411")]
+    assert numbers_absent(question, rows) == absent
+
+
+async def test_a_condition_keeps_the_second_row_search():
+    # Условие с числом - не граница строки: вторая строка вопроса по-прежнему ищется.
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка")],
+        {"m": _obs("m", [("2022", "100"), ("2023", "40")]),
+         "n": _obs("n", [("2022", "77"), ("2023", "70")])},
+    )
+    ranker = _ranker().push_answers({"also_named": ("yes", {"yes": 0.95})})
+    ranker.push("values", VALUES)
+    await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "Покажи Маржа по сегменту B и складскую наценку за 2022 и 2023, где Маржа по сегменту B "
+        "выше 50",
+    )
+    assert any("also_named" in call.get("questions", {}) for call in ranker.calls)
+
+
+async def test_a_dropped_meaning_pick_is_not_found_again_by_translation():
+    # Отброшенная «Наценка» не возвращается через перевод вопроса.
+    parser = _book([_row("n", "Складская наценка"), _row("k", "Наценка")],
+                   {"n": _obs("n", [("2022", "77")]), "k": _obs("k", [("2022", "999")])})
+    ranker = _ranker()
+    ranker.push_answers({"row": ("Наценка", {"Наценка": 0.9})})
+    ranker.push_answers({"verify": ("yes", {"yes": 0.9, "no": 0.1})})
+    ranker.push_answers({"also_named": ("yes", {"yes": 0.5, "no": 0.49})})
+    model = ScriptedModel().push_text("наценка").push_text("наценка")
+    snap = await _turn(_graph(parser, model, ranker), "Покажи складскую наценку за 2022")
+    text = f"{snap.values['draft']} {snap.values.get('user_question')}"
+    assert "999" not in text and "77" not in text and not snap.values["satisfactory"], text
+    assert "Складская наценка" in text, text
+
+
+async def test_a_book_threshold_does_not_hide_a_row_after_it():
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка"), _row("p", "Порог")],
+        {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")]),
+         "p": _obs("p", [("2022", "50")])},
+    )
+    ranker = _ranker().push_answers({"also_named": ("yes", {"yes": 0.95})})
+    ranker.push("values", VALUES)
+    await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "Покажи Маржа по сегменту B за 2022, где она выше порога, и складскую наценку",
+    )
+    assert any("also_named" in call.get("questions", {}) for call in ranker.calls)

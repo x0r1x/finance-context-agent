@@ -4938,6 +4938,9 @@ def build_graph(
         out = await _row_turn_found(
             {**state, "_unsure_rows": unsure, "_second_rows": {}}, messages, **options
         )
+        if unsure and (out is None or out.get("row_not_found")):
+            # Ответ строки заменит другой путь (показатель): подписи не теряются молча.
+            logger.warning("row also named lost reason=no_row_reply count=%d", len(unsure))
         if not unsure or out is None or out.get("row_not_found"):
             return out
         shown = unsure[:_ALSO_NAMED_CHECKS]
@@ -5206,7 +5209,14 @@ def build_graph(
                 kept, also, unsure = await _also_named(
                     find_text, catalog, by_meaning, roles,
                 ) if outcome == "sure" else (by_meaning, [], [])
-                by_meaning = kept if kept or also else by_meaning
+                if outcome == "sure" and not kept and not also and unsure:
+                    # Выбранная строка стоит только внутри длинной подписи, в которой CLM не
+                    # уверена: короткую не отвечаем и переводом не ищем, длинная названа.
+                    logger.warning("row meaning pick dropped reason=inside_unsure unsure=%d",
+                                   len(unsure))
+                    state["_unsure_rows"].extend(unsure)
+                    return row_stop(_MEANING_UNCONFIRMED)
+                by_meaning = kept
                 state["_unsure_rows"].extend(unsure)
                 if also and len(_row_places(by_meaning)) > 1:
                     # Меню мест потеряло бы вторую строку: показываем все места с их подписями.
@@ -5930,14 +5940,25 @@ def build_graph(
         ответ называет их, но чужих чисел не показывает.
         """
         known = [str(row.get("label") or "").strip() for row in named]
-        if not any(known) or detect_conditions(operator_text(question, known)):
-            # «Выше порога X»: строка порога - граница условия, а не предмет ответа.
-            logger.info("row also named skipped reason=condition_or_no_label")
+        if not any(known):
+            logger.info("row also named skipped reason=no_label")
             return named, [], []
+        # «Выше порога X»: граница условия (оператор, число, строка порога из книги) - не предмет
+        # ответа; остальной вопрос ищет вторую строку как обычно.
+        # Смещения условий - в ``operator_text``; у ``book_key`` той же длины подписи не стёрты.
+        text = book_key(question)
+        for cond in detect_conditions(operator_text(question, known)):
+            # Порог из книги - подпись после оператора до запятой, «и» или конца фразы.
+            tail = re.search(r",|\s+и\s+|[?.!;]", text[cond.end:])
+            end = cond.end + (tail.start() if tail else len(text) - cond.end) if (
+                cond.source == SOURCE_BOOK
+            ) else cond.end
+            text = text[:cond.start] + " " * (end - cond.start) + text[end:]
+            logger.info("row also named condition blanked source=%s", cond.source)
         # «- Проценты» и «Проценты» - одна подпись: маркер списка имени не меняет.
         names = {" ".join(re.findall(r"\w+", label.casefold())) for label in known}
         extra = [
-            row for row in rows_in_other_case(question, catalog, named)
+            row for row in rows_in_other_case(text, catalog, named)
             if " ".join(re.findall(r"\w+", str(row.get("label") or "").casefold())) not in names
         ]
         labels = list(dict.fromkeys(str(row["label"]) for row in extra))
