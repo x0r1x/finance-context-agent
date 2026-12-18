@@ -543,6 +543,77 @@ def exclusion_spans(text: str) -> list[tuple[int, int]]:
     return merged
 
 
+
+# Привязка исключения делается к уже подтверждённому годовому окну.
+# Именованное ограничение на показатель («без дофинансирования») не год.
+# Список берётся целиком («кроме 2032 и первого года»): часть списка, которую не разобрали,
+# делает исключение неприменимым, а не теряется.
+_ANNUAL_EXCLUSION = re.compile(
+    rf"(?:{_EXCLUSION_WORDS.pattern}|(?<!\w)(?:без|не)(?!\w))\s+"
+    rf"(?:(?P<ordinal>[\w-]+(?:\s*(?:,|\s+и)\s+[\w-]+)*)\s+(?:год\w*|лет)(?!\w)"
+    rf"|(?P<year>{YEAR}(?![\w/.-])(?:\s*(?:,|\s+и)\s+{YEAR}(?![\w/.-]))*)"
+    rf"(?:\s+(?:год\w*|г\.(?!\w)))?)",
+    re.IGNORECASE,
+)
+
+# Исключение периода, которое точные формы выше не взяли («без первых двух лет», «не включая Q3»):
+# предлог между ними значит, что исключают не период («без субсидий за 2021»).
+# Год после существительного («без НДС 2023») - год показателя, после прилагательного - исключённый.
+_EXCLUSION_LEFT = re.compile(
+    rf"(?:{_EXCLUSION_WORDS.pattern}|(?<!\w)(?:без|не\s+\w+[ая]я)(?!\w))\s+(?:"
+    rf"(?:(?!(?:за|в|во|с|со|по|на|к|и|{YEAR})\s)[\w-]+\s+){{0,3}}"
+    r"(?:год\w*|лет|квартал\w*|месяц\w*|полугоди\w*)"
+    rf"|(?:[\w-]+(?:[ыои]й|[ое]го|[ыи]х)\s+)?(?:{YEAR}|[QH][1-4]))(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def annual_exclusion_scope(text: str) -> tuple[str, tuple[str, ...], bool]:
+    """Положительные даты, исключения на годовой оси и конфликт с более мелким зерном."""
+    masked = _period_input(text)
+    for quote in re.finditer(r'"[^"]*"|«[^»]*»', masked):
+        masked = _blanked(masked, *quote.span())
+    conflict = bool(exclusion_spans(masked))
+    positive = text
+    selectors = []
+    for match in list(_ANNUAL_EXCLUSION.finditer(masked)):
+        positive = _blanked(positive, *match.span())
+        listed = match["year"] or match["ordinal"]
+        selectors.extend(re.split(r"\s*,\s*|\s+и\s+", listed.casefold()))
+        # «Кроме 2032 и первого» без слова «год»: хвост списка не разобран - не применяем молча.
+        if match["year"] and re.match(
+            r"\s*(?:,|\s+и)\s+[\w-]+(?:ого|его|ый|ий|ой)(?!\w)", masked[match.end():],
+            re.IGNORECASE,
+        ):
+            _logger.warning("annual exclusion tail unparsed")
+            conflict = True
+        masked = _blanked(masked, *match.span())
+    conflict |= bool(_EXCLUSION_LEFT.search(masked))
+    return positive, tuple(selectors), conflict
+
+
+def allowed_annual_keys(keys: list[str], selectors: tuple[str, ...]) -> list[str] | None:
+    """Результат не расширяет исходное окно; неизвестное или пустое окно не публикуется."""
+    dropped: set[str] = set()
+    for selector in selectors:
+        if re.fullmatch(YEAR, selector):
+            if selector not in keys:
+                return None
+            dropped.add(selector)
+            continue
+        if selector.startswith("последн"):
+            index = len(keys) - 1
+        elif numeric := re.fullmatch(r"([1-9]\d?)" + _ORDINAL_END, selector):
+            index = int(numeric[1]) - 1
+        elif re.fullmatch(_NUM["quarter"], selector, re.IGNORECASE):
+            index = _number_of(selector) - 1
+        else:
+            return None
+        if not 0 <= index < len(keys):
+            return None
+        dropped.add(keys[index])
+    return [key for key in keys if key not in dropped] or None
+
 def blank_quarter_lists(text: str) -> str:
     """Текст без перечней кварталов и полугодий года (длина та же): их ключи уже взяты."""
     for pattern in (_QUARTER_LIST, _HALF):

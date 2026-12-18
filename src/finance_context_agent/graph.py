@@ -28,6 +28,7 @@ from finance_context_agent import coefficient_rows as coefficient
 from finance_context_agent.aggregates import (
     KIND_ARGMAX,
     KIND_ARGMIN,
+    KIND_MIN,
     KIND_SUM,
     SOURCE_BOOK,
 )
@@ -187,6 +188,8 @@ from finance_context_agent.period_ask import (
 from finance_context_agent.periods import (
     PERIOD_TOKEN,
     YEAR,
+    allowed_annual_keys,
+    annual_exclusion_scope,
     bind_short_years,
     calendar_years_in_question,
     compared_pair,
@@ -11242,6 +11245,691 @@ def build_graph(
             result["gaps"] = union(result.get("gaps"), missing)
         result["draft"] += "\n\n" + "\n".join(formula_rows)
 
+    async def _coefficient_inputs(
+        job_id: str, points: dict[str, dict[str, Any]], catalog: list[dict[str, Any]],
+    ) -> tuple[str, list[dict[str, Any]]]:
+        # Ячейки связываются по фактическим ссылкам формулы, не по похожим значениям.
+        parsed = {period: coefficient.ratio_refs(item) for period, item in points.items()}
+        if not any(parsed.values()):
+            if any(formula_text_of(item).strip() for item in points.values()):
+                return "opaque", []
+            return "cached", []
+        if not all(parsed.values()):
+            return "formula", []
+        refs = {p: v for p, v in parsed.items() if v is not None}
+        example = next(iter(points.values()))
+        sheet = example["source"]["sheet"]
+        axis = example["timeline"]["axis_id"]
+        all_rows = {r for _, coords in refs.values() for r, _ in coords}
+        if len(all_rows) != 3:
+            return "references", []
+        by_row: dict[int, list[str]] = {number: [] for number in all_rows}
+        for item in catalog:
+            key = str(item.get("row_key") or "")
+            parts = key.rsplit("|", 2)
+            if (
+                len(parts) == 3 and parts[0] == sheet and parts[1].isdigit()
+                and len(parts[1]) <= 7 and int(parts[1]) in all_rows
+                and item.get("hidden") is not True and _influence_fact(item)
+                and item.get("sheet") == sheet and axis in (item.get("axis_ids") or ())
+            ):
+                by_row[int(parts[1])].append(key)
+        if any(len(values) != 1 for values in by_row.values()):
+            return "references", []
+        keys = [values[0] for values in by_row.values()]
+        reads = await asyncio.gather(*(_axis_periods(job_id, key, list(points)) for key in keys))
+        cells = {}
+        for (observed, cut), key in zip(reads, keys, strict=True):
+            if cut:
+                return "truncated", []
+            for item in observed:
+                source = item.get("source") or {}
+                period = item.get("period_id")
+                cell = coefficient.cell_coordinates(str(source.get("cell") or ""))
+                index = (period, cell)
+                if (
+                    item.get("row_key") != key or source.get("sheet") != sheet
+                    or (item.get("timeline") or {}).get("axis_id") != axis
+                    or period not in points or not cell or index in cells
+                    or cell[0] != int(key.rsplit("|", 2)[1])
+                ):
+                    return "references", []
+                cells[index] = item
+        supporting = []
+        for period, (invert, coords) in refs.items():
+            items = [cells.get((period, c)) for c in coords]
+            if any(item is None for item in items):
+                return "missing", []
+            complete = [item for item in items if item is not None]
+            reason = coefficient.prove_ratio(points[period], complete, invert)
+            if reason != "proved":
+                return reason, []
+            supporting.extend(complete)
+        return "proved", supporting
+
+    async def _coefficient_turn(
+        state: dict[str, Any], messages: list[dict[str, Any]], question: str, *,
+        job_id: str, book_name: str, catalog: list[dict[str, Any]] | None, plan: TurnPlan,
+    ) -> dict[str, Any] | None:
+        tokens = coefficient.request_tokens(question)
+        previous = state.get("coefficient_context") or {}
+        previous = previous if settings.prior_turns and previous.get("job") == job_id else {}
+        if (
+            ranker is None or not job_id or state.get("what_if") or state.get("pending_op")
+            or plan.parts or plan.planned_parts
+            or not (previous or (periods_of(question) and coefficient.maybe_acronym(question)))
+        ):
+            return None
+        probe = (
+            fas is not None and catalog is None and not previous
+            and not coefficient.maybe_acronym(question, translated_only=True)
+            and not coefficient.signed_conditions(question)
+        )
+        steps = list(state.get("steps") or [])
+
+        continuing = False
+
+        def incomplete(text: str, code: str, labels: list[str] | None = None) -> dict[str, Any]:
+            reply = _spoken(
+                messages, text, steps=steps, job_id=job_id, book_name=book_name,
+                gaps=[code], labels=labels,
+            )
+            if continuing:
+                # После сбоя остаётся последний подтверждённый вариант.
+                reply["coefficient_retry_context"] = previous
+            return reply
+
+        def outcome(choice: Any, options: dict[str, str]) -> str:
+            if choice is None:
+                return ""
+            result = decide_margin(
+                choice.probabilities, set(options), menu_open=False, margins=margins,
+            )
+            key = str(result.get("key") or "")
+            return key if result.get("act") == "take" and key == choice.key else ""
+
+        stage = "catalog"
+        try:
+            # Общий дедлайн оставляет время на завершение под блокировкой.
+            async with asyncio.timeout(settings.reference_part_timeout()):
+                if probe:
+                    # FCB q ищет по своей подписи, а не по именам предков.
+                    # Отсутствие семейства доказывает только полная выдача фильтра.
+                    codes = coefficient.literal_codes(question)
+                    if len(codes) != 1:
+                        logger.info("coefficient probe skipped reason=not_single_code")
+                        return None
+                    page = await parser.search_rows(job_id, next(iter(codes)), limit=12)
+                    raw_rows = page.get("rows")
+                    total = page.get("total")
+                    complete = (
+                        isinstance(raw_rows, list) and type(total) is int
+                        and total == len(raw_rows) and page.get("offset", 0) == 0
+                    )
+                    if coefficient.families(_plain_rows(raw_rows), tokens):
+                        logger.info("coefficient probe outcome=variant_family")
+                    elif complete:
+                        logger.info("coefficient probe skipped reason=no_variant_family")
+                        return None
+                    else:
+                        logger.info("coefficient probe outcome=partial_page")
+                if catalog is None:
+                    catalog = _plain_rows(await parser.list_rows(job_id))
+                families = coefficient.families(catalog, tokens)
+                if not families and previous and not periods_of(question) and not plan.operations:
+                    if labels_named(question, catalog):
+                        logger.info("coefficient continuation skipped reason=independent_subject")
+                        return None
+                    stage = "continuation"
+                    options = {
+                        "change_variant": "Продолжает подтверждённый запрос. Меняет только один "
+                        "вариант расчёта, не показатель, сценарий, периоды или операцию.",
+                        "new_request": "Новый самостоятельный запрос или меняется иной параметр.",
+                        "unclear": "Нельзя уверенно считать запрос продолжением.",
+                    }
+                    item = await ranker.choose_many(
+                        f"Последний подтверждённый вариант: {previous['label']} — "
+                        f"{previous['section']}.\nПоследний запрос: {previous['question']}\n"
+                        f"{question}",
+                        {"series_continue": ("Продолжение?", options)},
+                    )
+                    decision = outcome(item.get("series_continue"), options)
+                    logger.info("coefficient continuation outcome=%s", decision or "undecided")
+                    if decision == "change_variant":
+                        continuing = True
+                        families = coefficient.families(
+                            catalog, coefficient.request_tokens(previous["family"]),
+                        )
+                        families = {
+                            k: v for k, v in families.items() if k == previous["family"]
+                        }
+                    elif decision != "new_request":
+                        return incomplete(
+                            "Уточните, какой вариант прежнего расчёта нужно изменить.",
+                            "coefficient_variant_unresolved",
+                        )
+                if coefficient.has_alias_collision(families):
+                    exact = coefficient.literal_codes(question) & families.keys()
+                    if len(exact) == 1:
+                        families = {k: v for k, v in families.items() if k in exact}
+                    elif not exact:
+                        logger.info("coefficient family ambiguous reason=alias_collision")
+                        names = sorted(families)
+                        return incomplete(
+                            f"Уточните код показателя: {', '.join(names)}.",
+                            "coefficient_variant_unresolved", names,
+                        )
+                if len(families) != 1:
+                    logger.info("coefficient skipped reason=family count=%d", len(families))
+                    return None
+                family, candidates = next(iter(families.items()))
+                if continuing:
+                    candidates = [
+                        v for v in candidates
+                        if v.row["sheet"] == previous["sheet"] and v.named == previous["named"]
+                        and (v.section == previous["section"] if v.named
+                             else v.row["label"] == previous["label"])
+                    ]
+                named_sheets = {
+                    name for name in {str(r["sheet"]) for r in catalog if r.get("sheet")}
+                    if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", question, re.I)
+                }
+                if named_sheets:
+                    candidates = [v for v in candidates if v.row["sheet"] in named_sheets]
+                if not candidates:
+                    logger.info("coefficient variants stopped reason=no_candidates")
+                    return incomplete(
+                        "Не удалось связать варианты. Укажите раздел и вариант расчёта.",
+                        "coefficient_variant_unresolved",
+                    )
+                stage = "operation"
+                ops = {
+                    "value": "Один готовый коэффициент за один год и один вариант. "
+                    "Все условия описывают этот показатель, нет второй просьбы.",
+                    "minimum": "Минимум одного коэффициента по полному диапазону годовых "
+                    "значений; назовите также год минимума. Нет второй просьбы.",
+                    "ordinary": "Другая задача: объяснить, сравнить, дать несколько показателей "
+                    "или сменить книгу.",
+                    "recalculate": "Нужен новый расчёт коэффициента по своим условиям, "
+                    "в книге не запрошено одно готовое значение или его минимум.",
+                    "unclear": "Не могу подтвердить, что нужен готовый годовой коэффициент.",
+                }
+                formal = plan_ask(question, [family])
+                period_query, excluded_years, excluded_subyear = annual_exclusion_scope(question)
+                requested_periods = periods_of(period_query)
+                if continuing:
+                    operation = previous["operation"]
+                elif (
+                    formal.aggregates in ([KIND_ARGMIN], [KIND_MIN]) and not formal.operations
+                    and not formal.condition and not formal.reply
+                    and coefficient.annual_keys(requested_periods, True)
+                ):
+                    operation = "minimum"
+                    logger.info("coefficient operation outcome=minimum source=formal")
+                else:
+                    answer = await ranker.choose_many(
+                        question, {"series_operation": ("Что пользователь просит сделать?", ops)},
+                    )
+                    operation = outcome(answer.get("series_operation"), ops)
+                if operation not in {"value", "minimum"}:
+                    logger.info("coefficient operation outcome=%s", operation or "undecided")
+                    if operation == "ordinary":
+                        return None
+                    return incomplete(
+                        "Уточните: нужно значение, минимум по годам или отдельный расчёт?",
+                        "coefficient_variant_unresolved",
+                    )
+                keys = list(previous["keys"]) if continuing else coefficient.annual_keys(
+                    requested_periods, operation == "minimum",
+                )
+                if not keys:
+                    logger.info("coefficient period outcome=unbound")
+                    return incomplete(
+                        "Укажите год или полный диапазон лет для этого коэффициента.",
+                        "coefficient_series_unproven",
+                    )
+                if excluded_years or excluded_subyear:
+                    allowed = (
+                        None if excluded_subyear else allowed_annual_keys(keys, excluded_years)
+                    )
+                    if allowed is None:
+                        logger.info("coefficient period exclusion unresolved grain=%s",
+                                    "subyear" if excluded_subyear else "year")
+                        return incomplete(
+                            "Уточните, какие годы оставить в расчёте.",
+                            "period_exclusion_not_applied",
+                        )
+                    logger.info("coefficient period exclusion applied years=%d excluded=%d",
+                                len(allowed), len(keys) - len(allowed))
+                    keys = allowed
+                if part_of_year_named(period_query):
+                    # Ключи здесь годовые: квартал, полугодие или месяц ими не заменяем.
+                    logger.info("coefficient period outcome=part_of_year years=%d", len(keys))
+                    return incomplete(
+                        "Этот коэффициент читаю по годам, а в вопросе назван квартал, полугодие "
+                        "или месяц. Уточните год или полный диапазон лет.",
+                        "coefficient_series_unproven",
+                    )
+                stage = "variant"
+                signed = coefficient.signed_conditions(question)
+                if signed:
+                    candidates = [
+                        v for v in candidates if signed <= coefficient.signed_conditions(v.title)
+                    ]
+                if not candidates:
+                    logger.info("coefficient variants outcome=no_signed_match")
+                    return incomplete(
+                        "Не найден вариант со всеми указанными изменениями и знаками.",
+                        "coefficient_variant_unresolved",
+                    )
+                split_scope = (
+                    not signed and not continuing
+                    and {v.named for v in candidates} == {True, False}
+                )
+                prepared: dict[str, coefficient.PreparedInputs] = {}
+                descriptions: dict[str, str] = {}
+                evidence_candidates = [v for v in candidates if v.named]
+                if (
+                    not continuing and (split_scope or len(evidence_candidates) == len(candidates))
+                    and 2 <= len(evidence_candidates) <= coefficient.CLARIFY_VARIANTS
+                ):
+                    # Не передаём числа, формулы или адреса в меню. Если доказательства
+                    # нет, отсутствие упоминания условия не считается подтверждением.
+                    async def describe(item: coefficient.Variant) -> None:
+                        row_key = str(item.row["row_key"])
+                        if item.row.get("has_formula") is not True:
+                            return
+                        observed, cut = await _axis_periods(job_id, row_key, keys)
+                        points = coefficient.checked_series(item, keys, observed) if not cut else {}
+                        if not points:
+                            return
+                        proof, inputs = await _coefficient_inputs(job_id, points, catalog)
+                        prepared[row_key] = (points, proof, inputs)
+                        if proof == "proved":
+                            descriptions[row_key] = coefficient.input_description(inputs)
+
+                    # В пределах одного бюджета чтения. Если контекст не получен,
+                    # меню показывает только подписи, не выдавая их за доказательство.
+                    try:
+                        async with asyncio.timeout(settings.parser_timeout_sec):
+                            for item in evidence_candidates:
+                                await describe(item)
+                    except (ParserError, httpx.HTTPError, TimeoutError, ValueError) as exc:
+                        logger.warning("coefficient input evidence unavailable type=%s",
+                                       type(exc).__name__)
+                    logger.info("coefficient input evidence proven=%d candidates=%d",
+                                len(descriptions), len(evidence_candidates))
+                context = (
+                    f"Последний подтверждённый вариант: {previous['label']} — "
+                    f"{previous['section']}. Периоды: {', '.join(previous['keys'])}. "
+                    "Сохрани остальные условия уже выбранного варианта; "
+                    "не возвращай отменённые условия из старых вопросов.\n"
+                    if continuing else ""
+                )
+                variant = None
+                named = sorted(evidence_candidates, key=lambda v: (v.title, v.row["row_key"]))
+                role_menus = coefficient.input_roles(named, prepared)
+                role_context = ""
+                if role_menus:
+                    scope = {
+                        "composition": (
+                            "Запрошено готовое определение и названо различающее условие "
+                            "к его входам. Условия надо связать с доказанным составом."
+                        ),
+                        "clarify": (
+                            "Вопрос не различает определения либо ограничение нельзя "
+                            "проверить по показанным входам."
+                        ),
+                    }
+                    table = [v for v in candidates if not v.named]
+                    if split_scope:
+                        scope["table"] = (
+                            "Запрошен конкретный табличный сценарий, не состав определения. "
+                            "Заданные пользователем условия должны относиться к сценарию."
+                        )
+                    role_context = "\nПроверенные варианты и их входы:\n" + "\n".join(
+                        "- " + coefficient.variant_caption(v, descriptions)[:400]
+                        for v in named
+                    )
+                    questions = {
+                        "series_input_scope": (
+                            "Раздели запрос на определение по составу и отдельный сценарий. "
+                            "Название плана само по себе не подтверждает вход или сценарий.",
+                            scope,
+                        ),
+                    }
+                    for slot, menu in role_menus.items():
+                        questions[slot] = (
+                            f"Роль: {menu.role}. Учитывай только явно заданные условия к этой "
+                            "роли, включая отрицания. Выбери один доказанный вход, только "
+                            "если он удовлетворяет всем относящимся к роли условиям и "
+                            "отличает его от остальных. Нейтральная подпись не доказывает "
+                            "наличие или отсутствие неназванного компонента.",
+                            {
+                                **menu.labels,
+                                "unconstrained": "К этой роли в вопросе нет различающего условия.",
+                                "unclear": (
+                                    "Условие задано, но подходит больше одного входа, "
+                                    "есть противоречие либо подтверждения не хватает."
+                                ),
+                            },
+                        )
+                    selection = await ranker.choose_many(question + role_context, questions)
+                    scope_choice = outcome(selection.get("series_input_scope"), scope)
+                    if scope_choice == "table" and table:
+                        logger.info("coefficient input selection outcome=table")
+                        candidates = table
+                    else:
+                        remaining = {str(v.row["row_key"]) for v in named}
+                        filtered = 0
+                        if scope_choice == "composition":
+                            for slot, menu in role_menus.items():
+                                pick = outcome(selection.get(slot), questions[slot][1])
+                                if pick == "unconstrained":
+                                    continue
+                                if pick not in menu.rows:
+                                    remaining.clear()
+                                    break
+                                remaining.intersection_update(menu.rows[pick])
+                                filtered += 1
+                        if filtered and len(remaining) == 1:
+                            variant = next(v for v in named if str(v.row["row_key"]) in remaining)
+                            logger.info(
+                                "coefficient input selection outcome=confirmed roles=%d", filtered,
+                            )
+                        else:
+                            logger.info(
+                                "coefficient input selection outcome=clarify scope=%s matched=%d",
+                                scope_choice or "undecided", len(remaining) if filtered else 0,
+                            )
+                            captions = list(dict.fromkeys(
+                                coefficient.variant_caption(v, descriptions) for v in named
+                            ))
+                            return incomplete(
+                                "Уточните условие, которое отличает нужный состав коэффициента."
+                                + "".join(f"\n- {title}" for title in captions),
+                                "coefficient_variant_unresolved", captions,
+                            )
+                elif split_scope:
+                    if len(named) + 2 > MAX_OPTIONS or len(named) > coefficient.MAX_VARIANTS:
+                        logger.info(
+                            "coefficient definitions stopped reason=capacity count=%d", len(named),
+                        )
+                        return incomplete(
+                            "Уточните вариант состава или конкретные условия сценария.",
+                            "coefficient_variant_unresolved",
+                        )
+                    groups: dict[str, list[coefficient.Variant]] = {}
+                    for v in named:
+                        row_key = str(v.row["row_key"])
+                        detail = f"{v.title[:240]}. Состав: {descriptions[row_key]}" if (
+                            row_key in descriptions
+                        ) else v.title[:240]
+                        groups.setdefault(detail, []).append(v)
+                    definitions = {
+                        f"definition_{i}": rows for i, rows in enumerate(groups.values())
+                    }
+                    menu = {key: title for key, title in zip(definitions, groups, strict=True)}
+                    table = [v for v in candidates if not v.named]
+                    examples = sorted({v.title[:240] for v in table})[:coefficient.CLARIFY_VARIANTS]
+                    menu["table"] = (
+                        "Запрошен режим таблицы, его изменения, источник "
+                        "или семейство сценариев. Семейство не задаёт конкретный вариант. "
+                        "В таблице могут быть основной режим и стресс. Примеры: "
+                        + "; ".join(examples)
+                    )
+                    menu["clarify"] = (
+                        "Не задано различие между допустимыми определениями, "
+                        "условия противоречат друг другу или их нельзя проверить."
+                    )
+                    selection = await ranker.choose_many(question, {"series_definition": (
+                        "Выбери определение показателя, соответствующее всем названным "
+                        "условиям состава, включая начальные деньги и направление "
+                        "дофинансирования. Само слово «план» не выбирает источник "
+                        "и не означает стресс. Если просят режим или семейство "
+                        "сценариев, выбери table для проверки и уточнения вариантов. "
+                        "Если подходят несколько определений или "
+                        "ограничения расходятся, выбери clarify.",
+                        menu,
+                    )})
+                    pick = outcome(selection.get("series_definition"), menu)
+                    compatible = definitions.get(pick) or []
+                    variant = compatible[0] if len(compatible) == 1 else None
+                    phase = "confirmed" if variant else "table" if pick == "table" else "clarify"
+                    logger.info("coefficient definitions outcome=%s candidates=%d",
+                                phase, len(definitions))
+                    if pick == "table":
+                        candidates = table
+                    elif variant is None:
+                        captions = list(dict.fromkeys(
+                            coefficient.variant_caption(v, descriptions) for v in named
+                        ))
+                        suffix = (
+                            "".join(f"\n- {title}" for title in captions)
+                            if len(captions) <= coefficient.CLARIFY_VARIANTS else ""
+                        )
+                        return incomplete(
+                            "Уточните определение коэффициента. Если нужен сценарий, "
+                            f"назовите его или существенные условия.{suffix}",
+                            "coefficient_variant_unresolved", captions if suffix else None,
+                        )
+                else:
+                    logger.info("coefficient definitions skipped reason=already_scoped")
+                if variant is None:
+                    if len(candidates) > coefficient.MAX_VARIANTS:
+                        logger.info("coefficient variants stopped reason=capacity count=%d",
+                                    len(candidates))
+                        return incomplete(
+                            "Назовите существенное условие или вариант расчёта точнее.",
+                            "coefficient_variant_unresolved",
+                        )
+
+                    options = {
+                        "applies": "Подходит по метрике, варианту числителя, начальному остатку, "
+                        "сценарию и ВСЕМ его условиям. Если параметр не задан, "
+                        "не выбирайте за пользователя: несколько вариантов могут подходить.",
+                        "different": "Другая метрика, одна из явных характеристик отличается "
+                        "или этот источник относится к другому режиму сценария.",
+                        "unclear": "Не могу подтвердить совместимость всех заданных условий.",
+                    }
+                    questions = {
+                        f"variant_{i}": (
+                            f"Предмет сопоставления: {v.title[:240]}\n"
+                            + (f"Состав подтверждён: {descriptions[str(v.row['row_key'])]}.\n"
+                               if str(v.row["row_key"]) in descriptions else "")
+                            + "Подходит ли вариант? Сопоставьте также знаки условий.",
+                            options,
+                        ) for i, v in enumerate(candidates)
+                    }
+                    response = await ranker.choose_many(f"{context}Запрос: {question}", questions)
+                    decisions = [outcome(response.get(name), options) for name in questions]
+                    matches = [
+                        v for v, d in zip(candidates, decisions, strict=True) if d == "applies"
+                    ]
+                    unsure = sum(d in {"unclear", ""} for d in decisions)
+                    if len(matches) != 1 or unsure:
+                        logger.info("coefficient variants outcome=unresolved matched=%d unsure=%d",
+                                    len(matches), unsure)
+                        choices = [v for v, d in zip(candidates, decisions, strict=True)
+                                   if d != "different"]
+                        titles = list(dict.fromkeys(
+                            coefficient.variant_caption(v, descriptions) if split_scope else v.title
+                            for v in choices
+                        ))
+                        # Большой набор сценариев уточняем по их параметрам, а не стеной строк.
+                        if split_scope and len(titles) > coefficient.CLARIFY_VARIANTS:
+                            return incomplete(
+                                "Уточните вариант расчёта или существенное условие сценария.",
+                                "coefficient_variant_unresolved",
+                            )
+                        suffix = "".join(f"\n- {title}" for title in titles)
+                        return incomplete(
+                            f"Уточните вариант коэффициента для указанного периода.{suffix}",
+                            "coefficient_variant_unresolved", titles,
+                        )
+                    variant = matches[0]
+                stage = "read"
+                axes = await _book_axes(job_id)
+                axis_ids = {
+                    a["id"] for a in axes if a.get("id") in variant.row["axis_ids"]
+                    and a.get("grain") == "year"
+                    and set(keys) <= {
+                        str(v.get("period_key") or "") for v in a.get("periods") or ()
+                    }
+                }
+                if not axis_ids:
+                    logger.info("coefficient read outcome=axis_mismatch")
+                    return incomplete("В выбранном варианте нет нужной годовой оси.",
+                                      "coefficient_series_unproven")
+                ready_inputs = prepared.get(str(variant.row["row_key"]))
+                if ready_inputs is None:
+                    observed, cut = await _axis_periods(job_id, variant.row["row_key"], keys)
+                    points = coefficient.checked_series(variant, keys, observed) if not cut else {}
+                else:
+                    points = ready_inputs[0]
+                if not points or any(p["timeline"]["axis_id"] not in axis_ids
+                                     for p in points.values()):
+                    logger.info("coefficient read outcome=incomplete requested=%d", len(keys))
+                    return incomplete("Для выбранного варианта не подтверждены все значения.",
+                                      "coefficient_series_unproven")
+                if ready_inputs is None:
+                    proof, inputs = await _coefficient_inputs(job_id, points, catalog)
+                else:
+                    proof, inputs = ready_inputs[1:]
+                if proof not in {"cached", "opaque", "proved"}:
+                    logger.info("coefficient calculation outcome=%s", proof)
+                    line = (
+                        "Коэффициент не определён: сумма выплат равна нулю."
+                        if proof == "zero"
+                        else "Не удалось сверить коэффициент с исходными данными."
+                    )
+                    return incomplete(line, "coefficient_series_unproven")
+                kinds = coefficient.stored_kinds(points)
+                if proof == "proved" and kinds - {"ratio", "unknown"}:
+                    logger.info("coefficient unit unresolved reason=incompatible_metadata")
+                    return incomplete(
+                        "Не подтверждено, что значение в книге измерено в разах.",
+                        "coefficient_series_unproven",
+                    )
+                if proof != "proved":
+                    stage = "verify"
+                    # Метки процентов в подписи входных условий не определяют единицу
+                    # таблицы. Переопределять rate разрешено только для этого класса.
+                    scenario_rate = (
+                        kinds == {"rate"} and not variant.named and signed
+                        and signed <= coefficient.signed_conditions(variant.title)
+                    )
+                    options = {
+                        "stored_ratio": "Запрошено именно готовое отношение в разах. "
+                        "Раздел и подпись независимо подтверждают все ограничения запроса. "
+                        "Если подпись не доказывает запрошенный состав входов, не выбирай это.",
+                        "ordinary_rate": "Это ставка или процентная величина из книги, "
+                        "не кратность; нужен обычный путь чтения.",
+                        "unknown": "Неясны единица результата или выполнение условий; "
+                        "кэш не подтверждает методику, формулу или неизвестные входы.",
+                    }
+                    response = await ranker.choose_many(
+                        f"{context}Запрос: {question}\nИсточник: {variant.title[:300]}\n"
+                        f"Метка единицы FCB: {', '.join(sorted(kinds))}. "
+                        f"Состав формулы не подтверждён; тип свидетельства: {proof}.",
+                        {"series_output": ("Что именно доказывает этот источник?", options)},
+                    )
+                    unit_choice = outcome(response.get("series_output"), options)
+                    logger.info("coefficient stored unit outcome=%s", unit_choice or "undecided")
+                    if (
+                        unit_choice == "ordinary_rate" and kinds <= {"rate", "percent"}
+                        and not signed and not continuing
+                    ):
+                        return await _read_matched(
+                            [variant.row], messages, question=question, steps=steps,
+                            job_id=job_id, book_name=book_name, evidence=[],
+                            found_via="coefficient",
+                            catalog=catalog, state=state,
+                            selected_aspect="range_min" if operation == "minimum" else "values",
+                        )
+                    if unit_choice != "stored_ratio" or (
+                        kinds != {"ratio"} and not scenario_rate
+                    ):
+                        return incomplete(
+                            "По этой строке не подтверждены единица или состав коэффициента.",
+                            "coefficient_series_unproven",
+                        )
+                if proof == "proved":
+                    stage = "verify"
+                    # Модель видит только названия связанных входов, не числа и не адреса.
+                    roles = list(dict.fromkeys(
+                        " | ".join(str(item.get("label") or "") for item in inputs[k:k + 3])
+                        for k in range(0, len(inputs), 3)
+                    ))
+                    verify = {
+                        "compatible": "Вариант и состав формулы подтверждают все ограничения "
+                        "запроса, включая начальные деньги и канал финансирования.",
+                        "conflict": "Хотя бы одно ограничение не выполнено или не подтверждено.",
+                    }
+                    bound = await ranker.choose_many(
+                        f"{context}Запрос: {question}\nВариант: {variant.title[:240]}\n"
+                        f"Числитель | платеж 1 | платеж 2: {'; '.join(roles)[:400]}" + role_context,
+                        {"series_inputs": ("Связаны ли запрос и входы?", verify)},
+                    )
+                    confirmed = outcome(bound.get("series_inputs"), verify) == "compatible"
+                    logger.info("coefficient inputs verified confirmed=%s", confirmed)
+                    if not confirmed:
+                        return incomplete(
+                            "Уточните вариант: не подтверждены условия расчёта.",
+                            "coefficient_variant_unresolved",
+                        )
+        except (ModelError, ParserError, httpx.HTTPError, TimeoutError, ValueError) as exc:
+            if stage == "catalog" and isinstance(exc, ParserError) and exc.code in (
+                "report_not_ready", "not_found",
+            ):
+                logger.info("coefficient catalog skipped code=%s", exc.code)
+                return None
+            logger.warning("coefficient unavailable stage=%s type=%s", stage, type(exc).__name__)
+            if stage in {"continuation", "operation", "variant", "verify"}:
+                return incomplete(
+                    "Сервис выбора недоступен, повторите позже.", "clm_unavailable:row",
+                )
+            if stage == "catalog":
+                return None
+            return incomplete("Не удалось прочитать значения выбранного варианта.",
+                              "coefficient_series_unproven")
+        values = {year: coefficient.row_value(item) for year, item in points.items()}
+        val = min(value for value in values.values() if value is not None)
+        winners = sorted(year for year, value in values.items() if value == val)
+        rendered = format(val, "f")
+        years_text = ", ".join(winners)
+        window = (
+            f"{keys[0]}–{keys[-1]}"
+            if len(keys) > 1 and int(keys[-1]) - int(keys[0]) + 1 == len(keys)
+            else ", ".join(keys)
+        )
+        line = (
+            f"{variant.title}\nМинимум за {window}: {rendered} раз "
+            f"(год: {years_text})."
+            if operation == "minimum"
+            else f"{variant.title}\nЗа {years_text}: {rendered} раз."
+        )
+        steps.append(tool_step("read_cells", asked_period=True))
+        logger.info("coefficient answer published operation=%s periods=%d tied=%d proof=%s",
+                    operation, len(keys), len(winners), proof)
+        if continuing:
+            # Период и операция взяты из подтверждённого плана, а не извлечены
+            # из текста прошлого ответа. Новое ограничение идёт в новое меню.
+            plan.question = question
+        answer = _spoken(
+            messages, line, steps=steps, job_id=job_id, book_name=book_name,
+            evidence=[{**points[y], "job_id": job_id} for y in winners],
+            labels=[variant.title], brief_values=keys,
+        )
+        support = [item for y, item in points.items() if y not in winners] + inputs
+        answer["coefficient_support"] = [{**item, "job_id": job_id} for item in support]
+        answer["coefficient_attempt"] = {
+            "job": job_id, "question": question,
+            "family": family, "keys": keys, "operation": operation, "sheet": variant.row["sheet"],
+            "named": variant.named, "section": variant.section, "label": variant.row["label"],
+        }
+        return answer
+
 
     async def _model_step(
         state: dict[str, Any],
@@ -11537,6 +12225,13 @@ def build_graph(
                         **state, "_period_bound_question": question,
                         "_quarter_series_keys": tuple(key.upper() for key in periods_of(question)),
                     }
+
+                series = await _coefficient_turn(
+                    state, messages, question, job_id=job_id, book_name=book_name,
+                    catalog=catalog, plan=plan,
+                )
+                if series is not None:
+                    return series
 
                 if (
                     not router_on and ranker is not None and job_id
@@ -13239,6 +13934,14 @@ async def check_metrics_named(
     return replace(updated, rest=rest)
 
 
+
+
+
+
+
+
+
+
 async def route_question(
     ranker: Any,
     question: str,
@@ -13844,6 +14547,8 @@ def _ask_payload(
     }
 
 
+
+
 def _assumption(kind: str, field: str, value: str, **extra: Any) -> dict[str, Any]:
     """Допущение агента: что он принял сам. Строка INFO без текстов вопроса и ответа."""
     logger.info("assumption kind=%s %s=%s", kind, field, value)
@@ -13903,6 +14608,8 @@ def _metric_warnings(analysis: dict[str, Any], metric: str) -> list[dict[str, An
     return found
 
 
+
+
 _METRICS_STOP_NOTES = {
     STOP_CEILING: (
         "Показатели в одном вопросе считаю не больше определённого числа за ход: "
@@ -13953,6 +14660,38 @@ def _metrics_note(
         logger.warning("router metrics note reason=%s", stop)
         out = first_with_note(out, messages, text, gap)
     return out
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 def _merge_metric_replies(
@@ -14071,6 +14810,8 @@ def _metric_rows(analysis: dict[str, Any], metric: str) -> tuple[list[dict[str, 
 
 def _has_value(row: dict[str, Any]) -> bool:
     return _full_value(row.get("value_f")) is not None
+
+
 
 
 def _period_key(raw: str) -> str:
