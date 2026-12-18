@@ -12087,9 +12087,11 @@ def build_graph(
         place = state.get("chosen_place") or {}
         place = place if place.get("job_id") == job_id else {}
         known = {_folded(str(row.get("label") or "")) for row in rows}
+        # Предмет строки пишется в ``key`` (``context_of``), а не в ``label``.
         read = [
-            str(item["label"]) for item in previous.get("subjects") or []
-            if isinstance(item, dict) and _folded(str(item.get("label") or "-")) in known
+            str(item.get("label") or item.get("key")) for item in previous.get("subjects") or []
+            if isinstance(item, dict)
+            and _folded(str(item.get("label") or item.get("key") or "-")) in known
         ]
         labels = _subject_labels(str(previous["question"]), rows) or list(dict.fromkeys(read))
         if _folded(place.get("label") or "-") in map(_folded, [*labels, *read]):

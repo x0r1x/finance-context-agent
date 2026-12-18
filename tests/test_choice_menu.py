@@ -12,6 +12,7 @@ from finance_context_agent.routing import (
     row_place_text,
 )
 from finance_context_agent.select import dual_options, dual_phrases, explicit_roles
+from finance_context_agent.turn import run_config
 from tests.fakes import FakeFas, FakeRanker, ScriptedModel, observation
 from tests.test_influence_place import _book, _header, _off, _traced
 from tests.test_router import JOB, _ask, _reply
@@ -232,3 +233,27 @@ async def test_what_a_row_is_used_for_is_not_answered_with_what_it_is_made_of() 
         snap = await (_reply(graph, text) if text == "2" else _ask(graph, text))
     assert _traced(parser) == [(ORIGIN, "dependents")]
     assert f"На что влияет строка «{LABEL}»" in snap.values["draft"]
+
+
+async def test_a_row_found_without_its_label_in_the_question_is_the_last_row() -> None:
+    # Строка прошлого хода найдена не по подписи в вопросе (по смыслу, через меню): предмет
+    # лежит в ``subjects[].key``, и продолжение без своего предмета берёт его.
+    from tests.test_bound_row_commands_api import _AspectRanker
+
+    ranker = _AspectRanker("operation_unresolved").push("books", {"books": 0.97, "other": 0.01})
+    graph = _graph(ranker, _yearly_book(), router=False)
+    snap = await _ask(graph, f"Что интересного с {LABEL} с 2022 по 2024?")
+    while snap.values["ask"]:
+        options = [line for line in snap.values["user_question"].splitlines() if line[:1].isdigit()]
+        number = next((line.split(".")[0] for line in options if "Memo" in line), "1")
+        snap = await _reply(graph, number)
+    context = snap.values["prior_context"]
+    entries = [item for item in context.values() if isinstance(item, dict) and item.get("question")]
+    assert entries and all({"kind": "row", "key": LABEL} in item["subjects"] for item in entries)
+    for item in entries:
+        item["question"] = "Что интересного в той строке, про которую говорили?"
+    await graph.aupdate_state(run_config("t"), {"prior_context": context})
+    same = {"prior_subject": ("row_1", {"row_1": 0.95})}
+    ranker.push("books", {"books": 0.97}).push_answers(same)
+    snap = await _ask(graph, "а теперь покажи наименьшее значение и его период")
+    assert "77" in snap.values["draft"], snap.values["draft"]
