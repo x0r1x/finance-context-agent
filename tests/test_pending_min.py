@@ -131,5 +131,6 @@ async def test_expired_result_still_expires_on_its_own_repeat(monkeypatch, asked
     clock += Settings(_env_file=None).pending_op_ttl_sec + 1
     final = (await _turn(graph, asked)).values
     assert "Результат устарел." in final["draft"]
+    assert final["gaps"] == ["fas_pending_expired:dscr"] and not final["satisfactory"]
     assert not final.get("pending_op") and not fas.operation_gets
     assert len(fas.ratio_calls) == 1

@@ -227,8 +227,28 @@ async def test_small_catalog_still_translates_when_clm_is_unavailable(
     model = ScriptedModel().push_text("Occupancy rate")
     snap = await _turn(_graph(_hotel(), model, ranker), "загрузка отеля")
     assert "71" in snap.values["draft"]
-    assert "error=ModelError fallback=translate" in caplog.text
-    assert "row matched count=1 via=translated_labels" in caplog.text
+    assert any("row meaning failed stage=pick" in line and "fallback=translate" in line
+               for line in _warnings(caplog))
+    assert "row matched count=1 via=translated_labels" in _infos(caplog)
+
+
+async def test_a_missing_verify_result_can_enter_legacy_translation(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker = FakeRanker().push("books", BOOKS).push_answers(_pick("Occupancy rate"))
+    model = ScriptedModel().push_text("Occupancy rate")
+    snap = await _turn(_graph(_hotel(), model, ranker), "загрузка номерного фонда")
+    assert "71" in snap.values["draft"]
+    assert any("row meaning failed stage=verify" in line and "fallback=translate" in line
+               for line in _warnings(caplog))
+
+
+async def test_a_failed_clm_and_an_unreadable_translation_stay_unclear() -> None:
+    ranker = FakeRanker().push("books", BOOKS)
+    model = ScriptedModel().push_text("zzz")
+    snap = await _turn(_graph(_hotel(), model, ranker), "абракадабра")
+    assert snap.values["draft"].startswith("Не понял, какую строку")
+    assert _gaps(snap) == ["row_not_found"]
 
 
 async def test_without_a_ranker_the_old_translation_path_works(
@@ -244,6 +264,23 @@ async def test_without_a_ranker_the_old_translation_path_works(
     )
     assert unclear.values["draft"].startswith("Не понял, какую строку")
     assert _gaps(unclear) == ["row_not_found"]
+
+
+async def test_the_limit_itself_is_still_chosen_by_meaning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [_fact(f"k{i}", f"Statement {i} entry") for i in range(650)]
+    ranker = FakeRanker().push("books", BOOKS)
+    leaders = {f"Statement {(n - 1) * 25} entry" for n in range(1, 27)}
+    ranker.push_answers(
+        {f"row_{n}": (label, {label: 0.5}) for n, label in enumerate(sorted(leaders), start=1)}
+    )
+    ranker.push_answers(_pick("Statement 0 entry"))
+    ranker.push_answers(_verify(0.05))
+    snap = await _turn(_graph(parser, ScriptedModel(), ranker), "абракадабра")
+    assert "row meaning candidates=650 parts=26" in _infos(caplog)
+    assert _gaps(snap) == ["row_absent"]
 
 
 # --- слова нашли строку: CLM по смыслу молчит ----------------------------------------------------

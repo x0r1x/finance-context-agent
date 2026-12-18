@@ -19,6 +19,9 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
         "plan_required": [],
         "shown_labels": [],
         "brief_values": [],
+        "coefficient_attempt": {},
+        "coefficient_support": [],
+        "coefficient_retry_context": {},
         "steps": [],
         "draft": "",
         "appendix": "",
@@ -52,6 +55,8 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
         "plan": None,
         # Выбор пути из меню роутера действует один ход (ask_user ставит его после этого вызова).
         "route": {},
+        # Вариант, выбранный в меню ``choice``: действует один ход (``graph._picked``).
+        "picked": {},
         # Прошлый ход, одобренный в этом ходе (``AgentState.turn_prior``): новый ход без него.
         "turn_prior": "",
         "_continuation_periods": [],

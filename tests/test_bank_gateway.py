@@ -81,7 +81,6 @@ async def test_lifespan_reads_optional_settings_and_keeps_each_destination_separ
         return httpx.Response(200, json={
             "answers": {"pick": {"choice": "a", "probabilities": {"a": 1}}},
             "choices": [{"message": {"content": "ok"}}],
-            "user_id": "u",
         })
 
     def client_factory(**options):
@@ -93,7 +92,7 @@ async def test_lifespan_reads_optional_settings_and_keeps_each_destination_separ
     app = application.create_app(settings)
     async with application.lifespan(app):
         assert await app.state.parser.ready()
-        assert await app.state.openwebui.file_owner("f") == "u"
+        assert await app.state.openwebui.file_content("f")
         assert (await app.state.model.complete(messages=[]))["content"] == "ok"
         assert (await app.state.ranker.choose("q", {"a": "x"})).key == "a"
         await app.state.fas.get_operation("actor", "op")

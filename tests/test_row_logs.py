@@ -95,7 +95,7 @@ async def test_a_dual_question_on_the_original_text_is_logged(
         _graph(_project_irr_parser(), ScriptedModel(), _ranker()),
         "выведи из листа Ratios Project IRR",
     )
-    assert "лейбл Project IRR" in snap.values["draft"]
+    assert "лейбл Project IRR" in snap.values["user_question"]
     assert "row ask reason=dual stage=question" in _infos(caplog)
 
 
@@ -103,7 +103,7 @@ async def test_a_dual_question_on_the_translation_is_logged(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     model = ScriptedModel().push_text("выведи из листа Ratios Project IRR")
-    snap = await _turn(_graph(_project_irr_parser(), model, _ranker()), "абракадабра")
+    snap = await _turn(_graph(_project_irr_parser(), model), "абракадабра")
     assert "лейбл Project IRR" in snap.values["draft"]
     assert "row ask reason=dual stage=translated" in _infos(caplog)
 
@@ -126,7 +126,7 @@ async def test_a_match_by_section_is_logged(
 
 async def test_a_match_by_translated_labels_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     model = ScriptedModel().push_text("show DSCR")
-    await _turn(_graph(_project_irr_parser(), model, _ranker()), "абракадабра")
+    await _turn(_graph(_project_irr_parser(), model), "абракадабра")
     assert "row matched count=1 via=translated_labels" in _infos(caplog)
 
 
@@ -135,7 +135,7 @@ async def test_a_match_by_translated_section_is_logged(
 ) -> None:
     monkeypatch.setattr(graph_module, "labels_named", lambda *args, **kwargs: [])
     model = ScriptedModel().push_text("хедер Project IRR")
-    await _turn(_graph(_project_irr_parser(), model, _ranker()), "абракадабра")
+    await _turn(_graph(_project_irr_parser(), model), "абракадабра")
     assert "row matched count=2 via=translated_section" in _infos(caplog)
 
 
@@ -144,7 +144,7 @@ async def test_a_match_by_translated_section_is_logged(
 
 async def test_not_found_after_a_translation_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     model = ScriptedModel().push_text("something else")
-    snap = await _turn(_graph(_project_irr_parser(), model, _ranker()), "абракадабра")
+    snap = await _turn(_graph(_project_irr_parser(), model), "абракадабра")
     assert snap.values["draft"].startswith("Не понял, какую строку")
     assert "row not_found catalog=3 roles=0 translated=yes" in _infos(caplog)
 
@@ -153,7 +153,7 @@ async def test_not_found_with_an_empty_translation_is_logged(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     model = ScriptedModel().push_text("")
-    snap = await _turn(_graph(_project_irr_parser(), model, _ranker()), "абракадабра")
+    snap = await _turn(_graph(_project_irr_parser(), model), "абракадабра")
     assert snap.values["draft"].startswith("Не понял, какую строку")
     assert "row not_found catalog=3 roles=0 translated=empty" in _infos(caplog)
 

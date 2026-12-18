@@ -316,10 +316,13 @@ class Settings(BaseSettings):
 
     def reference_part_timeout(self) -> float:
         """A narrow row part gets one capped resolution and one capped reading."""
-        return min(50.0, self.ranker_timeout_sec)
+        # Потолок рассчитан на RANKER_TIMEOUT_SEC=60 и растёт вместе с ним: CLM бывает медленной.
+        return max(min(50.0, self.ranker_timeout_sec), self.ranker_timeout_sec * 5 / 6)
 
-    def reference_parts_worst(self) -> float:
-        return self.compare_books_worst(0) + 4 * self.reference_part_timeout()
+    def row_agreement_timeout(self) -> float:
+        """Малое меню CLM: одно решение."""
+        # Потолок рассчитан на RANKER_TIMEOUT_SEC=60 и растёт вместе с ним: CLM бывает медленной.
+        return max(min(20.0, self.ranker_timeout_sec), self.ranker_timeout_sec / 3)
 
     def compare_books_limit(self, *, catalog_cold: bool = True, router_steps: int = 2) -> int:
         """Действующий лимит других книг: наибольшее n до ``compare_books_max``, при котором
@@ -342,12 +345,12 @@ class Settings(BaseSettings):
         каталога для меню «показатель или строка» уже в основе); на каждую строку: выбор аспекта
         (RANKER_TIMEOUT_SEC), проверка «не название ли это показателя» (RANKER_TIMEOUT_SEC) и
         три обращения к парсеру (оси периодов, ячейки, контекст книги для одиночных значений:
-        PARSER_TIMEOUT_SEC).
+        PARSER_TIMEOUT_SEC); при нескольких местах ещё одно ограниченное меню применимости.
         """
         if rows <= 0:
             return 0.0
         return self.parser_timeout_sec + rows * (
-            2 * self.ranker_timeout_sec + 3 * self.parser_timeout_sec
+            2 * self.ranker_timeout_sec + 3 * self.parser_timeout_sec + self.row_agreement_timeout()
         )
 
     def books_worst(self, books: int) -> float:

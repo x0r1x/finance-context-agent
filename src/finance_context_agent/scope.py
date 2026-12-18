@@ -52,7 +52,8 @@ class ScopeChoice(StrEnum):
 _SCOPE_CRITERIA = {
     ScopeChoice.BOOKS.value: (
         "Работа с готовой книгой: открытие, список книг, обзор фактического содержания, "
-        "строки, ячейки, расчёт по данным или продолжение такой работы."
+        "чтение, расчёт, сравнение или объяснение показателей и периодов по данным книги, "
+        "в том числе с сокращёнными названиями; продолжение работы с этими данными."
     ),
     ScopeChoice.SOCIAL.value: (
         "Только короткий этикет: приветствие, благодарность, прощание или справка о возможностях "
@@ -90,6 +91,41 @@ async def classify_scope(
         return ScopeChoice.UNDECIDED
     return ScopeChoice(key)
 
+
+
+_SCOPE_BOOK_REVIEW = {
+    "read_book": (
+        "Выполнить работу с существующими данными открытой книги: прочитать, вычислить, "
+        "сравнить или объяснить её показатели, либо продолжить подтверждённый разбор. "
+        "Предмет может быть записан сокращённо; точный вариант или период можно уточнить потом."
+    ),
+    "outside_book": (
+        "Для действия не нужны данные книги: внешний факт, расчёт над самостоятельными "
+        "числами или создание нового материала. Упоминание табличной подписи или периода "
+        "не превращает такое действие в работу с данными книги."
+    ),
+    "unclear": "По вопросу и сведениям книги нельзя уверенно определить, нужны ли её данные.",
+}
+
+
+async def review_book_scope(
+    ranker: Any, question: str, book_name: str, facts: list[str], *, margins: Margins
+) -> ScopeChoice:
+    """Разрешаем конфликт области, не выбирая операцию, предмет или период ответа."""
+    query = topic_query(question, book_name or "без названия", "")
+    choice = await ranker.choose(
+        f"{query}\nСведения об открытой книге: {'; '.join(facts)}.",
+        _SCOPE_BOOK_REVIEW,
+    )
+    decision = decide_margin(
+        choice.probabilities, set(_SCOPE_BOOK_REVIEW), menu_open=False, margins=margins
+    )
+    if decision.get("act") == "take":
+        if decision.get("key") == "read_book":
+            return ScopeChoice.BOOKS
+        if decision.get("key") == "outside_book":
+            return ScopeChoice.OTHER
+    return ScopeChoice.UNDECIDED
 
 async def outside(
     ranker: Any, question: str, book_name: str, prior: str, *, margins: Margins,

@@ -376,7 +376,7 @@ async def test_a_cut_interval_does_not_prove_the_formula_is_the_same() -> None:
 
 
 def test_adjustments_reason_reads_the_formula_the_same_way_as_its_table() -> None:
-    # Одна формула без разобранных входов (класс пуст) в двух периодах: таблица корректировок
+    # Одна формула без входов (класс ``same_period``) в двух периодах: таблица корректировок
     # видит формулу (``_formula_of``), и причина не скажет «формулы нет — введённое значение».
     from finance_context_agent.graph import _adjustments_table, _empty_reason
 
@@ -388,7 +388,7 @@ def test_adjustments_reason_reads_the_formula_the_same_way_as_its_table() -> Non
             "period_id": period,
             "value": 0,
             "value_status": "zero_explicit",
-            "formula": {"text": "=B7", "class": "", "precedents": []},
+            "formula": {"text": "B7", "class": "same_period", "precedents": []},
         }
         for period in ("Y1", "Y2")
     ]

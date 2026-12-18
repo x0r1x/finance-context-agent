@@ -70,6 +70,9 @@ router = APIRouter()
 logger = logging.getLogger("finance_context_agent.api")
 
 _TURN_LOCK_GRACE_SEC = 5.0
+# Своих строк хода у модели нет: после этой паузы говорим, что вопрос принят.
+_THINKING_AFTER_SEC = 3.0
+_THINKING = "Думаю над ответом…"
 _UPSTREAM_ERRORS = (
     ModelError, ParserError, FasError, OpenWebUIError, httpx.HTTPError, RedisError,
     GraphRecursionError,
@@ -244,7 +247,13 @@ async def _run(
                 )
                 # После запуска задаче принадлежат и дедлайн, и блокировка, даже без HTTP-клиента.
                 handed = True
-                first = await queue.get()
+                # До паузы ошибка ещё уходит своим HTTP-кодом, а быстрый ответ - без лишней строки.
+                try:
+                    async with asyncio.timeout(_THINKING_AFTER_SEC):
+                        first = await queue.get()
+                except TimeoutError:
+                    logger.info("stream thinking shown after_sec=%s", _THINKING_AFTER_SEC)
+                    first = _THINKING
             if first is end_marker():
                 result = await task
                 if isinstance(result, dict):
@@ -343,20 +352,25 @@ async def _relay(
             item = await queue.get()
             if item is end_marker():
                 break
-            sent.append(str(item))
-            yield _frame(base, {"content": str(item)}, None)
+            line = str(item)
+            if line == sent[-1]:
+                continue
+            sent.append(line)
+            yield _frame(base, {"content": f"\n\n{line}"}, None)
         result = await task
         if not isinstance(result, dict):
             code = result.code if isinstance(result, _StreamError) else "upstream_unavailable"
             yield f"data: {json.dumps({'error': code}, ensure_ascii=False)}\n\n"
             return
         message = result["choices"][0]["message"]["content"]
+        # Продолжение последней строки хода дописываем к ней, остальное - с нового абзаца.
+        gap = "" if message.startswith(sent[-1]) else "\n\n"
         for earlier in reversed(sent):
             if earlier and message.startswith(earlier):
                 message = message[len(earlier):]
                 break
         if message:
-            yield _frame(base, {"content": message}, None)
+            yield _frame(base, {"content": gap + message}, None)
         yield _frame(base, {}, "stop")
         yield "data: [DONE]\n\n"
     finally:
@@ -667,7 +681,7 @@ async def _take_files(
             logger.warning(
                 "intake attachment unreadable name=%r problem=%r", item.filename, item.problem
             )
-        data, problem = await _bytes_of(request, identity, item)
+        data, problem = await _bytes_of(request, item)
         job: dict[str, Any] = {}
         if data is not None:
             try:
@@ -791,9 +805,7 @@ async def _take_files(
     )
 
 
-async def _bytes_of(
-    request: Request, identity: Identity, item: Attachment
-) -> tuple[bytes | None, str]:
+async def _bytes_of(request: Request, item: Attachment) -> tuple[bytes | None, str]:
     """Байты файла или текст для пользователя. Сбои самого Open WebUI (5xx, сеть) всплывают."""
     if item.problem:
         return None, item.problem
@@ -805,33 +817,12 @@ async def _bytes_of(
         return None, (
             f"Не могу получить файл {item.filename} из Open WebUI: приём файлов не настроен."
         )
-    # Один текст на «нет файла», «нет доступа» и «чужой файл»: по ответу не угадать чужой id.
-    unavailable = (
-        f"Не могу получить файл {item.filename}: он не найден или принадлежит другому "
-        "пользователю."
-    )
-    file_id = item.file_id or ""
     try:
-        # Служебный ключ видит и чужие файлы, поэтому владельца сверяем до скачивания.
-        owner = await openwebui.file_owner(file_id)
-        if owner != identity.user_id:
-            logger.warning(
-                "intake openwebui owner mismatch file_id=%s owner=%s user=%s",
-                file_id,
-                owner,
-                identity.user_id,
-            )
-            return None, unavailable
-        logger.info(
-            "intake openwebui owner match file_id=%s owner=%s user=%s",
-            file_id,
-            owner,
-            identity.user_id,
-        )
-        return await openwebui.file_content(file_id), ""
+        # Владельца файла не сверяем: роли пока не делаем, служебный ключ видит любые файлы.
+        return await openwebui.file_content(item.file_id or ""), ""
     except OpenWebUIError as exc:
         if exc.status in (403, 404):
-            return None, unavailable
+            return None, f"Не могу получить файл {item.filename}: он не найден или недоступен."
         raise
 
 
@@ -957,7 +948,8 @@ async def _bind_book(graph: Any, config: dict[str, Any], job_id: str, book_name:
     old = values.get("job_id")
     old_op = values.get("pending_op") or {}
     remaining = remove_book_build(old_op, job_id)
-    if not pending and old == job_id and remaining == old_op:
+    # Клиент может прикладывать ту же книгу к каждому сообщению: вопрос агента ждёт ответа.
+    if set(pending) <= {"ask_user"} and old == job_id and remaining == old_op:
         logger.info("intake bind skipped job_id=%s reason=already_bound", job_id)
         return
     await graph.aupdate_state(
