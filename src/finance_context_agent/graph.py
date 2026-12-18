@@ -8618,8 +8618,8 @@ def build_graph(
                 observed = await parser.get_observations(
                     job_id,
                     row_key=key,
-                    # Входы формулы нужны столбцу sources таблицы, которую видит человек.
-                    precedent_depth=1,
+                    # Таблица сравнения - периоды, значения и разница: входы формулы ей не нужны.
+                    precedent_depth=0,
                     limit=settings.dependent_observation_limit,
                 )
             except (ParserError, httpx.HTTPError, ValueError) as exc:
