@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from .data_contract import Gap, by_period, dec, norm, scene
+from .data_contract import Gap, by_period, dec, norm, scene, show
 
 _QUARTER = re.compile(
     r"(?<!\w)(?:(20\d\d|19\d\d)\s*[-/]?\s*[qк]([1-4])|[qк]([1-4])\s*[-/]?\s*(20\d\d|19\d\d))(?!\w)",
@@ -103,3 +103,64 @@ def threshold_from_text(quote, question, dimension):
     if dim[0] != "money" and scale:
         raise Gap("Неподдержанный масштаб порога")
     return dec(m["n"]) * factor
+
+
+_CURR = (
+    ("RUB", r"руб(?:лях|ля|лей|ли)?|₽|rub"),
+    ("USD", r"usd|доллар(?:ах|а|ов|ы)?"),
+    ("EUR", r"eur|евро"),
+)
+_FACTOR = {"unit": 1, "k": 1000, "m": 1000000, "bn": 1000000000}
+
+
+def requested_money_display(question, citation):
+    """Only explicit output units (not currencies merely named somewhere in the question)."""
+    t = norm(question)
+    for code, spelling in _CURR:
+        money = re.search(
+            r"(?<!\w)(?:в|in)\s+(?:(тыс\.?|тысячах|млн\.?|миллионах|млрд\.?|миллиардах|thousand|million|billion)\s+)?(?:"
+            + spelling
+            + r")(?!\w)",
+            t,
+            re.I,
+        )
+        if not money:
+            continue
+        unit = citation["unit"]
+        if str(unit.get("currency") or "").upper() != code:
+            return False
+        desired = norm(money[1])
+        if not desired:
+            factor, label = 1, ""
+        elif desired.startswith(("млн", "миллион", "million")):
+            factor, label = 1000000, "млн "
+        elif desired.startswith(("млрд", "миллиард", "billion")):
+            factor, label = 1000000000, "млрд "
+        else:
+            factor, label = 1000, "тыс. "
+        s = citation.get("scale_factor")
+        if s is None or _FACTOR.get(unit.get("scale")) != s:
+            return False
+        amount = dec(citation["value"]) * s / factor
+        return f"{show(amount)} {label}{code}"
+    return None
+
+
+def validate_comparator(question, quote, op):
+    # Check the words immediately before THE supplied threshold, not other parts of a compound turn.
+    text = norm(question)
+    i = text.find(norm(quote))
+    if i < 0 or text.find(norm(quote), i + len(norm(quote))) >= 0:
+        raise Gap("Уточните, к какому порогу относится условие")
+    window = text[max(0, i - 50) : i].rstrip()
+    for pat, expected in (
+        (r"(?:не ниже|не менее|at least|>=|≥)", "ge"),
+        (r"(?:не выше|не более|at most|<=|≤)", "le"),
+        (r"(?:выше|больше|greater than|above|>)", "gt"),
+        (r"(?:ниже|меньше|less than|below|<)", "lt"),
+        (r"(?:равен|равно|equals|=)", "eq"),
+    ):
+        if re.search(pat + r"\s*$", window):
+            if op != expected:
+                raise Gap("Сравнение противоречит явному порогу в вопросе")
+            return

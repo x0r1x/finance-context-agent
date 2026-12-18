@@ -6,7 +6,7 @@ from decimal import Decimal, localcontext
 from operator import eq, ge, gt, le, lt
 
 from .data_contract import Compute, Gap, dec, make_ref, norm, portion, reply, show
-from .question_scope import threshold_from_text
+from .question_scope import threshold_from_text, validate_comparator
 
 _SCALES = {"unit": 1, "k": 1000, "m": 1000000, "bn": 1000000000}
 _BINARY = {"difference", "ratio", "change_pct", "percentage_points", "share_pct"}
@@ -26,6 +26,8 @@ def _kind(c):
     unit = c["unit"] or {}
     kind, currency = norm(unit.get("kind")), str(unit.get("currency") or "").strip().upper()
     raw = str(c["value"]).strip()
+    if currency and kind and kind not in {"money", "currency", "денежный"}:
+        raise Gap("Противоречивые тип величины и валюта")
     if kind in {"money", "currency", "денежный"} or currency:
         if (
             not currency
@@ -132,6 +134,7 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
                 if not args.comparison or bool(args.threshold_ref) == bool(args.threshold_quote):
                     raise Gap("Нужен один подтверждённый порог")
                 if args.threshold_quote:
+                    validate_comparator(question, args.threshold_quote, args.comparison)
                     threshold = threshold_from_text(args.threshold_quote, question, dimension)
                     threshold_c = {"source_type": "user_threshold", "quote": args.threshold_quote}
                 elif args.threshold_ref in store["obs"]:
@@ -165,6 +168,18 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
                 facts=[{"text": text, "citations": proof}],
             )
         if op == "sum":
+            intervals = []
+            if len({c["period_id"] for c in citations}) > 1:
+                for c in citations:
+                    timeline = c["timeline"]
+                    if not timeline.get("start_date") or not timeline.get("end_date"):
+                        raise Gap("Нет дат, подтверждающих неперекрывающиеся периоды")
+                    intervals.append((timeline["start_date"], timeline["end_date"]))
+                ordered = sorted(intervals)
+                if any(
+                    right[0] <= left[1] for left, right in zip(ordered, ordered[1:], strict=False)
+                ):
+                    raise Gap("Нельзя складывать перекрывающиеся периоды или накопления")
             result = sum(values, Decimal(0))
         elif op == "absolute":
             result = abs(values[0])

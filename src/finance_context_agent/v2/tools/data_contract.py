@@ -56,6 +56,7 @@ class Read(Args):
 
 class Formula(Args):
     observation_ref: Text
+    view: Literal["formula", "precedents", "dependents"] = "formula"
 
 
 class Compute(Args):

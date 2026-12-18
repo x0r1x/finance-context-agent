@@ -40,6 +40,7 @@ class Parser:
 
     async def get_observations(self, job, **kwargs):
         self.lookups += 1
+        assert 1 <= kwargs["limit"] <= 48
         if self.mutate:
             self.etag = "summary-B"
         return {"observations": self.obs, "truncated": self.truncated}
@@ -289,3 +290,98 @@ async def test_formula_is_direct_reference_not_executed_branch(ctx):
     assert f["status"] == "partial"
     assert f["data"]["addresses"] == ["Баланс!A1"]
     assert "не устанавливает" in f["facts"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_trace_direction_is_not_interchangeable(ctx):
+    async def trace(job, origin, *, direction, depth):
+        assert (origin, direction, depth) == ("Баланс!J4", "dependents", 1)
+        return {
+            "origin": origin,
+            "direction": direction,
+            "depth": 1,
+            "nodes": [
+                {"node_id": origin, "depth": 0},
+                {"node_id": "Итоги!G4", "sheet": "Итоги", "addr": "G4", "depth": 1},
+                {"node_id": "Баланс!F4", "sheet": "Баланс", "addr": "F4", "depth": 1},
+            ],
+            "edges": [
+                {"source": "Итоги!G4", "target": origin},
+                {"source": origin, "target": "Баланс!F4"},
+            ],
+        }
+
+    ctx.parser.trace = trace
+    row = await find(ctx)
+    ctx.parser.obs = [point()]
+    obs = (await read(ctx, row, periods=["2025Q3"]))["data"]["observations"][0]["ref"]
+    r = await tool(ctx, "inspect_formula", observation_ref=obs, view="dependents")
+    assert r["data"]["addresses"] == ["Итоги!G4"]
+    assert r["facts"][0]["citations"][1]["sheet"] == "Итоги"
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_lookup_does_not_inherit_previous_sheet_permission(ctx):
+    await find(ctx)
+    r = await tool(ctx, "find_rows", query="Долг")
+    candidate = next(x for x in r["data"]["rows"] if x["sheet"] == "Баланс")
+    assert not candidate["selectable"]
+    ctx.parser.obs = [point()]
+    attempt = await read(ctx, candidate["ref"], periods=["2025Q3"])
+    assert not attempt["facts"]
+
+
+@pytest.mark.asyncio
+async def test_shorter_numeric_fragment_is_not_an_exact_tranche(ctx):
+    ctx.parser.rows = [ctx.parser.rows[1] | {"label": "Транш 2412"}]
+    r = await tool(ctx, "find_rows", query="Транш 241")
+    assert not r["data"]["rows"] or not r["data"]["rows"][0]["selectable"]
+
+
+@pytest.mark.asyncio
+async def test_wrong_units_not_rendered_when_user_requested_conversion(ctx):
+    row = await find(ctx)
+    ctx.question = "Покажи долг в млн рублей"
+    ctx.parser.obs = [point(currency="USD")]
+    assert not (await read(ctx, row, periods=["2025Q3"]))["facts"]
+    ctx.parser.obs = [point(value="1200")]
+    r = await read(ctx, row, periods=["2025Q3"])
+    assert r["status"] == "ok" and "1.2 млн RUB" in r["facts"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_no_overlapped_accumulations_or_conflicting_units(ctx):
+    row = await find(ctx)
+    ctx.parser.obs = [
+        point()
+        | {"timeline": {"axis_id": "fy", "start_date": "2025-01-01", "end_date": "2025-09-30"}},
+        point(period="2025Q4", cell="K4")
+        | {"timeline": {"axis_id": "fy", "start_date": "2025-01-01", "end_date": "2025-12-31"}},
+    ]
+    out = await read(ctx, row, periods=["2025Q3", "2025Q4"])
+    refs = [r["ref"] for r in out["data"]["observations"]]
+    assert not (await tool(ctx, "compute", operation="sum", refs=refs))["facts"]
+    ctx.parser.obs = [point() | {"unit": {"kind": "rate", "currency": "RUB", "scale": "k"}}]
+    out = await read(ctx, row, periods=["2025Q3"])
+    ref = out["data"]["observations"][0]["ref"]
+    assert not (await tool(ctx, "compute", operation="absolute", refs=[ref]))["facts"]
+
+
+@pytest.mark.asyncio
+async def test_explicit_strict_threshold_cannot_be_inverted(ctx):
+    row = await find(ctx)
+    ctx.parser.obs = [point()]
+    ctx.question = "В каких кварталах долг выше 100 тыс. руб.?"
+    out = await read(ctx, row, periods=["2025Q3"])
+    ref = out["data"]["observations"][0]["ref"]
+    for cmp in ("lt", "ge"):
+        assert not (
+            await tool(
+                ctx,
+                "compute",
+                operation="filter",
+                refs=[ref],
+                threshold_quote="100 тыс. руб.",
+                comparison=cmp,
+            )
+        )["facts"]

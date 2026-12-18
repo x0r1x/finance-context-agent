@@ -26,7 +26,8 @@ from .data_contract import (
     reply,
     scene,
 )
-from .question_scope import guard_observation
+from .question_scope import guard_observation, requested_money_display
+from .trace import inspect_links
 
 _MAX_SECTIONS = 20
 _MAX_ROWS_STORED = 256
@@ -252,19 +253,29 @@ async def _find(parser, job, snap, args, st, axes):
             pair[1]["row_key"],
         )
     )
-    ambiguous = len(ranked) > 1 and ranked[1][0] == ranked[0][0]
+    ambiguous = ranked[0][0] < 2 or (len(ranked) > 1 and ranked[1][0] == ranked[0][0])
     result = []
     for score, row in islice(ranked, args.limit):
         data = {k: row.get(k) for k in ("row_key", "label", "sheet", "axis_ids", "label_path")}
-        ref = make_ref("row", job, snap, data)
+        ref = make_ref(
+            "row",
+            job,
+            snap,
+            {
+                "row": data,
+                "query": args.query,
+                "alternatives": args.alternatives,
+                "sheet": args.sheet,
+                "section": args.section,
+            },
+        )
         # All unresolved candidates are discovery only. The model must refine (sheet/section/label).
-        allowed = not ambiguous and score == ranked[0][0]
-        previous = st["rows"].get(ref, {})
+        allowed = not ambiguous and score >= 2 and score == ranked[0][0]
         _store(
             st["rows"],
             _MAX_ROWS_STORED,
             ref,
-            {**data, "selectable": allowed or previous.get("selectable", False)},
+            {**data, "selectable": allowed},
         )
         row_axes = _axes(row, axes)
         result.append(
@@ -342,7 +353,7 @@ async def _read(parser, job, snap, args, st, axes, question):
             raise Gap("Ключ периода неоднозначен", "ambiguous")
         local[p] = next(iter(known), p)
     doc = await parser.get_observations(
-        job, row_key=row["row_key"], period_ids=list(local.values()), precedent_depth=0, limit=96
+        job, row_key=row["row_key"], period_ids=list(local.values()), precedent_depth=0, limit=48
     )
     if doc.get("truncated"):
         raise Gap("FCB обрезал ряд: единственность и полнота не подтверждены", "partial")
@@ -391,14 +402,19 @@ async def _read(parser, job, snap, args, st, axes, question):
         if not guard_observation(question, c):
             missing.append(f"{text}: наблюдение противоречит явным условиям вопроса")
             continue
+        display = requested_money_display(question, c)
+        if display is False:
+            missing.append(f"{text}: не подтверждены запрошенная валюта или масштаб")
+            continue
         ref = make_ref("obs", job, snap, c)
         _store(st["obs"], _MAX_OBS_STORED, ref, {"citation": c, "usable": True})
         scale_words = {"k": "тыс.", "m": "млн", "bn": "млрд", "unit": ""}
         scale = scale_words.get(unit.get("scale"), unit.get("scale") or "")
         u = " ".join(str(s) for s in [scale, unit.get("currency") or unit.get("kind")] if s)
+        presented = display or f"{val} {u}"
         facts.append(
             {
-                "text": f"{row['label']}, {period}: {val} {u} ({src['sheet']}!{src['cell']}).",
+                "text": f"{row['label']}, {period}: {presented} ({src['sheet']}!{src['cell']}).",
                 "citations": [c],
             }
         )
@@ -416,9 +432,13 @@ async def _formula(parser, job, snap, args, st):
     existing = st["obs"].get(args.observation_ref)
     if not existing:
         raise Gap("Нужна ссылка на проверенное наблюдение")
+    if "lineage" in existing:
+        raise Gap("Для Excel-формулы нужна исходная ячейка, а не вычисленный результат")
     c = existing["citation"]
+    if args.view != "formula":
+        return await inspect_links(parser, job, args.view, c)
     doc = await parser.get_observations(
-        job, row_key=c["row_key"], period_ids=[c["period_id"]], precedent_depth=1, limit=96
+        job, row_key=c["row_key"], period_ids=[c["period_id"]], precedent_depth=1, limit=48
     )
     matches = [
         o
