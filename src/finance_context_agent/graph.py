@@ -12118,6 +12118,11 @@ def build_graph(
             return question, None
         label = labels[int(key.removeprefix("row_")) - 1]
         bound = _about_row(question, label)
+        previous_periods = [str(p) for p in previous.get("periods") or []]
+        if previous_periods and not periods_of(question, [label]):
+            # Как у продолжения (``continue_question``): своего периода нет - период прошлого хода.
+            bound = with_period(bound, previous_periods)
+            logger.info("prior subject carried slot=period count=%d", len(previous_periods))
         if _folded(place.get("label") or "") != _folded(label):
             logger.info("prior place skipped reason=not_chosen")
             return bound, None

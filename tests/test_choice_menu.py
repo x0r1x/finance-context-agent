@@ -255,5 +255,37 @@ async def test_a_row_found_without_its_label_in_the_question_is_the_last_row() -
     await graph.aupdate_state(run_config("t"), {"prior_context": context})
     same = {"prior_subject": ("row_1", {"row_1": 0.95})}
     ranker.push("books", {"books": 0.97}).push_answers(same)
+    ranker.selection = "range_min"
     snap = await _ask(graph, "а теперь покажи наименьшее значение и его период")
     assert "77" in snap.values["draft"], snap.values["draft"]
+
+
+
+async def test_the_last_row_keeps_the_years_of_the_last_question() -> None:
+    # Вопрос без своего предмета и периода берёт строку прошлого хода вместе с его годами:
+    # «наименьшее» после «с 2022 по 2023» ищется в этих годах, а не во всём ряду строки.
+    from tests.test_bound_row_commands_api import _AspectRanker
+
+    parser = _yearly_book()
+    for row in parser.rows[JOB]:
+        if row["label"] == LABEL and row["sheet"] == "Memo":
+            parser.observations[(JOB, row["row_key"])] = [
+                observation(row["row_key"], year, value, f"{col}90", label=LABEL)
+                for col, year, value in zip(
+                    "DEF", ("2022", "2023", "2024"), ("5", "3", "1"), strict=True,
+                )
+            ]
+    ranker = _AspectRanker("operation_unresolved").push("books", {"books": 0.97, "other": 0.01})
+    graph = _graph(ranker, parser, router=False)
+    snap = await _ask(graph, f"Что интересного с {LABEL} с 2022 по 2023?")
+    while snap.values["ask"]:
+        options = [line for line in snap.values["user_question"].splitlines() if line[:1].isdigit()]
+        snap = await _reply(graph, next(
+            (line.split(".")[0] for line in options if "Memo" in line), "1",
+        ))
+    same = {"prior_subject": ("row_1", {"row_1": 0.95})}
+    ranker.push("books", {"books": 0.97}).push_answers(same)
+    ranker.selection = "range_min"
+    snap = await _ask(graph, "а теперь покажи наименьшее значение и его период")
+    draft = snap.values["draft"]
+    assert "2023" in draft and "2024" not in draft, draft
