@@ -23,6 +23,7 @@ from finance_context_agent.operations import (
     range_ends,
 )
 from finance_context_agent.parts import operator_text
+from finance_context_agent.select import numbers_absent, rows_in_other_case, rows_inside
 from finance_context_agent.settings import Settings
 from tests.fakes import FakeParser, ScriptedModel, catalog_row, observation
 from tests.test_graph import _graph, _ranker, _turn
@@ -234,6 +235,201 @@ async def test_two_yearly_steps_are_not_the_change_between_the_named_years():
 def test_a_repeated_first_year_is_not_both_ends_of_a_range():
     series = [("2022", Decimal(1)), ("2022", Decimal(1)), ("2023", Decimal(2))]
     assert range_ends("На сколько вырос с 2022 по 2024", ["change"], series) == series
+
+
+async def test_a_named_section_narrows_the_second_row_too():
+    rows = [
+        catalog_row(key, label, sheet="Факт_2023", axis=["A!r1"], concept=None,
+                    label_path=[section, label])
+        for key, label, section in (
+            ("m", "Маржа по сегменту B", "Восток"),
+            ("n", "Складская наценка", "Север"), ("s", "Складская наценка", "Восток"),
+        )
+    ]
+    parser = _book(rows, {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")]),
+                          "s": _obs("s", [("2022", "66")])})
+    ranker = _ranker().push_answers({"also_named": ("yes", {"yes": 0.95})})
+    ranker.push("values", VALUES)
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "Покажи Маржа по сегменту B и складскую наценку Восток в 2022",
+    )
+    assert "66" in snap.values["draft"] and "77" not in snap.values["draft"]
+
+
+def test_rows_in_another_case_are_whole_labels_and_the_longest_ones():
+    labels = ["Маржа", "Складская наценка", "Наценка", "Выручка", "Складская наценка сети"]
+    rows = [_row(str(i), label) for i, label in enumerate(labels)]
+    found = rows_in_other_case("Сравни Маржа, складскую наценку и выручку", rows, rows[:1])
+    assert [row["label"] for row in found] == ["Складская наценка", "Выручка"]
+    assert rows_in_other_case("Покажи Маржа за 2022", rows, rows[:1]) == []
+
+
+@pytest.mark.parametrize(("verdict", "both"), [("yes", True), ("no", False)])
+async def test_a_second_row_named_in_another_case_is_not_lost(verdict, both):
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка"), _row("k", "Наценка")],
+        {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")]),
+         "k": _obs("k", [("2022", "55")])},
+    )
+    ranker = _ranker().push_answers({"also_named": (verdict, {verdict: 0.95})})
+    ranker.push("values", VALUES)
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "Покажи Маржа по сегменту B и складскую наценку в 2022",
+    )
+    assert ("77" in snap.values["draft"]) is both
+    assert "100" in snap.values["draft"] and "55" not in snap.values["draft"]
+
+
+async def test_a_silent_model_is_asked_once_and_unproved_rows_are_named_not_shown(caplog):
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка"), _row("k", "Выручка")],
+        {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")]),
+         "k": _obs("k", [("2022", "55")])},
+    )
+    ranker = _ranker().fail()
+    ranker.push("values", VALUES)
+    with caplog.at_level(logging.WARNING):
+        snap = await _turn(
+            _graph(parser, ScriptedModel(), ranker),
+            "Покажи Маржа по сегменту B, складскую наценку и выручку в 2022",
+        )
+    draft = snap.values["draft"]
+    assert "100" in draft and "77" not in draft and "55" not in draft
+    assert "«Складская наценка»" in draft and "«Выручка»" in draft
+    assert not snap.values["satisfactory"]
+    assert sum("also_named" in (call.get("questions") or {}) for call in ranker.calls) <= 1
+    assert "row also named undecided=2 kept=no no_model=True" in caplog.text
+    assert ranker.unused() == []
+
+
+@pytest.mark.parametrize("asked", ["Транш 2412", "транш 2412"])
+def test_a_number_in_a_label_is_a_name_not_an_ending(asked):
+    rows = [_row("m", "Маржа"), _row("t", "Транш 2411")]
+    assert rows_in_other_case(f"Маржа и {asked} за 2022", rows, rows[:1]) == []
+
+
+@pytest.mark.parametrize("question", [
+    "Сравни Маржа по сегменту B и складскую наценка за 2022",
+    "Складскую наценка и Маржа по сегменту B за 2022",
+    "Маржа по сегменту B и складскую наценка сети до скидок за 2022",
+])
+@pytest.mark.parametrize("verdict", ["yes", None, "no"])
+async def test_a_short_label_inside_a_longer_one_is_not_the_answer(question, verdict):
+    """«Наценка» дословно стоит внутри «складскую наценка»: короткая строка её не подменяет."""
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка"), _row("k", "Наценка")],
+        {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")]),
+         "k": _obs("k", [("2022", "999")])},
+    )
+    ranker = _ranker()
+    if verdict:
+        ranker.push_answers({"also_named": (verdict, {verdict: 0.95})})
+    else:
+        ranker.fail()
+    ranker.push("values", VALUES)
+    snap = await _turn(_graph(parser, ScriptedModel(), ranker), question)
+    draft = snap.values["draft"]
+    assert "100" in draft
+    assert ("999" in draft) is (verdict == "no"), draft
+    assert ("77" in draft) is (verdict == "yes"), draft
+    assert snap.values["satisfactory"] is (verdict is not None)
+
+
+async def test_a_confirmed_row_survives_next_to_two_exact_ones():
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("k", "Выручка"), _row("n", "Складская наценка")],
+        {"m": _obs("m", [("2022", "100")]), "k": _obs("k", [("2022", "55")]),
+         "n": _obs("n", [("2022", "77")])},
+    )
+    ranker = _ranker().push_answers({"also_named": ("yes", {"yes": 0.95})})
+    ranker.push("values", VALUES)
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "Покажи Маржа по сегменту B, Выручка и складскую наценку за 2022",
+    )
+    assert all(number in snap.values["draft"] for number in ("100", "55", "77"))
+    assert snap.values["satisfactory"], snap.values["gaps"]
+
+
+@pytest.mark.parametrize("verdict", [None, "unsure"])
+async def test_the_only_row_is_not_answered_with_a_shorter_label(verdict):
+    parser = _book([_row("n", "Складская наценка"), _row("k", "Наценка")],
+                   {"n": _obs("n", [("2022", "77")]), "k": _obs("k", [("2022", "999")])})
+    ranker = _ranker()
+    if verdict:
+        ranker.push_answers({"also_named": ("yes", {"yes": 0.5, "no": 0.49})})
+    else:
+        ranker.fail()
+    model = ScriptedModel().push_text("нет")
+    snap = await _turn(_graph(parser, model, ranker), "Покажи складскую наценка за 2022")
+    text = f"{snap.values['draft']} {snap.values.get('user_question')}"
+    assert "999" not in text and not snap.values["satisfactory"], text
+
+
+async def test_a_short_label_named_on_its_own_stays_next_to_the_longer_one():
+    rows = [_row("n", "Складская наценка"), _row("k", "Наценка")]
+    assert rows_inside("Наценка и складскую наценка", rows[1:], "Складская наценка") == []
+    assert rows_inside("Покажи складскую наценка", rows[1:], "Складская наценка") == rows[1:]
+
+
+@pytest.mark.parametrize(("question", "absent"), [
+    ("Сравни Маржа и Транш 2412 за 2024", ["Транш 2412"]),
+    ("Сравни Маржа и по траншу 2412 за 2024", ["Транш 2412"]),
+    ("Сравни Маржа и Транш 2411 за 2024", []), ("Маржа и транш за 2024", []),
+    ("Маржа за 3 квартал 2024", []), ("Маржа и Транш 2024", []),
+])
+def test_a_numbered_name_missing_from_the_book_is_noticed(question, absent):
+    rows = [_row("m", "Маржа"), _row("t", "Транш 2411"), _row("q", "Итог за 1 квартал")]
+    assert numbers_absent(question, rows) == absent
+
+
+async def test_a_missing_numbered_row_is_a_gap():
+    parser = _book([_row("m", "Маржа по сегменту B"), _row("t", "Транш 2411")],
+                   {"m": _obs("m", [("2022", "100")]), "t": _obs("t", [("2022", "77")])})
+    snap, _ = await _ask(parser, "Сравни Маржа по сегменту B и Транш 2412 за 2022")
+    draft = snap.values["draft"]
+    assert "100" in draft and "77" not in draft and "«Транш 2412»" in draft, draft
+    assert snap.values["gaps"] == ["rows_not_shown:Транш 2412"] and not snap.values["satisfactory"]
+
+
+async def test_a_list_marker_does_not_make_the_same_label_a_second_row():
+    parser = _book([_row("m", "Складская наценка"), _row("n", "– Складская наценка")],
+                   {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")])})
+    snap, _ = await _ask(parser, "Складская наценка за 2022")
+    assert "Возможно, спрошено" not in snap.values["draft"]
+
+
+async def test_an_undecided_row_is_named_in_the_answer_without_its_number():
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка")],
+        {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")])},
+    )
+    ranker = _ranker().push_answers({"also_named": ("no", {"yes": 0.49, "no": 0.51})})
+    ranker.push("values", VALUES)
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "Покажи Маржа по сегменту B в 2022, складскую наценку не показывай",
+    )
+    draft = snap.values["draft"]
+    assert "100" in draft and "77" not in draft and "«Складская наценка»" in draft
+    assert snap.values["gaps"] == ["rows_not_shown:Складская наценка"]
+
+
+async def test_an_undecided_row_is_named_when_the_turn_ends_before_the_table():
+    parser = _book([_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка")],
+                   {"n": _obs("n", [("2022", "77")])})
+    ranker = _ranker().push_answers({"also_named": ("no", {"yes": 0.49, "no": 0.51})})
+    ranker.push("values", VALUES)
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "Покажи Маржа по сегменту B в 2022, складскую наценку не показывай",
+    )
+    assert "«Складская наценка»" in snap.values["draft"] and "77" not in snap.values["draft"]
+    assert snap.values["gaps"] == [
+        "row_empty", "rows_not_shown:Складская наценка",
+    ]
 
 
 async def test_a_noun_form_over_two_periods_is_a_change_and_over_many_is_a_plain_series():
@@ -698,3 +894,89 @@ async def test_two_prior_confirmed_rows_use_only_formula_for_the_same_period(
     else:
         assert "row_formula_missing" in snap.values["gaps"]
         assert not snap.values["satisfactory"]
+
+
+async def test_a_meaning_pick_inside_an_unsure_longer_label_is_not_answered(caplog):
+    # По смыслу выбрана «Наценка», а вопрос называет «складскую наценку», в которой CLM не уверена:
+    # короткую строку не возвращаем, длинную называем.
+    caplog.set_level(logging.INFO, logger="finance_context_agent")
+    parser = _book([_row("n", "Складская наценка"), _row("k", "Наценка")],
+                   {"n": _obs("n", [("2022", "77")]), "k": _obs("k", [("2022", "999")])})
+    ranker = _ranker()
+    ranker.push_answers({"row": ("Наценка", {"Наценка": 0.9})})
+    ranker.push_answers({"verify": ("yes", {"yes": 0.9, "no": 0.1})})
+    ranker.push_answers({"also_named": ("yes", {"yes": 0.5, "no": 0.49})})
+    model = ScriptedModel().push_text("нет")
+    snap = await _turn(_graph(parser, model, ranker), "Покажи складскую наценку за 2022")
+    text = f"{snap.values['draft']} {snap.values.get('user_question')}"
+    assert any(r.getMessage().startswith("row meaning pick dropped reason=inside_unsure")
+               for r in caplog.records)
+    assert "999" not in text and not snap.values["satisfactory"], text
+    assert "Складская наценка" in text, text
+
+
+@pytest.mark.parametrize(("asked", "found"), [
+    ("долг", []), ("долгосрочного кредита", ["Долгосрочный кредит"]), ("кредиту", []),
+])
+def test_a_word_stem_counts_both_words(asked, found):
+    rows = [_row("m", "Маржа"), _row("d", "Долгосрочный кредит"), _row("c", "Кредиторская")]
+    got = rows_in_other_case(f"Маржа и {asked} за 2022", rows, rows[:1])
+    assert [row["label"] for row in got] == found
+
+
+@pytest.mark.parametrize(("question", "absent"), [
+    ("Сравни Маржа и Транш 1,5 за 2024", ["Транш 1,5"]),
+    ("Сравни Маржа и Транш 2411 при ставке 1.5", []),
+    # Два номера через запятую - не дробь: «2411» - строка книги.
+    ("Сравни Маржа и Транш 2411,2412", []),
+])
+def test_a_decimal_number_is_one_word(question, absent):
+    rows = [_row("m", "Маржа"), _row("t", "Транш 2411")]
+    assert numbers_absent(question, rows) == absent
+
+
+async def test_a_condition_keeps_the_second_row_search():
+    # Условие с числом - не граница строки: вторая строка вопроса по-прежнему ищется.
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка")],
+        {"m": _obs("m", [("2022", "100"), ("2023", "40")]),
+         "n": _obs("n", [("2022", "77"), ("2023", "70")])},
+    )
+    ranker = _ranker().push_answers({"also_named": ("yes", {"yes": 0.95})})
+    ranker.push("values", VALUES)
+    await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "Покажи Маржа по сегменту B и складскую наценку за 2022 и 2023, где Маржа по сегменту B "
+        "выше 50",
+    )
+    assert any("also_named" in call.get("questions", {}) for call in ranker.calls)
+
+
+async def test_a_dropped_meaning_pick_is_not_found_again_by_translation():
+    # Отброшенная «Наценка» не возвращается через перевод вопроса.
+    parser = _book([_row("n", "Складская наценка"), _row("k", "Наценка")],
+                   {"n": _obs("n", [("2022", "77")]), "k": _obs("k", [("2022", "999")])})
+    ranker = _ranker()
+    ranker.push_answers({"row": ("Наценка", {"Наценка": 0.9})})
+    ranker.push_answers({"verify": ("yes", {"yes": 0.9, "no": 0.1})})
+    ranker.push_answers({"also_named": ("yes", {"yes": 0.5, "no": 0.49})})
+    model = ScriptedModel().push_text("наценка").push_text("наценка")
+    snap = await _turn(_graph(parser, model, ranker), "Покажи складскую наценку за 2022")
+    text = f"{snap.values['draft']} {snap.values.get('user_question')}"
+    assert "999" not in text and "77" not in text and not snap.values["satisfactory"], text
+    assert "Складская наценка" in text, text
+
+
+async def test_a_book_threshold_does_not_hide_a_row_after_it():
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка"), _row("p", "Порог")],
+        {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")]),
+         "p": _obs("p", [("2022", "50")])},
+    )
+    ranker = _ranker().push_answers({"also_named": ("yes", {"yes": 0.95})})
+    ranker.push("values", VALUES)
+    await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "Покажи Маржа по сегменту B за 2022, где она выше порога, и складскую наценку",
+    )
+    assert any("also_named" in call.get("questions", {}) for call in ranker.calls)
