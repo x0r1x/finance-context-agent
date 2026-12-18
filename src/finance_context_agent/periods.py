@@ -7,6 +7,7 @@ import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 from finance_context_agent.aggregates import threshold_spans
@@ -129,6 +130,7 @@ _END_OF_YEAR = re.compile(
 # вплотную к году, ловит ``unrecognized_year_marker`` (страховка: не отдавать весь год молча).
 _logger = logging.getLogger(__name__)
 _YEAR_ENDING = r"(?:-(?:го|му|м|й|е|ом))?"
+_YEAR_UNIT = r"(?:год(?:а|у|е|ом|ы|ов)?|гг?\.?)"
 _YEAR_SUFFIX = re.compile(rf"(?<![\w.]){YEAR}{_YEAR_ENDING}(?![\w])", re.IGNORECASE)
 _SEP = r"[\s\-/'’.,]*"
 _SEPN = r"[\s\-/'’.]*"  # без запятой: «2026, 3 кв 2027» — два периода
@@ -199,6 +201,18 @@ _EXCLUSION_WORDS = re.compile(
     re.IGNORECASE,
 )
 
+
+
+# Те же маркеры и номера, что в календарной грамматике, после оператора
+# исключения. Предмет после «без» (например, «НДС») не является периодом.
+_EXCLUDED_QUARTER = re.compile(
+    rf"(?:{_EXCLUSION_WORDS.pattern}|(?<!\w)(?:без|не)(?!\w))\s+"
+    rf"(?:(?:{YEAR})?Q[1-4](?!\w)"
+    rf"|{_NUM['quarter']}\s*{_NOUN['quarter']}(?!\w)"
+    rf"|{_NOUN['quarter']}\s*{_NUM['quarter']}(?!\w))"
+    rf"(?:\s+{YEAR}{_YEAR_ENDING}(?!\w))?",
+    re.IGNORECASE,
+)
 
 @dataclass(frozen=True)
 class Mention:
@@ -514,13 +528,91 @@ def normalize_quarter_lists(text: str) -> tuple[str, list[str]]:
 def exclusion_spans(text: str) -> list[tuple[int, int]]:
     """Отрезки исключений: прямая форма всегда, форма «без X за период» — если период назван и
     вне её (иначе это спрошенный период, а «без X» — уточнение предмета)."""
-    spans = [m.span() for m in _EXCLUDED.finditer(text)]
+    spans = [m.span() for pattern in (_EXCLUDED, _EXCLUDED_QUARTER)
+             for m in pattern.finditer(text)]
     for match in _GAPPED.finditer(text):
         rest = text[: match.start()] + " " * (match.end() - match.start()) + text[match.end():]
         if _CALENDAR_YEAR.search(rest) or _QUARTER_LIST.search(rest):
             spans.append(match.span())
-    return sorted(spans)
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
 
+
+
+# Привязка исключения делается к уже подтверждённому годовому окну.
+# Именованное ограничение на показатель («без дофинансирования») не год.
+# Список берётся целиком («кроме 2032 и первого года»): часть списка, которую не разобрали,
+# делает исключение неприменимым, а не теряется.
+_ANNUAL_EXCLUSION = re.compile(
+    rf"(?:{_EXCLUSION_WORDS.pattern}|(?<!\w)(?:без|не)(?!\w))\s+"
+    rf"(?:(?P<ordinal>[\w-]+(?:\s*(?:,|\s+и)\s+[\w-]+)*)\s+(?:год\w*|лет)(?!\w)"
+    rf"|(?P<year>{YEAR}(?![\w/.-])(?:\s*(?:,|\s+и)\s+{YEAR}(?![\w/.-]))*)"
+    rf"(?:\s+(?:год\w*|г\.(?!\w)))?)",
+    re.IGNORECASE,
+)
+
+# Исключение периода, которое точные формы выше не взяли («без первых двух лет», «не включая Q3»):
+# предлог между ними значит, что исключают не период («без субсидий за 2021»).
+# Год после существительного («без НДС 2023») - год показателя, после прилагательного - исключённый.
+_EXCLUSION_LEFT = re.compile(
+    rf"(?:{_EXCLUSION_WORDS.pattern}|(?<!\w)(?:без|не\s+\w+[ая]я)(?!\w))\s+(?:"
+    rf"(?:(?!(?:за|в|во|с|со|по|на|к|и|{YEAR})\s)[\w-]+\s+){{0,3}}"
+    r"(?:год\w*|лет|квартал\w*|месяц\w*|полугоди\w*)"
+    rf"|(?:[\w-]+(?:[ыои]й|[ое]го|[ыи]х)\s+)?(?:{YEAR}|[QH][1-4]))(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def annual_exclusion_scope(text: str) -> tuple[str, tuple[str, ...], bool]:
+    """Положительные даты, исключения на годовой оси и конфликт с более мелким зерном."""
+    masked = _period_input(text)
+    for quote in re.finditer(r'"[^"]*"|«[^»]*»', masked):
+        masked = _blanked(masked, *quote.span())
+    conflict = bool(exclusion_spans(masked))
+    positive = text
+    selectors = []
+    for match in list(_ANNUAL_EXCLUSION.finditer(masked)):
+        positive = _blanked(positive, *match.span())
+        listed = match["year"] or match["ordinal"]
+        selectors.extend(re.split(r"\s*,\s*|\s+и\s+", listed.casefold()))
+        # «Кроме 2032 и первого» без слова «год»: хвост списка не разобран - не применяем молча.
+        if match["year"] and re.match(
+            r"\s*(?:,|\s+и)\s+[\w-]+(?:ого|его|ый|ий|ой)(?!\w)", masked[match.end():],
+            re.IGNORECASE,
+        ):
+            _logger.warning("annual exclusion tail unparsed")
+            conflict = True
+        masked = _blanked(masked, *match.span())
+    conflict |= bool(_EXCLUSION_LEFT.search(masked))
+    return positive, tuple(selectors), conflict
+
+
+def allowed_annual_keys(keys: list[str], selectors: tuple[str, ...]) -> list[str] | None:
+    """Результат не расширяет исходное окно; неизвестное или пустое окно не публикуется."""
+    dropped: set[str] = set()
+    for selector in selectors:
+        if re.fullmatch(YEAR, selector):
+            if selector not in keys:
+                return None
+            dropped.add(selector)
+            continue
+        if selector.startswith("последн"):
+            index = len(keys) - 1
+        elif numeric := re.fullmatch(r"([1-9]\d?)" + _ORDINAL_END, selector):
+            index = int(numeric[1]) - 1
+        elif re.fullmatch(_NUM["quarter"], selector, re.IGNORECASE):
+            index = _number_of(selector) - 1
+        else:
+            return None
+        if not 0 <= index < len(keys):
+            return None
+        dropped.add(keys[index])
+    return [key for key in keys if key not in dropped] or None
 
 def blank_quarter_lists(text: str) -> str:
     """Текст без перечней кварталов и полугодий года (длина та же): их ключи уже взяты."""
@@ -530,6 +622,24 @@ def blank_quarter_lists(text: str) -> str:
                 continue  # количество («за 2 квартала 2025») не разобрано: его ловит страховка
             text = _blanked(text, match.start(), match.end())
     return text
+
+
+def part_of_year_named(text: str) -> bool:
+    """Рядом с годом названы квартал, полугодие или месяц без года: спрошен не весь год.
+
+    Итог за все двенадцать месяцев на такой вопрос - не ответ. Исключения («кроме Q3») ловит
+    ``exclusion_spans``: ``period_question`` убирает их из текста раньше.
+    «4 кварталов» и «за 4 квартала» - количество, день месяца - дата на конец периода.
+    """
+    quarters = any(
+        not _is_quarter_count(match)
+        and not (match["end"] == "ов" and re.fullmatch(r"\d+", match["list"]))
+        for match in _YEARLESS_QUARTER.finditer(text)
+    )
+    return (
+        quarters or any(not match["day"] for match in _MONTH_LIST.finditer(text))
+        or bool(re.search(r"(?<!\w)(?:полугоди\w*|h[12](?!\w))", text, re.IGNORECASE))
+    )
 
 
 def excluded_phrases(text: str) -> list[str]:
@@ -570,13 +680,303 @@ def _blanked(text: str, start: int, end: int) -> str:
     return text[:start] + " " * (end - start) + text[end:]
 
 
+# Границы интервала, а не синонимы показателей: у Q3 и YTD одна дата конца.
+_YEAR_TO_QUARTER = re.compile(
+    rf"(?<!\w)с\s+начала\s+(?:(?P<year>{YEAR})(?:\s+года)?|года)\s+"
+    rf"(?:по|к|до)\s+кон(?:ец|цу|ца)\s+(?P<quarter>{_NUM['quarter']})\s+"
+    rf"(?:квартал(?:а)?|кв\.?)(?!\w)(?:\s+(?P<end_year>{YEAR})(?!\w))?",
+    re.IGNORECASE,
+)
+_QUARTER_END = re.compile(r"(?<!\w)(?:(?:на\s+)?кон(?:ец|це)|к\s+концу)\s*$", re.IGNORECASE)
+
+
+_QUARTER_SERIES = re.compile(
+    rf"(?<![\w.])(?:по\s+кварталам|поквартально)\s+(?:за\s+)?(?P<year>{YEAR})"
+    r"(?:\s+года|\s*г\.)?(?![\w./])",
+    re.IGNORECASE,
+)
+
+
+def expand_quarter_series(text: str) -> str:
+    """Распознанная разбивка одного года запрашивает четыре ключа, не итог FY."""
+    masked = _period_input(text)
+    for quoted in re.finditer(r'"[^"]*"|«[^»]*»|\'[^\']*\'', masked):
+        masked = _blanked(masked, *quoted.span())
+    markers = list(_QUARTER_SERIES.finditer(masked))
+    if len(markers) != 1 or exclusion_spans(masked):
+        return text
+    match = markers[0]
+    spans = period_spans(masked)
+    if len(spans) != 1 or not match.start() <= spans[0][1] < match.end():
+        return text
+    if spans[0][0] != match["year"]:
+        return text
+    keys = ", ".join(f"{match['year']}Q{q}" for q in range(1, 5))
+    return f"{text[:match.start()]}{keys}{text[match.end():]}"
+
+
+def quarter_window(text: str) -> tuple[str, tuple[str, ...]] | None:
+    """Одно календарное окно; несколько самостоятельных периодов не объединяем."""
+    text = _period_input(text)
+    if exclusion_spans(text):
+        return None
+    windows = list(_YEAR_TO_QUARTER.finditer(text))
+    if windows:
+        if len(windows) != 1:
+            return None
+        m = windows[0]
+        first, last = m["year"], m["end_year"]
+        if not (first or last) or (first and last and first != last) or period_spans(
+            _blanked(text, *m.span())
+        ):
+            return None
+        return "ytd", (f"{first or last}Q{_number_of(m['quarter'])}",)
+    halves = list(_HALF.finditer(text))
+    if halves:
+        if len(halves) != 1 or period_spans(_blanked(text, *halves[0].span())):
+            return None
+        match = halves[0]
+        quarters = (1, 2) if match["half"].casefold().startswith(("перв", "1")) else (3, 4)
+        return "half", tuple(f"{match['year']}Q{q}" for q in quarters)
+    mentions = period_spans(text)
+    if len(mentions) != 1:
+        return None
+    token, start, end = mentions[0]
+    formal = re.fullmatch(rf"({YEAR})([QH])([1-4])", token, re.IGNORECASE)
+    if formal is None:
+        local = [m for m in period_mentions(text[start:end]) if m.kind in {"quarter", "half"}]
+        if len(local) != 1:
+            return None
+        formal = re.fullmatch(rf"({YEAR})([QH])([1-4])", local[0].key)
+    if formal is None:
+        return None
+    year, kind, ordinal = formal.groups()
+    if kind.upper() == "H" and ordinal in {"1", "2"}:
+        quarters = (1, 2) if ordinal == "1" else (3, 4)
+        return "half", tuple(f"{year}Q{q}" for q in quarters)
+    if kind.upper() == "Q":
+        return ("point" if _QUARTER_END.search(text[:start]) else "quarter",
+                (f"{year}Q{ordinal}",))
+    return None
+
+
+# Интервал координат книги не принадлежит календарю. Оба конца резервируем
+# вместе, ещё до канонизации YY и поиска самостоятельных четырёхзначных лет.
+_COORDINATE_UNIT = (
+    r"(?:строк(?:а|и|е|у|ах|ам|ами)?|столб(?:ец|ц(?:а|ы|ах|ов|ам|ами))"
+    r"|колон(?:ка|ки|ок|ках|кам|ками)|лист(?:а|ы|ах|ов|ам|ами)?)"
+)
+_COORDINATE_OWNER = re.compile(rf"(?<!\w){_COORDINATE_UNIT}(?!\w)\s*(?:№\s*)?", re.IGNORECASE)
+_COORDINATE_TAIL = re.compile(rf"\s+{_COORDINATE_UNIT}(?!\w)", re.IGNORECASE)
+_YEAR_TAIL = re.compile(rf"\s*{_YEAR_UNIT}(?!\w)", re.IGNORECASE)
+
+
 def _period_input(text: str) -> str:
     for match in _EXCEL_NAME.finditer(text):
         text = _blanked(text, match.start(), match.end())
     for start, end in threshold_spans(text):
         text = _blanked(text, start, end)
+    owned = {m.end() for m in _COORDINATE_OWNER.finditer(text)}
+    full_years = [m.span() for m in PERIOD_TOKEN.finditer(text) if re.fullmatch(YEAR, m[0])]
+    for pattern in (*_SHORT_RANGES, _BARE_SHORT_DASH):
+        for interval in pattern.finditer(text):
+            start, end = interval.span()
+            if _YEAR_TAIL.match(text, end):
+                continue
+            coordinate = start in owned or _COORDINATE_TAIL.match(text, end)
+            ambiguous = (
+                len(interval["first"]) == len(interval["last"]) == 2
+                and any(right <= start or end <= left for left, right in full_years)
+            )
+            if coordinate or ambiguous:
+                text = _blanked(text, start, end)
+                _logger.info("calendar range skipped reason=%s",
+                             "coordinate_owner" if coordinate else "full_year_elsewhere")
     return text
 
+
+
+# YY допускается только внутри календарной записи, а не как свободное число.
+_SHORT_BOUND = r"(?![\w/%]|\.\d)"
+_SHORT_SUFFIX = r"(?:-?(?:го|му|м|й|е|ом|г)|\s+г\.?)"
+_SHORT_YEAR = r"(?P<short>\d{2})"
+_SHORT_MODIFIERS = tuple(
+    re.compile(form, re.IGNORECASE)
+    for form in (
+        rf"(?<![\w.!])(?P<mark>['’]){_SHORT_YEAR}{_SHORT_BOUND}",
+        rf"(?<!\w)(?:в|за|на|к|с|по)\s+{_SHORT_YEAR}(?P<ending>{_SHORT_SUFFIX}){_SHORT_BOUND}",
+        rf"(?<!\w)(?:конец|конце|начала|начало|квартал(?:ам|ах|ов)|полугоди(?:ям|ях))"
+        rf"\s+{_SHORT_YEAR}(?P<ending>{_SHORT_SUFFIX}){_SHORT_BOUND}",
+        rf"(?<![\w.!]){_SHORT_YEAR}(?P<ending>\s+г\.)(?![\w/%]|\.\d)",
+        rf"(?<![\w.!]){_NUM['quarter']}\s*-?\s*(?:кв\.?|квартал(?:е|а)?)\s*"
+        rf"(?P<glued>{_SHORT_YEAR}){_SHORT_BOUND}",
+        rf"(?<![\w.!]){_NUM['half']}\s*-?\s*(?:п/г|полугоди(?:е|и|я))\s*"
+        rf"(?P<glued>{_SHORT_YEAR}){_SHORT_BOUND}",
+        rf"(?<![\w.!]){_MONTH_TOKEN}\s+{_SHORT_YEAR}{_SHORT_BOUND}",
+    )
+)
+_SHORT_RANGES = (
+    re.compile(
+        rf"(?<!\w)с\s+(?P<first>{YEAR}|\d{{2}})\s+по\s+(?P<last>{YEAR}|\d{{2}}){_SHORT_BOUND}",
+        re.IGNORECASE,
+    ),
+    re.compile(rf"(?<![\w./])(?P<first>{YEAR})(?:\s*[–—]\s*|\s+-\s+)(?P<last>\d{{2}}){_SHORT_BOUND}"),
+    re.compile(rf"(?<![\w./])(?P<first>\d{{2}})(?:\s*[–—]\s*|\s+-\s+)(?P<last>{YEAR}){_SHORT_BOUND}"),
+)
+
+
+
+_BARE_SHORT_DASH = re.compile(
+    rf"(?<![\w./])(?P<first>\d{{2}})\s*[-–—]\s*(?P<last>\d{{2}}){_SHORT_BOUND}",
+)
+
+
+# После подтверждённой годовой формы суффикс можно координировать без повторного предлога.
+# Непомеченное двузначное число здесь не год.
+_SHORT_YEAR_TAIL = re.compile(
+    rf"(?:\s*,\s*|\s+(?:и|или)\s+){_SHORT_YEAR}(?P<ending>{_SHORT_SUFFIX})"
+    rf"{_SHORT_BOUND}(?!\s*%)", re.IGNORECASE,
+)
+_FULL_YEAR_LIST_HEAD = re.compile(
+    rf"(?<!\w)(?:в|за|на|к|с|по)\s+{YEAR}{_YEAR_ENDING}(?![\w./%])", re.IGNORECASE,
+)
+
+
+_SHORT_YEAR_FOLLOWING_WORD = re.compile(r"\s+(?P<word>[^\W\d_]+)", re.IGNORECASE)
+_SHORT_YEAR_CONNECTOR = re.compile(
+    r"(?:г(?:од(?:а|у|ом|е|ы|ов|ам|ами|ах)?)?|и|или|либо|по|к|с)", re.IGNORECASE,
+)
+
+
+def _ordinal_year_boundary(
+    text: str, end: int, ending: str, decisions: dict[tuple[int, str], bool],
+) -> bool:
+    """Общий маркер или определяемое слово после списка относится ко всему списку."""
+    chain: list[tuple[int, str]] = []
+    while (slot := (end, ending)) not in decisions:
+        chain.append(slot)
+        if ending.strip().casefold().rstrip(".") == "г":
+            result = True
+            break
+        following_number = _SHORT_YEAR_TAIL.match(text, end)
+        if following_number:
+            end, ending = following_number.end("ending"), following_number["ending"]
+            continue
+        following_word = _SHORT_YEAR_FOLLOWING_WORD.match(text, end)
+        result = not following_word or bool(_SHORT_YEAR_CONNECTOR.fullmatch(following_word["word"]))
+        break
+    else:
+        result = decisions[slot]
+    decisions.update(dict.fromkeys(chain, result))
+    if not result:
+        _logger.info("short calendar candidate rejected reason=ordinal_word")
+    return result
+
+
+def short_year_spans(text: str) -> list[tuple[int, int, str, str]]:
+    """Начало, конец и цифры короткого года; последний элемент — разделитель."""
+    masked = _period_input(text)
+    found: dict[tuple[int, int], tuple[str, str]] = {}
+    annual_ends = {match.end() for match in _FULL_YEAR_LIST_HEAD.finditer(masked)}
+    ordinal_boundaries: dict[tuple[int, str], bool] = {}
+    reserved: list[tuple[int, int]] = []
+    for pattern in (*_SHORT_RANGES, _BARE_SHORT_DASH):
+        for match in pattern.finditer(masked):
+            if pattern is _BARE_SHORT_DASH and not _YEAR_TAIL.match(masked, match.end()):
+                continue
+            reserved.append(match.span())
+            for group in ("first", "last"):
+                if len(match[group]) == 2:
+                    found[match.span(group)] = (match[group], "")
+    for pattern in _SHORT_MODIFIERS:
+        for match in pattern.finditer(masked):
+            start, end = match.span("short")
+            if any(a <= start < b for a, b in reserved):
+                continue
+            groups = match.groupdict()
+            if groups.get("mark"):
+                start = match.start("mark")
+            if groups.get("ending"):
+                end = match.end("ending")
+                if not _ordinal_year_boundary(masked, end, groups["ending"], ordinal_boundaries):
+                    continue
+                annual_ends.add(end)
+            sep = " " if groups.get("glued") and text[start - 1].isalpha() else ""
+            found[(start, end)] = (match["short"], sep)
+    for tail in sorted(annual_ends):
+        while (match := _SHORT_YEAR_TAIL.match(masked, tail)) is not None:
+            start, end = match.start("short"), match.end("ending")
+            if not _ordinal_year_boundary(masked, end, match["ending"], ordinal_boundaries):
+                break
+            found[(start, end)] = (match["short"], "")
+            tail = end
+    return [(start, end, year, sep) for (start, end), (year, sep) in sorted(found.items())]
+
+
+def bind_short_years(
+    text: str, axes: list[dict[str, Any]], *, masked: str | None = None,
+) -> str | None:
+    """Без записи возвращает исходник; при неподтверждённом веке — None."""
+    spans = short_year_spans(text if masked is None else masked)
+    if not spans:
+        return text
+    centuries = {
+        match["year"][:2]
+        for axis in axes
+        for period in (axis.get("periods") or ())
+        if (match := _CONTEXT_YEAR.fullmatch(str(period.get("period_key") or "")))
+    }
+    if len(centuries) != 1:
+        _logger.info("short calendar unresolved reason=century span_count=%d centuries=%d",
+                     len(spans), len(centuries))
+        return None
+    century = next(iter(centuries))
+    for start, end, year, sep in reversed(spans):
+        text = f"{text[:start]}{sep}{century}{year}{text[end:]}"
+    _logger.info("short calendar bound span_count=%d", len(spans))
+    return text
+
+
+
+# «Только» непосредственно относится к формальному перечню периодов, не к показателю.
+_PERIOD_FOCUS = re.compile(r"(?<!\w)только\s+(?:(?:за|в)\s+)?", re.IGNORECASE)
+_FOCUS_LINK = re.compile(
+    rf"(?:\s*{_YEAR_UNIT})?[\s,;:(\[–—-]*(?:но\s+)?", re.IGNORECASE,
+)
+_FOCUS_LIST = re.compile(r"\s*(?:,\s*(?:и\s+)?|и\s+)", re.IGNORECASE)
+
+
+def narrow_period_focus(text: str) -> str:
+    """Отделить год-контекст от явно ограниченного перечня его кварталов."""
+    masked = _period_input(text)
+    for quote in re.finditer(r'"[^"]*"|«[^»]*»', masked):
+        masked = _blanked(masked, *quote.span())
+    markers = list(_PERIOD_FOCUS.finditer(masked))
+    spans = period_spans(masked)
+    if len(markers) != 1 or len(spans) < 2:
+        return text
+    focus = markers[0]
+    (year, start, end), *limited = spans
+    if not re.fullmatch(YEAR, year) or not _FOCUS_LINK.fullmatch(masked[end:focus.start()]):
+        return text
+    if focus.end() != limited[0][1]:
+        return text
+    previous = None
+    for key, left, right in limited:
+        formal = re.fullmatch(rf"{year}Q[1-4]", key, re.IGNORECASE)
+        if formal is None and not any(
+            mention.kind == "quarter" and mention.key.startswith(year)
+            for mention in period_mentions(masked[left:right])
+        ):
+            return text
+        if previous is not None and left != previous[0] and not _FOCUS_LIST.fullmatch(
+            masked[previous[1]:left]
+        ):
+            return text
+        previous = (left, right)
+    prefix = re.search(r"(?<!\w)(?:за|в)\s+$", masked[:start], re.IGNORECASE)
+    _logger.info("period focus resolved context=year grain=quarter count=%d", len(limited))
+    return _blanked(text, prefix.start() if prefix else start, focus.start())
 
 def period_spans(folded: str) -> list[tuple[str, int, int]]:
     """Годы, кварталы и диапазоны лет в тексте: ``(текст, начало, конец)`` в порядке текста.
@@ -625,6 +1025,93 @@ def period_spans(folded: str) -> list[tuple[str, int, int]]:
                 continue
         found.append((token, match.start(), match.end()))
     return sorted(found, key=lambda item: item[1])
+
+
+
+# Статическое сопоставление задаёт базу через управление имени сравнения.
+_COMPARISON_NOUN = r"(?:сравнени|сопоставлени)"
+_COMPARISON_LINK = (
+    rf"(?:по\s+{_COMPARISON_NOUN}ю|в\s+{_COMPARISON_NOUN}и)\s+со?"
+    r"|по\s+отношению\s+к|относительно|против"
+)
+# Слово сравнения между периодами есть, а роли не разобраны: порядок дат их не заменяет.
+_COMPARISON_MARK = re.compile(
+    rf"(?<!\w)(?:{_COMPARISON_NOUN}\w*|отношени\w*|относительно|против|минус|чем|к|от)(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def period_pair_role(text: str, spans: list[tuple[str, int, int]]) -> str:
+    """Роль первого члена: источник перехода, сравниваемый период, простой перечень (``listed``)
+    или сравнение, стороны которого не разобраны (``unclear``)."""
+    if len(spans) != 2 or spans[0][2] > spans[1][1]:
+        return "listed"
+    first, start, end = spans[0]
+    unit = rf"{_YEAR_ENDING}(?:\s*{_YEAR_UNIT})?" if re.fullmatch(YEAR, first) else ""
+    bridge = text[end:spans[1][1]]
+    if not (link := re.fullmatch(
+        rf"{unit}\s+(?P<direction>к|на|до|со?|от|(?P<reference>{_COMPARISON_LINK}))\s+",
+        bridge, re.I,
+    )):
+        # «за 2022 и прибыль от продаж за 2023» - перечень двух предметов, а не сравнение.
+        unread = _COMPARISON_MARK.search(bridge) and not re.search(r"(?<!\w)и(?!\w)", bridge, re.I)
+        return "unclear" if unread else "listed"
+    prefix = re.search(r"(?<!\w)(со?|от|к)\s*$", text[:start], re.I)
+    side = prefix[1].casefold() if prefix else ""
+    relation = link["direction"].casefold()
+    if side in {"с", "со", "от"}:
+        return "base" if relation in {"к", "на", "до"} else "listed"
+    if side == "к":
+        return "compared" if relation in {"с", "со", "от"} else "listed"
+    return "compared" if relation == "к" or link["reference"] else "listed"
+
+
+def compared_pair(
+    text: str, spans: list[tuple[str, int, int]],
+) -> tuple[str, list[tuple[str, int, int]]]:
+    """Роль и два периода, между которыми в вопросе стоит сравнение, сколько бы их ни было рядом.
+
+    Сравнения нет - ``listed`` и все периоды как есть. Сравнений несколько и они расходятся -
+    ``unclear`` без пары: какое из них относится к строке, по порядку слов не видно.
+    """
+    found = {
+        (role, pair[0][0], pair[1][0]): list(pair)
+        for pair in pairwise(spans) if (role := period_pair_role(text, list(pair))) != "listed"
+    }
+    if not found:
+        return "listed", spans
+    if len(found) > 1:
+        return "unclear", []
+    (role, _, _), pair = next(iter(found.items()))
+    return role, pair
+
+
+def period_pair_order(role: str, keys: list[str]) -> list[str]:
+    """Роли применимы только к двум различным привязанным ключам."""
+    if len(keys) != 2 or keys[0] == keys[1]:
+        return []
+    if role == "base":
+        return keys
+    if role == "compared":
+        return keys[::-1]
+    if role == "unclear":
+        return []
+    shapes = [
+        re.fullmatch(rf"({YEAR})(?:-?([QH])[1-4]|(-\d{{2}})(-\d{{2}})?)?", key, re.I)
+        for key in keys
+    ]
+    first, second = shapes
+    if first is None or second is None:
+        return []
+    # Разное зерно внутри одного года не задаёт строгого порядка.
+    if first[1] == second[1] and (
+        (first[2] or "").upper(), bool(first[3]), bool(first[4])
+    ) != ((second[2] or "").upper(), bool(second[3]), bool(second[4])):
+        return []
+    stamps = [tuple(map(int, re.findall(r"\d+", key))) for key in keys]
+    if stamps[0] == stamps[1]:
+        return []
+    return keys if stamps[0] < stamps[1] else keys[::-1]
 
 
 def _subyear_candidates(

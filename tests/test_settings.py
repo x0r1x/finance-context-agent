@@ -397,3 +397,13 @@ def test_op_wait_must_be_shorter_than_the_lock(monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
     assert Settings(_env_file=None, op_wait_sec=60, lock_ttl_sec=900).op_wait_sec == 60
+
+
+@pytest.mark.parametrize(("ranker", "small_menu", "row_part"), [
+    (10, 10, 10), (30, 20, 30), (60, 20, 50), (180, 60, 150),
+])
+def test_small_clm_limits_follow_a_raised_ranker_timeout(ranker, small_menu, row_part):
+    """При обычном таймауте потолки прежние, при поднятом не обрывают медленную CLM."""
+    settings = Settings(_env_file=None, ranker_timeout_sec=ranker, lock_ttl_sec=2400)
+    assert settings.row_agreement_timeout() == small_menu
+    assert settings.reference_part_timeout() == row_part

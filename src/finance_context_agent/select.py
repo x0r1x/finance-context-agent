@@ -169,12 +169,33 @@ def _form_hit(word: str, words: set[str], ru_prefixes: set[str], short_ru: set[s
     return word[:4] in ru_prefixes or word[:3] in short_ru
 
 
+def confirmed_label_span(text: str, label: str) -> tuple[int, int] | None:
+    """Отрезок уже выбранной подписи с теми же основами по порядку, не выбор строки.
+
+    shortcut: общий префикс может совпасть; применяем только к одной непрерывной
+    подписи источника, не к непроверенному кандидату из каталога.
+    """
+    tokens = list(re.finditer(r"[^\W_]+", text))
+    words = re.findall(r"[^\W_]+", label.casefold())
+    if sum(len(word) >= _STEM for word in words) < 2:
+        return None
+    pattern = [word[:_STEM] for word in words]
+    spans = [
+        (tokens[i].start(), tokens[i + len(words) - 1].end())
+        for i in range(len(tokens) - len(words) + 1)
+        if [m[0].casefold()[:_STEM] for m in tokens[i:i + len(words)]] == pattern
+        and not re.search(r"[;.!?\n]", text[tokens[i].start():tokens[i + len(words) - 1].end()])
+    ]
+    return spans[0] if len(spans) == 1 else None
+
+
 def rows_for_phrase(
     phrase: str,
     rows: list[dict[str, Any]],
     *,
     candidate_mode: Literal["all", "complete"] | None = None,
     confirmed_subject: str = "",
+    prefer_longest: bool = True,
 ) -> list[dict[str, Any]]:
     """Строки, чья подпись целиком названа фразой с любыми падежами («ниже порога полного
     покрытия» — строка «Порог полного покрытия»). Подпись из двух основ и больше (одно слово
@@ -219,6 +240,8 @@ def rows_for_phrase(
             found.append((len(own), row))
     if not found:
         return []
+    if not prefer_longest:
+        return _unique(rows, [row for _size, row in found])
     top = max(size for size, _row in found)
     return _unique(rows, [row for size, row in found if size == top])
 
@@ -354,8 +377,8 @@ def explicit_roles(question: str, rows: list[dict[str, Any]]) -> dict[str, str]:
     return found
 
 
-def dual_clarification(question: str, rows: list[dict[str, Any]]) -> str:
-    """Ask when a full label is also a header and the prompt names neither role."""
+def dual_phrases(question: str, rows: list[dict[str, Any]]) -> list[str]:
+    """Full labels that are also headers while the prompt names neither role."""
     folded = " ".join(question.casefold().split())
     pending = [
         phrase
@@ -363,16 +386,36 @@ def dual_clarification(question: str, rows: list[dict[str, Any]]) -> str:
         if _role_beside(question, phrase) is None and not _longer_label(folded, rows, phrase)
     ]
     if not pending:
-        return ""
+        return []
     chosen = labels_named(question, rows)
-    pending = [
-        phrase for phrase in pending if not _settled_on_another_row(question, chosen, phrase)
-    ]
-    if not pending:
-        return ""
+    return [phrase for phrase in pending if not _settled_on_another_row(question, chosen, phrase)]
+
+
+def dual_clarification(question: str, rows: list[dict[str, Any]]) -> str:
+    """Ask when a full label is also a header and the prompt names neither role."""
     return "\n".join(
-        _dual_line(_display_name(phrase, rows), _dual_sheet(phrase, rows)) for phrase in pending
+        _dual_line(_display_name(phrase, rows), _dual_sheet(phrase, rows))
+        for phrase in dual_phrases(question, rows)
     )
+
+
+def dual_options(question: str, rows: list[dict[str, Any]], phrase: str) -> list[dict[str, str]]:
+    """Два пункта меню: вопрос с вписанной ролью. Роль не читается обратно - пусто."""
+    name = _display_name(phrase, rows)
+    words = r"\s+".join(re.escape(word) for word in phrase.split())
+    options = []
+    for role, word, note in (
+        ("label", "лейбл", "строка со значениями"), ("header", "хедер", "раздел целиком"),
+    ):
+        asked = re.sub(
+            rf"(?<!\w)([«\"“]?)({words})(?!\w)", rf"{word} \1\2", question, flags=re.IGNORECASE
+        )
+        if _role_beside(asked, phrase) != role:
+            return []
+        options.append(
+            {"value": role, "label": f"{word} {name}", "note": note, "question": asked}
+        )
+    return options
 
 
 def _exact_duals(question: str, rows: list[dict[str, Any]]) -> list[str]:
@@ -505,6 +548,12 @@ def _dual_sheet(phrase: str, rows: list[dict[str, Any]]) -> str:
     if len(found) == 1:
         return found[0]
     return ""
+
+
+def dual_head(phrase: str, rows: list[dict[str, Any]]) -> str:
+    sheet = _dual_sheet(phrase, rows)
+    place = f" на листе {sheet}" if sheet else ""
+    return f"{_display_name(phrase, rows)} есть и у заголовка раздела, и у строки{place}."
 
 
 def _dual_line(name: str, sheet: str) -> str:

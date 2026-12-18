@@ -21,7 +21,10 @@ async def test_chat_completion_for_a_shortlist_from_a_large_book(choose_none: bo
         observation("wanted", "2030", "412", "C701", label=_TARGET)
     ]
     ranker = _ranker("__row_none__") if choose_none else _ranker(_TARGET, 0.9)
-    app, _graph = _app(parser, ScriptedModel(), ranker=ranker)
+    model = ScriptedModel()
+    if choose_none:
+        model.push_text("")
+    app, _graph = _app(parser, model, ranker=ranker)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
         response = await client.post(
@@ -29,6 +32,7 @@ async def test_chat_completion_for_a_shortlist_from_a_large_book(choose_none: bo
             json=_payload("Сколько начисленных сервисных сборов за 2030 год?"),
         )
 
+    assert len(model.seen) == int(choose_none)
     assert response.status_code == 200
     reply = response.json()
     assert reply["object"] == "chat.completion"

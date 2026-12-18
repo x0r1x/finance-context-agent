@@ -258,6 +258,14 @@ ROW_VERIFY_DECLINE = "decline"
 ROW_PLACE_ASK = "row_place"
 
 
+def _cut_menu(ask: dict[str, Any], cap: int) -> dict[str, Any]:
+    """Показываем ``cap`` вариантов; остальные человек может назвать (``graph._parse_pick``)."""
+    options = ask["options"]
+    if len(options) > cap:
+        ask.update(options=options[:cap], hidden=options[cap:], more=len(options) - cap)
+    return ask
+
+
 def row_place_ask(
     label: str, places: list[tuple[str, str]], *, cap: int
 ) -> dict[str, Any]:
@@ -267,7 +275,7 @@ def row_place_ask(
     лишние считаются в ``more``, текст меню просит назвать лист точнее.
     """
     options: list[dict[str, Any]] = []
-    for number, (sheet, section) in enumerate(places[:cap], start=1):
+    for number, (sheet, section) in enumerate(places, start=1):
         parts = ([f"лист {sheet}"] if sheet else []) + ([f"раздел {section}"] if section else [])
         options.append(
             {
@@ -285,19 +293,57 @@ def row_place_ask(
         "options": options,
         "allow_none": False,
     }
-    if len(places) > cap:
-        ask["more"] = len(places) - cap
-    return ask
+    return _cut_menu(ask, cap)
 
 
 def row_place_text(ask: dict[str, Any]) -> str:
     label = str(ask["options"][0].get("row") or "")
-    lines = "\n".join(f"{item['n']}. {item['label']}" for item in ask["options"])
+    lines = "\n".join(f"{item['n']}. {menu_label(item['label'])}" for item in ask["options"])
     text = f"Подпись «{label}» есть в нескольких местах книги. Какое нужно?\n\n{lines}"
     more = int(ask.get("more") or 0)
     if more:
         text += f"\nИ ещё {more} мест: назовите лист точнее."
     return text + "\n\nНапишите номер или название места."
+
+
+# Выбор из вариантов, которые назвал код: один механизм на любой шаг хода. После ответа тот же
+# вопрос идёт заново, а выбранное лежит в ``AgentState.picked`` под именем шага (``slot``).
+CHOICE_ASK = "choice"
+
+
+_MENU_LABEL_LIMIT = 200
+
+
+def menu_label(text: str) -> str:
+    """Подпись пункта одной строкой: имя раздела в книге бывает на полстраницы."""
+    line = " ".join(text.split())
+    return line if len(line) <= _MENU_LABEL_LIMIT else f"{line[:_MENU_LABEL_LIMIT].rstrip()}…"
+
+
+def choice_ask(slot: str, options: list[dict[str, str]], *, cap: int) -> dict[str, Any]:
+    """``options``: ``value`` - что вернуть шагу, ``label`` - имя варианта, ``note`` - пояснение,
+    ``question`` - вопрос с уже внесённым выбором (пусто - исходный)."""
+    ask: dict[str, Any] = {
+        "kind": CHOICE_ASK,
+        "slot": slot,
+        "source": "clm",
+        "options": [
+            {"n": number, "kind": "choice", **option}
+            for number, option in enumerate(options, start=1)
+        ],
+        "allow_none": False,
+    }
+    return _cut_menu(ask, cap)
+
+
+def choice_text(head: str, ask: dict[str, Any]) -> str:
+    lines = "\n".join(
+        f"{item['n']}. {menu_label(item['label'])}"
+        + (f" - {menu_label(item['note'])}" if item.get("note") else "")
+        for item in ask["options"]
+    )
+    more = f"\nИ ещё {ask['more']}: назовите точнее." if ask.get("more") else ""
+    return f"{head}\n\n{lines}{more}\n\nНапишите номер или название."
 
 
 def row_verify_ask(label: str) -> dict[str, Any]:

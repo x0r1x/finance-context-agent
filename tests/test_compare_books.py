@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
-from finance_context_agent.clients.fas import FasError, FasPending
+from finance_context_agent.clients.fas import FasError, FasOperationHeld, FasPending
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
@@ -458,11 +458,11 @@ async def test_the_same_book_is_not_compared_with_itself(
         ),
         (
             FasPending(504, "deadline_exceeded"),
-            f"Сервис анализа ещё загружает книгу old.xlsx, посчитать {METRIC} по ней пока нельзя.",
+            f"Сервис анализа пока не вернул {METRIC} по книге old.xlsx. Повторите запрос позже.",
         ),
         (
             FasPending(504, "timeout"),
-            f"Сервис анализа ещё загружает книгу old.xlsx, посчитать {METRIC} по ней пока нельзя.",
+            f"Сервис анализа пока не вернул {METRIC} по книге old.xlsx. Повторите запрос позже.",
         ),
         (
             FasError(409, "unsupported_builder_shape"),
@@ -769,3 +769,21 @@ async def test_a_book_named_without_xlsx_is_the_other_side_of_the_comparison() -
     snap = await _ask(_fas(), "Сравни DSCR с Solar", jobs={**NAMES, B: "Solar Plan.xlsx"})
     others = _step(snap)["others"]
     assert len(others) == 1 and others[0]["pairs"] == 2
+
+
+@pytest.mark.parametrize(("error", "said", "gap"), [
+    (FasPending(429, "rate_limited"), "сервис анализа занят", f"fas_rate_limited:{METRIC}"),
+    (FasPending(429, "book_busy"), "сервис анализа занят", f"fas_book_busy:{METRIC}"),
+    (FasOperationHeld("b", 0, "succeeded"), "результат пока недоступен",
+     "pending_result_unavailable"),
+    (FasOperationHeld("b", 0), "расчёт ещё выполняется", f"fas_pending:{METRIC}"),
+    (FasOperationHeld("b", 0, book_load=True), "ещё загружает книгу", f"fas_pending:{METRIC}"),
+])
+async def test_other_book_describes_the_actual_fas_status(error, said, gap):
+    fas = _fas()
+    fas.job_errors[B] = error
+    snap = await _ask(fas, ASK)
+    assert gap in snap.values["gaps"] and not snap.values["satisfactory"]
+    assert said in snap.values["draft"].casefold()
+    assert "| 2026 | 1.80 |" in snap.values["draft"]
+    assert "+0.30" not in snap.values["draft"]

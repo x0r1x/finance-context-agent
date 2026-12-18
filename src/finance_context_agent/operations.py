@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 OP_CHANGE = "change"
 OP_CHANGE_PERCENT = "change_percent"
+OP_CHANGE_POINTS = "change_points"
 # Существительное («рост», «изменение», «динамика»): операция, только если названы два периода.
 OP_CHANGE_NOUN = "change_noun"
 OP_DIFF = "diff"
@@ -70,6 +71,11 @@ _PERCENT_WORDS = re.compile(
     r"percent(?:age)?\s+(?:change|growth)|growth\s+rate)(?!\w)",
     _FLAGS,
 )
+# Формальная единица разности долей, а не синоним относительного процента.
+_PERCENT_POINTS = re.compile(
+    r"(?<!\w)(?:процентн\w*\s+пункт\w*|п\s*\.\s*п\s*\.|percentage\s+points?)(?!\w)",
+    _FLAGS,
+)
 # «на сколько» без «процентов»: просят и абсолют.
 _ABSOLUTE_ASK = re.compile(
     r"(?<!\w)(?:(?:на\s+)?сколько|насколько)(?!\s+процент)(?!\w)|(?<!\w)абсолютн\w*", _FLAGS
@@ -101,6 +107,7 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
     OP_CHANGE: _CHANGE_WORDS,
     OP_CHANGE_NOUN: _CHANGE_NOUNS,
     OP_CHANGE_PERCENT: _PERCENT_WORDS,
+    OP_CHANGE_POINTS: _PERCENT_POINTS,
     OP_DIFF: _DIFF_WORDS,
     OP_SHARE: _SHARE_WORDS,
     OP_RATIO: _RATIO_WORDS,
@@ -111,6 +118,7 @@ CANON_OPERATION = {
     OP_CHANGE: "изменение",
     OP_CHANGE_NOUN: "изменение",
     OP_CHANGE_PERCENT: "изменение в процентах",
+    OP_CHANGE_POINTS: "изменение в процентных пунктах",
     OP_DIFF: "разница",
     OP_SHARE: "доля",
     OP_RATIO: "во сколько раз",
@@ -136,6 +144,12 @@ def operation_mentions(question: str) -> list[OperationMention]:
         for kind, pattern in _PATTERNS.items()
         for match in pattern.finditer(question)
     ]
+    points = [item for item in found if item.kind == OP_CHANGE_POINTS]
+    if points:
+        found = [item for item in found if item.kind not in (OP_CHANGE, OP_CHANGE_NOUN, OP_DIFF)
+                 and not (item.kind == OP_CHANGE_PERCENT and any(
+                     item.start < p.end and p.start < item.end for p in points
+                 ))]
     share = [item for item in found if item.kind in (OP_SHARE, OP_RATIO)]
     found = [
         item
@@ -151,7 +165,9 @@ def operation_mentions(question: str) -> list[OperationMention]:
     if OP_CHANGE_PERCENT in kinds and not _ABSOLUTE_ASK.search(question):
         # «на сколько процентов упала»: слова изменения только называют направление.
         found = [item for item in found if item.kind not in (OP_CHANGE, OP_CHANGE_NOUN, OP_DIFF)]
-    elif OP_CHANGE_PERCENT in kinds and not kinds & {OP_CHANGE, OP_CHANGE_NOUN, OP_DIFF}:
+    elif OP_CHANGE_PERCENT in kinds and not kinds & {
+        OP_CHANGE, OP_CHANGE_NOUN, OP_CHANGE_POINTS, OP_DIFF,
+    }:
         # «на сколько миллионов и на сколько процентов»: абсолют просят явно.
         found.append(OperationMention(OP_CHANGE, 0, 0))
     if _WHY.search(question):
@@ -177,7 +193,14 @@ def operation_mentions(question: str) -> list[OperationMention]:
 # Операции, у которых ``operation_outcome`` ставит шаг ``calculate`` с полем ``operation``.
 # ``first`` отвечает условие (``first_period_line``), существительное «рост» — операция только
 # над двумя периодами и решает это путь: их ``coverage`` не требует.
-STEPPED_OPERATIONS = frozenset({OP_CHANGE, OP_CHANGE_PERCENT, OP_DIFF, OP_SHARE, OP_RATIO})
+STEPPED_OPERATIONS = frozenset({
+    OP_CHANGE, OP_CHANGE_PERCENT, OP_CHANGE_POINTS, OP_DIFF, OP_SHARE, OP_RATIO,
+})
+
+
+def percentage_points_expression(unit: str) -> str:
+    """FAS ratio уже доля; явно заданный масштаб процентов не умножаем повторно."""
+    return {"ratio": "(b-a)*100", "percent": "b-a"}.get(unit, "")
 
 
 def detect_operations(question: str) -> list[str]:
@@ -515,6 +538,7 @@ def _change(
     operands: bool = False,
     unit: str = "",
     divisor: int = 1,
+    points_unit: str = "",
 ) -> None:
     """Изменение между двумя периодами ряда: абсолют и процент к базе.
 
@@ -598,6 +622,28 @@ def _change(
                 "value": full, "calculation": done,
             })
             lines.append(f"{subject}: {second_p} к {first_p} — в {rounded(full)} раз.")
+    if OP_CHANGE_POINTS in kinds:
+        expression = percentage_points_expression(points_unit)
+        if not expression:
+            _fail(out, f"{subject}: не подтверждена шкала для разницы в п.п.",
+                  "operation_points_unit", literals=periods)
+        else:
+            done = calculate(expression, cells)
+            if not done.get("ok"):
+                _fail(out, f"{subject}: разница в п.п. не посчитана ({done.get('reason')}).",
+                      "operation_not_computed", literals=periods)
+            else:
+                full = str(done["result"])
+                calcs += [done, *_record(full, rounded)[1:]]
+                done_kinds.append(OP_CHANGE_POINTS)
+                out.operation_facts.append({
+                    "kind": OP_CHANGE_POINTS, "subjects": [subject],
+                    "period": f"{first_p}/{second_p}", "value": full, "calculation": done,
+                })
+                lines.append(
+                    f"{subject}: с {first_p} по {second_p} изменение "
+                    f"{_sign(full)}{rounded(full)} п.п."
+                )
     if OP_CHANGE_PERCENT in kinds:
         assert first is not None
         if first == 0:
@@ -851,6 +897,7 @@ def operation_outcome(
     roles: RolePlan | None = None,
     normalized: bool = False,
     hints: OperandHints | None = None,
+    points_units: dict[str, str] | None = None,
 ) -> Outcome:
     """Операции ``kinds`` над рядами предметов ``names``.
 
@@ -926,7 +973,9 @@ def operation_outcome(
             )
     if len(names) >= _TWO_PERIODS:
         wanted = [kind for kind in wanted if kind != OP_RATIO]
-    change_kinds = [kind for kind in wanted if kind in (OP_CHANGE, OP_CHANGE_PERCENT, OP_RATIO)]
+    change_kinds = [kind for kind in wanted if kind in {
+        OP_CHANGE, OP_CHANGE_PERCENT, OP_CHANGE_POINTS, OP_RATIO,
+    }]
     if change_kinds:
         for name in names:
             unit, divisor = _unit_of(units, name, normalized)
@@ -940,6 +989,7 @@ def operation_outcome(
             _change(
                 name, series[name], change_kinds, rounded, out,
                 operands=diff_only, unit=unit, divisor=divisor,
+                points_unit=(points_units or {}).get(name, ""),
             )
             # Отказ относится к этому ряду и окну, а не к результату другой операции.
             reasons = out.gaps[before:]

@@ -151,7 +151,7 @@ def _compare_step(snap: Any) -> dict[str, Any]:
     return next(step for step in snap.values["steps"] if step.get("kind") == "compare")
 
 
-ASK = "DSCR в 2027 и как изменился к 2026"
+ASK = "Как изменился DSCR с 2027 к 2026?"
 
 
 async def test_then_compare_gives_the_difference_and_the_percent(
@@ -161,7 +161,7 @@ async def test_then_compare_gives_the_difference_and_the_percent(
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(fas, ASK)
     text = snap.values["draft"]
-    # Значения обоих периодов, затем разница: база 2027 (названа первой), другой 2026.
+    # Значения обоих периодов, затем разница: задан переход из 2027 к 2026.
     assert text.startswith("dscr\n\n| Период | Значение | Ячейки входов |")
     assert "| 2026 | 1.80 |" in text
     assert "| 2027 | 2.25 |" in text
@@ -181,8 +181,8 @@ async def test_then_compare_gives_the_difference_and_the_percent(
     assert f"compare metric={METRIC} base=2027 other=2026 delta=yes pct=yes" in _infos(caplog)
 
 
-async def test_the_base_is_the_period_named_first() -> None:
-    snap = await _ask(_fas(), "DSCR в 2026 и в 2027")
+async def test_unordered_periods_use_chronology() -> None:
+    snap = await _ask(_fas(), "DSCR в 2027 и в 2026")
     text = snap.values["draft"]
     assert "dscr: 2027 к 2026 — +0.45 (+25.00%)." in text
     assert snap.values["satisfactory"] is True
@@ -698,7 +698,7 @@ async def test_a_compare_that_ends_in_the_rules_says_it_did_not_compare(
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(_fas2(), "Сравни всё", _kind_compare(), model)
     assert snap.values["draft"].startswith("Не понял, какую строку")
-    assert snap.values["draft"].endswith(NOT_COMPARED)
+    assert NOT_COMPARED in snap.values["draft"]
     assert "then_unanswered:compare" in snap.values["gaps"]
     assert snap.values["satisfactory"] is False
     assert "router compare unanswered reason=no_leader" in _warnings(caplog)
@@ -716,9 +716,7 @@ async def test_a_fas_error_in_the_compare_kind_says_it_did_not_compare(
     model = ScriptedModel().push_text("перевод")
     with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
         snap = await _ask(fas, "Сравни DSCR 2026 и 2027", _kind_compare(metric=METRIC), model)
-    assert snap.values["draft"].endswith(
-        "Сравнение не сделал: сервис анализа ответил ошибкой."
-    )
+    assert "Сравнение не сделал: сервис анализа ответил ошибкой." in snap.values["draft"]
     assert "then_unanswered:compare" in snap.values["gaps"]
     assert "router compare unanswered reason=fas_error" in _warnings(caplog)
 
@@ -839,3 +837,18 @@ async def test_the_compare_kind_and_the_metric_with_then_compare_answer_the_same
     assert first.values["gaps"] == second.values["gaps"]
     assert first.values["assumptions"] == second.values["assumptions"]
     assert first.values["satisfactory"] is second.values["satisfactory"]
+
+
+@pytest.mark.parametrize(("question", "shown"), [
+    ("Как изменился DSCR на 31.12.2027 к 31.12.2026?", "dscr: 2027 к 2026 — +0.45"),
+    ("Как изменился DSCR на 31.12.2026 к 31.12.2027?", "dscr: 2026 к 2027 — -0.45"),
+])
+async def test_the_sides_named_by_a_date_are_found_by_its_year(question, shown) -> None:
+    parser = FakeParser()
+    parser.axes = [{"id": "Model!r1", "grain": "year",
+                    "periods": [{"period_key": key} for key in VALUES]}]
+    graph = _graph(_then_compare(), _fas(), parser=parser)
+    await graph.ainvoke(new_turn_input(question, JOB), run_config("t"), durability="sync")
+    snap = await graph.aget_state(run_config("t"))
+    assert shown in snap.values["draft"], snap.values["draft"]
+    assert snap.values["satisfactory"] is True

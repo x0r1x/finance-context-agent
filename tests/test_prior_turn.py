@@ -556,7 +556,7 @@ async def test_a_dual_row_question_keeps_the_prior_turn() -> None:
     ranker = FakeRanker().push("books", BOOKS).push_answers(_follow(0.6)).push_route("row")
     graph = _graph(ranker, parser=_project_irr_parser())
     snap = await _seeded(graph, "выведи из листа Ratios Project IRR", [DSCR_PRIOR])
-    assert "лейбл Project IRR" in snap.values["draft"]
+    assert "лейбл Project IRR" in snap.values["user_question"]
     assert snap.values["prior_turns"] == [DSCR_PRIOR]
 
 

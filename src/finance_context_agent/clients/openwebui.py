@@ -1,13 +1,8 @@
-"""Клиент Open WebUI: владелец и содержимое файла, прикреплённого к сообщению.
-
-Агент ходит под служебным ключом, а он видит и чужие файлы. Поэтому перед скачиванием
-вызывающий сверяет ``user_id`` владельца файла с пользователем запроса.
-"""
+"""Клиент Open WebUI: содержимое файла, прикреплённого к сообщению."""
 
 from __future__ import annotations
 
 import logging
-from typing import Any
 from urllib.parse import quote
 
 import httpx
@@ -48,31 +43,19 @@ class OpenWebUIClient:
         if self._owns_client:
             await self._client.aclose()
 
-    async def file_owner(self, file_id: str) -> str:
-        """``user_id`` владельца файла (``GET /api/v1/files/{id}``)."""
-        response = await self._get(file_id, "")
-        body: Any = response.json()
-        owner = body.get("user_id") if isinstance(body, dict) else None
-        return owner if isinstance(owner, str) else ""
-
     async def file_content(self, file_id: str) -> bytes:
         """Байты файла (``GET /api/v1/files/{id}/content``)."""
-        return (await self._get(file_id, "/content")).content
-
-    async def _get(self, file_id: str, suffix: str) -> httpx.Response:
-        url = f"{self._base}/api/v1/files/{quote(file_id, safe='')}{suffix}"
+        url = f"{self._base}/api/v1/files/{quote(file_id, safe='')}/content"
         response = await self._client.get(url, headers={"Authorization": f"Bearer {self._key}"})
-        what = "content" if suffix else "meta"
         if response.status_code >= 400:
             logger.warning(
-                "openwebui file %s file_id=%s status=%s", what, file_id, response.status_code
+                "openwebui file content file_id=%s status=%s", file_id, response.status_code
             )
             raise OpenWebUIError(response.status_code)
         logger.info(
-            "openwebui file %s file_id=%s status=%s size=%d",
-            what,
+            "openwebui file content file_id=%s status=%s size=%d",
             file_id,
             response.status_code,
             len(response.content),
         )
-        return response
+        return response.content

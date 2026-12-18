@@ -243,6 +243,7 @@ class PendingDecision:
     cancel: str = ""  # ask | unsupported | ""
     warnings: list[dict[str, Any]] = field(default_factory=list)
     deliver_analysis: bool = False
+    expired_fas: bool = False
     log_verb: str = ""
     log_extra: dict[str, object] = field(default_factory=dict)
 
@@ -283,6 +284,7 @@ def decide_pending(
             line="Результат устарел.",
             clear=True,
             log_verb="expired",
+            expired_fas=not independent and kind in {"analysis", "fas_load"},
         )
     if status == "not_found":
         line = "Книга не найдена." if kind == "book_build" else "Операция не найдена."

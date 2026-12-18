@@ -42,7 +42,7 @@ from finance_context_agent.operations import (
     strip_operation_words,
     with_operation,
 )
-from finance_context_agent.periods import period_spans, question_with_periods
+from finance_context_agent.periods import period_spans, quarter_window, question_with_periods
 from finance_context_agent.routing import (
     SLOT_AGGREGATE,
     SLOT_BOOK,
@@ -61,7 +61,7 @@ from finance_context_agent.routing import (
     label_may_name_metric,
     label_spans,
 )
-from finance_context_agent.select import book_key, xlsx_names
+from finance_context_agent.select import book_key, confirmed_label_span, xlsx_names
 from finance_context_agent.sheets import named_sheet_spans
 from finance_context_agent.tools import book_name_matches
 
@@ -380,7 +380,9 @@ def without_resolved_book_title(
     return blank_spans(question, spans)
 
 
-def operator_text(question: str, labels: Iterable[str] = ()) -> str:
+def operator_text(
+    question: str, labels: Iterable[str] = (), *, confirmed_labels: Iterable[str] = (),
+) -> str:
     """Вопрос (в ``_words``), где подписи предметов и имена файлов заменены пробелами.
 
     Слова агрегата, условия и периода («минимум», «ниже», «начало строительства») ищутся только
@@ -388,7 +390,9 @@ def operator_text(question: str, labels: Iterable[str] = ()) -> str:
     операторы. Единственное место этого правила: его зовут все три пути (показатель, строка, части).
     """
     spans = [span for label in labels if label for span in label_spans(question, label)]
-    return blank_spans(_words(question), [*spans, *file_spans(question)])
+    text = _words(question)
+    spans.extend(span for label in confirmed_labels if (span := confirmed_label_span(text, label)))
+    return blank_spans(text, [*spans, *file_spans(question)])
 
 
 def phrase_count(
@@ -538,6 +542,10 @@ def model_operation(
             choice,
             "both" if agrees else "conflict",
         )
+        return ""
+    window = quarter_window(text) if choice == "sum" else None
+    if window and window[0] == "ytd":
+        logger.info("router operation choice=sum outcome=ignored source=calendar_endpoint")
         return ""
     logger.info("router operation choice=%s outcome=take source=clm", choice)
     return choice
