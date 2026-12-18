@@ -7,11 +7,14 @@ services:
     environment:
       OPENWEBUI_BASE_URL: http://open-webui:8080
 
-  # Чат в браузере: http://localhost:3000, без входа (все - один пользователь).
+  # Чат в браузере: http://127.0.0.1:3000 (порт - OPEN_WEBUI_HOST_PORT), без входа (все - один
+  # пользователь).
   # Ключ агента - CLIENT_KEY_OPENWEBUI из оболочки или --env-file, по умолчанию local;
   # такой же должен быть у агента в ../.env (или AUTH_DISABLED=true).
   open-webui:
-    image: ghcr.io/open-webui/open-webui:main-slim
+    # Сборка, проверенная с агентом: Open WebUI 0.14.0 (main-slim от 07.12.2026). Плавающий тег
+    # меняется без нас; обновлять - после проверки чата с книгой, заменой digest.
+    image: ghcr.io/open-webui/open-webui:main-slim@sha256:3b7c536d0441ffe9fe38f214f371d294e62e67d1d3dd8fe85bfda2a6379cfbe4
     restart: unless-stopped
     ports:
       - "127.0.0.1:${OPEN_WEBUI_HOST_PORT:-3000}:8080"
