@@ -469,15 +469,14 @@ def range_ends(question: str, kinds: list[str], series: Series) -> Series:
         return []
     if bad or len(years) < _TWO_PERIODS or len(spans) != 1 or not set(kinds) <= _CHANGE_KINDS:
         return series
-    ends = sorted(item for item in series if item[0] in (years[0], years[-1]))
+    # По году, а не по паре: у дубля года пустое и число не сравниваются.
+    ends = sorted((item for item in series if item[0] in (years[0], years[-1])), key=lambda i: i[0])
     # Дубль одного года - не два конца: изменение вышло бы ложным нулём.
     if [item[0] for item in ends] != [years[0], years[-1]]:
         logger.info("operation range skipped reason=no_ends found=%d", len(ends))
         # Длинный ряд остаётся целым: операция сама откажет по числу периодов. Из двух точек
         # не тех лет изменение за названный промежуток не посчитать.
         return series if len(series) > _TWO_PERIODS else []
-    if len(series) <= _TWO_PERIODS:
-        return series
     logger.info("operation range ends_of=%d", len(series))
     return ends
 
@@ -514,6 +513,9 @@ def change_outcome(
                 "operation range steps skipped reason=duplicate_period periods=%d",
                 sum(1 for found in seen.values() if len(found) > 1),
             )
+            if each:
+                out.gaps.append("operation_steps:duplicate_period")
+                out.text = f"{out.text}\nПо годам не считаю: у одного года два разных значения."
             continue
         values = dict(series[name])
         for pair in pairwise(years):

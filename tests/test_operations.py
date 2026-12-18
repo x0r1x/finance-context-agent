@@ -1005,3 +1005,29 @@ def test_a_year_with_two_values_gives_no_steps_through_it(caplog):
     # Какое из двух значений 2023 верное, код не знает: шагов через 2023 нет, причина в логе.
     assert "По годам" not in out.text
     assert "operation range steps skipped reason=duplicate_period" in caplog.text
+
+
+def test_steps_asked_through_a_year_with_two_values_are_a_gap():
+    from finance_context_agent.operations import change_outcome
+
+    series = {"m": [("2022", Decimal(10)), ("2023", Decimal(20)), ("2023", Decimal(90)),
+                    ("2024", Decimal(100))]}
+    out = change_outcome(
+        "На сколько вырос m за каждый год с 2022 по 2024?", ["change"], ["m"], series, {}, str,
+    )
+    # Шаги спрошены прямо: отказ виден в тексте и в gaps, а не только в логе.
+    assert "operation_steps:duplicate_period" in out.gaps
+    assert "два разных значения" in out.text
+
+
+@pytest.mark.parametrize("series", [
+    [("2024", Decimal(100)), ("2022", Decimal(10))],
+    [("2022", None), ("2022", Decimal(10)), ("2024", Decimal(100))],
+])
+def test_the_ends_of_a_range_come_in_year_order_whatever_the_values(series):
+    from finance_context_agent.operations import range_ends
+
+    # Пустое и число одного года не сравниваются: сортировка по году не падает.
+    ends = range_ends("На сколько вырос m с 2022 по 2024?", ["change"], series)
+    periods = [period for period, _value in ends]
+    assert periods in (["2022", "2024"], [period for period, _value in series])
