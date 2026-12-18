@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from finance_context_agent.clients.ranker import Choice
 from finance_context_agent.graph import _subject_labels
 from finance_context_agent.routing import (
     choice_ask,
@@ -289,3 +290,30 @@ async def test_the_last_row_keeps_the_years_of_the_last_question() -> None:
     snap = await _ask(graph, "а теперь покажи наименьшее значение и его период")
     draft = snap.values["draft"]
     assert "2023" in draft and "2024" not in draft, draft
+
+class _UndecidedAspect(FakeRanker):
+    """CLM не уверена в виде показа строки: ни один вариант не проходит порог."""
+
+    async def choose(self, state, criteria, **kwargs):
+        if "values" in criteria and "structure" in criteria:
+            return Choice("values", {"values": 0.4, "structure": 0.35, "reading": 0.25})
+        return await super().choose(state, criteria, **kwargs)
+
+
+@pytest.mark.parametrize(("answer", "done"), [("change", False), ("none", True), ("", False)])
+async def test_growth_without_two_periods_is_decided_by_the_clm(answer: str, done: bool) -> None:
+    # «Рост» без пары периодов раньше молча выпадал: таблица без расчёта уходила с «готово».
+    # Теперь изменение или ряд решает CLM; изменение без двух периодов просит их назвать.
+    parser = _yearly_book()
+    parser.rows[JOB] = [
+        row for row in parser.rows[JOB] if row["label"] != LABEL or row["sheet"] == "Memo"
+    ]
+    ranker = _UndecidedAspect().push("books", {"books": 0.97, "other": 0.01})
+    if answer:
+        ranker.push_answers({"operation": (answer, {answer: 0.95})})
+    graph = _graph(ranker, parser, router=False)
+    snap = await _ask(graph, f"А рост {LABEL} за период?")
+    draft = snap.values["draft"]
+    assert bool(snap.values.get("satisfactory")) is done, draft
+    assert done or "назовите" in draft or "Уточните" in draft, draft
+

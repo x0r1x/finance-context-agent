@@ -4630,7 +4630,14 @@ def build_graph(
         ):
             written = period_question(question, subjects)
             spans = period_spans(written)
-            if period_pair_role(written, spans) != "listed":
+            # Ровно два периода (перечень или диапазон из двух лет) - изменение между ними
+            # (``operation_outcome``). Иначе
+            # («рост за период», «динамика за 2022-2024», без периода) действие не выпадает молча:
+            # изменение или просто ряд решает CLM.
+            pair = (len(spans) == 2 and period_pair_role(written, spans) == "listed") or (
+                len(spans) == 1 and len(year_ranges(written)[0]) == 2
+            )
+            if not pair:
                 choices = {k: OPERATION_CRITERIA[k] for k in (
                     "change", "change_percent", "ratio", "none",
                 )}
@@ -4652,6 +4659,10 @@ def build_graph(
                 if selected.get("act") == "take" and kind in MODEL_KINDS:
                     logger.info("row change selection outcome=confirmed kind=%s", kind)
                     plan.operations = [MODEL_KINDS[kind]]
+                elif selected.get("act") == "take" and kind == "none" and len(spans) != 2:
+                    # Не пара периодов и CLM уверена, что действия нет: ряд значений, как раньше.
+                    logger.info("row change selection outcome=values periods=%d", len(spans))
+                    plan.operations = []
                 else:
                     logger.info("row change selection outcome=unconfirmed")
                     plan.reply = (

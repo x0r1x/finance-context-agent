@@ -322,7 +322,11 @@ async def test_a_noun_form_over_two_periods_is_a_change_and_over_many_is_a_plain
         [_row("m", "Маржа по сегменту B")],
         {"m": _obs("m", [("2022", "1"), ("2023", "2"), ("2024", "3")])},
     )
-    snap, _ = await _ask(parser, "Динамика Маржа по сегменту B за 2022-2024")
+    # Трёх периодов для изменения мало: ряд или изменение решает CLM («просто значения»).
+    ranker = _ranker(("values", VALUES)).push_answers({"operation": ("none", {"none": 0.95})})
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker), "Динамика Маржа по сегменту B за 2022-2024",
+    )
     assert not snap.values["gaps"] and "| 2024 |" in snap.values["draft"]
 
 
