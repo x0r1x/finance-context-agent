@@ -153,3 +153,21 @@ async def test_narrowed_menu_boundary_counts_entire_candidate_family(count: int)
         assert calls == []
         assert _gaps(snap) == ["row_choice_capacity"]
     assert not snap.values["citations"]
+
+
+@pytest.mark.parametrize(
+    ("phrase", "noise"),
+    [
+        (
+            "я про уровень вакантных площадей",
+            ["Продажи продукта 1", "Прирост промышленного производства"],
+        ),
+        ("а при каком уровне вакантных площадей", ["Прибыль при продаже"]),
+        ("уровень вакантных площадей за год", ["Годовой план годового бюджета"]),
+    ],
+)
+def test_one_question_word_confirms_one_label_word(phrase: str, noise: list[str]) -> None:
+    # Короткое слово вопроса («про», «при», «год») совпадает началом со многими словами
+    # подписи; два слова подписи от одного слова вопроса — не два совпадения.
+    rows = [_fact(str(i), label) for i, label in enumerate([*noise, "Уровень вакантных площадей"])]
+    assert rows_for_phrase(phrase, rows, candidate_mode="all") == rows[-1:]
