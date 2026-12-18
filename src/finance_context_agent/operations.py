@@ -467,15 +467,16 @@ def range_ends(question: str, kinds: list[str], series: Series) -> Series:
         # «В 2019 и в 2020 год к году» - два перехода, а года перед первым в ряду нет.
         logger.info("operation range skipped reason=each_step periods=%d", len(series))
         return []
-    if (
-        len(series) <= _TWO_PERIODS or bad or len(years) < _TWO_PERIODS
-        or len(spans) != 1 or not set(kinds) <= _CHANGE_KINDS
-    ):
+    if bad or len(years) < _TWO_PERIODS or len(spans) != 1 or not set(kinds) <= _CHANGE_KINDS:
         return series
     ends = sorted(item for item in series if item[0] in (years[0], years[-1]))
     # Дубль одного года - не два конца: изменение вышло бы ложным нулём.
     if [item[0] for item in ends] != [years[0], years[-1]]:
         logger.info("operation range skipped reason=no_ends found=%d", len(ends))
+        # Длинный ряд остаётся целым: операция сама откажет по числу периодов. Из двух точек
+        # не тех лет изменение за названный промежуток не посчитать.
+        return series if len(series) > _TWO_PERIODS else []
+    if len(series) <= _TWO_PERIODS:
         return series
     logger.info("operation range ends_of=%d", len(series))
     return ends
@@ -503,6 +504,16 @@ def change_outcome(
     lines: list[str] = []
     for name in names:
         if not ends.get(name) or ends[name] == series[name]:
+            continue
+        seen: dict[str, set[Any]] = {}
+        for period, value in series[name]:
+            seen.setdefault(period, set()).add(value)
+        if any(len(found) > 1 for found in seen.values()):
+            # У года два разных значения: какое верное, код не знает, шаги через него не считаем.
+            logger.warning(
+                "operation range steps skipped reason=duplicate_period periods=%d",
+                sum(1 for found in seen.values() if len(found) > 1),
+            )
             continue
         values = dict(series[name])
         for pair in pairwise(years):

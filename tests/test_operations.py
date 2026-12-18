@@ -988,3 +988,20 @@ async def test_a_missing_numbered_row_is_a_gap():
     draft = snap.values["draft"]
     assert "100" in draft and "77" not in draft and "«Транш 2412»" in draft, draft
     assert snap.values["gaps"] == ["rows_not_shown:Транш 2412"] and not snap.values["satisfactory"]
+
+
+def test_two_cells_of_one_year_are_not_the_ends_of_a_range():
+    # Две ячейки одного года - не «с 2022 по 2024»: изменение вышло бы ложным нулём.
+    series = [("2022", Decimal(10)), ("2022", Decimal(10))]
+    assert range_ends("На сколько вырос с 2022 по 2024", ["change"], series) == []
+
+
+def test_a_year_with_two_values_gives_no_steps_through_it(caplog):
+    from finance_context_agent.operations import change_outcome
+
+    series = {"m": [("2022", Decimal(10)), ("2023", Decimal(20)), ("2023", Decimal(90)),
+                    ("2024", Decimal(100))]}
+    out = change_outcome("На сколько вырос m с 2022 по 2024?", ["change"], ["m"], series, {}, str)
+    # Какое из двух значений 2023 верное, код не знает: шагов через 2023 нет, причина в логе.
+    assert "По годам" not in out.text
+    assert "operation range steps skipped reason=duplicate_period" in caplog.text
