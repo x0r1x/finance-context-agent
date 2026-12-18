@@ -202,6 +202,18 @@ _EXCLUSION_WORDS = re.compile(
 )
 
 
+
+# Те же маркеры и номера, что в календарной грамматике, после оператора
+# исключения. Предмет после «без» (например, «НДС») не является периодом.
+_EXCLUDED_QUARTER = re.compile(
+    rf"(?:{_EXCLUSION_WORDS.pattern}|(?<!\w)(?:без|не)(?!\w))\s+"
+    rf"(?:(?:{YEAR})?Q[1-4](?!\w)"
+    rf"|{_NUM['quarter']}\s*{_NOUN['quarter']}(?!\w)"
+    rf"|{_NOUN['quarter']}\s*{_NUM['quarter']}(?!\w))"
+    rf"(?:\s+{YEAR}{_YEAR_ENDING}(?!\w))?",
+    re.IGNORECASE,
+)
+
 @dataclass(frozen=True)
 class Mention:
     """Упоминание периода в исходном тексте: смещения, канонический ключ и замена для правил.
@@ -516,12 +528,19 @@ def normalize_quarter_lists(text: str) -> tuple[str, list[str]]:
 def exclusion_spans(text: str) -> list[tuple[int, int]]:
     """Отрезки исключений: прямая форма всегда, форма «без X за период» — если период назван и
     вне её (иначе это спрошенный период, а «без X» — уточнение предмета)."""
-    spans = [m.span() for m in _EXCLUDED.finditer(text)]
+    spans = [m.span() for pattern in (_EXCLUDED, _EXCLUDED_QUARTER)
+             for m in pattern.finditer(text)]
     for match in _GAPPED.finditer(text):
         rest = text[: match.start()] + " " * (match.end() - match.start()) + text[match.end():]
         if _CALENDAR_YEAR.search(rest) or _QUARTER_LIST.search(rest):
             spans.append(match.span())
-    return sorted(spans)
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def blank_quarter_lists(text: str) -> str:
@@ -532,6 +551,24 @@ def blank_quarter_lists(text: str) -> str:
                 continue  # количество («за 2 квартала 2025») не разобрано: его ловит страховка
             text = _blanked(text, match.start(), match.end())
     return text
+
+
+def part_of_year_named(text: str) -> bool:
+    """Рядом с годом названы квартал, полугодие или месяц без года: спрошен не весь год.
+
+    Итог за все двенадцать месяцев на такой вопрос - не ответ. Исключения («кроме Q3») ловит
+    ``exclusion_spans``: ``period_question`` убирает их из текста раньше.
+    «4 кварталов» и «за 4 квартала» - количество, день месяца - дата на конец периода.
+    """
+    quarters = any(
+        not _is_quarter_count(match)
+        and not (match["end"] == "ов" and re.fullmatch(r"\d+", match["list"]))
+        for match in _YEARLESS_QUARTER.finditer(text)
+    )
+    return (
+        quarters or any(not match["day"] for match in _MONTH_LIST.finditer(text))
+        or bool(re.search(r"(?<!\w)(?:полугоди\w*|h[12](?!\w))", text, re.IGNORECASE))
+    )
 
 
 def excluded_phrases(text: str) -> list[str]:

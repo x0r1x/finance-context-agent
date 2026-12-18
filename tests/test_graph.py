@@ -1389,7 +1389,8 @@ async def test_an_unnamed_dual_asks_before_any_read() -> None:
     assert "не нашёл" not in draft
     assert "цикл" not in draft
     assert _VALUE_HEADER not in draft
-    assert snap.values.get("gaps") in (None, [])
+    assert snap.values["gaps"] == ["row_role_unconfirmed"]
+    assert snap.values["satisfactory"] is False
 
 
 def _dual(label: str, *, sheet: str = "Ratios", path: list[str] | None = None) -> list[dict]:
@@ -3799,3 +3800,149 @@ async def test_legacy_empty_path_does_not_close_a_recognized_operation() -> None
     assert state["satisfactory"] is False
     assert "answer_generic_refusal" in state["gaps"]
     assert any(gap.startswith("plan_unmet:") for gap in state["gaps"])
+
+
+_SCOPE_BOOK_CASES = [
+    pytest.param("Нематер активы на конец 3кв15 сколько?", "Нематериальные активы", id="A02"),
+    pytest.param(
+        "Какой дскр по основному плану в 2020, с дофином и без денег на старте?",
+        "DSCR", id="B01",
+    ),
+    pytest.param(
+        "А в основном прогнозе мин дскр с дофином за 2018–22 какой и когда?", "DSCR", id="B02",
+    ),
+    pytest.param(
+        "Где ебитда после субсидий была самой большой в 2020–23 и сколько?",
+        "EBITDA после субсидий", id="D04",
+    ),
+    pytest.param("Долг к ебитде в 2020 сколько раз?", "Долг", id="E03"),
+    pytest.param("Какой стрессовый дскр был в 21-м?", "DSCR", id="Zh03"),
+    pytest.param("дскр в 2020?", "DSCR", id="Zh04"),
+    pytest.param(
+        "дскр за 2020 в основном прогнозе, с дофином и без денег на старте?",
+        "DSCR", id="Z02-1",
+    ),
+    pytest.param("ебитда после субсидий за 23г какая?", "EBITDA после субсидий", id="Z03-1"),
+    pytest.param(
+        "Откуда чистый долг на конец 2018 по базовому прогнозу взялся? Из чего его собрали?",
+        "Чистый долг", id="K04",
+    ),
+    pytest.param("Где лизинговые выплаты за 2031-й?", "Лизинговые выплаты", id="other-book"),
+    pytest.param("Какие потери тепла в 2031?", "Потери тепла", id="other-domain"),
+]
+
+
+class _ScopeConflictRanker(FakeRanker):
+    """Первое решение ошибается; отдельно записываем реальный вызов закрытой перепроверки."""
+
+    def __init__(self, *, first: str = "other", second: str = "read_book") -> None:
+        super().__init__()
+        self.first = first
+        self.second = second
+        self.recheck = []
+
+    async def choose(self, state, criteria, **kwargs):
+        from finance_context_agent.clients.ranker import Choice
+
+        if set(criteria) == {"books", "social", "other"}:
+            return Choice(self.first, {self.first: 0.99})
+        if set(criteria) == {"read_book", "outside_book", "unclear"}:
+            self.recheck.append(state)
+            if self.second == "failure":
+                raise ModelError("scope review unavailable", status=503)
+            return Choice(self.second, {self.second: 0.99})
+        return await super().choose(state, criteria, **kwargs)
+
+
+def _scope_parser(label: str) -> FakeParser:
+    parser = FakeParser()
+    parser.jobs = [{"job_id": "job-1", "source_filename": "fixture.xlsx"}]
+    parser.axes = _forecast("2015Q3", "2018", "2020", "2021", "2022", "2023", "2031")
+    parser.rows["job-1"] = [catalog_row("target", label)]
+    return parser
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router", [False, True])
+@pytest.mark.parametrize(("question", "label"), _SCOPE_BOOK_CASES)
+async def test_scope_false_other_reaches_the_normal_book_path(
+    question, label, router, caplog,
+) -> None:
+    ranker = _ScopeConflictRanker()
+    model = ScriptedModel().push_text("Нужны дополнительные данные.")
+    settings = Settings(_env_file=None, router_enabled=router)
+    graph = _graph(_scope_parser(label), model, ranker, settings)
+    with caplog.at_level(logging.INFO):
+        state = (await _turn(graph, question)).values
+    assert state["draft"] != SCOPE_REPLY
+    assert not state.get("outside")
+    assert len(ranker.recheck) == 1
+    assert "topic scope review decision=books" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router", [False, True])
+@pytest.mark.parametrize("question", [
+    "Какая погода в 2020?", "Напиши стих про выручку", "Посчитай 2+2", "Кто президент?",
+])
+async def test_scope_other_stays_outside_with_an_open_book(question, router) -> None:
+    ranker = _ScopeConflictRanker(second="outside_book")
+    model = ScriptedModel()
+    parser = _scope_parser("Выручка")
+    graph = _graph(parser, model, ranker, Settings(_env_file=None, router_enabled=router))
+    state = (await _turn(graph, question)).values
+    assert state["draft"] == SCOPE_REPLY
+    assert not state["satisfactory"]
+    assert not state.get("evidence")
+    assert not model.seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("second", "gap"), [
+    ("unclear", "scope_unresolved"), ("failure", "clm_unavailable:scope_review"),
+])
+async def test_scope_conflict_does_not_invent_book_intent(second, gap) -> None:
+    ranker = _ScopeConflictRanker(second=second)
+    state = (await _turn(
+        _graph(_scope_parser("Резерв"), ScriptedModel(), ranker), "Резерв в 2031?"
+    )).values
+    assert state["draft"] != SCOPE_REPLY
+    assert state["satisfactory"] is False
+    assert gap in state["gaps"]
+    assert len(ranker.recheck) == 1
+
+
+@pytest.mark.asyncio
+async def test_scope_social_does_not_read_the_catalog_for_recheck() -> None:
+    from finance_context_agent.scope import SCOPE_SOCIAL_REPLY
+
+    ranker = _ScopeConflictRanker(first="social")
+    parser = _scope_parser("Выручка")
+    state = (await _turn(_graph(parser, ScriptedModel(), ranker), "Спасибо")).values
+    assert state["draft"] == SCOPE_SOCIAL_REPLY
+    assert not ranker.recheck
+    assert not parser.list_row_calls
+
+
+@pytest.mark.asyncio
+async def test_scope_review_requires_an_active_book() -> None:
+    ranker = _ScopeConflictRanker()
+    parser = _scope_parser("Амортизация")
+    graph = _graph(parser, ScriptedModel(), ranker)
+    state = (await _turn(graph, "Кто президент?", job=None)).values
+    assert state["draft"] == SCOPE_REPLY
+    assert not ranker.recheck
+    assert not parser.list_row_calls
+
+
+@pytest.mark.asyncio
+async def test_scope_review_treats_labels_as_evidence_not_permission() -> None:
+    ranker = _ScopeConflictRanker(second="outside_book")
+    parser = _scope_parser("Потери тепла")
+    graph = _graph(parser, ScriptedModel(), ranker)
+    state = (await _turn(graph, "Придумай историю про потери тепла в 2031")).values
+    assert state["draft"] == SCOPE_REPLY
+    assert len(ranker.recheck) == 1
+    assert "Потери тепла" in ranker.recheck[0]
+    assert "периоды с оси: 2031" in ranker.recheck[0]
+    assert not parser.observation_calls
