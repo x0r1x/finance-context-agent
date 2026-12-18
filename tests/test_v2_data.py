@@ -385,3 +385,23 @@ async def test_explicit_strict_threshold_cannot_be_inverted(ctx):
                 comparison=cmp,
             )
         )["facts"]
+
+
+@pytest.mark.asyncio
+async def test_formula_does_not_silently_assign_unqualified_input_to_same_sheet(ctx):
+    row = await find(ctx)
+    ctx.parser.obs = [
+        point()
+        | {
+            "formula": {
+                "text": "=Другой!A1",
+                "precedents_total": 1,
+                "precedents": [{"cell": "A1", "depth": 1}],
+            }
+        }
+    ]
+    obs = (await read(ctx, row, periods=["2025Q3"]))["data"]["observations"][0]["ref"]
+    f = await tool(ctx, "inspect_formula", observation_ref=obs)
+    assert (
+        f["status"] == "partial" and "Лист входной ячейки не подтверждён" in f["facts"][0]["text"]
+    )

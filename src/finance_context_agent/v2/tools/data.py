@@ -455,10 +455,18 @@ async def _formula(parser, job, snap, args, st):
     refs = [p for p in formula.get("precedents") or [] if p.get("depth") == 1]
     selected = [str(p["cell"]) for p in refs if p.get("cell")][:24]
     total = formula.get("precedents_total")
-    complete = bool(selected) and isinstance(total, int) and total == len(selected)
+    # FCB may publish bare Excel addresses (cell=node.addr) in observation projections.
+    # Never implicitly attach those inputs to the formula's sheet. The graph route publishes
+    # the edge plus both sheet-qualified node identities for inspect_formula(view=precedents).
+    qualified = all(
+        addr.rpartition("!")[0] and _CELL.fullmatch(addr.rpartition("!")[2]) for addr in selected
+    )
+    complete = bool(selected) and qualified and isinstance(total, int) and total == len(selected)
     codes = "; ".join(selected)
     formula_text = str(raw)[:1000]
     text = f"{c['sheet']}!{c['cell']}: {formula_text}. Прямые ссылки: {codes or 'не опубликованы'}."
+    if not qualified:
+        text += " Лист входной ячейки не подтверждён: нужен граф прямых ссылок."
     text += " Список ссылок не устанавливает, какая ветвь формулы исполнилась."
     return reply(
         "ok" if complete and len(str(raw)) <= 1000 else "partial",
