@@ -8360,7 +8360,9 @@ def build_graph(
                 observed = await parser.get_observations(
                     job_id,
                     row_key=key,
-                    precedent_depth=0,
+                    # Входы формулы нужны столбцу sources таблицы «на что влияет». У входов строки
+                    # («из чего считается») их нет: проверка «почему» требовала бы объяснить и их.
+                    precedent_depth=1 if direction == "dependents" else 0,
                     limit=settings.dependent_observation_limit,
                 )
             except ParserError as exc:
@@ -8616,7 +8618,8 @@ def build_graph(
                 observed = await parser.get_observations(
                     job_id,
                     row_key=key,
-                    precedent_depth=0,
+                    # Входы формулы нужны столбцу sources таблицы, которую видит человек.
+                    precedent_depth=1,
                     limit=settings.dependent_observation_limit,
                 )
             except (ParserError, httpx.HTTPError, ValueError) as exc:

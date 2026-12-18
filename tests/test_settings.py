@@ -99,7 +99,7 @@ def test_defaults_match_today(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.precedent_depth == 2
     assert settings.dependent_depth == 2
     assert settings.max_dependent_rows == 4
-    assert settings.dependent_observation_limit == 8
+    assert settings.dependent_observation_limit == 24
     assert settings.langgraph_strict_msgpack is True
     assert settings.ranker_base_url == "http://127.0.0.1:8700/v1/systemone"
     assert settings.ranker_api_key == ""

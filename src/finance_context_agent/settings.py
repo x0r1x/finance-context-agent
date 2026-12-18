@@ -180,7 +180,8 @@ class Settings(BaseSettings):
     trace_chain_rows: int = Field(default=12, ge=1, le=40)
     trace_chain_inputs: int = Field(default=3, ge=1, le=8)
     max_dependent_rows: int = Field(default=4, ge=1, le=8)
-    dependent_observation_limit: int = Field(default=8, ge=1, le=48)
+    # Ряд годовой модели (12-24 года) целиком: иначе таблица трассы обрывается на 8-м периоде.
+    dependent_observation_limit: int = Field(default=24, ge=1, le=48)
     langgraph_strict_msgpack: bool = True
     ranker_base_url: str = "http://127.0.0.1:8700/v1/systemone"
     ranker_api_key: str = Field(default="", repr=False)
