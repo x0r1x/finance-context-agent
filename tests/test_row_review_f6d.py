@@ -138,3 +138,58 @@ async def test_empty_shortlist_never_reads_an_unconfirmed_translation(kind):
     ]
     assert len(model.seen) == 1
     assert not snap.values["citations"] and not parser.observation_calls
+
+
+@pytest.mark.parametrize("router", [False, True])
+@pytest.mark.parametrize("mode", [
+    "rejected", "weak", "contradictory", "resurrect", "none", "weak_none", "one_of_many",
+    "translation_no",
+])
+async def test_only_decisive_rejection_opens_verified_translation(router, mode):
+    parser = _catalog(651)
+    actual = parser.rows["job-1"][-1]
+    actual.update(label="Service revenue", axis_ids=["forecast"])
+    distractor = "Выручка от разовых услуг"
+    parser.rows["job-1"][-2].update(label=distractor, axis_ids=["forecast"])
+    if mode in {"none", "weak_none", "one_of_many"}:
+        parser.rows["job-1"][-3].update(label="Выручка от платных услуг", axis_ids=["forecast"])
+    parser.axes = year_axes()
+    parser.observations["job-1", "wanted"] = [
+        observation("wanted", "2030", "412", "C701", label="Service revenue"),
+    ]
+    ranker = FakeRanker().push("books", BOOKS)
+    if router:
+        ranker.push_route("row")
+    if mode in {"none", "weak_none"}:
+        probabilities = (
+            {"__row_none__": .98} if mode == "none"
+            else {"__row_none__": .51, distractor: .49}
+        )
+        ranker.push_answers({"row": ("__row_none__", probabilities)})
+    else:
+        if mode == "one_of_many":
+            ranker.push_answers({"row": (distractor, {distractor: .98})})
+        yes = {"weak": .48, "contradictory": .97}.get(mode, .04)
+        ranker.push_answers({"verify": ("no", {"yes": yes, "no": 1 - yes})})
+    model = ScriptedModel()
+    expected_translate = mode in {"rejected", "none", "resurrect", "translation_no"}
+    if expected_translate:
+        model.push_text(distractor if mode == "resurrect" else "Service revenue")
+    if mode in {"rejected", "none"}:
+        ranker.push_answers({"verify": ("yes", {"yes": .96, "no": .04})})
+        ranker.push("values", {"values": .95})
+    if mode == "translation_no":
+        ranker.push_answers({"verify": ("no", {"yes": .04, "no": .96})})
+    snap = await _ask(_graph(ranker, model=model, parser=parser, router=router), QUESTION)
+    if mode in {"rejected", "none"}:
+        assert snap.values["satisfactory"]
+        assert {c["cell"].split("!")[-1] for c in snap.values["citations"]} == {"C701"}
+        assert QUESTION in _row_calls(ranker)[-1]["state"]
+        assert all(call["row_key"] == "wanted" for call in parser.observation_calls)
+    else:
+        assert not snap.values["satisfactory"] and not snap.values["citations"]
+        assert (mode == "weak" and snap.values.get("ask")) or (
+            "row_candidates_unconfirmed" in snap.values["gaps"]
+        )
+        assert not parser.observation_calls
+    assert len(model.seen) == int(expected_translate)

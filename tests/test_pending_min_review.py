@@ -64,8 +64,9 @@ async def test_shared_load_keeps_the_first_metric(caplog):
         first, second, final, posts, calls_at_turn = await _shared_load()
     assert first["pending_op"]["metric"] == "icr"
     assert second["pending_op"] == first["pending_op"], "Новое ожидание вытеснило ICR"
-    assert second["gaps"] == ["fas_pending:dscr"] and second["satisfactory"] is False
-    assert not second["citations"] and "ещё считаю" in second["draft"]
+    assert second["gaps"] == ["fas_retry_after_shared_load:dscr"]
+    assert second["satisfactory"] is False and not second["citations"]
+    assert "повторите" in second["draft"].lower() and "ещё считаю" not in second["draft"]
     assert "reason=shared_load_other_metric" in caplog.text
     assert "icr" in final["draft"].lower() and "1.50" in final["draft"] and final["citations"]
     assert final["satisfactory"] is True and not final["gaps"] and not final["pending_op"]

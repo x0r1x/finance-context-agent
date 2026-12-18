@@ -63,6 +63,8 @@ from finance_context_agent.periods import (
     excluded_phrases,
     exclusion_spans,
     normalize_quarter_lists,
+    period_mentions,
+    period_spans,
     unrecognized_year_marker,
     year_keys,
     year_ranges,
@@ -110,6 +112,13 @@ def period_question(question: str, labels: Iterable[str] = ()) -> str:
     """Для разбора периода исключаем имена файлов и листов, подписи и числовые пороги условий."""
     text = _masked_period_question(without_sheet_names(question), labels)
     return normalize_quarter_lists(blank_end_of_year(blank_excluded(text)))[0]
+
+
+def sides_question(question: str, labels: Iterable[str] = ()) -> str:
+    """Текст для сторон сравнения (``compared_pair``): как ``period_question``, но даты конца года
+    («на 31.12.2026») остаются - они тоже сторона, а не только ось."""
+    text = _masked_period_question(without_sheet_names(question), labels)
+    return normalize_quarter_lists(blank_excluded(text))[0]
 
 
 def _masked_period_question(question: str, labels: Iterable[str]) -> str:
@@ -374,7 +383,15 @@ def _excluded_keys(excluded: list[str], question: str) -> tuple[str, set[str]]:
     year = next(iter(years))
     removed: set[str] = set()
     for phrase in excluded:
-        found = normalize_quarter_lists(re.sub(r"\bне\b", " ", f"{phrase} {year}"))[1]
+        qualified = f"{phrase} {year}" if not _YEAR_TOKEN.search(phrase) else phrase
+        found = normalize_quarter_lists(re.sub(r"\bне\b", " ", qualified))[1]
+        if not found:
+            found = [mention.key for mention in period_mentions(qualified)
+                     if mention.kind == "quarter"]
+        if not found:
+            found = [key.upper() for key, _, _ in period_spans(qualified)
+                     if re.fullmatch(rf"{year}Q[1-4]", key, re.IGNORECASE)]
+        found = [key for key in found if key.startswith(f"{year}Q")]
         if not found:
             return year, set()
         removed.update(found)

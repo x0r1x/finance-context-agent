@@ -169,12 +169,33 @@ def _form_hit(word: str, words: set[str], ru_prefixes: set[str], short_ru: set[s
     return word[:4] in ru_prefixes or word[:3] in short_ru
 
 
+def confirmed_label_span(text: str, label: str) -> tuple[int, int] | None:
+    """Отрезок уже выбранной подписи с теми же основами по порядку, не выбор строки.
+
+    shortcut: общий префикс может совпасть; применяем только к одной непрерывной
+    подписи источника, не к непроверенному кандидату из каталога.
+    """
+    tokens = list(re.finditer(r"[^\W_]+", text))
+    words = re.findall(r"[^\W_]+", label.casefold())
+    if sum(len(word) >= _STEM for word in words) < 2:
+        return None
+    pattern = [word[:_STEM] for word in words]
+    spans = [
+        (tokens[i].start(), tokens[i + len(words) - 1].end())
+        for i in range(len(tokens) - len(words) + 1)
+        if [m[0].casefold()[:_STEM] for m in tokens[i:i + len(words)]] == pattern
+        and not re.search(r"[;.!?\n]", text[tokens[i].start():tokens[i + len(words) - 1].end()])
+    ]
+    return spans[0] if len(spans) == 1 else None
+
+
 def rows_for_phrase(
     phrase: str,
     rows: list[dict[str, Any]],
     *,
     candidate_mode: Literal["all", "complete"] | None = None,
     confirmed_subject: str = "",
+    prefer_longest: bool = True,
 ) -> list[dict[str, Any]]:
     """Строки, чья подпись целиком названа фразой с любыми падежами («ниже порога полного
     покрытия» — строка «Порог полного покрытия»). Подпись из двух основ и больше (одно слово
@@ -219,6 +240,8 @@ def rows_for_phrase(
             found.append((len(own), row))
     if not found:
         return []
+    if not prefer_longest:
+        return _unique(rows, [row for _size, row in found])
     top = max(size for size, _row in found)
     return _unique(rows, [row for size, row in found if size == top])
 

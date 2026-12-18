@@ -298,7 +298,7 @@ async def test_pending_asks_to_come_back() -> None:
     fas.pending = 1
     snap = await _turn(_graph(fas, _ranker()), QUESTION)
     assert snap.values["draft"] == (
-        "Сервис анализа ещё загружает книгу, посчитать dscr пока нельзя. Спросите о нём позже."
+        "Сервис анализа пока не вернул dscr. Повторите запрос позже."
     )
     assert "через минуту" not in snap.values["draft"]
     assert snap.values["satisfactory"] is False
@@ -528,10 +528,18 @@ async def test_an_uncomputed_metric_without_a_row_says_so(caplog: pytest.LogCapt
     assert "metric reply shown reason=row_not_found" in lines
 
 
+def _row_fallback_ranker() -> FakeRanker:
+    return (
+        _ranker().push_answers(NAMED_YES)
+        .push("values", {"values": 0.96, "reading": 0.02})
+        .push("row_value", {"row_value": 0.97, "calculation": 0.02})
+    )
+
+
 async def test_a_service_question_gives_way_to_a_row_that_exists() -> None:
     fas = _fas(_analysis([_ABSENT], needs_input=[{"kind": "concept", "subject": "cfads"}]))
     fas.question_list = [_concept_question()]
-    graph = _graph(fas, _ranker().push_answers(NAMED_YES), ScriptedModel(), _row_book())
+    graph = _graph(fas, _row_fallback_ranker(), ScriptedModel(), _row_book())
     snap = await _turn(graph, "Какой EBITDA?")
     assert snap.next == ()
     assert snap.values["ask"] == {}
@@ -589,7 +597,7 @@ async def test_a_failing_service_gives_way_to_a_row_that_exists(
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
     _failing_ratios(fas)
     with caplog.at_level(logging.WARNING, logger="finance_context_agent.graph"):
-        graph = _graph(fas, _ranker().push_answers(NAMED_YES), ScriptedModel(), _row_book())
+        graph = _graph(fas, _row_fallback_ranker(), ScriptedModel(), _row_book())
         snap = await _turn(graph, "Какой EBITDA?")
     assert snap.next == ()
     assert "10" in snap.values["draft"]
@@ -772,3 +780,63 @@ async def test_a_missing_concept_with_digits_in_its_name_is_not_a_number_without
     snap = await _turn(_graph(_fas(analysis), _ranker()), QUESTION)
     assert "CFADS 2024" in snap.values["draft"]
     assert snap.values["gaps"] == ["missing_input:CFADS 2024"]
+
+
+@pytest.mark.parametrize("router", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(("periods", "delta"), [
+    ("2016 к 2015", "+5.00"),
+    ("2015 к 2016", "-5.00"),
+    ("с 2015 по 2016", "+5.00"),
+    ("2017 к 2015", None),
+])
+async def test_metric_points_follow_period_roles_not_wire_order(router, reverse, periods, delta):
+    ratios = [
+        _ratio("2015", 0.51),
+        _ratio("2016", 0.56, cell_ids=["Outputs!V14", "Outputs!V22"]),
+    ]
+    if reverse:
+        ratios.reverse()
+    analysis = _analysis(ratios)
+    analysis["citations"] += [
+        _citation("Outputs!V14", "56", "2016"), _citation("Outputs!V22", "100", "2016"),
+    ]
+    fas = _fas(analysis).add_metric("dscr", unit="ratio")
+    graph = build_graph(
+        _book(), ScriptedModel(), InMemorySaver(), Settings(_env_file=None, router_enabled=router),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
+        ranker=(FakeRanker().push("books", BOOKS).push_route("metric", metric="dscr")
+                if router else _ranker()), fas=fas,
+    )
+    snap = await _turn(graph, f"На сколько процентных пунктов изменился DSCR {periods}?")
+    if delta is None:
+        assert not snap.values["satisfactory"] and snap.values["gaps"]
+        assert "изменение" not in snap.values["draft"]
+    else:
+        assert snap.values["satisfactory"] is True, snap.values["draft"]
+        assert f"{delta} п.п." in snap.values["draft"]
+
+
+@pytest.mark.parametrize(("ids", "periods", "delta"), [
+    (("2024Q3", "2025Q3"), "Q3 2025 к Q3 2024", "+5.00"),
+    (("2024Q3", "2025Q3"), "Q3 2024 к Q3 2025", "-5.00"),
+    (("2025Q3", "2025Q4"), "Q4 2025 к Q3 2025", "+5.00"),
+])
+async def test_metric_points_find_a_quarter_or_a_half_by_its_key_not_its_wording(
+    ids, periods, delta,
+):
+    first, second = ids
+    analysis = _analysis([
+        _ratio(first, 0.51), _ratio(second, 0.56, cell_ids=["Outputs!V14", "Outputs!V22"]),
+    ])
+    analysis["citations"] = [
+        _citation("Outputs!U14", "51", first), _citation("Outputs!U22", "100", first),
+        _citation("Outputs!V14", "56", second), _citation("Outputs!V22", "100", second),
+    ]
+    parser = _book()
+    parser.axes = [{"id": "forecast", "grain": "quarter",
+                    "periods": [{"period_key": key} for key in ids]}]
+    graph = _graph(_fas(analysis).add_metric("dscr", unit="ratio"), _ranker(), parser=parser)
+    snap = await _turn(graph, f"На сколько процентных пунктов изменился DSCR {periods}?")
+    assert f"{delta} п.п." in snap.values["draft"], snap.values["draft"]
+    assert snap.values["satisfactory"] is True

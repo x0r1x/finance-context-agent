@@ -110,7 +110,7 @@ async def test_only_candidate_can_be_rejected_by_clm() -> None:
     ] + [_fact("fx", "Курс USD")]
     ranker = _ranker(None, 0.1)
     snap = await _turn(
-        _graph(parser, ScriptedModel(), ranker), "Где данные по курсу USD?"
+        _graph(parser, ScriptedModel().push_text(""), ranker), "Где данные по курсу USD?"
     )
     assert list(_row_calls(ranker)[0]["questions"]) == ["verify"]
     assert _gaps(snap) == ["row_candidates_unconfirmed"]
@@ -120,7 +120,7 @@ async def test_only_candidate_can_be_rejected_by_clm() -> None:
 async def test_none_in_the_menu_does_not_read_an_unrelated_section() -> None:
     ranker = _ranker("__row_none__")
     snap = await _turn(
-        _graph(_catalog(660), ScriptedModel(), ranker),
+        _graph(_catalog(660), ScriptedModel().push_text(""), ranker),
         "У начисленных сервисных сборов какая величина?",
     )
     assert len(_row_calls(ranker)) == 1
@@ -154,7 +154,7 @@ async def test_failed_clm_does_not_translate_the_shortlist(stage: str) -> None:
     if stage == "verify":
         ranker.push_answers(_pick(_TARGET))
     snap = await _turn(
-        _graph(_catalog(660), ScriptedModel(), ranker),
+        _graph(_catalog(660), ScriptedModel().push_text(""), ranker),
         "У начисленных сервисных сборов какая величина?",
     )
     assert _gaps(snap) == ["clm_unavailable:row"]
@@ -191,7 +191,7 @@ async def test_complete_label_is_not_crowded_out_by_partial_matches() -> None:
 async def test_an_explicit_no_cannot_be_a_sure_confirmation() -> None:
     ranker = _ranker(_TARGET).push_answers({"verify": ("no", {"yes": 0.8, "no": 0.2})})
     snap = await _turn(
-        _graph(_catalog(660), ScriptedModel(), ranker),
+        _graph(_catalog(660), ScriptedModel().push_text(""), ranker),
         "У начисленных сервисных сборов какая величина?",
     )
     assert _gaps(snap) == ["row_candidates_unconfirmed"]
@@ -209,7 +209,7 @@ async def test_same_book_repeat_does_not_reuse_another_users_choice() -> None:
     registry = MemoryBookRegistry(
         {owner_key("web", user): ["job-1"] for user in ("a", "b")}
     )
-    graph = _graph(parser, ScriptedModel(), ranker, registry=registry)
+    graph = _graph(parser, ScriptedModel().push_text("").push_text(""), ranker, registry=registry)
     question = "Какая величина у начисленных сервисных сборов?"
     for user in ("a", "b", "a"):
         config = run_config(f"dialog-{user}", client="web", user_id=user)

@@ -285,7 +285,7 @@ async def test_a_menu_of_a_new_subject_becomes_the_base_of_the_next_continuation
     ctx = paused.values["prior_context"]
     assert ctx["confirmed"]["question"] == DSCR_Q
     assert ctx["open"]["question"] == "Покажи Traffic Evolution" and ctx["open"]["values"] == []
-    ranker.push_answers({"words": ("new", {"new": 0.95})})
+    # Свой год в ответе на меню — новый вопрос без CLM (``own_period``).
     ranker.push("books", BOOKS).push_answers(_follow(0.9)).push_route("row")
     snap = await _reply(graph, "А за 2017?")
     follow_state = _follow_calls(ranker)[-1]["state"]

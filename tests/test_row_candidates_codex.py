@@ -140,9 +140,11 @@ async def test_narrowed_menu_boundary_counts_entire_candidate_family(count: int)
         _fact(f"n{i}", f"Инвентарная позиция {i:04d}") for i in range(651 - count)
     ]
     ranker = _ranker("__row_none__" if count < MAX_OPTIONS else None)
-    snap = await _turn(
-        _graph(parser, ScriptedModel(), ranker), "Какая величина у страховых взносов?"
-    )
+    model = ScriptedModel()
+    if count < MAX_OPTIONS:
+        model.push_text("")
+    snap = await _turn(_graph(parser, model, ranker), "Какая величина у страховых взносов?")
+    assert len(model.seen) == int(count < MAX_OPTIONS)
     calls = _row_calls(ranker)
     if count < MAX_OPTIONS:
         assert set(calls[0]["questions"]["row"]) == {*labels, "__row_none__"}
