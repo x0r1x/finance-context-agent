@@ -400,6 +400,8 @@ class FakeRanker:
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
+        # Проверки «тот же предмет» (``same_subject_checks``), которые тест не задал.
+        self.subject_checks: list[str] = []
         self._queue: list[Any] = []
         # «Больше нет» после шагов ``push_route``: цикл мог его не спросить, очередь он не занимает.
         self._auto_none = 0
@@ -649,6 +651,16 @@ class FakeRanker:
             # Existing scripted routing tests model a confirmed continuation with no explicit
             # change. Dedicated reference tests supply yes/no/unclear/transport explicitly.
             return {name: Choice("no", {"no": 0.99, "yes": 0.01}) for name in questions}
+        if (
+            questions and all(name.isdigit() for name in questions)
+            and "нужны те же, что в прошлом запросе" in questions["0"][0]
+            and not (self._queue and isinstance(self._queue[0], dict)
+                     and set(questions) <= self._queue[0].keys())
+        ):
+            # Как у проверок выше: тест, не знающий о реплике, получает «нет» — новый предмет
+            # (так ход шёл до проверки). Вызов записан: тест видит, что он был.
+            self.subject_checks.append(state)
+            return {name: Choice("no", {"no": 0.99, "yes": 0.01}) for name in questions}
         if _is_row_meaning(questions) and not _scripted_for_rows(self._queue, questions):
             # Строка по смыслу (фаза 6б): ответ на неё тест задаёт явно (``push_answers``).
             # Не задал — CLM «недоступна», и ход идёт прежним путём перевода. Очередь не тронута:
@@ -724,6 +736,33 @@ class FakeRanker:
             sheets=sheets if ask_act else None,
             hold=hold if ask_hold else None,
         )
+
+
+def cells_from_citations(parser: FakeParser, fas: FakeFas, job_ids: list[str]) -> None:
+    """Ячейки книги, на которые ссылается сервис анализа, - в книге подделки парсера.
+
+    Агент доказывает единицы показателя по самим ячейкам; книга без процитированных ячеек
+    нереальна. Ячейки, уже записанные тестом, не трогаем.
+    """
+    scales = {None: "", 1: "unit", 1000: "k", 1000000: "m"}
+    # Ответ после решения человека (``after_decision``) цитирует те же ячейки книги.
+    sources = [(job, analysis) for job in job_ids
+               for analysis in [*fas.analyses.values(), *fas.after_decision.values()]]
+    sources += [(job, analysis) for (job, _name), analysis in fas.job_analyses.items()]
+    added: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+    for job, analysis in sources:
+        for item in (analysis or {}).get("citations") or []:
+            key = (job, str(item.get("row_key") or ""))
+            if not key[1] or key in parser.observations:
+                continue
+            factor = item.get("scale_factor")
+            added.setdefault(key, {})[str(item.get("period_id"))] = observation(
+                key[1], str(item.get("period_id")), str(item.get("value")),
+                str(item.get("cell") or ""), scale_factor=factor,
+                scale=scales.get(factor, ""), normalized=item.get("normalized_value"),
+            )
+    for key, items in added.items():
+        parser.observations[key] = list(items.values())
 
 
 class FakeFas:

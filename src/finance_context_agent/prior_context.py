@@ -1254,6 +1254,15 @@ def continue_question(
         )
         if named
     ]
+    if not replaced and same_request:
+        # CLM подтвердила тот же предмет, а слотов реплика не меняет («а по шагам?»): прошлый
+        # запрос целиком, с репликой в конце.
+        taken = _carried_slots(ctx, names, period=True, operation=True, sheet=True, subject=True)
+        logger.info("prior context kept request carried=%s", ",".join(taken))
+        return Continuation(
+            f"{base.rstrip()} {question.strip()}", [], labels=carried_labels,
+            carried=_with_year(taken, borrowed_year),
+        )
     if not replaced:
         logger.info("prior context ambiguous reason=no_slot_named")
         return Continuation(
@@ -1330,20 +1339,49 @@ def calculation_of(ctx: dict[str, Any]) -> dict[str, Any]:
     return {**raw, "operands": operands} if len(operands) == 2 else {}
 
 
-def repeat_checks(ctx: dict[str, Any], periods: list[str]) -> tuple[ReferenceCheck, ...]:
-    """Три простых утверждения вместо одного составного: нужны все."""
+def _past_request(ctx: dict[str, Any]) -> str:
     past = str(ctx.get("question") or "")
     if calculation := calculation_of(ctx):
         first, second = (str(i.get("label") or i["row_key"]) for i in calculation["operands"])
         past = f"{CANON_OPERATION[calculation['kind']]}: «{first}» и «{second}»"
-    return tuple(ReferenceCheck(slot, "binary", text) for slot, text in (
-        ("repeat", "Пользователь просит выполнить прошлый запрос ещё раз, но за период "
-                   f"{', '.join(periods)}. Прошлый запрос: {past}."),
-        ("repeat_subject", "Реплика не называет новой строки или показателя, нужны те же, что в "
-                           f"прошлом запросе: {past}."),
-        ("repeat_operation", "Реплика не просит сделать с этими числами что-то другое, нужно то "
-                             f"же действие, что в прошлом запросе: {past}."),
+    return past
+
+
+def _same_subject(past: str) -> ReferenceCheck:
+    return ReferenceCheck(
+        "repeat_subject", "binary",
+        "Реплика не называет новой строки или показателя, нужны те же, что в прошлом запросе: "
+        f"{past}.",
+    )
+
+
+def same_subject_checks(ctx: dict[str, Any]) -> tuple[ReferenceCheck, ...]:
+    """Слова реплики, которых код не знает («по шагам», «подробнее»): тот ли это предмет и не
+    меняет ли реплика период, действие или лист (их код мог не узнать). Нужны оба «да»."""
+    past = _past_request(ctx)
+    return (_same_subject(past), ReferenceCheck(
+        "repeat_request", "binary",
+        "Реплика не меняет период, действие или лист прошлого запроса, а только просит показать "
+        f"его ответ иначе (подробнее, по шагам): {past}.",
     ))
+
+
+def repeat_checks(ctx: dict[str, Any], periods: list[str]) -> tuple[ReferenceCheck, ...]:
+    """Три простых утверждения вместо одного составного: нужны все."""
+    past = _past_request(ctx)
+    return (
+        ReferenceCheck(
+            "repeat", "binary",
+            "Пользователь просит выполнить прошлый запрос ещё раз, но за период "
+            f"{', '.join(periods)}. Прошлый запрос: {past}.",
+        ),
+        _same_subject(past),
+        ReferenceCheck(
+            "repeat_operation", "binary",
+            "Реплика не просит сделать с этими числами что-то другое, нужно то же действие, что "
+            f"в прошлом запросе: {past}.",
+        ),
+    )
 
 
 def repeat_roles(kinds: list[str], names: dict[str, str]) -> RolePlan | None:
