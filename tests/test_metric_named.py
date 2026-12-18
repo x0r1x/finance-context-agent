@@ -439,6 +439,28 @@ async def test_a_dropped_metric_reaches_the_answer_as_not_named(
     assert "then_unanswered:compare" in snap.values["gaps"]
 
 
+async def test_the_answer_after_a_menu_says_the_comparison_was_not_made() -> None:
+    """Меню «строка или раздел» не стирает то, что человек просил сравнение."""
+    ranker = (
+        FakeRanker()
+        .push("books", BOOKS)
+        .push_route("compare", metric="dscr")
+        .push_answers(_named(0.1))
+    )
+    parser = _revenue_book()
+    row = parser.rows["job-1"][0]
+    parser.rows["job-1"].append({
+        **row, "row_key": "head", "kind": "abstract", "axis_ids": [], "label_path": [],
+    })
+    model = ScriptedModel().push_text("Revenue").push_text("Revenue")
+    graph = _graph(ranker, model=model, fas=_fas(), parser=parser)
+    snap = await _ask(graph, "Сравни Revenue за 2028 и 2029")
+    assert snap.values["ask"]["slot"] == "phrase_role"
+    snap = await _reply(graph, "1")
+    assert "Сравнение не сделал" in snap.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
+
+
 # --- сбой ответа CLM -------------------------------------------------------------------------
 
 

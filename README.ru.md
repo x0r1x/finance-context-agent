@@ -186,6 +186,14 @@ scripts/stack-smoke.sh path/to/book.xlsx
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml down
 ```
 
+Чат Open WebUI лежит в отдельном файле, поэтому команда выше поднимает только три сервиса и их хранилища. Чтобы добавить чат, передайте третий файл:
+
+```bash
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.override.yml -f deploy/docker-compose.openwebui.yml up -d --build --wait
+```
+
+Он открывается на `http://127.0.0.1:3000` (порт — `OPEN_WEBUI_HOST_PORT`, по умолчанию 3000) без входа: все, кто его открыл, — один пользователь с общими книгами. Чтобы агент его принял, задайте в `.env` `CLIENT_KEY_OPENWEBUI=local` (другой ключ передайте и Compose: `--env-file .env`). Чтобы прикреплять книги в чате, создайте ключ в Open WebUI (Настройки → Аккаунт → Ключи API), впишите его в `OPENWEBUI_API_KEY` и повторите команду. Чтобы остановить всё, передайте те же три файла в `down`. Образ закреплён по digest на сборке, проверенной с агентом: Open WebUI 0.14.0 (`main-slim` от 07.12.2026); чтобы обновить, проверьте чат с книгой и замените digest.
+
 `stack-smoke.sh` проверяет готовность трёх сервисов. С путём к `.xlsx` он ещё загружает книгу в парсер, ждёт задачу, загружает её в сервис анализа, печатает одну строку со сводкой книги и печатает `GET /v1/models` агента. `SMOKE_TIMEOUT_SEC` (по умолчанию 300) ограничивает каждое ожидание. Задача должна закончиться как `succeeded`; сервис анализа не загружает `degraded`.
 
 Без банковских моделей можно включить профиль `local-models`: сервис `clm` эмулирует модель выбора CLM поверх Ollama на хосте (по умолчанию `gpt-oss:20b`; это заглушка для разработки, не банковский CLM). Сервис `clm` читает `.env` этого репозитория (`OLLAMA_BASE_URL`, `CLM_EMULATOR_*`; см. `.env.example`; `OLLAMA_BASE_URL` — адрес для контейнера, `host.docker.internal`); подробности в `deploy/clm-emulator/README.md`. Сервис анализа сопоставляет строки, только если задана модель embedding или rerank; подойдёт `bge-m3` в Ollama (`ollama pull bge-m3`). Первый запрос к холодной модели ждёт, пока Ollama загрузит её с диска: у `gpt-oss:20b` это заняло 84–163 с. Агент по умолчанию ждёт 60 с (`LLM_TIMEOUT_SEC`, `RANKER_TIMEOUT_SEC`), сервис анализа — ещё меньше (embed 2 с, CLM 10 с). Если клиент отключился раньше, Ollama прерывает загрузку, и следующий запрос начинает её заново. Поэтому примеры ниже поднимают таймауты.

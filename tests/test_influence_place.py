@@ -153,3 +153,50 @@ async def test_a_vanished_choice_is_asked_again_not_replaced_by_its_neighbour() 
     snap = await _reply(graph, "2")
     assert _traced(parser) == []
     assert "больше нет" in snap.values["draft"] and not snap.values["satisfactory"]
+
+
+@pytest.mark.parametrize("subject", ["Fees", "комиссии банка"])
+async def test_a_subject_missing_from_the_book_is_not_replaced_by_the_section(subject) -> None:
+    """Строка названа не как в книге («Fees, total»): строка-тёзка раздела её не подменяет."""
+    parser = _book(
+        _header("Sweep plan", "Model"),
+        _fact("Model|95|Model!r1", "Sweep", "Model", "Sweep plan"),
+        _fact(INSIDE, "Fees, total", "Model", "Sweep plan"),
+    )
+    graph = _off(parser)
+    snap = await _ask(graph, f"На что влияет {subject} в разделе «Sweep plan» на листе Model?")
+    assert parser.trace_calls == [], snap.values["draft"]
+    assert "Fees, total" in snap.values["user_question"]
+    await _reply(graph, "Fees, total")
+    assert _traced(parser) == [(INSIDE, "dependents")]
+
+
+@pytest.mark.parametrize("section", ["Sweep", "Sweep plan"])
+async def test_a_row_named_like_its_section_is_still_the_subject(section) -> None:
+    parser = _book(
+        _header(section, "Model"), _fact("Model|95|Model!r1", "Sweep", "Model", section),
+        _fact(INSIDE, "Fees", "Model", section),
+    )
+    await _ask(_off(parser), f"На что влияет Sweep в разделе «{section}» на листе Model?")
+    assert _traced(parser) == [("Model|95|Model!r1", "dependents")]
+
+
+@pytest.mark.parametrize(("label", "section"), [
+    ("EBITDA", "EBIT"), ("Taxation", "Tax"), (f"{LABEL} total", "Sweep"),
+])
+async def test_the_section_name_is_cut_only_as_a_whole_word_outside_the_subject(label, section):
+    # Имя раздела вырезается целым словом и не внутри подписи предмета: «EBIT» - не кусок «EBITDA».
+    parser = _book(_header(section, "Model"), _fact(INSIDE, label, "Model", section))
+    await _ask(_off(parser), f"На что влияет {label} в разделе «{section}» на листе Model?")
+    assert _traced(parser) == [(INSIDE, "dependents")]
+
+
+async def test_a_section_places_its_own_row_and_keeps_the_other_subject() -> None:
+    # Раздел выбирает место одной подписи; другая названная строка не выбрасывается.
+    parser = _book(_header("Sweep plan", "Model"), _fact(INSIDE, "Fees", "Model", "Sweep plan"))
+    snap = await _ask(
+        _off(parser), "На что влияет Fees и Optional prepayment в разделе «Sweep plan»?",
+    )
+    assert parser.trace_calls == [], snap.values["draft"]
+    assert "Optional prepayment" in snap.values["user_question"]
+    assert "Fees" in snap.values["user_question"]

@@ -143,6 +143,13 @@ def extremum_window(question: str, labels: Iterable[str] = ()) -> str:
     return "year" if not invalid and len(set(years)) > 1 else ""
 
 
+def sides_question(question: str, labels: Iterable[str] = ()) -> str:
+    """Текст для сторон сравнения (``compared_pair``): как ``period_question``, но даты конца года
+    («на 31.12.2026») остаются - они тоже сторона, а не только ось."""
+    text = _masked_period_question(without_sheet_names(question), labels)
+    return normalize_quarter_lists(blank_excluded(text))[0]
+
+
 def _masked_period_question(question: str, labels: Iterable[str]) -> str:
     return _canonical_question(question, labels)[1]
 

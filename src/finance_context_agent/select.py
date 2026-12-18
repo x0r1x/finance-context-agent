@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import unicodedata
+from collections.abc import Callable
 from typing import Any, Literal
 
 from finance_context_agent.intake import EXCEL_EXTENSIONS
@@ -256,37 +257,128 @@ def rows_for_phrase(
     return _unique(rows, [row for size, row in found if size == top])
 
 
+# Дробь - до трёх цифр целой части и до двух после знака: «2411,2412» - два номера, а не дробь.
+_TOKEN = re.compile(r"(?<!\d)\d{1,3}[.,]\d{1,2}(?!\d)|\w+")
+_NUMBER = re.compile(r"\d{1,3}[.,]\d{1,2}|\d+")
+
+
+def _tokens(text: str) -> list[str]:
+    """Слова подписи и вопроса; дробь «1,5» - одно слово, а не «1» и «5»."""
+    return _TOKEN.findall(text)
+
+
+def _same_word(word: str, own: str) -> bool:
+    if re.search(r"\d", word + own):
+        return word == own  # «2412» и «2411» - разные имена, а не окончания
+    # Общая основа учитывает оба слова: «долг» - не начало «долгосрочный», а «долгосрочного» и
+    # «долгосрочный» - одно слово (окончание до трёх букв).
+    common = len(os.path.commonprefix([word, own]))
+    return word == own or common >= max(
+        3, min(len(word), len(own)) - 2, max(len(word), len(own)) - 3,
+    )
+
+
+def _places(words: list[str], own: list[str], same: Callable[[str, str], bool]) -> list[range]:
+    """Где слова подписи стоят в вопросе подряд."""
+    return [
+        range(at, at + len(own)) for at in range(len(words) - len(own) + 1)
+        if own and all(map(same, words[at:at + len(own)], own))
+    ]
+
+
+def _label_words(row: dict[str, Any]) -> list[str]:
+    return _tokens(_label_core(str(row.get("label") or "")))
+
+
+def _exact_places(
+    words: list[str], named: list[dict[str, Any]],
+    same: Callable[[str, str], bool] = str.__eq__,
+) -> list[tuple[range, list[str]]]:
+    """Места подписей, названных дословно (или ``same``); место внутри более длинной подписи не
+    считается."""
+    taken: list[tuple[range, list[str]]] = []
+    for own in sorted({tuple(_label_words(row)) for row in named}, key=len, reverse=True):
+        taken += [
+            (place, list(own)) for place in _places(words, list(own), same)
+            if not any(set(place) & set(other) for other, _ in taken)
+        ]
+    return taken
+
+
 def rows_in_other_case(
     question: str, rows: list[dict[str, Any]], named: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Строки, чью подпись вопрос склоняет («чистую прибыль»), рядом с названными дословно.
+    """Строки, чью подпись вопрос склоняет («чистую прибыль»), кроме названных дословно (``named``).
 
-    Только кандидаты: слова подписи идут подряд и отличаются окончанием, решает вызывающий.
+    Только кандидаты: слова подписи идут подряд и отличаются окончанием, решает вызывающий. Длинная
+    подпись побеждает вложенную и тогда, когда вложенная стоит в вопросе дословно: «прибыль»
+    внутри «чистую прибыль» - не отдельная строка (``rows_inside``).
     """
-    text = _plain(question)
-    for label in sorted({_label_core(str(row.get("label") or "")) for row in named}, key=len)[::-1]:
-        text = re.sub(rf"(?<!\w){re.escape(label)}(?!\w)", " | ", text) if label else text
-    words = re.findall(r"\w+|\|", text)
-
-    def same(word: str, own: str) -> bool:
-        if re.search(r"\d", word + own):
-            return word == own  # «2412» и «2411» - разные имена, а не окончания
-        common = len(os.path.commonprefix([word, own]))
-        return word == own or common >= max(3, min(len(word), len(own)) - 2)
-
-    found: list[tuple[range, dict[str, Any]]] = []
-    for row in rows:
-        own = re.findall(r"\w+", _label_core(str(row.get("label") or "")))
-        if not own or row.get("hidden") is True or not _value_row(row):
-            continue
-        found += [
-            (range(at, at + len(own)), row) for at in range(len(words) - len(own) + 1)
-            if all(map(same, words[at:at + len(own)], own))
-        ]
+    words = _tokens(_plain(question))
+    exact = [place for place, _ in _exact_places(words, named)]
+    found = [
+        (place, row) for row in rows
+        if row.get("hidden") is not True and _value_row(row)
+        for place in _places(words, _label_words(row), _same_word)
+        if all(
+            not set(place) & set(other) or set(other) < set(place) for other in exact
+        )
+    ]
     return _unique(rows, [
         row for place, row in found
         if not any(len(other) > len(place) and set(place) <= set(other) for other, _ in found)
     ])
+
+
+def rows_inside(
+    question: str, named: list[dict[str, Any]], label: str
+) -> list[dict[str, Any]]:
+    """Названные строки, чья подпись стоит в вопросе только внутри склонённой подписи ``label``."""
+    words = _tokens(_plain(question))
+    outer = _places(words, _label_words({"label": label}), _same_word)
+    inside: dict[tuple[str, ...], bool] = {}
+    # Строка, выбранная по смыслу, может стоять в вопросе в другом падеже («наценку»).
+    for place, own in _exact_places(words, named, _same_word):
+        within = any(set(place) < set(other) for other in outer)
+        inside[tuple(own)] = inside.get(tuple(own), True) and within
+    return [row for row in named if inside.get(tuple(_label_words(row)))]
+
+
+def numbers_absent(question: str, rows: list[dict[str, Any]]) -> list[str]:
+    """«Транш 2412», когда в книге есть только «Транш 2411»: имя названо, а такой строки нет.
+
+    Совпали все слова подписи, кроме номера, и место не занято другой подписью книги. Год и доля
+    года - период вопроса, а не имя.
+    """
+    words = _tokens(_plain(question))
+    labels = [(row, own) for row in rows if (own := _label_words(row))]
+    numbered = [
+        (row, own) for row, own in labels
+        if len(own) > 1 and any(word.isdigit() for word in own)
+        and not all(word.isdigit() for word in own)
+    ]
+
+    def alike(word: str, own: str) -> bool:
+        if _NUMBER.fullmatch(word) and own.isdigit():
+            return not re.fullmatch(r"(?:19|20)\d{2}", word)
+        return _same_word(word, own)
+
+    absent: dict[str, None] = {}
+    for row, own in numbered:
+        for place in _places(words, own, alike):
+            asked = words[place.start:place.stop]
+            if any(
+                set(place) & set(other)
+                for _row, known in labels for other in _places(words, known, _same_word)
+                if len(known) >= len(own)
+            ) or re.search(r"(?<!\w)(?:квартал|кв|полугоди|месяц|мес|год|лет)", " ".join(asked)):
+                continue
+            shown = _tokens(str(row.get("label") or ""))
+            absent[" ".join(
+                word if _NUMBER.fullmatch(word) else own_word
+                for word, own_word in zip(asked, shown, strict=False)
+            )] = None
+    return list(absent)
 
 
 def rows_labeled(rows: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from finance_context_agent.clients.ranker import Choice
-from finance_context_agent.graph import _subject_labels
+from finance_context_agent.graph import _parse_pick, _subject_labels
 from finance_context_agent.routing import (
     choice_ask,
     choice_text,
@@ -358,3 +358,13 @@ async def test_a_chosen_place_holds_for_the_next_question_until_a_sheet_is_named
     snap = await _ask(graph, f"{LABEL} {then}")
     assert not snap.values["ask"], snap.values["user_question"]
     assert f"| 2023 | {value} |" in snap.values["draft"], snap.values["draft"]
+
+
+def test_an_option_beyond_the_menu_can_be_named_but_not_numbered() -> None:
+    options = [{"value": row, "label": row} for row in ROWS]
+    choice = choice_ask("influence_row", options, cap=2)
+    place = row_place_ask("Tax", [("Annex", ""), ("Memo", ""), ("Model", "Notes")], cap=2)
+    for ask, hidden in ((choice, ROWS[2]), (place, "лист Model, раздел Notes")):
+        assert len(ask["options"]) == 2 and ask["more"] == 1
+        assert _parse_pick(hidden, ask)["option"]["label"] == hidden
+        assert _parse_pick("3", ask) is None

@@ -14,7 +14,14 @@ from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
-from tests.fakes import FakeFas, FakeParser, FakeRanker, ScriptedModel, catalog_row
+from tests.fakes import (
+    FakeFas,
+    FakeParser,
+    FakeRanker,
+    ScriptedModel,
+    catalog_row,
+    cells_from_citations,
+)
 
 A, B, C, D, E, F = "job-1", "job-2", "job-3", "job-4", "job-5", "job-6"
 NAMES = {
@@ -131,6 +138,7 @@ def _graph(
                 "status": (status or {}).get(job_id, "succeeded"),
             }
         )
+    cells_from_citations(parser, fas, [*(jobs or NAMES)])
     registry = MemoryBookRegistry({OWNER: list(mine), "openwebui:u2": ["job-9"]})
     return build_graph(
         parser,
