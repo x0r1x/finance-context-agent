@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import Field, ValidationInfo, field_validator, model_validator
@@ -237,6 +237,11 @@ class Settings(BaseSettings):
     # Путь вопроса выбирает CLM (docs/architecture.md §8). Выключен: работают правила по словам.
     # Выключен по умолчанию: включаем по решению с лидом после замера «с роутером и без»
     # на новой контрольной части (docs/roadmap.md, фаза 6, проверка).
+    agent_engine: Literal["legacy", "v2"] = "legacy"
+    v2_tool_mode: Literal["native", "json"] = "native"
+    v2_model_calls: int = Field(default=8, ge=1, le=16)
+    v2_research_calls: int = Field(default=16, ge=1, le=32)
+    v2_suspended: bool = False
     router_enabled: bool = False
     # Ключи клиентов чата. Пустой ключ клиента не принимается.
     client_key_openwebui: str = ""

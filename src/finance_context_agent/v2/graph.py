@@ -1,0 +1,468 @@
+"""A second, independently checkpointed graph. Agent proposes; Python authorizes and renders."""
+
+from __future__ import annotations
+
+import asyncio
+
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
+from pydantic import ValidationError
+
+from finance_context_agent.clients.fas import FasError
+from finance_context_agent.clients.llm import ModelError
+from finance_context_agent.clients.parser import ParserError
+from finance_context_agent.pending_op import BOOK_READY, remove_book_build
+from finance_context_agent.v2.books import allowed, books
+from finance_context_agent.v2.prompts import SYSTEM
+from finance_context_agent.v2.protocol import decode, exchange, finish_output, render
+from finance_context_agent.v2.runtime import Finish, ToolContext, canonical, configured_tools, token
+from finance_context_agent.v2.state import State
+from finance_context_agent.v2.verify import assert_explicit_period, check_meaning
+
+_UPSTREAM = (ModelError, FasError, ParserError, TimeoutError)
+
+
+def _handles(data):
+    """Model-visible bounded selections from the previous turn, not previous evidence IDs."""
+    items = []
+
+    def walk(value):
+        if len(items) >= 18:
+            return
+        if isinstance(value, list):
+            for child in value:
+                walk(child)
+        elif isinstance(value, dict):
+            hint = {
+                k: v
+                for k, v in value.items()
+                if (
+                    k
+                    in {
+                        "ref",
+                        "row_ref",
+                        "observation_ref",
+                        "book_ref",
+                        "report_ref",
+                        "view_ref",
+                        "execution_ref",
+                        "label",
+                        "sheet",
+                        "period_id",
+                    }
+                )
+                and isinstance(v, str)
+            }
+            if any(k.endswith("ref") for k in hint):
+                items.append(hint)
+            for sub in value.values():
+                if isinstance(sub, (list, dict)):
+                    walk(sub)
+
+    walk(data)
+    return items
+
+
+def _end(code):
+    # A partial fact from an unrelated intermediate action must not masquerade as the answer.
+    return {**finish_output([], ["v2:" + code]), "outcome": "check"}
+
+
+def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None, tools=None):
+    tools = configured_tools() if tools is None else tools
+    wire = settings.v2_tool_mode
+    specs = tools.schemas()
+
+    def context(s, cfg):
+        identity = cfg["configurable"]
+        action = s.get("call") or {}
+        key = token(
+            "act_",
+            identity["thread_id"],
+            s["turn_id"],
+            s.get("job_id", ""),
+            action.get("name"),
+            action.get("args"),
+        )
+        question = s["question"]
+        if s.get("clarification"):
+            question += "\n" + s["clarification"]
+        return ToolContext(
+            parser,
+            registry,
+            fas,
+            settings,
+            identity["client"],
+            identity["user_id"],
+            identity["thread_id"],
+            s.get("job_id", ""),
+            dict(s.get("memory") or {}),
+            question,
+            s["turn_id"],
+            action.get("id", ""),
+            key,
+        )
+
+    async def prepare(s: State, config: RunnableConfig):
+        ctx = context(s, config)
+        mem = ctx.state
+        build = s.get("pending_op", {})
+        if build.get("kind") == "book_build":
+            waiting_job = build.get("job_id")
+            if waiting_job not in await allowed(ctx):
+                return {**_end("book_not_available"), "memory": {}, "facts": {}}
+            status = s.get("pending_view", {}).get("status")
+            if status not in BOOK_READY:
+                terminal = status in {"failed", "cancelled", "expired", "not_found"}
+                return {
+                    **_end("parse_failed" if terminal else "parse_pending"),
+                    "draft": "Разбор книги не завершён; значения пока не подтверждены.",
+                    "pending_op": remove_book_build(build, waiting_job) if terminal else build,
+                }
+            updated = remove_book_build(build, waiting_job)
+            # An upload with several books must not choose the first without confirmation.
+            if updated or (ctx.job_id and ctx.job_id != waiting_job):
+                return {
+                    **_end("choose_an_available_book"),
+                    "pending_op": updated,
+                    "draft": "Уточните, какую книгу открыть.",
+                }
+            ctx.job_id = waiting_job
+        if ctx.job_id and ctx.job_id not in await allowed(ctx):
+            return {**_end("book_not_available"), "memory": {}, "facts": {}, "transcript": []}
+        if ctx.job_id and mem.get("active_job") != ctx.job_id:
+            mem = {"active_job": ctx.job_id}
+        focus = {
+            "open_book": bool(ctx.job_id),
+            "previous": mem.get("focus", []),
+            "issued_references": mem.get("handles", []),
+        }
+        if not ctx.job_id:
+            focus["instructions"] = "Use list_books if the user refers to a workbook."
+        system = (
+            SYSTEM
+            if wire == "native"
+            else SYSTEM
+            + (
+                '\nОтвет: JSON {"name":"tool","arguments":{…}} без разметки. Действия: '
+                + canonical(specs)
+            )
+        )
+        messages = [
+            {"role": "system", "content": system},
+            {
+                "role": "user",
+                "content": canonical({"question": s["question"], "confirmed_focus": focus}),
+            },
+        ]
+        pending = bool((mem.get("fas_v2") or {}).get("pending"))
+        dest = "poll" if pending and tools.resume else "agent"
+        if settings.v2_suspended and not pending:
+            return {**_end("engine_suspended"), "facts": {}, "transcript": [], "memory": mem}
+        return {
+            "engine": "v2",
+            "schema_version": 2,
+            "job_id": ctx.job_id,
+            "pending_op": {} if build.get("kind") == "book_build" else build,
+            "memory": mem,
+            "budget": 0,
+            "repairs": 0,
+            "facts": {},
+            "seen": [],
+            "transcript": messages,
+            "draft": "",
+            "gaps": [],
+            "citations": [],
+            "user_question": "",
+            "satisfactory": False,
+            "call": {},
+            "steps": [],
+            "outcome": dest,
+        }
+
+    def retry(s, code, messages=None):
+        count = s.get("repairs", 0) + 1
+        if count > 2:
+            return {**_end("repair_limit"), "repairs": count}
+        history = (
+            messages
+            if messages is not None
+            else [
+                *s["transcript"],
+                {"role": "user", "content": canonical({"status": "invalid", "code": code})},
+            ]
+        )
+        return {"repairs": count, "transcript": history, "outcome": "agent"}
+
+    async def agent(s: State, config: RunnableConfig):
+        limit = (
+            settings.v2_research_calls
+            if s.get("memory", {}).get("fas_v2")
+            else settings.v2_model_calls
+        )
+        if s["budget"] >= limit:
+            return _end("model_budget")
+        seq = s["budget"] + 1
+        try:
+            async with asyncio.timeout_at(config["configurable"].get("v2_deadline")):
+                response = await model.complete(
+                    messages=s["transcript"], tools=specs if wire == "native" else None
+                )
+            call = decode(response, wire, seq)
+        except _UPSTREAM:
+            return {**_end("gateway_unavailable"), "budget": seq}
+        except (TypeError, KeyError, ValueError):
+            return {**retry(s, "invalid_action"), "budget": seq}
+        return {"budget": seq, "call": call, "outcome": "execute"}
+
+    def result_fields(s, out, key):
+        status = out.get("status")
+        if status not in (
+            "ok",
+            "partial",
+            "ambiguous",
+            "missing",
+            "pending",
+            "invalid",
+            "unavailable",
+        ):
+            raise ValueError("invalid_adapter_status")
+        facts = dict(s["facts"])
+        ids = []
+        for index, f in enumerate((out.get("facts") or [])[:48]):
+            if not isinstance(f.get("text"), str) or not f["text"]:
+                continue
+            fid = token("fact_", s["turn_id"], key, index)
+            facts[fid] = {**f, "partial": status != "ok"}
+            ids.append(fid)
+        data = {
+            "status": status,
+            "data": out.get("data"),
+            "missing": out.get("missing", []),
+            "fact_refs": ids,
+            "facts": [{"ref": i, "text": facts[i]["text"][:640]} for i in ids],
+        }
+        if len(canonical(data)) > 20000:
+            data = {"status": "partial", "missing": ["narrow_the_request"], "fact_refs": []}
+            facts = dict(s["facts"])
+        return facts, data
+
+    async def execute(s: State, config: RunnableConfig):
+        call = s["call"]
+        name = call["name"]
+
+        def invalid(code):
+            return retry(
+                s,
+                code,
+                [*s["transcript"], *exchange(call, {"status": "invalid", "code": code}, wire)],
+            )
+
+        if name not in tools.specs:
+            return invalid("unknown_action")
+        try:
+            args = tools.specs[name][0].model_validate(call["args"], strict=True)
+        except ValidationError:
+            return invalid("arguments_do_not_match_schema")
+        ctx = context(s, config)
+        if ctx.job_id and ctx.job_id not in await allowed(ctx):
+            return _end("book_not_available")
+        if settings.v2_suspended:
+            return _end("engine_suspended")
+        if name == "finish":
+            parts = Finish.model_validate(call["args"])
+            try:
+                render(parts, s["question"], s["facts"])
+                assert_explicit_period(parts, s["facts"])
+            except ValueError as exc:
+                return invalid(str(exc))
+            return {"outcome": "verify"}
+        if name == "clarify":
+            return {"user_question": args.question, "outcome": "ask_user"}
+        return await execute_tool(s, ctx, args, call, invalid)
+
+    async def verify(s: State, config: RunnableConfig):
+        ctx = context(s, config)
+        if ctx.job_id and ctx.job_id not in await allowed(ctx):
+            return _end("book_not_available")
+        if settings.v2_suspended:
+            return _end("engine_suspended")
+        parts = Finish.model_validate(s["call"]["args"])
+        final = render(parts, s["question"], s["facts"])
+        limit = settings.v2_research_calls if ctx.state.get("fas_v2") else settings.v2_model_calls
+        if s["budget"] >= limit:
+            return _end("model_budget")
+        try:
+            async with asyncio.timeout_at(config["configurable"].get("v2_deadline")):
+                good = await check_meaning(
+                    model,
+                    wire,
+                    s["question"],
+                    s["clarification"],
+                    parts,
+                    s["facts"],
+                    s["budget"] + 1,
+                )
+        except _UPSTREAM + (TypeError, ValueError, KeyError):
+            good = False
+        if not good:
+            messages = [
+                *s["transcript"],
+                *exchange(
+                    s["call"],
+                    {"status": "invalid", "code": "question_and_proof_do_not_match"},
+                    wire,
+                ),
+            ]
+            return {**retry(s, "meaning_unverified", messages), "budget": s["budget"] + 1}
+        focus = list(ctx.state.get("focus", []))
+        if final["satisfactory"]:
+            # Keep only a compact, grounded result (no client-supplied history).
+            focus = [
+                *focus[-3:],
+                {
+                    "question": s["question"][:1400],
+                    "answer": final["draft"][:2000],
+                    "refs": list(s["facts"])[-8:],
+                },
+            ]
+        memory = {**ctx.state, "focus": focus}
+        if tools.pin_findings is not None:
+            refs = dict.fromkeys(r for p in parts.parts for r in p.refs)
+            memory = tools.pin_findings(memory, [s["facts"][r] for r in refs])
+        return {**final, "memory": memory, "outcome": "check", "budget": s["budget"] + 1}
+
+    async def execute_tool(s, ctx, args, call, invalid):
+        name = call["name"]
+        key = token("step_", ctx.job_id, ctx.state.get("fcb_etag"), name, args.model_dump())
+        if key in s["seen"]:
+            return invalid("already_executed_use_returned_references")
+        try:
+            if name in ("list_books", "open_book"):
+                out = await books(ctx, name, args.model_dump())
+            elif not ctx.job_id:
+                out = {"status": "missing", "missing": ["open_a_book_first"]}
+            else:
+                out = await tools.handlers[name](name, args.model_dump(), ctx)
+        except _UPSTREAM:
+            out = {"status": "unavailable", "missing": ["upstream_unavailable"]}
+        # Only the server's book adapter can change the active book.
+        swapped = (
+            name == "open_book"
+            and out.get("selected_job")
+            and (
+                out["selected_job"] != ctx.job_id
+                or out.get("state", {}).get("fcb_etag") != ctx.state.get("fcb_etag")
+            )
+        )
+        base = {**s, "facts": {}} if swapped else s
+        facts, public = result_fields(base, out, key)
+        mem = dict(out.get("state", ctx.state))
+        if out["status"] in {"ok", "partial", "ambiguous"}:
+            mem["handles"] = [
+                *mem.get("handles", [])[-5:],
+                {"action": name, "issued": _handles(public["data"] if "data" in public else {})},
+            ]
+        update = {
+            "memory": mem,
+            "facts": facts,
+            "steps": [*s["steps"], name],
+            "transcript": [*s["transcript"], *exchange(call, public, wire)],
+            "seen": [*([] if swapped else s["seen"]), key]
+            if out["status"] in {"ok", "pending"}
+            else s["seen"],
+            "outcome": "agent",
+        }
+        if name == "open_book" and out.get("selected_job"):
+            update["job_id"] = out["selected_job"]
+        if out["status"] == "invalid":
+            return {**update, **retry(s, "invalid", update["transcript"])}
+        if out["status"] == "pending":
+            update["outcome"] = "poll"
+        return update
+
+    async def poll(s: State, config: RunnableConfig):
+        ctx = context(s, config)
+        if not ctx.job_id or ctx.job_id not in await allowed(ctx):
+            return _end("book_not_available")
+        pending_before = (ctx.state.get("fas_v2") or {}).get("pending") or {}
+        if settings.v2_suspended and pending_before.get("phase") == "submit":
+            return _end("new_operations_suspended")
+        try:
+            out = await tools.resume(ctx) if tools.resume else None
+        except _UPSTREAM:
+            return _end("operation_unavailable")
+        if not out:
+            return _end("operation_not_available")
+        facts, public = result_fields(s, out, "poll")
+        mem = out.get("state", ctx.state)
+        # One reconciliation step per node, durably persisted before repeating.
+        pending = mem.get("fas_v2", {}).get("pending") or {}
+        n = s.get("steps", []).count("operation_status")
+        result = {"memory": mem, "facts": facts, "steps": [*s["steps"], "operation_status"]}
+        if out["status"] == "pending":
+            if (
+                n < 3
+                and "operation_running" not in public.get("missing", [])
+                and pending != (ctx.state.get("fas_v2", {}).get("pending") or {})
+            ):
+                return {**result, "outcome": "poll"}
+            return {
+                **result,
+                "draft": "Результат ещё не подтверждён. Состояние запроса сохранено.",
+                "gaps": ["v2:operation_pending"],
+                "satisfactory": False,
+                "outcome": "check",
+            }
+        if settings.v2_suspended or not s["question"].strip():
+            if tools.pin_findings is not None:
+                result["memory"] = tools.pin_findings(mem, list(facts.values()))
+            return {
+                **result,
+                **finish_output(
+                    list(facts.values()),
+                    [] if out["status"] == "ok" else ["v2:operation_incomplete"],
+                ),
+                "outcome": "check",
+            }
+        return {
+            **result,
+            "transcript": [
+                *s["transcript"],
+                {"role": "user", "content": canonical({"operation_result": public})},
+            ],
+            "outcome": "agent",
+        }
+
+    def ask_user(s: State):
+        answer = interrupt(s["user_question"])
+        if not isinstance(answer, str):
+            return _end("invalid_clarification")
+        history = [
+            *s["transcript"],
+            {"role": "assistant", "content": s["user_question"]},
+            {"role": "user", "content": answer[:4096]},
+        ]
+        return {"clarification": answer[:4096], "transcript": history, "outcome": "agent"}
+
+    graph = StateGraph(State)
+    for name, fn in (
+        ("prepare", prepare),
+        ("agent", agent),
+        ("execute", execute),
+        ("poll", poll),
+        ("verify", verify),
+        ("ask_user", ask_user),
+    ):
+        graph.add_node(name, fn)
+    graph.add_node("check", lambda s: {})
+    graph.add_edge(START, "prepare")
+    for node in ("prepare", "agent", "execute", "poll", "ask_user", "verify"):
+        graph.add_conditional_edges(
+            node,
+            lambda s: s["outcome"],
+            {d: d for d in ("agent", "execute", "poll", "ask_user", "verify", "check")},
+        )
+    graph.add_edge("check", END)
+    return graph.compile(checkpointer=checkpointer)

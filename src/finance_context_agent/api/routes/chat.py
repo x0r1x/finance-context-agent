@@ -65,6 +65,8 @@ from finance_context_agent.session import (
     render_completion,
 )
 from finance_context_agent.turn import run_config
+from finance_context_agent.v2.session import build_input as v2_input
+from finance_context_agent.v2.session import select as select_engine
 
 router = APIRouter()
 logger = logging.getLogger("finance_context_agent.api")
@@ -231,6 +233,7 @@ async def _run(
                 if not stream:
                     return await _run_locked(
                         request, identity=identity, chat_id=chat_id, thread_key=thread_key,
+                        deadline=deadline,
                         job_id=job_id, text=text, derived=derived, follow_up=follow_up,
                         stream=stream, history=history, attachments=attachments,
                     )
@@ -283,7 +286,9 @@ async def _produce(
         budget = asyncio.timeout_at(deadline)
         try:
             async with budget:
-                result = await _run_locked(request, thread_key=thread_key, **kwargs)
+                result = await _run_locked(
+                    request, thread_key=thread_key, deadline=deadline, **kwargs,
+                )
         except TimeoutError as exc:
             if budget.expired():
                 logger.warning("chat turn deadline exceeded")
@@ -444,6 +449,7 @@ async def _run_locked(
     identity: Identity,
     chat_id: str,
     thread_key: str,
+    deadline: float,
     job_id: str | None,
     text: str,
     derived: bool,
@@ -459,14 +465,23 @@ async def _run_locked(
         client=identity.client,
         user_id=identity.user_id,
     )
-    graph = request.app.state.graph
+    engine, graph, config = await select_engine(request.app.state, config)
+    is_v2 = engine == "v2"
+    if is_v2:
+        config["configurable"]["v2_deadline"] = deadline - min(1.0, settings.lock_ttl_sec / 20)
     completion: dict[str, Any] | None = None
     existing_op: dict[str, Any] = {}
     taken: _Taken | None = None
     if attachments or text.strip() == "":
         peeked = await graph.aget_state(config)
         existing_op = dict((getattr(peeked, "values", None) or {}).get("pending_op") or {})
-        if not attachments and not existing_op:
+        values = getattr(peeked, "values", None) or {}
+        has_pending_analysis = is_v2 and (
+            (values.get("memory") or {}).get("fas_v2", {}).get("pending")
+        )
+        if has_pending_analysis and attachments:
+            return error(409, "finish_pending_analysis_before_upload")
+        if not attachments and not existing_op and not has_pending_analysis:
             return error(400, "user_message_required")
     if attachments:
         async def remember_builds(builds: dict[str, Any]) -> None:
@@ -477,6 +492,7 @@ async def _run_locked(
         taken = await _take_files(
             request, identity, attachments, existing_op,
             remember=remember_builds if stream else None, question=text,
+            require_owner=is_v2,
         )
         if taken.ready and taken.job_id:
             await _bind_book(graph, config, taken.job_id, taken.book_name)
@@ -514,7 +530,11 @@ async def _run_locked(
             if taken.warnings:
                 completion["warnings"] = list(taken.warnings)
             return _respond(completion, stream)
-    if job_id:
+    if job_id and is_v2:
+        owner = owner_key(identity.client, identity.user_id)
+        if job_id not in await request.app.state.registry.jobs(owner):
+            return error(403, "book_not_available")
+    elif job_id:
         # Книга пользователя попадает в реестр, как только он прислал её job_id.
         await request.app.state.registry.add(
             owner_key(identity.client, identity.user_id), job_id
@@ -531,6 +551,9 @@ async def _run_locked(
         if repeat_pause:
             ensure_same_job(snapshot, job_id)
         else:
+            if is_v2 and abandoned_turn(snapshot, text):
+                # Do not forget an accepted action. Reconcile its checkpoint first.
+                return error(409, "unfinished_turn_retry_previous_question")
             if abandoned_turn(snapshot, text):
                 # Оборванный ход закрываем, как при привязке книги.
                 # У check одно ребро в END.
@@ -538,7 +561,10 @@ async def _run_locked(
                     config, {"ask": {}, "user_question": ""}, as_node="check"
                 )
                 logger.info("turn abandoned: new question replaces the unfinished one")
-            payload = decide_input(snapshot, text, job_id, history)
+            payload = (
+                v2_input(snapshot, text, job_id, request.headers.get("idempotency-key"))
+                if is_v2 else decide_input(snapshot, text, job_id, history)
+            )
             if taken is not None and taken.warnings and isinstance(payload, dict):
                 payload["warnings"] = [
                     *list(payload.get("warnings") or []),
@@ -562,6 +588,9 @@ async def _run_locked(
     except JobMismatchError:
         return error(409, "job_mismatch")
     completion = render_completion(snapshot, thread_id=chat_id)
+    if is_v2:
+        # The legacy projection drops sheet, book, version, scale and scenario.
+        completion["citations"] = list((snapshot.values or {}).get("citations") or [])
     return _respond(completion, stream)
 
 
@@ -643,6 +672,7 @@ async def _take_files(
     *,
     remember: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     question: str = "",
+    require_owner: bool = False,
 ) -> _Taken:
     """Загрузить файлы в парсер и записать в реестр владельца.
 
@@ -681,7 +711,7 @@ async def _take_files(
             logger.warning(
                 "intake attachment unreadable name=%r problem=%r", item.filename, item.problem
             )
-        data, problem = await _bytes_of(request, item)
+        data, problem = await _bytes_of(request, item, owner=identity if require_owner else None)
         job: dict[str, Any] = {}
         if data is not None:
             try:
@@ -805,7 +835,9 @@ async def _take_files(
     )
 
 
-async def _bytes_of(request: Request, item: Attachment) -> tuple[bytes | None, str]:
+async def _bytes_of(
+    request: Request, item: Attachment, *, owner: Identity | None = None,
+) -> tuple[bytes | None, str]:
     """Байты файла или текст для пользователя. Сбои самого Open WebUI (5xx, сеть) всплывают."""
     if item.problem:
         return None, item.problem
@@ -818,7 +850,12 @@ async def _bytes_of(request: Request, item: Attachment) -> tuple[bytes | None, s
             f"Не могу получить файл {item.filename} из Open WebUI: приём файлов не настроен."
         )
     try:
-        # Владельца файла не сверяем: роли пока не делаем, служебный ключ видит любые файлы.
+        if owner is not None:
+            if owner.client != "openwebui" or not await openwebui.file_owned_by(
+                item.file_id or "", owner.user_id,
+            ):
+                return None, "Нет подтверждённого доступа к файлу Open WebUI."
+        # Legacy uses the existing service-key download contract.
         return await openwebui.file_content(item.file_id or ""), ""
     except OpenWebUIError as exc:
         if exc.status in (403, 404):

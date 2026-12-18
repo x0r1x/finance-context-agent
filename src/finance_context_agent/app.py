@@ -32,6 +32,7 @@ from finance_context_agent.request_id import (
     clear_request_id,
 )
 from finance_context_agent.settings import Settings
+from finance_context_agent.v2.graph import build_v2_graph
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +129,9 @@ async def lifespan(app: FastAPI):
             ranker=ranker,
             fas=fas,
         )
+        app.state.v2_graph = build_v2_graph(
+            parser, model, checkpointer, settings, registry=registry, fas=fas,
+        )
         app.state.registry = registry
         app.state.ranker = ranker
         app.state.fas = fas
@@ -152,6 +156,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     graph: Any = None,
+    v2_graph: Any = None,
     lock: Any = None,
     registry: Any = None,
     parser: Any = None,
@@ -162,6 +167,7 @@ def create_app(
     app.state.settings = settings or Settings()
     if graph is not None:
         app.state.graph = graph
+        app.state.v2_graph = v2_graph
         app.state.lock = lock
         app.state.registry = registry
         app.state.parser = parser

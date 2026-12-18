@@ -43,6 +43,22 @@ class OpenWebUIClient:
         if self._owns_client:
             await self._client.aclose()
 
+    async def file_owned_by(self, file_id: str, user_id: str) -> bool:
+        """Metadata-only check. Missing or ambiguous identity must not initiate a download."""
+        if not file_id or not user_id:
+            return False
+        url = f"{self._base}/api/v1/files/{quote(file_id, safe='')}"
+        response = await self._client.get(
+            url, headers={"Authorization": f"Bearer {self._key}"}, follow_redirects=False,
+        )
+        if response.status_code == 200:
+            meta = response.json()
+            return (isinstance(meta, dict) and meta.get("id") == file_id
+                    and meta.get("user_id") == user_id)
+        if response.status_code in (403, 404):
+            return False
+        raise OpenWebUIError(response.status_code)
+
     async def file_content(self, file_id: str) -> bytes:
         """Байты файла (``GET /api/v1/files/{id}/content``)."""
         url = f"{self._base}/api/v1/files/{quote(file_id, safe='')}/content"

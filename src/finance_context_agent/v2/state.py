@@ -1,0 +1,30 @@
+"""JSON-only LangGraph channels. Public session identity stays outside model arguments."""
+
+from typing import Any, TypedDict
+
+
+class State(TypedDict, total=False):
+    schema_version: int
+    engine: str
+    question: str
+    job_id: str
+    book_name: str
+    pending_op: dict
+    pending_view: dict
+    memory: dict
+    turn_id: str
+    transcript: list[dict[str, Any]]
+    facts: dict
+    seen: list
+    budget: int
+    repairs: int
+    call: dict
+    outcome: str
+    steps: list
+    user_question: str
+    draft: str
+    citations: list
+    satisfactory: bool
+    warnings: list
+    gaps: list
+    clarification: str

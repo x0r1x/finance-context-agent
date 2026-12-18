@@ -1,0 +1,53 @@
+"""Pin the engine using separate graph checkpoints while holding the shared dialogue lock."""
+
+from __future__ import annotations
+
+from hashlib import sha256
+from typing import Any
+from uuid import uuid4
+
+from langgraph.types import Command
+
+from finance_context_agent.session import ensure_same_job, interrupts_of, next_nodes
+
+
+async def select(app: Any, config: dict) -> tuple[str, Any, dict]:
+    legacy = app.graph
+    v2 = getattr(app, "v2_graph", None)
+    if v2 is None:
+        if app.settings.agent_engine != "legacy":
+            raise RuntimeError("v2 graph not configured")
+        return "legacy", legacy, config
+    vc = {
+        **config,
+        "configurable": {
+            **config["configurable"],
+            "thread_id": "v2_" + config["configurable"]["thread_id"],
+        },
+        "recursion_limit": 4 * max(app.settings.v2_research_calls, app.settings.v2_model_calls)
+        + 16,
+    }
+    old = await v2.aget_state(vc)
+    marker = (old.values or {}).get("engine")
+    if marker not in ("legacy", "v2", None):
+        raise RuntimeError("unsupported engine checkpoint")
+    if marker is None:
+        pre = await legacy.aget_state(config)
+        marker = "legacy" if pre.values or next_nodes(pre) else app.settings.agent_engine
+        await v2.aupdate_state(vc, {"engine": marker, "schema_version": 2}, as_node="check")
+    return (marker, v2, vc) if marker == "v2" else (marker, legacy, config)
+
+
+def build_input(
+    snapshot: Any, text: str, job_id: str | None, replay_token: str | None = None
+) -> dict | Command | None:
+    ensure_same_job(snapshot, job_id)
+    if interrupts_of(snapshot) or "ask_user" in next_nodes(snapshot):
+        return Command(resume=text)
+    if next_nodes(snapshot):
+        return None
+    turn_id = sha256(replay_token.encode()).hexdigest() if replay_token else uuid4().hex
+    result = {"question": text, "turn_id": turn_id, "clarification": "", "warnings": []}
+    if job_id:
+        result["job_id"] = job_id
+    return result
