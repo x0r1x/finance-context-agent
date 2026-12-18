@@ -27,7 +27,7 @@ from typing import Any
 
 from finance_context_agent.aggregates import CALC_CAP, Outcome, Series, _decimal, _record
 from finance_context_agent.calculate import calculate
-from finance_context_agent.periods import period_pair_role, period_spans, year_ranges
+from finance_context_agent.periods import compared_pair, period_spans, year_ranges
 from finance_context_agent.text_numbers import scale_divisor
 
 logger = logging.getLogger(__name__)
@@ -462,7 +462,7 @@ def range_ends(question: str, kinds: list[str], series: Series) -> Series:
     spans = period_spans(question)
     if (
         _EACH_STEP.search(question) and len(spans) > 1 and set(kinds) <= _CHANGE_KINDS
-        and period_pair_role(question, spans) == "listed"
+        and compared_pair(question, spans)[0] == "listed"
     ):
         # «В 2019 и в 2020 год к году» - два перехода, а года перед первым в ряду нет.
         logger.info("operation range skipped reason=each_step periods=%d", len(series))

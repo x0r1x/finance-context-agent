@@ -556,12 +556,12 @@ _EXCLUDE_YEAR_ENDING = r"(?:\s+(?:год\w*|г\.(?!\w)))?"
 _EXCLUDE_ORDINAL = r"(?P<ordinal>[\w-]+(?:\s+и\s+[\w-]+)*)\s+(?:год\w*|лет)(?!\w)"
 # Список берётся целиком («кроме 2032 и первого года»): часть списка, которую не разобрали,
 # делает исключение неприменимым, а не теряется.
+_EXCLUDE_LIST_YEAR = rf"{YEAR}(?![\w/-]|\.\d)"
 _ANNUAL_EXCLUSION = re.compile(
     rf"{_EXCLUDE_YEAR_PREFIX}(?:(?P<ordinal>[\w-]+(?:\s*(?:,|\s+и)\s+[\w-]+)*)\s+(?:год\w*|лет)(?!\w)"
-    rf"|(?P<year>{YEAR}(?![\w/.-])(?:\s*(?:,|\s+и)\s+{YEAR}(?![\w/.-]))*){_EXCLUDE_YEAR_ENDING})",
+    rf"|(?P<year>{_EXCLUDE_LIST_YEAR}(?:\s*(?:,|\s+и)\s+{_EXCLUDE_LIST_YEAR})*){_EXCLUDE_YEAR_ENDING})",
     re.IGNORECASE,
 )
-_EXCLUDE_LIST_YEAR = rf"{YEAR}(?![\w/-]|\.\d)"
 _EXCLUDE_YEAR_ITEM = (
     rf"(?:{YEAR_RANGE_WORDS.pattern}|{YEAR_RANGE.pattern}|{_EXCLUDE_LIST_YEAR})"
 )
@@ -612,15 +612,15 @@ def annual_exclusion_scope(
                 selectors.extend(item["year"] for item in calendar_years_in_question(match["year"]))
             else:
                 selectors.extend(re.split(r"\s*,\s*|\s+и\s+", match["year"].casefold()))
-                # «Кроме 2032 и первого» без слова «год»: хвост списка не разобран - не применяем.
-                if re.match(
-                    r"\s*(?:,|\s+и)\s+[\w-]+(?:ого|его|ый|ий|ой)(?!\w)", masked[match.end():],
-                    re.IGNORECASE,
-                ):
-                    _logger.warning("annual exclusion tail unparsed")
-                    conflict = True
         else:
             selectors.extend(re.split(r"\s*,\s*|\s+и\s+", match["ordinal"].casefold()))
+        # «Кроме 2032 и первого», «кроме 2022 года и первого»: хвост не разобран - не применяем.
+        if not grouped_years and re.match(
+            r"\s*(?:,|\s+и)\s+[\w-]+(?:ого|его|ый|ий|ой)(?!\w)", masked[match.end():],
+            re.IGNORECASE,
+        ):
+            _logger.warning("annual exclusion skipped reason=unparsed_tail")
+            conflict = True
         masked = _blanked(masked, *match.span())
     conflict |= bool(_EXCLUSION_LEFT.search(masked))
     return positive, tuple(selectors), conflict

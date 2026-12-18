@@ -12304,7 +12304,11 @@ def build_graph(
             f"Прошлый вопрос: {previous['question']}\nНовый вопрос: {question}",
             menu,
         )
-        if not key or not key.startswith("row_"):
+        if key is None:
+            # Сбой или неразобранный ответ CLM: предмет прошлого хода не переносим, причина в логе.
+            logger.warning("prior subject skipped reason=choice_failed")
+            return question, None
+        if not key.startswith("row_"):
             return question, None
         label = labels[int(key.removeprefix("row_")) - 1]
         bound = _about_row(question, label)

@@ -156,3 +156,18 @@ def test_resolve_periods(wanted, axes, axis_ids, keys, error) -> None:
 )
 def test_periods_read_from_the_question(read, question, axes, expected) -> None:
     assert read(question, axes) == expected
+
+
+@pytest.mark.parametrize(("question", "excluded", "conflict"), [
+    # Точка конца предложения не продолжение числа: 2023 исключён.
+    ("Минимум за 2020-2024, кроме 2021 и 2023.", ("2021", "2023"), False),
+    ("Минимум за 2020-2024, кроме 2032 и первого года", ("2032", "первого"), False),
+    # Хвост списка после «года» не разобран: исключение не применяется молча.
+    ("Минимум за 2020-2024, кроме 2022 года и первого", ("2022",), True),
+])
+def test_an_annual_exclusion_list_is_taken_whole_or_not_at_all(question, excluded, conflict):
+    from finance_context_agent.periods import annual_exclusion_scope
+
+    _, selectors, unresolved = annual_exclusion_scope(question)
+    assert selectors == excluded
+    assert unresolved is conflict
