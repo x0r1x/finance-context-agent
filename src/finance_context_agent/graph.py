@@ -10,7 +10,7 @@ import logging
 import re
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date
@@ -248,6 +248,7 @@ from finance_context_agent.rankings import (
 )
 from finance_context_agent.reference_check import ReferenceCheck, confirm_reference
 from finance_context_agent.routing import (
+    CHOICE_ASK,
     FOLLOW_CRITERIA,
     FOLLOW_INSTRUCTIONS,
     KIND_CRITERIA,
@@ -283,9 +284,12 @@ from finance_context_agent.routing import (
     RouteChoice,
     asks_methodology,
     bounded_label,
+    bounded_spans,
     build_roles,
     build_route,
     check_roles,
+    choice_ask,
+    choice_text,
     effective_act,
     label_spans,
     legacy_metric2,
@@ -339,6 +343,9 @@ from finance_context_agent.select import (
     ambiguous_phrases,
     book_key,
     dual_clarification,
+    dual_head,
+    dual_options,
+    dual_phrases,
     explicit_roles,
     first_xlsx,
     is_book_list,
@@ -469,6 +476,8 @@ class AgentState(TypedDict, total=False):
     what_if: bool
     # Вырезанные обороты гипотез («ставка вырастет на 10%»): ``check`` называет их в строке ответа.
     what_if_clauses: list[str]
+    # Выбранный вариант меню ``choice``: ``{slot, value}``, один ход.
+    picked: dict[str, str]
     # Слоты из прошлого хода, пережившие паузу: из них заново строится ``TurnPlan.carried``.
     carried_slots: dict[str, list[str]]
     # Ответили «Что если?» уточнением: следующее сообщение — входы гипотезы. Живёт дольше хода
@@ -2985,6 +2994,8 @@ def build_graph(
                     "row": str(chosen.get("option", {}).get("row") or ""),
                 },
             }
+        if ask.get("kind") == CHOICE_ASK:
+            return await _choice_reply(state, ask, text, messages)
         if ask.get("kind") == WHY_DIRECTION_ASK:
             # Направление «почему» про строку не зависит от сервиса анализа: разбор идёт и без него.
             return await _why_direction_reply(state, ask, text, messages)
@@ -6009,6 +6020,15 @@ def build_graph(
             find_text, question, catalog, stage="question",
         )
         if asked:
+            logger.info("row ask reason=dual stage=question")
+            phrase = dual_phrases(find_text, catalog)[0]
+            options = dual_options(question, catalog, phrase)
+            if options:
+                return _choice_payload(
+                    state, messages, _PHRASE_ROLE, dual_head(phrase, catalog), options,
+                    steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
+                )
+            logger.warning("row ask without menu reason=role_not_readable")
             return _spoken(
                 messages, asked, steps=steps, job_id=job_id, book_name=book_name,
                 evidence=evidence, gaps=["row_role_unconfirmed"],
@@ -6425,6 +6445,136 @@ def build_graph(
         payload["gaps"] = ["row_places"]
         return payload
 
+    def _choice_lost(
+        slot: str, messages: list[dict[str, Any]], *, steps: list[dict[str, Any]], job_id: str,
+        book_name: str, evidence: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Выбранного в меню в книге уже нет: соседний вариант вместо него не берём."""
+        logger.warning("choice stale slot=%s", slot)
+        return _spoken(
+            messages, "Выбранной строки в книге больше нет. Повторите вопрос.", steps=steps,
+            job_id=job_id, book_name=book_name, evidence=evidence, gaps=["row_place_missing"],
+        )
+
+    def _choice_payload(
+        state: dict[str, Any],
+        messages: list[dict[str, Any]],
+        slot: str,
+        head: str,
+        options: list[dict[str, str]],
+        *,
+        steps: list[dict[str, Any]],
+        job_id: str,
+        book_name: str,
+        evidence: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Варианты, которые назвал код: нумерованное меню с паузой (``choice_ask``).
+
+        Любой шаг, который не может выбрать сам, отдаёт варианты сюда, а после ответа читает
+        выбранное через ``_picked``. Списком без паузы варианты не показываем: ответ «1» тогда
+        ушёл бы новым вопросом.
+        """
+        ask = choice_ask(slot, options, cap=margins.menu_cap)
+        logger.info("choice asked slot=%s options=%d", slot, len(options))
+        payload = _ask_payload(
+            {**state, "steps": steps, "evidence": evidence},
+            messages,
+            ask,
+            choice_text(head, ask),
+            job_id=job_id,
+            book_name=book_name,
+        )
+        payload["gaps"] = [f"choice:{slot}"]
+        return payload
+
+    async def _choice_reply(
+        state: dict[str, Any], ask: dict[str, Any], text: str, messages: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Ответ на меню ``choice``: тот же вопрос идёт заново с выбранным вариантом."""
+        chosen = await _pick_reply(text, ask, state)
+        if chosen is None or chosen["kind"] != "set":
+            logger.info("ask closed reason=not_a_choice kind=%s", CHOICE_ASK)
+            _lost_second_part(ask, "not_a_choice")
+            return {
+                **new_turn_input(text),
+                "messages": messages,
+                "ask": {},
+                "user_question": "",
+                "asked_questions": [],
+            }
+        option = chosen["option"]
+        slot = str(ask.get("slot") or "")
+        logger.info("ask answered kind=%s slot=%s via=%s", CHOICE_ASK, slot, chosen.get("via", "-"))
+        question = str(option.get("question") or _executed_question(state))
+        # Путь уже выбран до паузы: заново тему и вид вопроса не решаем.
+        route = {**ask["route"], "question": question} if ask.get("route") else {}
+        why, compare, left, _ = _resumed(ask)
+        lost = [part for part in (_mode_name(why, compare), left) if part]
+        if lost:
+            # Режим («сравни», «почему») выбранный вариант не выполнит: ответ это скажет.
+            logger.warning("choice unanswered parts=%s", ",".join(lost))
+        # Как у меню пути: меню и номер в историю модели не попадают, прошлый ход идёт с вопросом.
+        return {
+            **new_turn_input(question),
+            **_keep_what_if(state),
+            "carried_slots": _executed_carried(state),
+            "turn_prior": _resume_prior(state, CHOICE_ASK),
+            "_continuation_periods": _resume_reference_periods(
+                ask, str(state.get("job_id") or "")
+            ),
+            "messages": list(state.get("messages") or []),
+            "ask": {},
+            "user_question": "",
+            "asked_questions": [],
+            "route": route,
+            "picked": {"slot": slot, "value": str(option.get("value") or "")},
+            **({
+                "unmet_note": _not_done_text(lost[0], "no_leader"),
+                "gaps": [f"then_unanswered:{part}" for part in lost],
+            } if lost else {}),
+        }
+
+    def _influence_rows_ask(
+        facts: list[dict[str, Any]], state: dict[str, Any], messages: list[dict[str, Any]],
+        *, inside: Sequence[dict[str, Any]] = (), headers: Sequence[dict[str, Any]] = (),
+        **place: Any,
+    ) -> dict[str, Any]:
+        """Строк для обхода несколько: меню, различает их подпись либо место.
+
+        ``inside`` - строки названного раздела: идут после названных строк, в порядке книги.
+        """
+        names = {_folded(str(row.get("label") or "")) for row in [*facts, *inside]}
+        # Одна подпись: различает место. Раздел назван - подпись нужна и у единственной строки.
+        same = len(names) == 1 and not headers
+        titles = list(dict.fromkeys(str(row.get("label") or "").strip() for row in headers))
+        head = (
+            f"«{'», «'.join(titles)}» - заголовок раздела, а влияние считается по строке. "
+            "Какая строка нужна?"
+            if titles else
+            f"Подпись «{str(facts[0].get('label') or '').strip()}» есть в нескольких местах "
+            "книги. Какое нужно?"
+            if same else "В вопросе несколько строк. Про какую показать?"
+        )
+        options = []
+        for row in [*facts, *inside]:
+            label = str(row.get("label") or "").strip()
+            sheet, section = _row_place_key(row, label)
+            where = ", ".join(
+                ([f"лист {sheet}"] if sheet else []) + ([f"раздел {section}"] if section else [])
+            )
+            options.append({
+                "value": str(row["row_key"]),
+                "label": where or "без листа" if same else label,
+                "note": "" if same else where,
+            })
+        repeated = Counter(item["label"] for item in options)
+        for item in options:
+            # Одно место у двух строк: различает их номер строки в ключе каталога.
+            if repeated[item["label"]] > 1 and len(parts := item["value"].split("|")) > 1:
+                item["label"] += f", строка {parts[1]}"
+        options[:len(facts)] = sorted(options[:len(facts)], key=lambda item: item["label"])
+        return _choice_payload(state, messages, _INFLUENCE_ROW, head, options, **place)
+
     async def _read_matched(
         matched: list[dict[str, Any]],
         messages: list[dict[str, Any]],
@@ -6664,7 +6814,7 @@ def build_graph(
         Замер d1: аспект брал «из чего считается» (3 из 24) и обычные вопросы о значении (4 из 36),
         поэтому в трассу он не идёт сам. Строка одна — ``_direction_turn`` (тот же вопрос
         ``why_direction``, тот же порог и меню, что у «почему»). Строк несколько — уточнение
-        (``_influence_clarification``), первая попавшаяся не берётся. Заголовков в ``matched``
+        (``_influence_rows_ask``), первая попавшаяся не берётся. Заголовков в ``matched``
         нет: ``labels_named`` и ``_named_section_children`` отдают только строки со значениями.
         """
         facts: list[dict[str, Any]] = []
@@ -6674,6 +6824,14 @@ def build_graph(
             if key and key not in seen and _influence_fact(row):
                 seen.add(key)
                 facts.append(row)
+        chosen = _picked(state, _INFLUENCE_ROW)
+        if chosen:
+            facts = [row for row in facts if str(row["row_key"]) == chosen]
+            if not facts:
+                return _choice_lost(
+                    _INFLUENCE_ROW, messages, steps=steps, job_id=job_id, book_name=book_name,
+                    evidence=evidence,
+                )
         link: list[tuple[str, str]] = []
         if len(facts) > 1 and wants_link(question, _op_labels(state)):
             ordered = _link_rows(question, catalog)
@@ -6705,17 +6863,9 @@ def build_graph(
             return answer
         if len(facts) > 1:
             logger.info("row aspect handoff=clarification rows=%d", len(facts))
-            text = _influence_clarification(facts, [], catalog)
-            return _spoken(
-                messages,
-                text,
-                steps=steps,
-                job_id=job_id,
-                book_name=book_name,
-                evidence=evidence,
-                gaps=[],
-                # Текст целиком из каталога, как в ``_influence_choice``: подписи объявлены.
-                labels=declared_in(text, _row_labels(facts)),
+            return _influence_rows_ask(
+                facts, state, messages,
+                steps=steps, job_id=job_id, book_name=book_name, evidence=evidence,
             )
         # Найденные строки не годятся для обхода: ответа о строке нет.
         # Защитная ветка: каталог и выбор строки разошлись (оба берут строки со значениями).
@@ -7778,9 +7928,27 @@ def build_graph(
         )
         if failed is not None:
             return failed, None
+        # Названный лист выбирает строку так же, как у чтения строки (``sheet_filter``).
+        place: dict[str, Any] = {
+            "steps": list(state.get("steps") or []),
+            "job_id": job_id,
+            "book_name": book_name,
+            "evidence": list(state.get("evidence") or []),
+        }
+        sheets = sheet_filter(question, catalog)
+        scoped = only_sheets(catalog, sheets)
+        words = without_named_sheets(question, sheets.sheets)
+        named = _named_facts(words, catalog)
+        if named and sheets.missing:
+            return _sheet_absent_reply(sheets, catalog, messages, **place), catalog
+        if named and not _named_facts(words, scoped):
+            if not sheets.scenarios:
+                return _sheet_miss_reply(named, sheets.sheets, messages, **place), catalog
+            logger.info("influence sheet skipped reason=scenario_without_row")
+            scoped = catalog
         sign = wants_compare_rows(question, _op_labels(state))
         if sign:
-            ordered_rows = _link_rows(question, catalog)
+            ordered_rows = _link_rows(words, scoped)
             if len(ordered_rows) == 2:
                 answer = await _compare_rows_turn(
                     state,
@@ -7794,10 +7962,24 @@ def build_graph(
                 )
                 return answer, catalog
             logger.info("compare rows skipped reason=rows_named count=%d", len(ordered_rows))
-        origin, clarification, clarified = _influence_choice(question, catalog)
+        facts, headers = _influence_subjects(words, scoped)
+        if sheets.sheets and not facts and not headers:
+            logger.info("influence sheet not used reason=no_row_on_sheet")
+        # Обход идёт по строке: у названного раздела предлагаем его строки.
+        known = {str(row.get("row_key") or "") for row in facts}
+        inside = {
+            str(row["row_key"]): row for row in _children_of(headers, scoped)
+            if row.get("row_key") and str(row["row_key"]) not in known and _influence_fact(row)
+        }
+        chosen = _picked(state, _INFLUENCE_ROW)
+        origin = chosen if chosen in known or chosen in inside else ""
+        if chosen and not origin:
+            return _choice_lost(_INFLUENCE_ROW, messages, **place), catalog
+        if not origin and len(facts) == 1 and not headers:
+            origin = str(facts[0].get("row_key") or "")
         link: list[tuple[str, str]] = []
         if not origin and wants_link(question, _op_labels(state)):
-            ordered = _link_rows(question, catalog)
+            ordered = _link_rows(words, scoped)
             if len(ordered) > 1:
                 origin = str(ordered[0].get("row_key") or "")
                 link = [
@@ -7818,20 +8000,21 @@ def build_graph(
                 link=link or None,
             )
             return answer, catalog
-        if clarification:
-            return (
-                _spoken(
-                    messages,
-                    clarification,
-                    steps=list(state.get("steps") or []),
-                    job_id=job_id,
-                    book_name=book_name,
-                    evidence=list(state.get("evidence") or []),
-                    gaps=[],
-                    labels=clarified,
-                ),
-                catalog,
-            )
+        if facts or inside:
+            return _influence_rows_ask(
+                facts, state, messages, inside=list(inside.values()), headers=headers, **place
+            ), catalog
+        if headers:
+            logger.info("influence stopped reason=header_without_rows headers=%d", len(headers))
+            names = list(dict.fromkeys(str(row.get("label") or "").strip() for row in headers))
+            return _spoken(
+                messages,
+                f"{' и '.join(names)} - заголовок раздела, строк со значениями в нём нет: "
+                "обход зависимостей не запускается.",
+                gaps=["row_empty"],
+                labels=names,
+                **place,
+            ), catalog
         return None, catalog
 
     async def _rules_turn(
@@ -8951,8 +9134,12 @@ def build_graph(
                 list(cont.reference_periods),
             )
 
+        taken_route: dict[str, Any] = {}
+
         def carried(result: Any) -> Any:
             """Пауза хода несёт решение «продолжает ли» до ответа человека (``turn_prior``)."""
+            if taken_route:
+                result = _choice_route(result, taken_route)
             if cont.reference_periods:
                 if result is None or result is _RULES:
                     return unresolved_continuation()
@@ -8960,7 +9147,9 @@ def build_graph(
                     ask = result["ask"]
                     if (
                         not settings.reference_crosscheck_enabled
-                        or ask.get("kind") not in {ROUTE_PICK, ROW_VERIFY_ASK, ROW_PLACE_ASK}
+                        or ask.get("kind") not in {
+                            CHOICE_ASK, ROUTE_PICK, ROW_VERIFY_ASK, ROW_PLACE_ASK,
+                        }
                     ):
                         return unresolved_continuation()
                     result = {**result, "ask": {
@@ -9068,6 +9257,16 @@ def build_graph(
                 slot_clarification(route.rest, state, messages, job_id=job_id, book_name=book_name)
             )
         act, taken = effective_act(route.kind_decision)
+        if act == "take":
+            named = taken in METRIC_KINDS and route.metric_decision.get("act") == "take"
+            taken_route.update(
+                kind=taken,
+                then=route.then,
+                operation=route.operation if route.operation_act == "take" else "",
+                reference_operation_checked=operation_checked,
+                metric=route.metric if named else "",
+                **route.rest.to_ask(),
+            )
         # Меню из одного пункта ``effective_act`` считает принятием: вопрос «показатель или
         # строка» у него тот же; остальное (``chosen=False``, допущение) — в своей ветке ниже.
         single = route.kind_decision.get("act") == "menu"
@@ -12096,6 +12295,7 @@ def build_graph(
                     answered=answered,
                     prior=str(state.get("turn_prior") or ""),
                 )
+                routed = _choice_route(routed, forced)
                 if routed is _RULES:
                     # Сравнение не вышло: правила по словам.
                     use_rules = True
@@ -12698,8 +12898,10 @@ def build_graph(
             token = _CLM_FAILURES.set(failed)
             try:
                 reply = await node(state, config)
+                # Невыполненная часть вопроса, как и сбой CLM, не стирается причинами пути.
                 prior_faults = [
-                    gap for gap in (state.get("gaps") or []) if gap.startswith("clm_unavailable:")
+                    gap for gap in (state.get("gaps") or [])
+                    if gap.startswith(("clm_unavailable:", "then_unanswered:"))
                 ]
                 if failed or prior_faults:
                     reply["gaps"] = union(
@@ -14127,7 +14329,9 @@ _METRIC_ASKS = ("metric_pick", "metric_confirm")
 # «почему» про строку, «Вы про строку X?» и выбор места подписи. Не в
 # списке: ``metric_confirm`` (один вариант, «нет» значит своё) и ``concept_pick`` (ответ словами
 # пишет решение в сервис анализа по угадке модели: нужно подтверждение, это будущая задача).
-_WORDS_ASKS = (ROUTE_PICK, "metric_pick", WHY_DIRECTION_ASK, ROW_VERIFY_ASK, ROW_PLACE_ASK)
+_WORDS_ASKS = (
+    CHOICE_ASK, ROUTE_PICK, "metric_pick", WHY_DIRECTION_ASK, ROW_VERIFY_ASK, ROW_PLACE_ASK,
+)
 _YES_WORDS = frozenset({"да", "yes"})
 _NO_WORDS = frozenset({"нет", "no"})
 
@@ -14778,7 +14982,7 @@ def _parse_pick(text: str, ask: dict[str, Any]) -> dict[str, Any] | None:
         return None
     named = [
         item
-        for item in options
+        for item in [*options, *(ask.get("hidden") or [])]
         if folded in {_fold(str(item.get("label") or "")), _fold(str(item.get("metric") or ""))}
         and folded
     ]
@@ -16715,6 +16919,24 @@ def _executed_carried(state: dict[str, Any]) -> dict[str, list[str]]:
     return carried_of(state.get("carried_slots"))
 
 
+# Шаги, чьи варианты спрашивает меню ``choice``.
+_INFLUENCE_ROW = "influence_row"
+_PHRASE_ROLE = "phrase_role"
+
+
+def _picked(state: dict[str, Any], slot: str) -> str:
+    """Что человек выбрал в меню ``choice`` этого хода для шага ``slot``; не выбирал - пусто."""
+    picked = state.get("picked") or {}
+    return str(picked.get("value") or "") if picked.get("slot") == slot else ""
+
+
+def _choice_route(result: Any, route: dict[str, Any]) -> Any:
+    """Меню ``choice`` помнит путь хода: после ответа роутер не решает его второй раз."""
+    if isinstance(result, dict) and (result.get("ask") or {}).get("kind") == CHOICE_ASK:
+        return {**result, "ask": {**result["ask"], "route": dict(route)}}
+    return result
+
+
 def _executed_question(state: dict[str, Any]) -> str:
     """Вопрос, который ход исполняет: достроенный из контекста диалога (``TurnPlan.question``)
     или вопрос человека. Одно место для всех пауз, которые хранят вопрос в состоянии."""
@@ -16840,16 +17062,14 @@ def _covered(question: str, short: str, longer: list[str]) -> bool:
     return not bounded_label(_folded(reduced), short)
 
 
-def _influence_row_key(question: str, catalog: list[dict[str, Any]]) -> str | None:
-    """One value-row label named in the question. A section child does not qualify."""
-    origin, _clarification, _labels = _influence_choice(question, catalog)
-    return origin
+# Формальный признак места, как ``_SHEET_MARK`` у листа.
+_SECTION_MARK = re.compile(r"(?<!\w)(?:раздел\w*|section)(?!\w)", re.IGNORECASE)
 
 
-def _influence_choice(
+def _influence_subjects(
     question: str, catalog: list[dict[str, Any]]
-) -> tuple[str | None, str | None, list[str]]:
-    """A single origin, a clarification with its row labels, or neither (the ordinary path)."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Строки и заголовки, о которых вопрос. Названный раздел строки — её место, не предмет."""
     folded = _folded(question)
     facts = _named_facts(question, catalog)
     kept = [_folded(str(row.get("label") or "")) for row in facts]
@@ -16858,31 +17078,53 @@ def _influence_choice(
         for row in _header_rows_named(question, catalog)
         if not _covered(folded, _core_label(str(row.get("label") or "")), kept)
     ]
-    headers = _with_shared_headers(facts, headers, catalog)
-    if not facts and not headers:
-        return None, None, []
-    if len(facts) == 1 and not headers:
-        return str(facts[0].get("row_key") or "") or None, None, []
-    text = _influence_clarification(facts, headers, catalog)
-    # Текст целиком из каталога: подписи объявляем по вхождениям в нём.
-    rows = [*facts, *headers, *_children_of(headers, catalog)]
-    return None, text, declared_in(text, _row_labels(rows))
+    if _SECTION_MARK.search(question):
+        rest = folded
+        for name in sorted({_core_label(str(row.get("label") or "")) for row in headers},
+                           key=len, reverse=True):
+            # Имя раздела уходит один раз и только целым словом вне подписи предмета: «EBIT» - не
+            # кусок «EBITDA», «Sweep» внутри «Cash available for sweep» - предмет. «Sweep в
+            # разделе Sweep»: одно вхождение остаётся предметом.
+            inside = [span for label in kept if len(label) > len(name)
+                      for span in bounded_spans(rest, label)]
+            free = [(start, end) for start, end in bounded_spans(rest, name)
+                    if not any(s <= start and end <= e for s, e in inside)]
+            if free and (name not in kept or len(free) > 1):
+                start, end = free[-1]
+                rest = rest[:start] + " " * (end - start) + rest[end:]
+            else:
+                logger.info("influence section name kept reason=%s",
+                            "inside_subject" if not free else "only_subject")
+        # Подпись, которая звучит только внутри имени раздела («Расчет CFADS»), - не предмет, даже
+        # если другого предмета в каталоге нет: тогда человек выбирает строку раздела сам.
+        outside = [
+            row for row in facts if bounded_label(rest, _folded(str(row.get("label") or "")))
+        ]
+        if len(outside) != len(facts):
+            logger.info("influence section labels inside=%d outside=%d",
+                        len(facts) - len(outside), len(outside))
+        facts = outside
+        inside = {str(row.get("row_key") or "") for row in _children_of(headers, catalog)}
+        # Раздел выбирает место каждой своей подписи; подпись без строки в разделе остаётся
+        # предметом со всеми местами («Fees и Optional prepayment в разделе Sweep»).
+        placed_labels = {book_key(str(row.get("label") or "")) for row in facts
+                         if str(row.get("row_key") or "") in inside}
+        if placed_labels:
+            placed = [row for row in facts
+                      if str(row.get("row_key") or "") in inside
+                      or book_key(str(row.get("label") or "")) not in placed_labels]
+            logger.info("influence section rows=%d of=%d labels=%d",
+                        len(placed), len(facts), len(placed_labels))
+            return placed, []
+        logger.info("influence section ignored reason=no_label_inside headers=%d facts=%d",
+                    len(headers), len(facts))
+    return facts, _with_shared_headers(facts, headers, catalog)
 
 
 def _children_of(
     headers: list[dict[str, Any]], catalog: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     return [child for row in headers for child in _header_children(row, catalog)]
-
-
-def _row_labels(rows: list[dict[str, Any]]) -> list[str]:
-    """Подписи строк, листов и разделов, которые код вписывает в текст ответа из каталога."""
-    found: list[str] = []
-    for row in rows:
-        found.append(str(row.get("label") or ""))
-        found.append(str(row.get("sheet") or ""))
-        found.extend(str(item) for item in (row.get("label_path") or []))
-    return list(dict.fromkeys(item.strip() for item in found if item.strip()))
 
 
 def _named_facts(question: str, catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -16969,99 +17211,6 @@ def _influence_fact(row: dict[str, Any]) -> bool:
 
 def _row_header(row: dict[str, Any]) -> bool:
     return row.get("kind") == "abstract" or row.get("disposition") == "header"
-
-
-def _influence_clarification(
-    facts: list[dict[str, Any]],
-    headers: list[dict[str, Any]],
-    catalog: list[dict[str, Any]],
-) -> str:
-    shared = _shared_labels(facts, headers)
-    parts: list[str] = []
-    if shared:
-        parts.extend(
-            f"Подпись {label} есть и у заголовка, и у строки. Обход не запускается."
-            for label in shared
-        )
-    elif facts and headers:
-        parts.append(
-            "В вопросе названы и строка, и заголовок. Обход одной из них не запускается."
-        )
-    elif len(facts) >= 2:
-        parts.append("Одной строки для обхода нет.")
-    else:
-        names = " и ".join(_header_title(row, headers) for row in headers)
-        parts.append(
-            f"{names} — заголовок раздела, не строка формулы. "
-            "Обход зависимостей от заголовка не запускается."
-        )
-    if facts:
-        parts.extend(_fact_line(row) for row in facts)
-    if len(facts) >= 2 and not headers:
-        # Одна подпись у разных строк различается листом или разделом; разные подписи (строки
-        # названного раздела) — самой строкой.
-        same = len({_folded(str(row.get("label") or "")) for row in facts}) == 1
-        parts.append("Назовите лист или раздел." if same else "Назовите строку из перечисленных.")
-    several = len(headers) > 1
-    parts.extend(_header_block(row, headers, catalog, several=several) for row in headers)
-    return "\n".join(parts)
-
-
-def _shared_labels(facts: list[dict[str, Any]], headers: list[dict[str, Any]]) -> list[str]:
-    header_labels = {_folded(str(row.get("label") or "")) for row in headers}
-    found: list[str] = []
-    seen: set[str] = set()
-    for row in facts:
-        label = _folded(str(row.get("label") or ""))
-        if label not in header_labels or label in seen:
-            continue
-        seen.add(label)
-        found.append(str(row.get("label") or "").strip())
-    return found
-
-
-def _fact_line(row: dict[str, Any]) -> str:
-    label = str(row.get("label") or "").strip()
-    sheet = str(row.get("sheet") or "").strip()
-    path = [str(item).strip() for item in (row.get("label_path") or []) if str(item).strip()]
-    if path:
-        return f"{label} — лист {sheet}, раздел {path[-1]}."
-    return f"{label} — лист {sheet}."
-
-
-def _header_title(row: dict[str, Any], headers: list[dict[str, Any]]) -> str:
-    label = str(row.get("label") or "").strip()
-    folded = _folded(label)
-    twins = [other for other in headers if _folded(str(other.get("label") or "")) == folded]
-    sheet = str(row.get("sheet") or "").strip()
-    if len(twins) > 1 and sheet:
-        return f"{label} — лист {sheet}"
-    return label
-
-
-def _header_block(
-    row: dict[str, Any],
-    headers: list[dict[str, Any]],
-    catalog: list[dict[str, Any]],
-    *,
-    several: bool,
-) -> str:
-    labels = [
-        str(child.get("label") or "").strip()
-        for child in _header_children(row, catalog)
-        if str(child.get("label") or "").strip()
-    ]
-    shown = labels[:_HEADER_CHILD_CAP]
-    if not shown:
-        body = "В разделе строк нет."
-    else:
-        body = "; ".join(shown)
-        extra = len(labels) - len(shown)
-        body = f"{body}. Ещё строк в разделе: {extra}." if extra else f"{body}."
-    title = _header_title(row, headers)
-    if several:
-        return f"{title}: {body}"
-    return f"{title}. {body}"
 
 
 def _named_section_children(
@@ -17776,7 +17925,7 @@ def _compose_influence(
         if inputs:
             parts.append(f"Из чего считается строка «{origin_label}». {_PREFACE_INPUTS}")
         else:
-            parts.append(_PREFACE)
+            parts.append(f"На что влияет строка «{origin_label}». {_PREFACE}")
     if honest:
         if inputs and walked.get("origin_input"):
             parts.append(_ORIGIN_IS_INPUT)

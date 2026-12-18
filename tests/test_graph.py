@@ -1379,7 +1379,7 @@ async def test_an_unnamed_dual_asks_before_any_read() -> None:
         _graph(parser, model, ranker),
         "выведи из листа Ratios Project IRR",
     )
-    draft = snap.values["draft"]
+    draft = snap.values["user_question"]
     assert parser.observation_calls == []
     assert parser.context_calls == []
     assert model.seen == []
@@ -1389,7 +1389,7 @@ async def test_an_unnamed_dual_asks_before_any_read() -> None:
     assert "не нашёл" not in draft
     assert "цикл" not in draft
     assert _VALUE_HEADER not in draft
-    assert snap.values["gaps"] == ["row_role_unconfirmed"]
+    assert snap.values["gaps"] == ["choice:phrase_role"]
     assert snap.values["satisfactory"] is False
 
 
@@ -1500,7 +1500,7 @@ async def test_a_comma_before_another_label_asks_instead_of_reading() -> None:
     model = ScriptedModel()
     ranker = FakeRanker().push("books", {"books": 0.9, "other": 0.05})
     snap = await _turn(_graph(parser, model, ranker), "выведи Project IRR, лейбл DSCR")
-    draft = snap.values["draft"]
+    draft = snap.values["user_question"]
     assert parser.observation_calls == []
     assert parser.context_calls == []
     assert model.seen == []
@@ -2447,7 +2447,7 @@ async def test_influence_lists_a_direct_row_before_an_indirect_one() -> None:
     ranker = FakeRanker()
     snap = await _turn(_graph(parser, model, ranker), "На что влияет EBITDA?")
     text = snap.values["draft"]
-    assert text.startswith(_PREFACE)
+    assert text.startswith("На что влияет строка «") and _PREFACE in text.splitlines()[0]
     assert "все зависимые" not in text
     direct, indirect = text.split("Косвенные зависимости", maxsplit=1)
     assert "Прямые зависимости" in direct
@@ -2737,7 +2737,7 @@ async def test_a_leaf_without_edges_states_the_available_graph() -> None:
             thread=f"thread-{stopped}",
         )
         text = snap.values["draft"]
-        assert text.startswith(_PREFACE)
+        assert text.startswith("На что влияет строка «") and _PREFACE in text.splitlines()[0]
         assert _EMPTY_LINKS in text
         assert "не нашёл" not in text
         assert "граф полон" not in text
@@ -3119,7 +3119,7 @@ async def test_one_observation_failure_leaves_the_other_row() -> None:
     parser.observation_errors[("job-1", "ocf")] = ParserError(500, "boom")
     snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
     text = snap.values["draft"]
-    assert text.startswith(_PREFACE)
+    assert text.startswith("На что влияет строка «") and _PREFACE in text.splitlines()[0]
     assert "Строку OCF прочитать не удалось." in text
     assert "22" in text
     assert "observation:ocf" in snap.values["gaps"]
@@ -3194,8 +3194,8 @@ async def test_a_section_child_does_not_take_the_influence_fast_path() -> None:
     assert all(call["origin"] != "margin" for call in parser.trace_calls)
     assert parser.trace_calls == []
     assert ranker.calls == []
-    assert "заголовок раздела" in snap.values["draft"]
-    assert "Margin" in snap.values["draft"]
+    assert "заголовок раздела" in snap.values["user_question"]
+    assert "1. Margin" in snap.values["user_question"]
 
 
 @pytest.mark.asyncio
@@ -3217,7 +3217,8 @@ async def test_an_ambiguous_label_does_not_trace() -> None:
     snap = await _turn(_graph(parser, model), "На что влияет EBITDA?")
     assert parser.trace_calls == []
     assert model.seen == []
-    assert "Подпись EBITDA есть и у заголовка, и у строки." in snap.values["draft"]
+    assert "«EBITDA» - заголовок раздела" in snap.values["user_question"]
+    assert [item["value"] for item in snap.values["ask"]["options"]] == ["ebitda"]
 
 
 @pytest.mark.asyncio
@@ -3238,9 +3239,8 @@ async def test_two_influence_labels_do_not_pick_the_first_row() -> None:
     assert parser.trace_calls == []
     assert parser.list_row_calls == ["job-1"]
     assert model.seen == []
-    assert "Одной строки для обхода нет." in snap.values["draft"]
-    assert "EBITDA" in snap.values["draft"]
-    assert "Revenue" in snap.values["draft"]
+    assert "1. EBITDA" in snap.values["user_question"]
+    assert "2. Revenue" in snap.values["user_question"]
     assert "trace_dependents" not in {step.get("name") for step in snap.values["steps"]}
 
 
@@ -3445,7 +3445,8 @@ async def test_a_fact_label_shared_with_a_header_does_not_trace() -> None:
     snap = await _turn(_graph(parser, model), "На что влияет EBITDA?")
     assert parser.trace_calls == []
     assert model.seen == []
-    assert "Подпись EBITDA есть и у заголовка, и у строки." in snap.values["draft"]
+    assert "«EBITDA» - заголовок раздела" in snap.values["user_question"]
+    assert [item["value"] for item in snap.values["ask"]["options"]] == ["ebitda"]
 
 
 @pytest.mark.asyncio
@@ -3518,11 +3519,9 @@ async def test_two_construction_costs_are_named_and_not_traced() -> None:
         "На что влияет Construction Cost (k£)?",
     )
     assert parser.trace_calls == []
-    draft = snap.values["draft"]
-    assert "Одной строки для обхода нет." in draft
-    assert "Назовите лист или раздел." in draft
-    assert "CAPEX" in draft
-    assert "Uses" in draft
+    asked = snap.values["user_question"]
+    assert "1. лист Construction, раздел CAPEX" in asked
+    assert "2. лист Construction, раздел Uses" in asked
 
 
 @pytest.mark.asyncio
@@ -3552,9 +3551,9 @@ async def test_a_fact_and_a_header_are_not_traced_as_the_fact() -> None:
     )
     snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA и CAPEX?")
     assert parser.trace_calls == []
-    draft = snap.values["draft"]
-    assert "В вопросе названы и строка, и заголовок." in draft
-    assert "CAPEX" in draft
+    draft = snap.values["user_question"]
+    assert "1. EBITDA" in draft
+    assert "«CAPEX» - заголовок раздела" in draft
     assert "Construction Cost (k£)" in draft
     assert "Total Costs (k£)" in draft
 
@@ -3592,7 +3591,7 @@ async def test_a_header_lists_children_and_does_not_trace_them() -> None:
     )
     snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет CAPEX?")
     assert parser.trace_calls == []
-    draft = snap.values["draft"]
+    draft = snap.values["user_question"]
     assert "заголовок раздела" in draft
     assert "Construction Cost (k£)" in draft
     assert "Total Costs (k£)" in draft
@@ -3620,7 +3619,7 @@ async def test_two_headers_are_listed() -> None:
     ]
     snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет CAPEX и Uses?")
     assert parser.trace_calls == []
-    draft = snap.values["draft"]
+    draft = snap.values["user_question"]
     assert "CAPEX" in draft
     assert "Uses" in draft
     assert "Arrangement fee (k£)" in draft
@@ -3635,11 +3634,10 @@ async def test_several_equal_facts_are_listed() -> None:
     ]
     snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
     assert parser.trace_calls == []
-    draft = snap.values["draft"]
-    assert "Одной строки для обхода нет." in draft
-    assert "Коэффициенты" in draft
-    assert "Для Стратегии 2017" in draft
-    assert snap.values["gaps"] == []
+    asked = snap.values["user_question"]
+    assert "лист Коэффициенты" in asked
+    assert "лист Для Стратегии 2017" in asked
+    assert snap.values["gaps"] == ["choice:influence_row"]
 
 
 @pytest.mark.asyncio

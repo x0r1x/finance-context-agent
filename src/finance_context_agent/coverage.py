@@ -111,7 +111,7 @@ GAP_KINDS: dict[str, str] = {
         row_window_value_absent row_window_not_numeric
         input_value_missing input_value_ambiguous input_values_incomplete
         row_not_found row_choice_capacity row_candidates_empty row_candidates_unconfirmed
-        row_absent row_needs_input row_places
+        row_absent row_needs_input row_places choice
         row_place_missing row_formula_missing row_aspect_unmet row_role_unconfirmed
         row_observation_missing row_fallback metric_failed metric_needs_input missing_input
         not_computed recompute_failed recompute_pending recompute_unchecked
