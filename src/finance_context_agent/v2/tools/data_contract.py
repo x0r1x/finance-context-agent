@@ -1,0 +1,152 @@
+"""Bounded FCA v2 inputs. Publication and book are injected by the server."""
+
+from __future__ import annotations
+
+import calendar
+import hashlib
+import json
+import re
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180)]
+Basis = Literal["standalone_quarter", "year_to_date", "full_year"]
+Operation = Literal[
+    "sum",
+    "difference",
+    "ratio",
+    "share_pct",
+    "change_pct",
+    "percentage_points",
+    "absolute",
+    "minimum",
+    "maximum",
+    "filter",
+    "exclude_periods",
+]
+
+
+class Args(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class Overview(Args):
+    sheet: Text | None = None
+
+
+class Find(Args):
+    query: Text
+    alternatives: list[Text] = Field(default_factory=list, max_length=4)
+    sheet: Text | None = None
+    section: Text | None = None
+    limit: int = Field(8, ge=1, le=12)
+
+
+class Read(Args):
+    row_ref: Text
+    periods: list[Text] = Field(min_length=1, max_length=32)
+    axis_id: Text | None = None
+    scenario: Text | None = None
+    basis: Basis | None = None
+    currency: Text | None = None
+
+
+class Formula(Args):
+    observation_ref: Text
+
+
+class Compute(Args):
+    operation: Operation
+    refs: list[Text] = Field(min_length=1, max_length=32)
+    excluded_periods: list[Text] = Field(default_factory=list, max_length=32)
+    comparison: Literal["lt", "le", "eq", "ge", "gt"] | None = None
+    threshold_ref: Text | None = None
+    threshold_quote: Text | None = None
+
+
+class Gap(ValueError):
+    def __init__(self, reason: str, status: str = "invalid"):
+        super().__init__(reason)
+        self.reason = reason
+        self.status = status
+
+
+def reply(
+    status: str, data: dict | None = None, *, facts: list | None = None, missing: list | None = None
+) -> dict:
+    return {"status": status, "data": data or {}, "facts": facts or [], "missing": missing or []}
+
+
+def norm(raw: Any) -> str:
+    return " ".join(str(raw or "").casefold().replace("ё", "е").split())
+
+
+def dec(raw: Any) -> Decimal:
+    # Reject oversized scientific exponents BEFORE rendering a decimal as a string.
+    t = str(raw).strip().replace("\xa0", "").replace(" ", "").removesuffix("%")
+    if len(t) > 100 or not re.fullmatch(
+        r"[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[Ee][+-]?\d{1,3})?", t
+    ):
+        raise Gap("Нет однозначного числа в ячейке", "missing")
+    try:
+        n = Decimal(t.replace(",", "."))
+    except InvalidOperation:
+        raise Gap("Не числовое значение", "missing") from None
+    if not n.is_finite() or abs(n.adjusted()) > 100:
+        raise Gap("Значение вне допустимого диапазона")
+    return n
+
+
+def show(num: Decimal) -> str:
+    return format(num, "f").rstrip("0").rstrip(".") if "." in format(num, "f") else format(num, "f")
+
+
+def make_ref(prefix: str, book: str, snap: str, value: dict) -> str:
+    payload = json.dumps([book, snap, value], ensure_ascii=False, sort_keys=True, allow_nan=False)
+    return prefix + "_" + hashlib.sha256(payload.encode()).hexdigest()[:24]
+
+
+def by_period(timeline: dict, basis: Basis) -> bool:
+    try:
+        start, end = (date.fromisoformat(timeline[k]) for k in ("start_date", "end_date"))
+    except (KeyError, TypeError, ValueError):
+        return False
+    if (
+        start.year != end.year
+        or start.day != 1
+        or end < start
+        or end.day != calendar.monthrange(end.year, end.month)[1]
+    ):
+        return False
+    if basis == "standalone_quarter":
+        return start.month in (1, 4, 7, 10) and end.month == start.month + 2
+    if basis == "full_year":
+        return start.month == 1 and end.month == 12
+    return start.month == 1
+
+
+def portion(period: str, timeline: dict) -> tuple:
+    return (period, timeline.get("start_date"), timeline.get("end_date"))
+
+
+def scene(observation: dict) -> str | None:
+    aliases = {
+        "факт": "actual",
+        "fact": "actual",
+        "фактический": "actual",
+        "прогноз": "forecast",
+        "план": "plan",
+        "бюджет": "budget",
+    }
+    flags = (observation.get("timeline") or {}).get("flags") or {}
+    values = {aliases.get(norm(k), norm(k)) for k, v in flags.items() if v is True}
+    values &= {"actual", "forecast", "plan", "budget"}
+    explicit = norm(observation.get("scenario"))
+    if explicit:
+        values.add(aliases.get(explicit, explicit))
+    if len(values) > 1:
+        return "conflicting"
+    return next(iter(values), None)

@@ -1,0 +1,450 @@
+"""FCB-backed evidence tools for the v2 graph. Raw workbooks never enter FCA."""
+
+from __future__ import annotations
+
+import copy
+import re
+from itertools import islice
+from typing import Any
+
+from pydantic import ValidationError
+
+from finance_context_agent.clients.parser import ParserError
+from finance_context_agent.clients.registry import owner_key
+
+from .compute import calculate
+from .data_contract import (
+    Compute,
+    Find,
+    Formula,
+    Gap,
+    Overview,
+    Read,
+    by_period,
+    make_ref,
+    norm,
+    reply,
+    scene,
+)
+from .question_scope import guard_observation
+
+_MAX_SECTIONS = 20
+_MAX_ROWS_STORED = 256
+_MAX_OBS_STORED = 256
+_CELL = re.compile(r"\$?[A-Z]{1,3}\$?[1-9]\d{0,6}", re.ASCII)
+
+
+def data_specs():
+    return {
+        "find_rows": (
+            Find,
+            "Найти по подписи и вариантам на листе/в разделе; возвращает ссылки и периоды, "
+            "не числа. Не угадывай между дублями.",
+        ),
+        "book_overview": (
+            Overview,
+            "Оглавление книги по листам и разделам, с примерами строк. Для финансовых "
+            "выводов затем прочитай строки.",
+        ),
+        "read_series": (
+            Read,
+            "Прочитать периоды одной выданной строки. Ключи периодов из find_rows; передай "
+            "все явные условия: ось, сценарий, базис, валюту.",
+        ),
+        "inspect_formula": (
+            Formula,
+            "Показать текст формулы и прямые входы конкретной уже прочитанной ячейки, не "
+            "путать зависимость с причиной.",
+        ),
+        "compute": (
+            Compute,
+            "Вычислить по выданным ссылкам. Для change_pct/percentage_points сначала база, "
+            "потом сравниваемое значение; для difference/ratio наоборот. Экстремумы и "
+            "фильтры только среди переданных элементов; передай весь запрошенный набор.",
+        ),
+    }
+
+
+def _store(bucket, limit, key, data):
+    if key not in bucket and len(bucket) >= limit:
+        del bucket[next(iter(bucket))]
+    bucket[key] = data
+
+
+async def _snapshot(parser, job):
+    summary, snap = await parser.get_summary(job)
+    axes, cat = await parser.get_axes(job)
+    if not snap or not cat:
+        raise Gap("FCB не вернул версию публикации", "unavailable")
+    return summary, str(snap), axes.get("axes") or [], str(cat)
+
+
+async def execute_data(name: str, args: dict, ctx: Any) -> dict:
+    """Serialize allowed evidence only; commit cloned state after a publication fence."""
+    try:
+        if name not in data_specs():
+            raise Gap("Неизвестный инструмент")
+        model = data_specs()[name][0].model_validate(args)
+        job = ctx.job_id
+        if not job or job not in await ctx.registry.jobs(owner_key(ctx.client, ctx.user_id)):
+            raise Gap("Нет доступной открытой книги", "unavailable")
+        summary, snap, axes, cat = await _snapshot(ctx.parser, job)
+        state = dict(ctx.state)
+        if state.get("fcb_etag") and state["fcb_etag"] != snap:
+            raise Gap("Публикация книги изменилась; заново откройте книгу", "unavailable")
+        ident = [ctx.client, ctx.user_id, ctx.thread_id, job, snap, cat]
+        prior = state.get("data_v2") or {}
+        if prior and prior.get("identity") != ident:
+            raise Gap("Книга или версия предыдущего выбора изменилась", "unavailable")
+        st = copy.deepcopy(prior) if prior else {"identity": ident, "rows": {}, "obs": {}}
+        if isinstance(model, Overview):
+            result = await _overview(ctx.parser, job, snap, model, summary)
+        elif isinstance(model, Find):
+            result = await _find(ctx.parser, job, snap, model, st, axes)
+        elif isinstance(model, Read):
+            result = await _read(
+                ctx.parser, job, snap, model, st, axes, getattr(ctx, "question", "")
+            )
+        elif isinstance(model, Formula):
+            result = await _formula(ctx.parser, job, snap, model, st)
+        else:
+            result = calculate(model, st, job, snap, getattr(ctx, "question", ""))
+        _, after, _, cat_after = await _snapshot(ctx.parser, job)
+        if (after, cat_after) != (snap, cat):
+            raise Gap("Книга обновилась во время чтения; результат не использован", "unavailable")
+        result["state"] = {**state, "fcb_etag": snap, "data_v2": st}
+        return result
+    except ValidationError:
+        return reply("invalid", missing=["Аргументы не соответствуют схеме инструмента"])
+    except Gap as exc:
+        return reply(exc.status, missing=[exc.reason])
+    except ParserError as exc:
+        return reply("unavailable", missing=[f"FCB: {exc.status} {exc.code}"])
+
+
+def _rows(catalog, sheet):
+    for row in catalog:
+        if (
+            not isinstance(row, dict)
+            or not row.get("row_key")
+            or not row.get("sheet")
+            or not row.get("label")
+        ):
+            continue
+        if sheet and norm(row["sheet"]) != norm(sheet):
+            continue
+        if row.get("hidden") is True or row.get("disposition") == "excluded":
+            continue
+        yield row
+
+
+def _path(row):
+    return [str(s) for s in row.get("label_path") or [] if isinstance(s, str) and s.strip()]
+
+
+async def _overview(parser, job, snap, args, summary):
+    rows = await parser.list_rows(job)
+    sections = {}
+    for row in _rows(rows, args.sheet):
+        if row.get("kind") == "abstract":
+            continue
+        # A path is published per row, NEVER carry a previous row's heading across sheets.
+        path = tuple(_path(row))
+        key = row["sheet"], path
+        section = sections.setdefault(
+            key, {"sheet": row["sheet"], "path": list(path), "examples": [], "count": 0}
+        )
+        section["count"] += 1
+        if len(section["examples"]) < 3:
+            section["examples"].append(row["label"])
+    if not sections:
+        return reply("missing", missing=["Нет доступных размеченных строк в выбранной области"])
+    sheet_names = list(dict.fromkeys(k[0] for k in sections))
+    # Round robin so the first sheet with many sections cannot hide all the others.
+    groups = [[s for s in sections.values() if s["sheet"] == sh] for sh in sheet_names]
+    sample = []
+    for index in range(max(map(len, groups))):
+        for group in groups:
+            if index < len(group) and len(sample) < _MAX_SECTIONS:
+                sample.append(group[index])
+        if len(sample) >= _MAX_SECTIONS:
+            break
+    facts = []
+    for item in sample:
+        names = ", ".join(item["examples"])
+        sect = " / ".join(item["path"]) or "без указанного раздела"
+        facts.append(
+            {
+                "text": (
+                    f"Лист «{item['sheet']}», {sect}: {item['count']} подписанных строк; "
+                    f"например {names}."
+                ),
+                "citations": [
+                    {
+                        "job_id": job,
+                        "snapshot": snap,
+                        "source_type": "FCB/catalog",
+                        "sheet": item["sheet"],
+                        "label_path": item["path"],
+                    }
+                ],
+            }
+        )
+    truncated = len(sample) < len(sections)
+    return reply(
+        "partial" if truncated else "ok",
+        {
+            "sections": sample,
+            "total_sections": len(sections),
+            "sheets": sheet_names[:40],
+            "scope": "Структура по каталогу FCB; это не оценка финансового положения.",
+        },
+        facts=facts,
+        missing=["Показана часть разделов"] if truncated else [],
+    )
+
+
+def _matches(row, queries):
+    folded = norm(row["label"])
+    tokens = set(re.findall(r"\w+", folded))
+    best = 0
+    for q in queries:
+        q = norm(q)
+        if not q:
+            continue
+        qt = set(re.findall(r"\w+", q))
+        if folded == q:
+            best = max(best, 3)
+        elif qt and qt <= tokens:
+            best = max(best, 2)
+        elif len(q) >= 3 and q in folded:
+            best = max(best, 1)
+    return best
+
+
+def _axes(row, axes):
+    return [
+        a
+        for a in axes
+        if a.get("id") in (row.get("axis_ids") or [])
+        and (not a.get("sheet") or norm(a["sheet"]) == norm(row["sheet"]))
+    ]
+
+
+async def _find(parser, job, snap, args, st, axes):
+    catalog = await parser.list_rows(job)
+    ranked = []
+    for row in _rows(catalog, args.sheet):
+        if row.get("kind") == "abstract" or (
+            args.section and norm(args.section) not in [norm(s) for s in _path(row)]
+        ):
+            continue
+        rank = _matches(row, [args.query, *args.alternatives])
+        if rank:
+            ranked.append((rank, row))
+    if not ranked:
+        return reply("missing", {"rows": []}, missing=["В выбранной области нет совпадений"])
+    ranked.sort(
+        key=lambda pair: (
+            -pair[0],
+            norm(pair[1]["sheet"]),
+            norm(pair[1]["label"]),
+            pair[1]["row_key"],
+        )
+    )
+    ambiguous = len(ranked) > 1 and ranked[1][0] == ranked[0][0]
+    result = []
+    for score, row in islice(ranked, args.limit):
+        data = {k: row.get(k) for k in ("row_key", "label", "sheet", "axis_ids", "label_path")}
+        ref = make_ref("row", job, snap, data)
+        # All unresolved candidates are discovery only. The model must refine (sheet/section/label).
+        allowed = not ambiguous and score == ranked[0][0]
+        previous = st["rows"].get(ref, {})
+        _store(
+            st["rows"],
+            _MAX_ROWS_STORED,
+            ref,
+            {**data, "selectable": allowed or previous.get("selectable", False)},
+        )
+        row_axes = _axes(row, axes)
+        result.append(
+            {
+                "ref": ref,
+                "label": row["label"],
+                "sheet": row["sheet"],
+                "section": _path(row),
+                "selectable": allowed,
+                "axes": [
+                    {
+                        "id": a["id"],
+                        "grain": a.get("grain"),
+                        "periods": [p.get("period_key") for p in a.get("periods", [])][:96],
+                        "total_periods": len(a.get("periods", [])),
+                    }
+                    for a in row_axes[:4]
+                ],
+            }
+        )
+    return reply(
+        "ambiguous" if ambiguous else "ok",
+        {"rows": result, "total": len(ranked), "truncated": len(result) < len(ranked)},
+        missing=["Уточните подпись, лист или раздел"] if ambiguous else [],
+    )
+
+
+def _scope(obs, row, args):
+    src = obs.get("source") or {}
+    if obs.get("row_key") != row["row_key"] or norm(src.get("sheet")) != norm(row["sheet"]):
+        return False
+    if norm(obs.get("label")) != norm(row["label"]) or not _CELL.fullmatch(
+        str(src.get("cell", ""))
+    ):
+        return False
+    timeline = obs.get("timeline") or {}
+    axis = timeline.get("axis_id")
+    if row.get("axis_ids") and axis not in row["axis_ids"]:
+        return False
+    if args.axis_id and args.axis_id != axis:
+        return False
+    scenario = scene(obs)
+    if (
+        scenario == "conflicting"
+        or args.scenario
+        and scenario != scene({"scenario": args.scenario})
+    ):
+        return False
+    if args.basis and not by_period(timeline, args.basis):
+        return False
+    if args.currency and norm(args.currency) != norm((obs.get("unit") or {}).get("currency")):
+        return False
+    return True
+
+
+async def _read(parser, job, snap, args, st, axes, question):
+    row = st["rows"].get(args.row_ref)
+    if not row:
+        raise Gap("Инструмент принимает только ранее выданную строку")
+    if not row["selectable"]:
+        raise Gap("Строка не была однозначно выбрана", "ambiguous")
+    periods = list(dict.fromkeys(args.periods))
+    aliases = {}
+    for a in _axes(row, axes):
+        if args.axis_id and args.axis_id != a["id"]:
+            continue
+        for p in a.get("periods") or []:
+            k = p.get("period_key")
+            if k:
+                aliases.setdefault(norm(k), set()).add(k)
+    local = {}
+    for p in periods:
+        known = aliases.get(norm(p), set())
+        if len(known) > 1:
+            raise Gap("Ключ периода неоднозначен", "ambiguous")
+        local[p] = next(iter(known), p)
+    doc = await parser.get_observations(
+        job, row_key=row["row_key"], period_ids=list(local.values()), precedent_depth=0, limit=96
+    )
+    if doc.get("truncated"):
+        raise Gap("FCB обрезал ряд: единственность и полнота не подтверждены", "partial")
+    facts, observations, missing, states = [], [], [], []
+    ambiguous = False
+    for text, period in local.items():
+        options = [
+            o
+            for o in doc.get("observations") or []
+            if o.get("period_id") == period and _scope(o, row, args)
+        ]
+        if len(options) != 1:
+            ambiguous |= len(options) > 1
+            missing.append(
+                f"{text}: "
+                + ("несколько наблюдений" if options else "нет данных в указанной области")
+            )
+            continue
+        o = options[0]
+        src = o["source"]
+        unit = o.get("unit") or {}
+        timeline = o.get("timeline") or {}
+        val, status = o.get("value"), o.get("value_status")
+        if status not in {"cached", "zero_explicit"} or val in (None, "", "—", "–", "-"):
+            states.append(
+                {"period_id": period, "cell": src["cell"], "value_status": status, "value": val}
+            )
+            missing.append(f"{text}: {status or 'нет статуса'}; это не ноль")
+            continue
+        c = {
+            "job_id": job,
+            "snapshot": snap,
+            "sheet": row["sheet"],
+            "cell": src["cell"],
+            "row_key": row["row_key"],
+            "label": row["label"],
+            "label_path": _path(row),
+            "period_id": period,
+            "unit": unit,
+            "scale_factor": o.get("scale_factor"),
+            "value": val,
+            "value_status": status,
+            "timeline": timeline,
+            "scenario": scene(o),
+        }
+        if not guard_observation(question, c):
+            missing.append(f"{text}: наблюдение противоречит явным условиям вопроса")
+            continue
+        ref = make_ref("obs", job, snap, c)
+        _store(st["obs"], _MAX_OBS_STORED, ref, {"citation": c, "usable": True})
+        scale_words = {"k": "тыс.", "m": "млн", "bn": "млрд", "unit": ""}
+        scale = scale_words.get(unit.get("scale"), unit.get("scale") or "")
+        u = " ".join(str(s) for s in [scale, unit.get("currency") or unit.get("kind")] if s)
+        facts.append(
+            {
+                "text": f"{row['label']}, {period}: {val} {u} ({src['sheet']}!{src['cell']}).",
+                "citations": [c],
+            }
+        )
+        observations.append({"ref": ref, **c})
+    status = ("partial" if facts else "ambiguous" if ambiguous else "missing") if missing else "ok"
+    return reply(
+        status,
+        {"observations": observations, "unavailable_observations": states},
+        facts=facts,
+        missing=missing,
+    )
+
+
+async def _formula(parser, job, snap, args, st):
+    existing = st["obs"].get(args.observation_ref)
+    if not existing:
+        raise Gap("Нужна ссылка на проверенное наблюдение")
+    c = existing["citation"]
+    doc = await parser.get_observations(
+        job, row_key=c["row_key"], period_ids=[c["period_id"]], precedent_depth=1, limit=96
+    )
+    matches = [
+        o
+        for o in doc.get("observations", [])
+        if (o.get("row_key"), o.get("period_id"), o.get("source"), o.get("value"))
+        == (c["row_key"], c["period_id"], {"sheet": c["sheet"], "cell": c["cell"]}, c["value"])
+    ]
+    if doc.get("truncated") or len(matches) != 1:
+        raise Gap("Исходная ячейка не подтверждена повторным чтением", "unavailable")
+    formula = matches[0].get("formula") or {}
+    raw = formula.get("text")
+    if not raw:
+        return reply("missing", missing=["FCB не опубликовал формулу этой ячейки"])
+    refs = [p for p in formula.get("precedents") or [] if p.get("depth") == 1]
+    selected = [str(p["cell"]) for p in refs if p.get("cell")][:24]
+    total = formula.get("precedents_total")
+    complete = bool(selected) and isinstance(total, int) and total == len(selected)
+    codes = "; ".join(selected)
+    formula_text = str(raw)[:1000]
+    text = f"{c['sheet']}!{c['cell']}: {formula_text}. Прямые ссылки: {codes or 'не опубликованы'}."
+    text += " Список ссылок не устанавливает, какая ветвь формулы исполнилась."
+    return reply(
+        "ok" if complete and len(str(raw)) <= 1000 else "partial",
+        {"direction": "precedents", "formula": formula_text, "addresses": selected},
+        facts=[{"text": text, "citations": [c]}],
+        missing=[]
+        if complete and len(str(raw)) <= 1000
+        else ["Полнота формулы/ссылок не доказана"],
+    )
