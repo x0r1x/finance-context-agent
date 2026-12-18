@@ -8,7 +8,7 @@ from datetime import date
 from decimal import Decimal, localcontext
 from typing import Any
 
-from finance_context_agent.citations import formula_text_of
+from finance_context_agent.citations import formula_body, formula_text_of
 from finance_context_agent.text_numbers import fold_decimal, observation_unit_text
 
 
@@ -35,7 +35,7 @@ def covers_quarters(axis: dict[str, Any], keys: tuple[str, ...]) -> bool:
 _REFER = (r"(?:\$?[A-Z]{1,3}\$?[1-9]\d{0,6}|"
           r"R(?:\[-?\d{1,7}\]|[1-9]\d{0,6})?C(?:\[-?\d{1,5}\]|[1-9]\d{0,4})?)")
 _RESET = re.compile(
-    rf'=IF\((?P<flag>{_REFER})=(?:"1"|1)[,;](?P<one>{_REFER})[,;]'
+    rf'IF\((?P<flag>{_REFER})=(?:"1"|1)[,;](?P<one>{_REFER})[,;]'
     rf'(?P<current>{_REFER})-(?P<previous>{_REFER})\)', re.IGNORECASE,
 )
 _A1_TOKEN = re.compile(r"\$?([A-Z]{1,3})\$?([1-9]\d{0,6})", re.IGNORECASE)
@@ -133,7 +133,7 @@ def prove_quarter_pair(
         output = _a1((point.get("source") or {}).get("cell") or "")
         cur = _a1((right[i].get("source") or {}).get("cell") or "")
         prev = _a1((right[i-1].get("source") or {}).get("cell") or "")
-        formula = formula_text_of(point)
+        formula = formula_body(formula_text_of(point))
         if (
             output is None or cur is None or prev is None or output[0] == cur[0]
             or output[1] != cur[1] or prev != (cur[0], cur[1] - 1)

@@ -84,6 +84,7 @@ def ground_reply(
     brief_values: list[str],
     enforce_numbers: bool = True,
     shown_labels: list[str] | None = None,
+    supporting_observations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Keep numbers that this turn proved. A foreign number replaces the sentence."""
     allowed: set[str] = set()
@@ -129,6 +130,9 @@ def ground_reply(
     if asks_how(question) and _explanation_missing(draft, explained):
         gaps.append("precedent")
     citations = [citation for _observation, citation in cited]
+    # Опоры уже проверенного расчёта не разрешают новые числа в тексте.
+    if citations and not gaps and supporting_observations:
+        citations.extend(_citation_from(item) for item in supporting_observations)
     # Подписи, которые код вписал в текст сам, числами без источника не считаются: вырезаем целиком.
     unsourced = NUMBER.findall(_without_labels(draft, shown_labels or []))
     if unsourced and not citations:
@@ -238,15 +242,27 @@ _CELL_REF = re.compile(_CELL)
 _SUM_CALL = re.compile(r"\bSUM\s*\(", re.IGNORECASE)
 
 
+def formula_body(text: object) -> str:
+    """Тело для грамматики: FCB может передать формулу без знака Excel в начале.
+
+    Не меняет оригинал и пробелы, операторы или строки внутри формулы.
+    Пустой и двойной префикс не дают синтаксического доказательства.
+    """
+    if not isinstance(text, str):
+        return ""
+    body = text.strip().removeprefix("=").lstrip()
+    return "" if body.startswith("=") else body
+
+
 def additive_formula(text: Any) -> bool:
     """Формула складывает свои входы: только ссылки на ячейки, ``+`` и ``SUM(...)``.
 
     Вычитание, среднее, произведение, константа или другая функция сумму не доказывают: совпадение
     входов с названными строками тогда не делает результат целым для их долей. Пустой текст
     (парсер формулу не назвал) — не доказательство."""
-    if not isinstance(text, str) or not text.strip():
+    body = formula_body(text)
+    if not body:
         return False
-    body = text.strip().removeprefix("=")
     body = _SUM_CALL.sub("(", _CELL_REF.sub("R", body))
     if not re.fullmatch(r"[R+(),\s]+", body) or "R" not in body:
         return False

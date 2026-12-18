@@ -580,7 +580,7 @@ def test_the_row_part_time_is_in_the_budget_formula() -> None:
     assert settings.metric_list_worst(6, 2, 6) == 945
     assert settings.rows_worst(0) == 0
     # Одна строка: каталог ещё раз и на строку аспект, оси, ячейки, контекст книги.
-    assert settings.rows_worst(1) == 15 + 2 * 60 + 3 * 15
+    assert settings.rows_worst(1) == 15 + 2 * 60 + 3 * 15 + settings.row_agreement_timeout()
     assert settings.metric_list_worst(1, 1, 1, rows=2) == (
         settings.metric_list_worst(1, 1, 1) + settings.rows_worst(2)
     )
