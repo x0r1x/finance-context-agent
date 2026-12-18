@@ -11715,7 +11715,10 @@ async def check_metrics_named(
     has_metric = bool(first_key or updated.metric_decision.get("act") == "menu" or more)
     if not has_metric and (rows_found or rows_over or same_rows):
         # Строка — вторая часть только рядом с показателем; без него она и есть вопрос.
-        logger.info("router mixed skipped reason=no_metric_named rows=%d", len(rows_found))
+        logger.info(
+            "router mixed skipped reason=no_metric_named rows=%d over=%d same=%d",
+            len(rows_found), len(rows_over), len(same_rows),
+        )
         rows_found, rows_over, same_rows = [], [], []
     if probe and not has_metric:
         return route
