@@ -6,12 +6,12 @@ import ssl
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import certifi
 import httpx
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import ValidationError
 
 import finance_context_agent.app as application
@@ -51,9 +51,13 @@ def _config() -> Settings:
 
 
 def _stub_redis(monkeypatch):
+    class Saver(InMemorySaver):
+        async def asetup(self) -> None:
+            pass
+
     @asynccontextmanager
     async def saver(*_, **__):
-        yield SimpleNamespace(asetup=AsyncMock())
+        yield Saver()
 
     monkeypatch.setattr(application.aioredis, "from_url", lambda *_, **__: AsyncMock())
     monkeypatch.setattr(application.AsyncRedisSaver, "from_conn_string", saver)
