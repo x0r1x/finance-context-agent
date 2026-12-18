@@ -385,7 +385,21 @@ async def test_a_row_kind_without_a_named_metric_stays_a_row_answer(
     snap = await _ask(_graph(ranker, _fas()), "Total Revenue за 2030")
     text = snap.values["draft"]
     assert "| Total Revenue | 2030 | 333 |" in text and "dscr" not in text
-    assert "router mixed skipped reason=no_metric_named rows=1" in _lines(caplog)
+    assert "router mixed skipped reason=no_metric_named rows=1 over=0 same=0" in _lines(caplog)
+
+
+@pytest.mark.parametrize("kind", ["metric", "why", "compare"])
+async def test_a_metric_kind_without_a_named_metric_does_not_make_the_row_a_part(
+    kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Роутер взял вид показателя, но показатель в вопросе не назван: строка — сам вопрос, а не
+    # вторая часть рядом с показателем. Иначе часть строки ждёт отчёта, которого путь не даёт.
+    ranker = _ranker("dscr", kind=kind, loop=True).push_answers(
+        {"named": ("no", {"yes": 0.05, "no": 0.95})}
+    )
+    snap = await _ask(_graph(ranker, _fas()), "Total Revenue за 2030")
+    assert "router mixed skipped reason=no_metric_named rows=1 over=0 same=0" in _lines(caplog)
+    assert not [gap for gap in snap.values["gaps"] if gap.startswith("plan_unmet:")]
 
 
 # --- Пауза одной части несёт другую ---

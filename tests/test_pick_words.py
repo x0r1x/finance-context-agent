@@ -167,6 +167,27 @@ async def test_pick_by_words_returns_absent_for_a_sure_zero_only() -> None:
     assert await pick_by_words(unsure, "меню", "никакой", menu, FLOOR, ZERO_FLOOR) is None
 
 
+@pytest.mark.parametrize("reply", ["а в 2023 и 2024?", "сравнение за 2023", "а за 3 кв. 2024?"])
+async def test_a_reply_with_its_own_period_is_a_new_question_without_the_clm(
+    reply: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Выбор пункта ведёт исходный вопрос: период из ответа потерялся бы, а ход взял бы прошлый.
+    options = [{"n": 1, "label": "значение строки"}, {"n": 2, "label": "сравнение"}]
+    menu: dict[str, Any] = {"kind": "route_pick", "options": options}
+    ranker = FakeRanker()
+    assert await pick_by_words(ranker, "меню", reply, menu, FLOOR, ZERO_FLOOR) is None
+    assert ranker.calls == []
+    assert any("reason=own_period" in line for line in _lines(caplog))
+
+
+async def test_a_period_written_in_the_item_is_still_a_choice_by_words() -> None:
+    options = [{"n": 1, "label": "план 2024"}, {"n": 2, "label": "факт"}]
+    menu: dict[str, Any] = {"kind": "row_place", "options": options}
+    ranker = FakeRanker().push_answers({"words": ("1", {"1": 0.9, "2": 0.1, "new": 0.0})})
+    got = await pick_by_words(ranker, "меню", "который план 2024", menu, FLOOR, ZERO_FLOOR)
+    assert got is not None and got["option"]["n"] == 1
+
+
 def test_the_zero_floor_is_a_setting_with_a_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PICK_ZERO_FLOOR", raising=False)
     assert Settings(_env_file=None).pick_zero_floor == 0.9
@@ -201,13 +222,14 @@ async def test_a_new_question_in_reply_to_the_menu_is_not_a_choice(
     ranker = _router()
     graph = _graph(ranker, fas=_fas(), parser=_book(DSCR_ROW))
     await _ask(graph, ASK_ROW)
-    _says(ranker, "new", 0.85, "1", "2", "0")
+    # Свой год в ответе: новый вопрос без CLM.
     ranker.push("books", BOOKS).push_answers({"follow": ("no", {"no": 0.9})})
     ranker.push_route("metric", metric="icr")
     snap = await _reply(graph, "а ICR за 2030?")
     assert snap.values["question"] == "а ICR за 2030?"
     assert snap.values["route"] == {}
-    assert "pick by_words outcome=new_question p=0.85 kind=route_pick key=new" in _lines(caplog)
+    assert _words(ranker) == []
+    assert "pick by_words outcome=new_question kind=route_pick reason=own_period" in _lines(caplog)
     assert "ask closed reason=not_a_choice kind=route_pick" in _lines(caplog)
     # Показатель из меню не посчитан: ответ про ICR.
     assert snap.values["draft"].startswith("icr")
@@ -318,12 +340,12 @@ async def test_a_new_question_with_a_word_of_a_label_is_not_a_choice(
     ranker = ask._menu_ranker()
     graph = ask._graph(fas, ranker, ask._row_miss().push_text("перевод"))
     await ask._ask(graph)
-    # В подписи пункта 2 есть «ICR»; вопрос про ICR за другой период — не выбор пункта.
+    # В подписи пункта 2 есть «ICR»; вопрос про ICR — не выбор пункта.
     _says(ranker, "new", 0.8, "1", "2", "3", "0")
     ranker.push("books", ask.BOOKS)
-    snap = await ask._reply(graph, "а какой ICR за 2030?")
+    snap = await ask._reply(graph, "а какой ICR?")
     assert fas.ratio_calls == []
-    assert snap.values["question"] == "а какой ICR за 2030?"
+    assert snap.values["question"] == "а какой ICR?"
     assert "pick by_words outcome=new_question p=0.80 kind=metric_pick key=new" in _lines(caplog)
 
 

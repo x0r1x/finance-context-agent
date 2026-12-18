@@ -11186,6 +11186,7 @@ async def pick_by_words(
     чтобы CLM не навязывала таким ответам другой пункт. «0» цифрой и словами кода
     (``_NO_ROW_WORDS``) разбирает ``_parse_pick``.
     Всё остальное (``new_question``, ``below_floor``, сбой CLM) — новый вопрос, как раньше.
+    Ответ со своим периодом, которого нет в пунктах меню, — новый вопрос без CLM (``own_period``).
     Каждый исход — строка лога с видом меню и выбранным ключом, без текста ответа; сбой — WARNING.
     """
     kind = str(ask.get("kind") or "-")
@@ -11193,6 +11194,11 @@ async def pick_by_words(
         logger.warning("pick by_words outcome=failed p=0.00 kind=%s key=- reason=no_ranker", kind)
         return None
     criteria = pick_words_criteria(ask)
+    offered = {period for text in criteria.values() for period in periods_of(text)}
+    if set(periods_of(reply)) - offered:
+        # Выбор пункта ведёт исходный вопрос: период, названный в ответе, он бы потерял.
+        logger.info("pick by_words outcome=new_question kind=%s reason=own_period", kind)
+        return None
     try:
         answers = await ranker.choose_many(
             pick_words_state(menu_text, reply),
@@ -11706,8 +11712,15 @@ async def check_metrics_named(
         if updated.metric_decision.get("act") == "take"
         else ""
     )
-    if probe and not (first_key or updated.metric_decision.get("act") == "menu" or more):
-        logger.info("router mixed skipped reason=no_metric_named rows=%d", len(rows_found))
+    has_metric = bool(first_key or updated.metric_decision.get("act") == "menu" or more)
+    if not has_metric and (rows_found or rows_over or same_rows):
+        # Строка — вторая часть только рядом с показателем; без него она и есть вопрос.
+        logger.info(
+            "router mixed skipped reason=no_metric_named rows=%d over=%d same=%d",
+            len(rows_found), len(rows_over), len(same_rows),
+        )
+        rows_found, rows_over, same_rows = [], [], []
+    if probe and not has_metric:
         return route
     if probe:
         updated = replace(updated, kind_decision={"act": "take", "key": "metric"})
