@@ -12152,11 +12152,14 @@ def build_graph(
             return question, None
         label = labels[int(key.removeprefix("row_")) - 1]
         bound = _about_row(question, label)
-        previous_periods = [str(p) for p in previous.get("periods") or []]
-        if previous_periods and not periods_of(question, [label]):
-            # Как у продолжения (``continue_question``): своего периода нет - период прошлого хода.
-            bound = with_period(bound, previous_periods)
-            logger.info("prior subject carried slot=period count=%d", len(previous_periods))
+        # Своего периода нет - чтение значений берёт периоды прошлого хода (ключи оси), как
+        # продолжение. В текст вопроса они не идут: трасса связей периода не требует.
+        carried = [] if periods_of(question, [label]) else [
+            str(p) for p in previous.get("resolved_periods") or [] if p
+        ]
+        if carried:
+            state["_continuation_periods"] = carried
+            logger.info("prior subject carried slot=period count=%d", len(carried))
         if _folded(place.get("label") or "") != _folded(label):
             logger.info("prior place skipped reason=not_chosen")
             return bound, None
@@ -14166,6 +14169,7 @@ def build_graph(
                     same_row = coefficient_row[0]
                     bound = _about_row(question, str(same_row["label"]))
                 else:
+                    state = {**state}
                     bound, same_row = await _prior_subject(state, question, job_id, catalog)
                 if bound != question:
                     question = bound

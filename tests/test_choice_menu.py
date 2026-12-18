@@ -291,6 +291,23 @@ async def test_the_last_row_keeps_the_years_of_the_last_question() -> None:
     draft = snap.values["draft"]
     assert "2023" in draft and "2024" not in draft, draft
 
+
+async def test_the_last_row_with_years_still_walks_its_links_without_a_period() -> None:
+    # Годы прошлого хода нужны только чтению значений: трасса «на что она влияет» получает
+    # строку без периода в тексте, иначе отвечает одними связями строки (trace:period_unverified).
+    parser = _yearly_book()
+    ranker = FakeRanker()
+    graph = _graph(ranker, parser, router=False, model=ScriptedModel().push_text("она"))
+    await _ask(graph, f"На что влияет {LABEL} в 2022?")
+    await _reply(graph, "2")
+    ranker.push("books", {"books": 0.97}).push_answers(
+        {"prior_subject": ("row_1", {"row_1": 0.95})},
+    )
+    parser.trace_calls.clear()
+    snap = await _ask(graph, "А на что влияет она?")
+    assert _traced(parser), snap.values["draft"]
+    assert "trace:period_unverified" not in snap.values["gaps"], snap.values["gaps"]
+
 class _UndecidedAspect(FakeRanker):
     """CLM не уверена в виде показа строки: ни один вариант не проходит порог."""
 
