@@ -12154,9 +12154,32 @@ def build_graph(
         bound = _about_row(question, label)
         # Своего периода нет - чтение значений берёт периоды прошлого хода (ключи оси), как
         # продолжение. В текст вопроса они не идут: трасса связей периода не требует.
-        carried = [] if periods_of(question, [label]) else [
-            str(p) for p in previous.get("resolved_periods") or [] if p
-        ]
+        carried: list[str] = []
+        if periods_of(question, [label]):
+            logger.info("prior subject period skipped reason=own_period")
+        elif previous.get("periods") and not previous.get("resolved_periods"):
+            # Прошлый ход назвал свой период и не подтвердил его: прежнее окно уже не действует.
+            logger.info("prior subject period skipped reason=unconfirmed_prior_period")
+        else:
+            # Окно - последнее подтверждённое чтение этой строки: ход-уточнение между ними
+            # (открытый, без своего периода) его не сбрасывает.
+            raw = state.get("prior_context") or {}
+            confirmed = raw.get(CONFIRMED) if isinstance(raw, dict) else None
+            for ctx in (previous, confirmed):
+                if not isinstance(ctx, dict) or ctx.get("job_id") != job_id:
+                    continue
+                if int(ctx.get("idle") or 0) > settings.prior_turns:
+                    # Тот же порог давности, что у ``base_context``.
+                    logger.info("prior subject period skipped reason=stale")
+                    continue
+                keys = {_folded(str(i.get("label") or i.get("key") or ""))
+                        for i in ctx.get("subjects") or [] if isinstance(i, dict)}
+                carried = [str(p) for p in ctx.get("resolved_periods") or [] if p]
+                if carried and _folded(label) in keys:
+                    break
+                carried = []
+            if not carried:
+                logger.info("prior subject period skipped reason=no_confirmed_read")
         if carried:
             state["_continuation_periods"] = carried
             logger.info("prior subject carried slot=period count=%d", len(carried))

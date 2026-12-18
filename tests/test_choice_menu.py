@@ -262,7 +262,8 @@ async def test_a_row_found_without_its_label_in_the_question_is_the_last_row() -
 
 
 
-async def test_the_last_row_keeps_the_years_of_the_last_question() -> None:
+@pytest.mark.parametrize("between", [False, True])
+async def test_the_last_row_keeps_the_years_of_the_last_question(between: bool) -> None:
     # Вопрос без своего предмета и периода берёт строку прошлого хода вместе с его годами:
     # «наименьшее» после «с 2022 по 2023» ищется в этих годах, а не во всём ряду строки.
     from tests.test_bound_row_commands_api import _AspectRanker
@@ -285,6 +286,11 @@ async def test_the_last_row_keeps_the_years_of_the_last_question() -> None:
             (line.split(".")[0] for line in options if "Memo" in line), "1",
         ))
     same = {"prior_subject": ("row_1", {"row_1": 0.95})}
+    if between:
+        # Ход между ними закончился уточнением: окно - из последнего подтверждённого чтения.
+        ranker.push("books", {"books": 0.97}).push_answers(same)
+        snap = await _ask(graph, "а рост за период?")
+        assert not snap.values["satisfactory"], snap.values["draft"]
     ranker.push("books", {"books": 0.97}).push_answers(same)
     ranker.selection = "range_min"
     snap = await _ask(graph, "а теперь покажи наименьшее значение и его период")
