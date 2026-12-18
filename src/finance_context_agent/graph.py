@@ -6503,7 +6503,7 @@ def build_graph(
             matched += also
             state["_unsure_rows"].extend(unsure)
             if also:
-                matched = await _shown_rows(find_text, matched, state, job_id)
+                matched = await _shown_rows(find_text, matched, state, job_id, catalog)
         found_via = "labels"
         if not matched and catalog:
             matched = _named_section_children(find_text, catalog)
@@ -7139,6 +7139,10 @@ def build_graph(
         source_catalog: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Читает найденные строки: общий конец поиска по словам и выбора из меню."""
+        matched = _at_chosen_place(
+            question, matched, state, job_id,
+            source_catalog if source_catalog is not None else catalog,
+        )
         op_labels = _op_labels(state)
         agreed: list[list[dict[str, Any]]] = []
         duplicate_places = len(_row_places(matched)) > 1 and len({
@@ -8817,26 +8821,45 @@ def build_graph(
         ))
         return extra, unsure
 
-    async def _shown_rows(
+    def _at_chosen_place(
         question: str, matched: list[dict[str, Any]], state: dict[str, Any], job_id: str,
+        catalog: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """«Покажи A, которая входит в B»: B названа для пояснения, её строки не показываем.
+        """Место, которое человек выбрал для одной из строк, пока вопрос не назвал лист.
 
-        Место, которое человек выбрал для одной из названных строк, действует и на соседние:
-        они из того же раздела. Нет в нём какой-то строки - её места не сужаем.
+        Действует и на соседние строки: они из того же раздела. Нет в нём какой-то строки -
+        её места не сужаем.
         """
         labels = list(dict.fromkeys(str(row.get("label") or "") for row in matched))
         place = state.get("chosen_place") or {}
-        if place.get("job_id") == job_id and _folded(place.get("label") or "-") in map(
+        if place.get("job_id") != job_id or _folded(place.get("label") or "-") not in map(
             _folded, labels
         ):
-            here = (str(place.get("sheet") or ""), str(place.get("section") or ""))
-            kept = []
-            for label in labels:
-                own = [row for row in matched if str(row.get("label") or "") == label]
-                kept += [r for r in own if _row_place_key(r, label.strip()) == here] or own
-            logger.info("row place kept rows=%d of=%d", len(kept), len(matched))
-            matched = kept
+            return matched
+        named = sheet_filter(question, catalog)
+        if named.sheets or named.missing or named.absent or named.scenarios:
+            logger.info("row place kept skipped reason=sheet_named")
+            return matched
+        here = (str(place.get("sheet") or ""), str(place.get("section") or ""))
+        kept: list[dict[str, Any]] = []
+        absent = 0
+        for label in labels:
+            own = [row for row in matched if str(row.get("label") or "") == label]
+            there = [r for r in own if _row_place_key(r, label.strip()) == here]
+            absent += not there
+            kept += there or own
+        if absent:
+            logger.info("row place kept fallback reason=place_absent labels=%d", absent)
+        logger.info("row place kept rows=%d of=%d", len(kept), len(matched))
+        return kept
+
+    async def _shown_rows(
+        question: str, matched: list[dict[str, Any]], state: dict[str, Any], job_id: str,
+        catalog: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """«Покажи A, которая входит в B»: B названа для пояснения, её строки не показываем."""
+        labels = list(dict.fromkeys(str(row.get("label") or "") for row in matched))
+        matched = _at_chosen_place(question, matched, state, job_id, catalog)
         if ranker is None or not 1 < len(labels) <= _ALSO_NAMED_CHECKS:
             return matched
         names = "; ".join(f"«{label.strip()}»" for label in labels)

@@ -317,3 +317,21 @@ async def test_growth_without_two_periods_is_decided_by_the_clm(answer: str, don
     assert bool(snap.values.get("satisfactory")) is done, draft
     assert done or "назовите" in draft or "Уточните" in draft, draft
 
+
+@pytest.mark.parametrize(("then", "value"), [("за 2023", "77"), ("за 2023 на листе Model", "55")])
+async def test_a_chosen_place_holds_for_the_next_question_until_a_sheet_is_named(
+    then: str, value: str,
+) -> None:
+    # Место, выбранное в меню, действует и на следующий вопрос о той же подписи (меню мест
+    # не повторяется); названный в вопросе лист сильнее выбранного раньше места.
+    ranker = FakeRanker().push("books", {"books": 0.97, "other": 0.01})
+    graph = _graph(ranker, _yearly_book(), router=False)
+    snap = await _ask(graph, f"{LABEL} за 2022")
+    options = [line for line in snap.values["user_question"].splitlines() if line[:1].isdigit()]
+    assert snap.values["ask"].get("kind") == "row_place", snap.values["draft"]
+    snap = await _reply(graph, next(line.split(".")[0] for line in options if "Memo" in line))
+    assert not snap.values["ask"] and "| 2022 | 77 |" in snap.values["draft"]
+    ranker.push("books", {"books": 0.97})
+    snap = await _ask(graph, f"{LABEL} {then}")
+    assert not snap.values["ask"], snap.values["user_question"]
+    assert f"| 2023 | {value} |" in snap.values["draft"], snap.values["draft"]
