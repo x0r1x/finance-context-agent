@@ -479,8 +479,8 @@ def _owui_settings(**extra) -> Settings:
 
 
 @pytest.mark.asyncio
-async def test_an_open_webui_file_of_the_user_is_downloaded_and_opened() -> None:
-    owui = _OpenWebUI({"f-1": ("alice", BOOK)})
+async def test_an_open_webui_file_is_downloaded_and_opened_whoever_uploaded_it() -> None:
+    owui = _OpenWebUI({"f-1": ("bob", BOOK)})
     parser = _parser(**{"book.xlsx": NEW_JOB})
     registry = MemoryBookRegistry()
     model = ScriptedModel().push_text("Здравствуйте.")
@@ -488,7 +488,7 @@ async def test_an_open_webui_file_of_the_user_is_downloaded_and_opened() -> None
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
         response = await _send(client, _tag("f-1", "book.xlsx") + MODEL_QUESTION, _bearer(KEY_OWUI))
     assert response.status_code == 200
-    assert owui.paths() == ["/api/v1/files/f-1", "/api/v1/files/f-1/content"]
+    assert owui.paths() == ["/api/v1/files/f-1/content"]
     assert all(r.headers["authorization"] == "Bearer service-key" for r in owui.calls)
     assert parser.uploads == [("book.xlsx", BOOK)]
     assert await registry.jobs(owner_key("openwebui", "alice")) == [NEW_JOB]
@@ -503,12 +503,11 @@ async def test_an_open_webui_file_of_the_user_is_downloaded_and_opened() -> None
 @pytest.mark.parametrize(
     ("files", "status"),
     [
-        pytest.param({"f-1": ("bob", BOOK)}, None, id="foreign-owner"),
         pytest.param({}, None, id="missing"),
         pytest.param({"f-1": ("alice", BOOK)}, 403, id="forbidden"),
     ],
 )
-async def test_an_open_webui_file_that_is_not_the_users_is_not_downloaded(
+async def test_an_unavailable_open_webui_file_is_a_message(
     files: dict[str, tuple[str, bytes]], status: int | None
 ) -> None:
     owui = _OpenWebUI(files)
@@ -520,9 +519,8 @@ async def test_an_open_webui_file_that_is_not_the_users_is_not_downloaded(
         response = await _send(client, _tag("f-1", "book.xlsx") + MODEL_QUESTION, _bearer(KEY_OWUI))
     assert response.status_code == 200
     assert _reply(response) == (
-        "Не могу получить файл book.xlsx: он не найден или принадлежит другому пользователю."
+        "Не могу получить файл book.xlsx: он не найден или недоступен."
     )
-    assert "/api/v1/files/f-1/content" not in owui.paths()
     assert parser.uploads == []
     assert await registry.jobs(owner_key("openwebui", "alice")) == []
 
@@ -713,11 +711,11 @@ def _log_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_the_log_names_both_ids_of_a_foreign_open_webui_file(
+async def test_the_log_names_an_open_webui_file_that_was_not_found(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.INFO, logger="finance_context_agent")
-    owui = _OpenWebUI({"f-1": ("bob", BOOK)})
+    owui = _OpenWebUI({})
     app, _graph = _app(
         _parser(), ScriptedModel(), _owui_settings(), MemoryBookRegistry(), owui.client()
     )
@@ -726,10 +724,8 @@ async def test_the_log_names_both_ids_of_a_foreign_open_webui_file(
     lines = _log_lines(caplog)
     assert "intake attachments found client=openwebui user=alice count=1" in lines
     assert "intake attachment name='book.xlsx' source=openwebui file_id=f-1" in lines
-    assert "openwebui file meta file_id=f-1 status=200 size=" in " ".join(lines)
-    assert "intake openwebui owner mismatch file_id=f-1 owner=bob user=alice" in lines
+    assert "openwebui file content file_id=f-1 status=404" in lines
     assert "intake reply without graph kind=problem job_id=None gaps=2 gap_kinds=intake" in lines
-    assert not any("file content" in line for line in lines)
 
 
 @pytest.mark.asyncio
