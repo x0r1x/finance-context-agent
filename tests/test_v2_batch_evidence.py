@@ -18,8 +18,11 @@ PERIODS = ["2021", "2022", "2023"]
 
 @pytest.fixture(name="ctx")
 def evidence_context():
+    parser = Parser()
+    # This baseline fixture needs one visible debt row; ambiguity tests add peers.
+    parser.rows = [parser.rows[1]]
     return SimpleNamespace(
-        parser=Parser(),
+        parser=parser,
         registry=Registry(),
         client="local",
         user_id="1",
@@ -43,8 +46,8 @@ def pts():
 
 @pytest.mark.asyncio
 async def test_exact_scope_and_partial_batch(ctx):
-    ctx.parser.rows[1]["label_path"] = ["Первый"]
-    other = {**ctx.parser.rows[1], "row_key": "c", "label_path": ["Второй"]}
+    ctx.parser.rows[0]["label_path"] = ["Первый"]
+    other = {**ctx.parser.rows[0], "row_key": "c", "label_path": ["Второй"]}
     ctx.parser.rows.append(other)
     ctx.parser.obs = pts() + [point(period="2021", value="9999", cell="D17") | {"row_key": "c"}]
     neutral = await table(ctx, [ROW], ["2021"])
@@ -461,3 +464,122 @@ async def test_same_period_multiple_scenarios_cannot_authorize_unqualified_named
     assert not (await tool(ctx, "compute", **args))["facts"]
     ctx.question = "Где долг не больше Баланс!F20?"
     assert (await tool(ctx, "compute", **args))["facts"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True])
+async def test_left_sheet_is_not_inferred_from_right_cell_even_if_amounts_match(ctx, batch):
+    ctx.parser.rows += [
+        {
+            "row_key": "o",
+            "label": "Долг",
+            "sheet": "Инвест",
+            "label_path": ["Проекты"],
+            "axis_ids": ["fy"],
+        },
+        {
+            "row_key": "limit",
+            "label": "Лимит",
+            "sheet": "Баланс",
+            "label_path": [],
+            "axis_ids": ["fy"],
+        },
+    ]
+    ctx.parser.obs = [
+        point(period=y, cell=cell, value=v)
+        | {"row_key": row, "label": label, "source": {"sheet": sheet, "cell": cell}}
+        for row, label, sheet, y, cell, v in [
+            ("b", "Долг", "Баланс", "2022", "E6", "18"),
+            ("b", "Долг", "Баланс", "2023", "F6", "18"),
+            ("o", "Долг", "Инвест", "2022", "E9", "18"),
+            ("o", "Долг", "Инвест", "2023", "F9", "27"),
+            ("limit", "Лимит", "Баланс", "2023", "F12", "24"),
+        ]
+    ]
+    data = await table(
+        ctx, [ROW, ROW | {"sheet": "Инвест"}, ROW | {"label": "Лимит"}], ["2022", "2023"]
+    )
+    left, same_label, limits = [[o["ref"] for o in r["observations"]] for r in data["data"]["rows"]]
+
+    async def compare(q, refs):
+        ctx.question = q
+        step = {"operation": "filter", "comparison": "le", "refs": refs, "threshold_ref": limits[0]}
+        r = await tool(
+            ctx,
+            "compute_batch" if batch else "compute",
+            **({"calculations": [step]} if batch else step),
+        )
+        return (r["data"]["steps"][0] if batch else r["data"]), r
+
+    q = "В какие годы «Долг» не больше Баланс!F12?"
+    for refs in (left, same_label, left[:1], same_label[:1]):
+        step, result = await compare(q, refs)
+        assert result["status"] != "ok" and not result["facts"] and "selected" not in step
+        assert "Уточните лист или ячейку" in result["missing"][0]
+        assert (step if batch else result)["status"] == "ambiguous"
+    # A mention of the sheet in a different clause isn't evidence for this one.
+    _, result = await compare("Покажи лист «Баланс»; " + q, left)
+    assert not result["facts"]
+
+    qualified = q.replace("«Долг»", "«Долг» на листе «Баланс»")
+    step, result = await compare(qualified, left)
+    assert result["status"] == "ok"
+    assert step["selected"] == [
+        {"value": "18000", "period_id": y, "ref": ref}
+        for y, ref in zip(["2022", "2023"], left, strict=True)
+    ]
+    assert [(c["sheet"], c["cell"], c["period_id"]) for c in result["facts"][0]["citations"]] == [
+        ("Баланс", "E6", "2022"),
+        ("Баланс", "F6", "2023"),
+        ("Баланс", "F12", "2023"),
+    ]
+    assert not (await compare(qualified, same_label))[1]["facts"]
+    # A qualified named left period can't be substituted by an adjacent year.
+    bound = "«Долг» за 2023 год на листе «Баланс» не больше «Лимит» за 2023 год?"
+    assert (await compare(bound, left[1:]))[1]["status"] == "ok"
+    assert not (await compare(bound, left[:1]))[1]["facts"]
+    assert not (await compare(bound, left))[1]["facts"]
+    cp = "Баланс!F6 за 2023 год <= 'Баланс'!F12?"
+    assert (await compare(cp, left[1:]))[1]["status"] == "ok"
+    for refs in (left, left[:1], same_label[1:]):
+        assert not (await compare(cp, refs))[1]["facts"]
+
+
+@pytest.mark.asyncio
+async def test_narrowed_or_truncated_read_is_not_proof_for_an_ambiguous_left_locus(ctx):
+    ctx.parser.rows[0]["label_path"] = ["Факт"]
+    ctx.parser.rows += [
+        {
+            "row_key": "another",
+            "label": "Долг",
+            "sheet": "Баланс",
+            "label_path": ["Прогноз"],
+            "axis_ids": ["fy"],
+        },
+        {
+            "row_key": "limit",
+            "label": "Лимит",
+            "sheet": "Баланс",
+            "label_path": [],
+            "axis_ids": ["fy"],
+        },
+    ]
+    ctx.parser.obs = pts() + [
+        point(period="2023", cell="F8", value="49")
+        | {"row_key": "limit", "label": "Лимит", "scenario": "plan"},
+        point(period="2023", cell="F9", value="23") | {"scenario": "plan"},
+    ]
+    narrowed = [ROW | {"section": "Факт"}, ROW | {"label": "Лимит"}]
+    ctx.parser.truncated = True
+    r = await table(ctx, narrowed, ["2023"])
+    assert not r["facts"] and len(r["missing"]) == 2
+    ctx.parser.truncated = False
+    narrowed[0]["scenario"] = "plan"
+    r = await table(ctx, narrowed, ["2023"])
+    a, b = [row["observations"][0]["ref"] for row in r["data"]["rows"]]
+    args = {"operation": "filter", "comparison": "le", "refs": [a], "threshold_ref": b}
+    ctx.question = "«Долг» на листе «Баланс» не больше Баланс!F8?"
+    refused = await tool(ctx, "compute", **args)
+    assert refused["status"] == "ambiguous" and refused["facts"] == []
+    ctx.question = "Баланс!F9 <= Баланс!F8?"
+    assert (await tool(ctx, "compute", **args))["status"] == "ok"

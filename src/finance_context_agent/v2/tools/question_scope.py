@@ -356,10 +356,29 @@ def _quoted(value):
     )
 
 
-def _bound_subject(text, op, subject):
+def _address(sheet, cell):
+    # Native A1 notation, also allowing Excel's single-quoted sheet form.
+    quoted_sheet = "'" + sheet.replace("'", "''") + "'"
+    return "(?:" + "|".join(re.escape(s + "!" + cell) for s in (sheet, quoted_sheet)) + ")"
+
+
+def _when(period):
+    return r"(?:за|в)\s+" + re.escape(period) + r"(?:\s+год[ау]?)?"
+
+
+def _where(sheet):
+    return r"на\s+листе\s+" + _quoted(sheet)
+
+
+def _bound_subject(text, op, operands):
+    """Return True for a proven left operand, False for an ambiguous named one.
+
+    None means this clause does not describe these operands at all. A specific
+    RHS sheet/period cannot disambiguate the separate LHS series.
+    """
     span = _operator_span(text.rstrip())
-    if not span or span[1] != op or not subject:
-        return False
+    if not span or span[1] != op or any("lineage" in x for x in operands):
+        return None
     left = text[: span[0]].strip(" :")
     left = re.sub(
         r"^(?:где|когда|в\s+каки(?:е|х)\s+(?:год[ыа]|годах|квартал(?:ы|ах)|"
@@ -367,24 +386,58 @@ def _bound_subject(text, op, subject):
         "",
         left,
     )
-    return re.fullmatch(_quoted(norm(subject)) + r"(?:\s+был[аио]?)?", left) is not None
+    citation = operands[0]["citation"]
+    sheet, cell, label, period = (
+        norm(citation.get(k)) for k in ("sheet", "cell", "label", "period_id")
+    )
+    if (
+        not sheet
+        or not cell
+        or not label
+        or any(
+            (norm(x["citation"].get("sheet")), norm(x["citation"].get("label"))) != (sheet, label)
+            for x in operands
+        )
+    ):
+        return None
+    copula = r"(?:\s+был[аио]?)?"
+    if len(operands) == 1:
+        coord = _address(sheet, cell)
+        if period:
+            coord += r"(?:\s+" + _when(period) + ")?"
+        if re.fullmatch(coord + copula, left):
+            return True
+
+    # Use only uniqueness established by the complete public catalogue and
+    # unqualified observations. Choice arguments supplied by a model do not
+    # establish a section, time basis or scenario in the user's request.
+    named = r"(?:строк[аиуы]\s+)?" + _quoted(label)
+    where = _where(sheet)
+    book_scope = [named]
+    sheet_scope = [named + r"\s+" + where]
+    if len(operands) == 1 and period:
+        when = _when(period)
+        book_scope.append(named + r"\s+" + when)
+        sheet_scope.extend(
+            [named + r"\s+" + where + r"\s+" + when, named + r"\s+" + when + r"\s+" + where]
+        )
+    for key, forms in (("sheet", sheet_scope), ("book", book_scope)):
+        if any(re.fullmatch(form + copula, left) for form in forms):
+            return all(
+                x.get("period_unique") and (x.get("row_scope") or {}).get(key) for x in operands
+            )
+    return None
 
 
-def validate_ref_comparator(question, op, operand, subject):
-    """Bind the right operand to an explicit coordinate or a proven named period."""
+def validate_ref_comparator(question, op, operand, operands):
+    """Bind both operands independently to the same user comparison clause."""
     c = operand["citation"]
     sheet, cell, label, period = (norm(c.get(k)) for k in ("sheet", "cell", "label", "period_id"))
     if not sheet or not cell:
         raise Gap("Порог без подтверждённого адреса")
-    coord = (
-        "(?:"
-        + "|".join(
-            re.escape(x) for x in (sheet + "!" + cell, "'" + sheet.replace("'", "''") + "'!" + cell)
-        )
-        + ")"
-    )
-    when = r"(?:за|в)\s+" + re.escape(period) + r"(?:\s+год[ау]?)?"
-    where = r"на\s+листе\s+" + _quoted(sheet)
+    coord = _address(sheet, cell)
+    when = _when(period)
+    where = _where(sheet)
     # Place qualifiers only on the RHS. A date, label or sheet in the other part
     # of a compound request cannot authorize a same-valued but different limit.
     rights = [coord + (r"(?:\s+" + when + ")?" if period else "")]
@@ -408,7 +461,10 @@ def validate_ref_comparator(question, op, operand, subject):
         if m is None:
             continue
         prefix = piece.strip()[: m.start()].rstrip()
-        if _bound_subject(prefix, op, subject):
-            matched.append(piece)
-    if len(matched) != 1:
+        status = _bound_subject(prefix, op, operands)
+        if status is not None:
+            matched.append(status)
+    if matched == [False]:
+        raise Gap("Уточните лист или ячейку сравниваемого показателя", "ambiguous")
+    if matched != [True]:
         raise Gap("Не подтверждены строка, период, лист или знак сравнения для ячейки порога")
