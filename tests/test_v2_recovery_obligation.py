@@ -14,7 +14,7 @@ from tests.test_v2_engine import Legacy, Lock, chat, fn
 
 FIRST = "На листе «Баланс» покажи «Сборы» отдельно за квартал 2025Q4."
 FOLLOW = "А за предыдущий квартал?"
-QUERY = "Покажи «Сборы» за 2025Q3."
+QUERY = "Покажи «Сборы» отдельно за квартал 2025Q3."
 OTHER = "И отдельно вложения за тот же квартал."
 ASK = "На каком листе искать?"
 
@@ -120,3 +120,141 @@ async def test_recovered_label_does_not_swallow_compound_obligation(wire):
     answer = (await chat(app, QUERY + " " + OTHER, job="b1")).json()
     assert answer["satisfactory"] and not answer["awaiting_user"]
     assert [(c["cell"], c["value"]) for c in answer["citations"]] == [("M7", "110"), ("M8", "890")]
+
+
+BASIS_Q1 = "Покажи «Сборы» за 2038Q1."
+BASIS_Q2 = "Покажи «Сборы» за 2038Q2."
+NEXT_Q2 = "А за следующий квартал?"
+QUARTERLY = " отдельно за квартал"
+
+
+def basis_app(wire, prior, model_basis, *, sole=False, missing_left=False):
+    p = Parser()
+    p.rows = [
+        dict(row_key=key, label=name, sheet="Баланс", label_path=[], axis_ids=["fy"])
+        for key, name in [("b", "Сборы"), ("c", "Гарантии")]
+    ]
+
+    def observation(period, cell, value, start, *, key="b", label="Сборы"):
+        end = "2038-03-31" if period.endswith("1") else "2038-06-30"
+        return point(period=period, cell=cell, value=value) | {
+            "row_key": key,
+            "label": label,
+            "timeline": {"axis_id": "fy", "start_date": start, "end_date": end},
+        }
+
+    p.obs = [
+        observation("2038Q1", "E3", "33", "2038-01-01"),
+        observation("2038Q2", "F3", "120", "2038-04-01"),
+        observation("2038Q2", "F18", "18", "2038-04-01", key="c", label="Гарантии"),
+    ]
+    if not sole:
+        p.obs.append(observation("2038Q2", "G3", "153", "2038-01-01"))
+    if missing_left:
+        p.obs[1].update(value=None, value_status="empty")
+
+    class Planner:
+        async def complete(self, *, messages, tools=None):
+            req = json.loads(messages[1]["content"])
+            if "user_question" in req:
+                return self.call("verify_answer", {"decision": "supported"})
+            q = req["question"]
+            results = [
+                json.loads(m["content"])
+                for m in messages[2:]
+                if m["role"] in {"tool", "user"} and m.get("content")
+            ]
+            if not results:
+                if q == prior:
+                    return self.call(*read(period="2038Q1", basis=model_basis))
+                return self.call("clarify", {"question": ASK, "slot": "sheet"})
+            facts = [r["fact_refs"] for r in results if r.get("fact_refs")]
+            if facts:
+                refs = facts[-1]
+                if missing_left:
+                    parts = [
+                        {"quote": BASIS_Q2, "missing": True},
+                        {"quote": "И Гарантии за 2038Q2.", "refs": refs},
+                    ]
+                else:
+                    parts = [{"quote": q, "refs": refs}]
+                return self.call("finish", {"parts": parts})
+            if q == NEXT_Q2:
+                return self.call(*read(period="2038Q2", basis=model_basis))
+            if missing_left and any((r.get("data") or {}).get("rows") for r in results):
+                return self.call(
+                    "read_table",
+                    {
+                        "rows": [
+                            {"sheet": "Баланс", "label": label} for label in ["Сборы", "Гарантии"]
+                        ],
+                        "periods": ["2038Q2"],
+                    },
+                )
+            if any((r.get("data") or {}).get("rows") for r in results):
+                return self.call(*read(period="2038Q2", basis=model_basis))
+            return self.call("find_rows", {"query": "Сборы"})
+
+        def call(self, name, args):
+            if wire == "native":
+                return fn(name, args, "call")
+            return {"content": json.dumps({"name": name, "arguments": args})}
+
+    settings = Settings(agent_engine="v2", v2_tool_mode=wire, auth_disabled=True)
+    registry = MemoryBookRegistry({"local:local": ["b1"]})
+    graph = build_v2_graph(p, Planner(), MemorySaver(), settings, registry=registry)
+    return create_app(settings, graph=Legacy(), v2_graph=graph, registry=registry, lock=Lock())
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("basis", ["year_to_date", "standalone_quarter"])
+@pytest.mark.parametrize("follow", [True, False])
+async def test_hidden_planner_basis_cannot_narrow_recovery(wire, basis, follow):
+    app = basis_app(wire, BASIS_Q1, basis)
+    if follow:
+        prior = (await chat(app, BASIS_Q1, job="b1")).json()
+        assert prior["satisfactory"] and [(c["cell"], c["value"]) for c in prior["citations"]] == [
+            ("E3", "33")
+        ]
+    result = (await chat(app, NEXT_Q2 if follow else BASIS_Q2, job="b1")).json()
+    assert result["awaiting_user"] and not result["satisfactory"] and not result["citations"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "explicit,follow", [(True, True), (True, False), (False, True), (False, False)]
+)
+async def test_explicit_basis_or_unique_observation_removes_need_to_ask(wire, explicit, follow):
+    prior = BASIS_Q1.rstrip(".") + QUARTERLY + "." if explicit else BASIS_Q1
+    question = BASIS_Q2.rstrip(".") + QUARTERLY + "." if explicit else BASIS_Q2
+    app = basis_app(wire, prior, "standalone_quarter", sole=not explicit)
+    if follow:
+        assert (await chat(app, prior, job="b1")).json()["satisfactory"]
+    result = (await chat(app, NEXT_Q2 if follow else question, job="b1")).json()
+    assert result["satisfactory"] and not result["awaiting_user"]
+    assert [(c["cell"], c["value"]) for c in result["citations"]] == [("F3", "120")]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_missing_named_row_does_not_hide_distinct_proven_sibling(wire):
+    app = basis_app(wire, BASIS_Q1, "standalone_quarter", sole=True, missing_left=True)
+    question = BASIS_Q2 + " И Гарантии за 2038Q2."
+    result = (await chat(app, question, job="b1")).json()
+    assert not result["satisfactory"] and not result["awaiting_user"]
+    assert [(c["cell"], c["value"]) for c in result["citations"]] == [("F18", "18")]
+    assert "v2:part_unconfirmed" in result["gaps"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Покажи строку «Сборы нарастающим итогом» за 2038Q2.",
+        "Покажи «Сборы» и Гарантии нарастающим итогом.",
+        "Покажи «Сборы». Гарантии нарастающим итогом.",
+        "Покажи «Сборы» не нарастающим итогом.",
+    ],
+)
+def test_literal_names_compounds_or_negation_are_not_explicit_inheritance(text):
+    from finance_context_agent.v2.clarification import _requested_basis
+
+    assert _requested_basis(text) is None

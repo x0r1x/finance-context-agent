@@ -42,14 +42,39 @@ def last_direct_cell(s, mem, job):
         or not all(source.get(k) for k in ("sheet", "row_key", "label", "cell", "period_id"))
     ):
         return None
-    bases = _verified_bases(source)
-    declared = fact.get("read_basis")
-    if declared in bases:
-        return {**source, "basis": declared}
-    # Q1 is both quarterly and accumulated; dates alone do not identify a basis.
-    if not declared and len(bases) == 1:
-        return {**source, "basis": bases[0]}
-    return None
+    # read_series/read_table arguments are model proposals, not user instructions.
+    basis = _requested_basis(fact["quote"])
+    if basis:
+        if basis not in _verified_bases(source):
+            return None
+    elif not fact.get("period_unique"):
+        return None
+    return {**source, "basis": basis}
+
+
+def _requested_basis(fragment):
+    # Quoted row/sheet names can contain these words without requesting a basis.
+    text = _QUOTED.sub(" ", norm(fragment))
+    # A basis mentioned for another clause is not permission to narrow this one.
+    if re.search(
+        r"\b(?:не|без|кроме|или|и|затем|также|сравн\w*|not|without|except|or|and|then|compare)\b"
+        r"|[;!?](?=\s*\S)|\.(?=\s+\w)",
+        text,
+    ):
+        return None
+    matches = [
+        basis
+        for basis, pattern in (
+            (
+                "standalone_quarter",
+                r"\b(?:отдельно|только)\s+за\s+квартал\b|\bstandalone quarter\b",
+            ),
+            ("year_to_date", r"\bнарастающим итогом\b|\byear.to.date\b|\bytd\b"),
+            ("full_year", r"\bза\s+(?:весь|полный)\s+год\b|\bfull year\b"),
+        )
+        if re.search(pattern, text)
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _verified_bases(source):
@@ -92,8 +117,12 @@ def recovery_query_matches(hint, name, args):
         return norm(args.query) == norm(hint["lookup_text"]) and not (
             args.sheet or args.section or args.alternatives
         )
-    if hint["phase"] == "named_read" and name == "read_series":
-        return args.row_ref == hint["scope"]["row_ref"]
+    if hint["phase"] == "named_read":
+        scope = hint["scope"]
+        if name == "read_series":
+            return args.row_ref == scope["row_ref"]
+        if name == "read_table":
+            return any(_named_group(r.sheet, r.label, scope) for r in args.rows)
     return True
 
 
@@ -126,6 +155,10 @@ def _same_row(source, expected):
     return all(source.get(k) == expected.get(k) for k in _SCOPE)
 
 
+def _named_group(sheet, label, scope):
+    return norm(sheet) == norm(scope["sheet"]) and norm(label) == norm(scope["label"])
+
+
 def _period_source_matches(hint, fresh):
     previous = hint["previous_cell"]
     return (
@@ -136,44 +169,68 @@ def _period_source_matches(hint, fresh):
         == (fresh.get("timeline") or {}).get("axis_id")
         and (previous.get("unit") or {}).get("currency")
         == (fresh.get("unit") or {}).get("currency")
-        and previous["basis"] in _verified_bases(fresh)
+        and bool(_verified_bases(fresh))
     )
+
+
+def _basis_ok(fact, source, basis):
+    return basis in _verified_bases(source) if basis else fact.get("period_unique") is True
 
 
 def recovery_result_matches(hint, out):
     facts = out.get("facts") or []
     if hint["phase"] == "named_read":
-        return out.get("status") in {"ok", "partial"} and any(
-            len(f.get("citations", [])) == 1 and _same_row(f["citations"][0], hint["scope"])
-            for f in facts
+        scope = hint["scope"]
+        if out.get("status") not in {"ok", "partial"}:
+            return False
+        if any(
+            len(f.get("citations", [])) == 1 and _same_row(f["citations"][0], scope) for f in facts
+        ):
+            return True
+        # A direct batch may have a missing named row while proving a different obligation.
+        # The final guard still requires the missing row's fragment to explicitly be a gap.
+        return (
+            bool(facts)
+            and out.get("status") == "partial"
+            and any(
+                _named_group(group.get("sheet"), group.get("label"), scope)
+                and group.get("status") == "missing"
+                for group in (out.get("data") or {}).get("rows", [])
+            )
         )
     return (
         out.get("status") == "ok"
         and len(facts) == 1
         and len(facts[0].get("citations", [])) == 1
         and _period_source_matches(hint, facts[0]["citations"][0])
+        and _basis_ok(facts[0], facts[0]["citations"][0], hint["previous_cell"]["basis"])
     )
 
 
 def recovery_finish_matches(hint, parts, facts):
     """Check the affected answer fragment; unrelated fragments keep normal verification."""
-    if hint["phase"] == "named_read":
+    named = hint["phase"] == "named_read"
+    related = parts.parts
+    if named:
         related = [
             part
-            for part in parts.parts
+            for part in related
             if norm(hint["lookup_text"]) in {norm(a or b) for a, b in _QUOTED.findall(part.quote)}
         ]
-        source_matches = lambda c: _same_row(c, hint["scope"])  # noqa: E731
-    else:
-        related = parts.parts
-        source_matches = lambda c: _period_source_matches(hint, c)  # noqa: E731
+    for part in related:
+        basis = _requested_basis(part.quote) if named else hint["previous_cell"]["basis"]
+        for ref in part.refs:
+            fact = facts.get(ref, {})
+            sources = fact.get("citations") or []
+            if not fact.get("direct_read") or len(sources) != 1:
+                return False
+            source = sources[0]
+            if not _basis_ok(fact, source, basis) or not (
+                _same_row(source, hint["scope"]) if named else _period_source_matches(hint, source)
+            ):
+                return False
     # A premise marked missing with no selected evidence is not an asserted answer.
-    return bool(related) and all(
-        facts.get(ref, {}).get("citations")
-        and all(source_matches(c) for c in facts[ref]["citations"])
-        for part in related
-        for ref in part.refs
-    )
+    return bool(related)
 
 
 def inspect_before_asking(s, ctx, slot, limit, tools):
@@ -203,8 +260,8 @@ def inspect_before_asking(s, ctx, slot, limit, tools):
     ):
         return {
             "instruction": "Вопрос меняет только период. Проверь тот же показатель, лист и раздел "
-            "свежим чтением запрошенного периода с прежним basis. Не переноси старое число. Если "
-            "подтвердить выбор нельзя, задай исходное уточнение.",
+            "свежим чтением. Применяй basis, только если он явно задан. Не переноси старое "
+            "число. Если есть несколько вариантов и выбор не подтверждён, уточни.",
             "previous_cell": source,
             "wanted_period": wanted,
             "phase": "period_read",
