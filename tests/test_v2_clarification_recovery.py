@@ -94,8 +94,16 @@ def make_app(wire="native", *, duplicate=False, insist=False, budget=8):
             dict(row_key="a", label="Авансы", sheet="Смета", label_path=[], axis_ids=["y"])
         )
     p.obs = [
-        point(value="13", cell="J4") | {"label": "Авансы"},
-        point(period="2025Q4", value="27", cell="K4") | {"label": "Авансы"},
+        point(value="13", cell="J4")
+        | {
+            "label": "Авансы",
+            "timeline": {"axis_id": "fy", "start_date": "2025-07-01", "end_date": "2025-09-30"},
+        },
+        point(period="2025Q4", value="27", cell="K4")
+        | {
+            "label": "Авансы",
+            "timeline": {"axis_id": "fy", "start_date": "2025-10-01", "end_date": "2025-12-31"},
+        },
     ]
     settings = Settings(
         agent_engine="v2", v2_tool_mode=wire, auth_disabled=True, v2_model_calls=budget
@@ -171,12 +179,22 @@ def test_recovered_identity_is_not_proved_by_equal_value_or_neighboring_source()
         "row_key": "a",
         "cell": "J4",
         "period_id": "2036Q4",
+        "basis": "standalone_quarter",
         "scenario": "actual",
         "timeline": {"axis_id": "f"},
         "unit": {"currency": "RUB"},
     }
-    hint = {"previous_cell": a, "wanted_period": "2037Q1"}
-    fresh = a | {"period_id": "2037Q1", "cell": "K4", "value": 0}
+    hint = {"phase": "period_read", "previous_cell": a, "wanted_period": "2037Q1"}
+    fresh = a | {
+        "period_id": "2037Q1",
+        "cell": "K4",
+        "value": 0,
+        "timeline": {
+            "axis_id": "f",
+            "start_date": "2037-01-01",
+            "end_date": "2037-03-31",
+        },
+    }
 
     def result(**overrides):
         return {"status": "ok", "facts": [{"citations": [fresh | overrides]}]}

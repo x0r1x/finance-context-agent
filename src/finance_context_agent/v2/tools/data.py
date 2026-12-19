@@ -483,6 +483,7 @@ async def _read(parser, job, snap, args, st, axes, question):
         facts.append(
             {
                 "text": f"{source_label(c)}, {period}: {presented} ({src['sheet']}!{src['cell']}).",
+                "read_basis": args.basis,
                 "citations": [c],
             }
         )

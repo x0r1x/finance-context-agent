@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from finance_context_agent.v2.focus import previous_focus, source_scope
-from finance_context_agent.v2.tools.data_contract import norm
+from finance_context_agent.v2.tools.data_contract import by_period, norm
 
 # Only an entire temporal follow-up may inherit a subject automatically. An added subject,
 # book, operation, scenario or qualifier leaves the ordinary planner in control.
@@ -16,6 +16,8 @@ _PERIOD_ONLY = re.compile(
     re.I,
 )
 _QUOTED = re.compile(r'«([^«»]{1,180})»|"([^"]{1,180})"')
+_PERIOD_KEY = re.compile(r"((?:19|20)\d{2})(?:Q([1-4]))?", re.I)
+_BASES = ("standalone_quarter", "year_to_date", "full_year")
 _EXPLICIT_SCOPE = re.compile(r"\b(?:лист\w*|раздел\w*|книг\w*|вкладк\w*)\b|!", re.I)
 
 
@@ -40,7 +42,30 @@ def last_direct_cell(s, mem, job):
         or not all(source.get(k) for k in ("sheet", "row_key", "label", "cell", "period_id"))
     ):
         return None
-    return source
+    bases = _verified_bases(source)
+    declared = fact.get("read_basis")
+    if declared in bases:
+        return {**source, "basis": declared}
+    # Q1 is both quarterly and accumulated; dates alone do not identify a basis.
+    if not declared and len(bases) == 1:
+        return {**source, "basis": bases[0]}
+    return None
+
+
+def _verified_bases(source):
+    period = _PERIOD_KEY.fullmatch(str(source.get("period_id", "")))
+    timeline = source.get("timeline") or {}
+    if not period:
+        return []
+    year, quarter = period.groups()
+    month = int(quarter) * 3 if quarter else 12
+    # Dates must actually end in the requested period, not just describe *a* full quarter/year.
+    if not str(timeline.get("end_date", "")).startswith(f"{year}-{month:02d}-"):
+        return []
+    bases = [b for b in _BASES if by_period(timeline, b)]
+    if not quarter:
+        return ["full_year"] if "full_year" in bases else []
+    return [b for b in bases if b != "full_year"]
 
 
 def _period(text, prior):
@@ -50,7 +75,7 @@ def _period(text, prior):
     if year:
         quarter = re.search(r"[qк]([1-4])", text, re.I)
         return year[0] + ("Q" + quarter[1] if quarter else "")
-    prior = re.fullmatch(r"((?:19|20)\d{2})(?:Q([1-4]))?", prior, re.I)
+    prior = _PERIOD_KEY.fullmatch(prior)
     quarter = "квартал" in text.casefold()
     if not prior or bool(prior[2]) != quarter:
         return None
@@ -61,35 +86,93 @@ def _period(text, prior):
     return f"{y}Q{offset + 1}"
 
 
-def recovery_query_matches(hint, args):
-    if "lookup_text" not in hint:
-        return True
-    # A pre-filtered catalog can make a duplicate look unique.
-    return norm(args.query) == norm(hint["lookup_text"]) and not (
-        args.sheet or args.section or args.alternatives
+def recovery_query_matches(hint, name, args):
+    if hint["phase"] == "lookup":
+        # A pre-filtered catalog can make a duplicate look unique.
+        return norm(args.query) == norm(hint["lookup_text"]) and not (
+            args.sheet or args.section or args.alternatives
+        )
+    if hint["phase"] == "named_read" and name == "read_series":
+        return args.row_ref == hint["scope"]["row_ref"]
+    return True
+
+
+_SCOPE = ("job_id", "snapshot", "sheet", "row_key")
+
+
+def named_scope(hint, out, job):
+    if out.get("status") != "ok":
+        return None
+    selected = [row for row in out.get("data", {}).get("rows", []) if row.get("selectable")]
+    if len(selected) != 1 or norm(selected[0].get("label")) != norm(hint["lookup_text"]):
+        return None
+    ref = selected[0].get("ref")
+    st = out.get("state") or {}
+    # Internal record, not the model's chosen sheet/label or a displayed search rank.
+    row = (st.get("data_v2") or {}).get("rows", {}).get(ref) or {}
+    if not all((ref, row.get("row_key"), row.get("sheet"), st.get("fcb_etag"))):
+        return None
+    return {
+        "job_id": job,
+        "snapshot": st["fcb_etag"],
+        "sheet": row["sheet"],
+        "row_key": row["row_key"],
+        "row_ref": ref,
+        "label": row["label"],
+    }
+
+
+def _same_row(source, expected):
+    return all(source.get(k) == expected.get(k) for k in _SCOPE)
+
+
+def _period_source_matches(hint, fresh):
+    previous = hint["previous_cell"]
+    return (
+        _same_row(fresh, previous)
+        and fresh.get("scenario") == previous.get("scenario")
+        and norm(fresh.get("period_id")) == norm(hint["wanted_period"])
+        and (previous.get("timeline") or {}).get("axis_id")
+        == (fresh.get("timeline") or {}).get("axis_id")
+        and (previous.get("unit") or {}).get("currency")
+        == (fresh.get("unit") or {}).get("currency")
+        and previous["basis"] in _verified_bases(fresh)
     )
 
 
 def recovery_result_matches(hint, out):
-    if out.get("status") != "ok":
-        return False
-    if "lookup_text" in hint:
-        exact = [r for r in out.get("data", {}).get("rows", []) if r.get("selectable")]
-        return len(exact) == 1 and norm(exact[0].get("label")) == norm(hint["lookup_text"])
     facts = out.get("facts") or []
-    if len(facts) != 1 or len(facts[0].get("citations", [])) != 1:
-        return False
-    previous, fresh = hint["previous_cell"], facts[0]["citations"][0]
-    if any(
-        previous.get(k) != fresh.get(k)
-        for k in ("job_id", "snapshot", "sheet", "row_key", "scenario")
-    ):
-        return False
+    if hint["phase"] == "named_read":
+        return out.get("status") in {"ok", "partial"} and any(
+            len(f.get("citations", [])) == 1 and _same_row(f["citations"][0], hint["scope"])
+            for f in facts
+        )
     return (
-        norm(fresh.get("period_id")) == norm(hint["wanted_period"])
-        and previous.get("timeline", {}).get("axis_id") == fresh.get("timeline", {}).get("axis_id")
-        and (previous.get("unit") or {}).get("currency")
-        == (fresh.get("unit") or {}).get("currency")
+        out.get("status") == "ok"
+        and len(facts) == 1
+        and len(facts[0].get("citations", [])) == 1
+        and _period_source_matches(hint, facts[0]["citations"][0])
+    )
+
+
+def recovery_finish_matches(hint, parts, facts):
+    """Check the affected answer fragment; unrelated fragments keep normal verification."""
+    if hint["phase"] == "named_read":
+        related = [
+            part
+            for part in parts.parts
+            if norm(hint["lookup_text"]) in {norm(a or b) for a, b in _QUOTED.findall(part.quote)}
+        ]
+        source_matches = lambda c: _same_row(c, hint["scope"])  # noqa: E731
+    else:
+        related = parts.parts
+        source_matches = lambda c: _period_source_matches(hint, c)  # noqa: E731
+    # A premise marked missing with no selected evidence is not an asserted answer.
+    return bool(related) and all(
+        facts.get(ref, {}).get("citations")
+        and all(source_matches(c) for c in facts[ref]["citations"])
+        for part in related
+        for ref in part.refs
     )
 
 
@@ -120,10 +203,11 @@ def inspect_before_asking(s, ctx, slot, limit, tools):
     ):
         return {
             "instruction": "Вопрос меняет только период. Проверь тот же показатель, лист и раздел "
-            "свежим чтением запрошенного периода. Не переноси прежнее число. Если подтвердить "
-            "выбор нельзя, задай исходное уточнение.",
+            "свежим чтением запрошенного периода с прежним basis. Не переноси старое число. Если "
+            "подтвердить выбор нельзя, задай исходное уточнение.",
             "previous_cell": source,
             "wanted_period": wanted,
+            "phase": "period_read",
             "allow": ["read_series", "read_table"],
         }
     quoted = [a or b for a, b in _QUOTED.findall(q)]
@@ -139,6 +223,7 @@ def inspect_before_asking(s, ctx, slot, limit, tools):
             "Точное название из вопроса не доказывает уникальность. При дублях не выбирай "
             "первую строку; если различие меняет ответ, уточни.",
             "lookup_text": quoted[0],
+            "phase": "lookup",
             "allow": ["find_rows"],
         }
     return None

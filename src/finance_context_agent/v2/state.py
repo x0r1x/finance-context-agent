@@ -23,6 +23,7 @@ class State(TypedDict, total=False):
     steps: list
     checked_clarification: bool
     deferred_ask: dict
+    recovered_scope: dict
     last_direct_cell: dict | None
     user_question: str
     draft: str

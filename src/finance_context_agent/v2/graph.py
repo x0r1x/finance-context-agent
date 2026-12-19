@@ -17,6 +17,8 @@ from finance_context_agent.v2.books import allowed, books
 from finance_context_agent.v2.clarification import (
     inspect_before_asking,
     last_direct_cell,
+    named_scope,
+    recovery_finish_matches,
     recovery_query_matches,
     recovery_result_matches,
 )
@@ -203,6 +205,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             "budget": 0,
             "checked_clarification": False,
             "deferred_ask": {},
+            "recovered_scope": {},
             "last_direct_cell": last_direct_cell(s, mem, ctx.job_id),
             "repairs": 0,
             "facts": {},
@@ -233,6 +236,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         return {"repairs": count, "transcript": history, "outcome": "agent"}
 
     async def agent(s: State, config: RunnableConfig):
+        deferred = s.get("deferred_ask") or {}
         limit = (
             settings.v2_research_calls
             if s.get("memory", {}).get("fas_v2")
@@ -265,11 +269,13 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 )
             call = decode(response, wire, seq)
             if terminal and call["name"] != "finish":
-                return {**_end("finish_required"), "budget": seq}
+                result = resume_ask(deferred) if deferred else _end("finish_required")
+                return {**result, "budget": seq}
         except _UPSTREAM:
             return {**_end("gateway_unavailable"), "budget": seq}
         except (TypeError, KeyError, ValueError):
-            return {**retry(s, "invalid_action"), "budget": seq}
+            result = resume_ask(deferred) if deferred else retry(s, "invalid_action")
+            return {**result, "budget": seq}
         return {"budget": seq, "call": call, "outcome": "execute"}
 
     def result_fields(s, out, key, *, action=None):
@@ -326,26 +332,29 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             )
 
         deferred = s.get("deferred_ask") or {}
-        if name not in tools.specs:
-            return invalid("unknown_action")
-        try:
-            args = tools.specs[name][0].model_validate(call["args"], strict=True)
-        except ValidationError:
-            return invalid("arguments_do_not_match_schema")
         ctx = context(s, config)
         if ctx.job_id and ctx.job_id not in await allowed(ctx):
             return _end("book_not_available")
         if settings.v2_suspended:
             return _end("engine_suspended")
-        if deferred and (
-            name not in deferred["allow"] or not recovery_query_matches(deferred, args)
-        ):
+        if deferred and name not in deferred["allow"]:
+            return resume_ask(deferred)
+        if name not in tools.specs:
+            return invalid("unknown_action")
+        try:
+            args = tools.specs[name][0].model_validate(call["args"], strict=True)
+        except ValidationError:
+            return resume_ask(deferred) if deferred else invalid("arguments_do_not_match_schema")
+        if deferred and not recovery_query_matches(deferred, name, args):
             return resume_ask(deferred)
         if name == "finish":
             parts = Finish.model_validate(call["args"])
             try:
                 render(parts, s["question"], s["facts"])
                 assert_explicit_period(parts, s["facts"])
+                scope = s.get("recovered_scope") or {}
+                if scope and not recovery_finish_matches(scope, parts, s["facts"]):
+                    return resume_ask(scope)
             except ValueError as exc:
                 return invalid(str(exc))
             return {"outcome": "verify"}
@@ -367,10 +376,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                     "outcome": "agent",
                 }
             return {"user_question": args.question, "outcome": "ask_user"}
-        result = await execute_tool(s, ctx, args, call, invalid, deferred)
-        if deferred:
-            result["deferred_ask"] = {}
-        return result
+        return await execute_tool(s, ctx, args, call, invalid, deferred)
 
     async def verify(s: State, config: RunnableConfig):
         ctx = context(s, config)
@@ -427,6 +433,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         name = call["name"]
         key = token("step_", ctx.job_id, ctx.state.get("fcb_etag"), name, args.model_dump())
         if key in s["seen"]:
+            if deferred:
+                return resume_ask(deferred)
             return invalid("already_executed_use_returned_references")
         try:
             if name in ("list_books", "open_book"):
@@ -437,11 +445,24 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 out = await tools.handlers[name](name, args.model_dump(), ctx)
         except _UPSTREAM:
             out = {"status": "unavailable", "missing": ["upstream_unavailable"]}
+        recovery = {}
         if deferred:
             if out["status"] == "unavailable":
                 return _end("gateway_unavailable")
-            if not recovery_result_matches(deferred, out):
+            if deferred["phase"] == "lookup":
+                scope = named_scope(deferred, out, ctx.job_id)
+                if not scope:
+                    return resume_ask(deferred)
+                recovery["deferred_ask"] = {
+                    **deferred,
+                    "phase": "named_read",
+                    "scope": scope,
+                    "allow": ["read_series", "read_table"],
+                }
+            elif not recovery_result_matches(deferred, out):
                 return resume_ask(deferred)
+            else:
+                recovery.update(deferred_ask={}, recovered_scope=deferred)
         # Only the server's book adapter can change the active book.
         swapped = (
             name == "open_book"
@@ -460,6 +481,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 {"action": name, "issued": _handles(public["data"] if "data" in public else {})},
             ]
         update = {
+            **recovery,
             "memory": mem,
             "facts": facts,
             "steps": [*s["steps"], name],
