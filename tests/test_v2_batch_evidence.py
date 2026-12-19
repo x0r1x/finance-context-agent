@@ -280,3 +280,63 @@ async def test_explicit_cell_as_threshold_remains_scoped(ctx):
             ctx, "compute", refs=refs, operation="filter", comparison=op, threshold_ref=refs[1]
         )
         assert bool(r["facts"]) == (op == "le")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("phrase", "quote", "op", "indices"),
+    [
+        ("не больше 24 тыс. рублей, перечисли годы", "24 тыс. рублей", "le", [0, 1]),
+        ("не более 24 000 руб.", "24 000 руб.", "le", [0, 1]),
+        ("меньше 24 тыс. рублей", "24 тыс. рублей", "lt", [0]),
+        ("не меньше 24 тыс. рублей", "24 тыс. рублей", "ge", [1, 2, 3]),
+        ("больше 24 тыс. рублей", "24 тыс. рублей", "gt", [2, 3]),
+        ("не больше 24,001 тыс. ₽, укажи источник", "24,001 тыс. ₽", "le", [0, 1, 2]),
+    ],
+)
+async def test_registered_batch_filter_boundary_and_exact_sources(ctx, phrase, quote, op, indices):
+    years = ["2018", "2019", "2020", "2021"]
+    values = ["23999", "24000", "24001", "40000"]
+    cells = ["G12", "H12", "I12", "J12"]
+
+    async def get_axes(job):
+        return {
+            "axes": [{"id": "fy", "sheet": "Баланс", "periods": [{"period_key": y} for y in years]}]
+        }, "cat-A"
+
+    ctx.parser.get_axes = get_axes
+    ctx.parser.obs = [
+        point(period=y, value=v, cell=c, scale="unit", factor=1)
+        for y, v, c in zip(years, values, cells, strict=True)
+    ]
+    ctx.question = f"В какие годы долг был {phrase}?"
+    read = await table(ctx, [ROW], years)
+    refs = [o["ref"] for o in read["data"]["rows"][0]["observations"]]
+
+    def step(comparison):
+        return {
+            "operation": "filter",
+            "refs": refs,
+            "comparison": comparison,
+            "threshold_quote": quote,
+        }
+
+    wrong = {"le": "lt", "ge": "gt", "gt": "ge", "lt": "le"}[op]
+    out = await tool(ctx, "compute_batch", calculations=[step(op), step(wrong)])
+    assert out["status"] == "partial" and len(out["facts"]) == 1 and len(out["missing"]) == 1
+    good, rejected = out["data"]["steps"]
+    assert rejected["status"] == "invalid" and "selected" not in rejected
+    assert good["selected"] == [
+        {"period_id": years[i], "value": values[i], "ref": refs[i]} for i in indices
+    ]
+    proof = out["facts"][0]
+    assert proof["partial"] is False
+    assert [
+        (c["sheet"], c["cell"], c["value"], c["period_id"])
+        for c in proof["citations"]
+        if c.get("cell")
+    ] == [
+        ("Баланс", cell, value, year)
+        for cell, value, year in zip(cells, values, years, strict=True)
+    ]
+    assert proof["citations"][-1] == {"source_type": "user_threshold", "quote": quote}
