@@ -201,3 +201,127 @@ async def test_public_new_question_not_swallowed_by_pending_book_load():
         assert second["satisfactory"] and verdicts == [({"B"}, True)]
         assert [p.get("rules") for p in posts] == [None, None, ["debt"]]
         assert posts[-1]["scope"] == {"sheets": ["Юг"]}
+
+
+@pytest.mark.parametrize("queue_first", [True, False])
+async def test_missing_saved_report_is_retryable_by_id_and_does_not_starve_other_intent(
+    queue_first,
+):
+    visible = False
+    posts, gets = [], []
+
+    def handler(req):
+        path = req.url.path
+        if path.endswith("/capabilities"):
+            return httpx.Response(
+                200, json={"metrics": [], "rules": [{"code": "scope", "title": "A scoped rule"}]}
+            )
+        if req.method == "POST":
+            b = json.loads(req.content)
+            posts.append((b, req.headers["idempotency-key"]))
+            return (
+                httpx.Response(200, json=saved("B"))
+                if b.get("rules")
+                else httpx.Response(202, json={"id": "Aop", "kind": "analysis"})
+            )
+        gets.append(path)
+        if path.endswith("/Aop"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "Aop",
+                    "kind": "analysis",
+                    "status": "succeeded",
+                    "result": {"analysis_id": "A"},
+                },
+            )
+        assert path.endswith("/A")
+        return (
+            httpx.Response(200, json=saved("A"))
+            if visible
+            else httpx.Response(404, json={"code": "not_found"})
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as wire:
+        fas = FasClient("http://fas", client=wire)
+        c = ctx(fas)
+        a = await execute_analysis("run_analysis", {"type": "audit"}, c)
+        ar = a["data"]["intent_ref"]
+
+        # Each step recreates the context from serialized JSON, just like a process restart.
+        async def advance(out):
+            return await resume_analysis(restored(ctx(fas), out))
+
+        async def op(out, name, args, key):
+            c = restored(ctx(fas), out)
+            c.turn_id = c.action_key = key
+            return await execute_analysis(name, args, c)
+
+        a = await advance(a)
+        a = await advance(a)
+        assert a["state"]["fas_v2"]["pending"]["phase"] == "result"
+        if not queue_first:
+            a = await advance(a)
+            assert a["missing"] == ["analysis_report_unavailable"] and not a["facts"]
+        b = await op(a, "run_analysis", {"type": "audit", "rules": ["scope"]}, "different-intent")
+        br = b["data"]["intent_ref"]
+        assert ar != br
+        b = await op(b, "analysis_status", {"intent_ref": br}, "status-only")
+        for _ in range(4):
+            b = await advance(b)
+            if b["status"] != "pending":
+                break
+            assert not b["facts"]
+        assert b["status"] == "ok" and b["data"]["analysis_id"] == "B"
+        assert len(gets) == 2 and gets[-1].endswith("/analyses/A")
+        assert len(posts) == 2 and posts[0][1] != posts[1][1] and posts[1][0]["rules"] == ["scope"]
+        # A still has a stable intent and ID, but not a confirmed report or invented finding.
+        a = await op(b, "analysis_status", {"intent_ref": ar}, "retry-a-by-read")
+        assert a["status"] == "unavailable" and a["data"]["analysis_id"] == "A" and not a["facts"]
+        assert len(posts) == 2
+        # Retried original A POST delivery is a read, not a new POST. Another user cannot read it.
+        x = await op(a, "run_analysis", {"type": "audit"}, "key-1")
+        assert x["status"] == "unavailable" and len(posts) == 2
+        other = restored(ctx(fas), a)
+        other.user_id = "other"
+        before = len(gets)
+        assert (await execute_analysis("analysis_status", {"intent_ref": ar}, other))[
+            "status"
+        ] == "unavailable"
+        assert len(gets) == before
+        visible = True
+        a = await op(a, "analysis_status", {"intent_ref": ar}, "retry-a-by-read")
+        assert a["status"] == "ok" and a["data"]["analysis_id"] == "A" and len(posts) == 2
+        m = a["state"]["fas_v2"]
+        assert not m["parked"] and m["reports"][m["last_report"]]["id"] == "B"
+
+
+@pytest.mark.parametrize("kind", ["unknown_submit", "missing_load"])
+async def test_unconfirmed_post_or_missing_load_is_not_a_parked_result(kind):
+    posts = []
+
+    def handler(req):
+        if req.method == "POST":
+            posts.append(json.loads(req.content))
+            return (
+                httpx.Response(200, json={})
+                if kind == "unknown_submit"
+                else httpx.Response(202, json={"id": "L", "kind": "book.load"})
+            )
+        assert req.url.path.endswith("/L")
+        return httpx.Response(404, json={"code": "not_found"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as wire:
+        c = ctx(FasClient("http://fas", client=wire))
+        a = await execute_analysis("run_analysis", {"type": "audit"}, c)
+        a = await resume_analysis(restored(c, a))
+        c = restored(c, a)
+        c.action_key = "B"
+        b = await execute_analysis(
+            "run_analysis", {"type": "audit", "scope": {"sheets": ["Other"]}}, c
+        )
+        for _ in range(3):
+            b = await resume_analysis(restored(c, b))
+        mem = b["state"]["fas_v2"]
+        assert len(posts) == 1 and not mem.get("parked") and not mem["reports"]
+        assert len(mem["queue"]) == 1 and not b["facts"]

@@ -237,3 +237,73 @@ async def test_latest_user_turn_authoritative_after_clarification_includes_actua
     assert second["satisfactory"] and len(model.witnesses) == 1
     assert expected + "/2026Q1" in second["choices"][0]["message"]["content"]
     assert "Лишнее" not in second["choices"][0]["message"]["content"]
+
+
+@pytest.mark.parametrize(
+    ("name", "marker", "unmet", "complete"),
+    [
+        ("read_table", False, False, True),
+        ("compute_batch", False, False, True),
+        ("read_table", False, True, False),
+        ("read_table", None, False, False),
+        ("other_unproven", False, False, False),
+    ],
+)
+async def test_trusted_per_fact_completeness_does_not_mask_required_gap(
+    name, marker, unmet, complete
+):
+    q = "Прочти поступления."
+    missing = " И вторую строку."
+
+    class Judge:
+        async def complete(self, *, messages, tools=None):
+            if tools[0]["function"]["name"] == "verify_answer":
+                body = json.loads(messages[1]["content"])
+                parts = body["parts"]
+                ok = (
+                    parts[0]["question_fragment"] == q
+                    and parts[0]["evidence"][0]["sources"][0]["cell"] == "N45"
+                )
+                ok &= not unmet or (
+                    len(parts) == 2 and parts[1]["missing"] and not parts[1]["evidence"]
+                )
+                return envelope(
+                    "verify_answer", {"decision": "supported" if ok else "missing_part"}
+                )
+            results = tool_results(messages)
+            if not results:
+                return envelope(name, {})
+            parts = [{"quote": q, "refs": results[0]["fact_refs"]}]
+            if unmet:
+                parts.append({"quote": missing.strip(), "missing": True})
+            return envelope("finish", {"parts": parts})
+
+    from finance_context_agent.v2.runtime import Empty
+
+    registry = MemoryBookRegistry({"local:local": ["a"]})
+    settings = Settings(agent_engine="v2", v2_tool_mode="native", auth_disabled=True)
+    tools = ToolRegistry()
+
+    async def handler(_name, args, ctx):
+        fact = {"text": "Движение: 47", "citations": [{"cell": "N45", "sheet": "План"}]}
+        if marker is not None:
+            fact["partial"] = marker
+        return {
+            "data": {},
+            "status": "partial",
+            "facts": [fact],
+            "missing": ["sibling_row_unavailable"],
+        }
+
+    tools.register({name: (Empty, "Synthetic isolated piece of evidence")}, handler)
+    graph = build_v2_graph(
+        SimpleNamespace(), Judge(), MemorySaver(), settings, registry=registry, tools=tools
+    )
+    app = create_app(settings, graph=Legacy(), v2_graph=graph, registry=registry, lock=Lock())
+    result = (await chat(app, q + (missing if unmet else ""), job="a")).json()
+    assert (
+        result["satisfactory"] is complete
+        and "Движение: 47" in result["choices"][0]["message"]["content"]
+    )
+    if unmet:
+        assert "v2:part_unconfirmed" in result["gaps"]

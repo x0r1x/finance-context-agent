@@ -147,7 +147,7 @@ def pending_profiles(m):
         (m.get("origin_key"), m.get("pending")),
         *((e["key"], e["action"]) for e in m.get("queue", [])),
     ]
-    return [
+    active = [
         {
             "intent_ref": ref("i_", key),
             "phase": action["phase"],
@@ -161,6 +161,20 @@ def pending_profiles(m):
         for key, action in entries
         if key and action
     ]
+    for k, row in m.get("parked", {}).items():
+        a = row["action"]
+        active.append(
+            {
+                "intent_ref": ref("i_", k),
+                "phase": "report_unavailable",
+                "analysis_id": a["analysis"],
+                "kind": "analysis",
+                "profile": {
+                    n: v for n, v in a["body"].items() if n in ("type", "rules", "metrics", "scope")
+                },
+            }
+        )
+    return active
 
 
 def advance(m):
@@ -221,6 +235,8 @@ async def prepare(ctx, args: Run, m):
     ).hexdigest()
     # On re-delivery never start the same completed user action again, even if the
     # result has already been evicted locally. The transport receives this same key.
+    if key in m.get("parked", {}):
+        return await read_parked(ctx, m, key)
     if key in m["actions"]:
         return answer("ok", "", report_ref=m["actions"][key], replay=True)
     if (key == m.get("origin_key") and m.get("pending")) or any(
@@ -228,7 +244,11 @@ async def prepare(ctx, args: Run, m):
     ):
         m["target"] = key
         return answer("pending", "analysis_already_prepared", intent_ref=ref("i_", key))
-    if len(m.get("queue", [])) >= 4:
+    if (
+        len(m.get("queue", [])) >= 4
+        or len(m.get("parked", {})) + len(m.get("queue", [])) + bool(m.get("pending"))
+        >= MAX_REPORTS
+    ):
         return answer("unavailable", "too_many_pending_analyses")
     expected = dict(m.get("pinned_request_snapshot") or {})
     if ctx.state.get("fcb_etag"):
@@ -453,6 +473,9 @@ async def execute_analysis(name: str, args: dict, ctx: Any) -> dict:
                     ],
                 }
 
+            if pick.get("phase") == "report_unavailable":
+                key = next(k for k in m["parked"] if ref("i_", k) == pick["intent_ref"])
+                return output(ctx, m, await read_parked(ctx, m, key))
             keys = [m["origin_key"], *(e["key"] for e in m.get("queue", []))]
             m["target"] = next(k for k in keys if ref("i_", k) == pick["intent_ref"])
             return output(
@@ -543,6 +566,86 @@ async def execute_analysis(name: str, args: dict, ctx: Any) -> dict:
         return answer("unavailable", e.code or "fas_unavailable")
 
 
+def record_report(m, origin, a, report):
+    """Validate and store one exact result, without changing the active intent or latest scope."""
+    body = validate_report(report, aid=a.analysis, kind=a.body["type"])
+    snap = snapshot(body)
+    if (snap.get("builder_ref") or {}).get("job_id") not in (None, a.job):
+        raise EvidenceError("analysis_book_mismatch")
+    comparable = {**snap, "summary_etag": (snap.get("builder_ref") or {}).get("summary_etag")}
+    if any(comparable.get(k) != v for k, v in a.accepted_snapshot.items() if v is not None):
+        raise EvidenceError("requested_snapshot_mismatch")
+    key = ref("a_", a.owner, a.job, a.analysis)
+    info = {
+        "id": a.analysis,
+        "snapshot": snap,
+        "ref": key,
+        "profile": {k: a.body[k] for k in ("type", "metrics", "rules", "scope") if k in a.body},
+        "selection": a.selection,
+    }
+    retain(m["reports"], key, info, MAX_REPORTS)
+    retain(m["actions"], origin, key, 64)
+    return info
+
+
+async def read_parked(ctx, m, key):
+    row = m["parked"][key]
+    a = Action.model_validate(row["action"])
+    if (
+        a.phase != "result"
+        or not a.analysis
+        or a.owner != owner_key(ctx.client, ctx.user_id)
+        or a.job != ctx.job_id
+        or a.thread != ctx.thread_id
+        or not await authorized(ctx)
+    ):
+        return answer("unavailable", "parked_scope_unavailable")
+    # The operation already gave an analysis ID. Its publication can only be retried by GET.
+    try:
+        body = await ctx.fas.get_analysis(a.owner, a.job, a.analysis)
+        info = record_report(m, key, a, body)
+    except (FasError, EvidenceError):
+        return answer(
+            "unavailable",
+            "analysis_report_unavailable",
+            intent_ref=ref("i_", key),
+            analysis_id=a.analysis,
+            phase="report_unavailable",
+        )
+    del m["parked"][key]
+    return {
+        **answer("ok", report_ref=info["ref"], analysis_id=a.analysis, profile=info["profile"]),
+        "facts": [
+            {
+                "text": "Результат FAS сохранён, анализ завершён.",
+                "analysis_id": a.analysis,
+                "citations": [],
+            }
+        ],
+    }
+
+
+def park_published_id(ctx, m, a, reason):
+    """A missing result object is not an uncertain POST or an unconfirmed book.load."""
+    key = m["origin_key"]
+    other = m.get("target") not in (None, key)
+    m.setdefault("parked", {})[key] = {"action": a.model_dump(), "reason": reason}
+    advance(m)
+    if other and m.get("pending"):
+        return output(ctx, m, answer("pending", "next_analysis_prepared"))
+    return output(
+        ctx,
+        m,
+        answer(
+            "unavailable",
+            "analysis_report_unavailable",
+            intent_ref=ref("i_", key),
+            analysis_id=a.analysis,
+            phase="report_unavailable",
+        ),
+    )
+
+
 async def resume_analysis(ctx: Any) -> dict | None:
     m = scoped_memory(ctx)
     if not m.get("pending"):
@@ -556,8 +659,11 @@ async def resume_analysis(ctx: Any) -> dict | None:
             or not await authorized(ctx)
         ):
             return answer("unavailable", "pending_scope_unavailable")
+        reading_result = a.phase == "result" and bool(a.analysis)
         state, report, reason = await step(a, ctx.fas)
         m["pending"] = a.model_dump()
+        if state in ("pending", "uncertain") and reading_result:
+            return park_published_id(ctx, m, a, reason)
         if state == "pending":
             return output(ctx, m, answer("pending", reason, phase=a.phase))
         if state != "ready":
@@ -571,23 +677,13 @@ async def resume_analysis(ctx: Any) -> dict | None:
                 m["pending"]["phase"] = "reconcile"
                 m["pending"]["blocked_reason"] = reason
             return output(ctx, m, answer("unavailable", reason))
-        body = validate_report(report, aid=a.analysis, kind=a.body["type"])
-        snap = snapshot(body)
-        if (snap.get("builder_ref") or {}).get("job_id") not in (None, a.job):
-            raise EvidenceError("analysis_book_mismatch")
-        comparable = {**snap, "summary_etag": (snap.get("builder_ref") or {}).get("summary_etag")}
-        if any(comparable.get(k) != v for k, v in a.accepted_snapshot.items() if v is not None):
-            raise EvidenceError("requested_snapshot_mismatch")
-        key = ref("a_", a.owner, ctx.job_id, a.analysis)
-        info = {
-            "id": a.analysis,
-            "snapshot": snap,
-            "ref": key,
-            "profile": {k: a.body[k] for k in ("type", "metrics", "rules", "scope") if k in a.body},
-            "selection": a.selection,
-        }
-        retain(m["reports"], key, info, MAX_REPORTS)
-        retain(m["actions"], m["origin_key"], key, 64)
+        try:
+            info = record_report(m, m["origin_key"], a, report)
+        except EvidenceError as ex:
+            if a.phase == "result" and a.analysis:
+                return park_published_id(ctx, m, a, str(ex))
+            raise
+        key, snap, body = info["ref"], info["snapshot"], report
         m["last_report"] = key
         m["pinned_request_snapshot"] = {
             k: v for k, v in snap.items() if k in ("state_seq", "derive_key", "build_key")

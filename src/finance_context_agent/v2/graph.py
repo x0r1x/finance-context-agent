@@ -263,7 +263,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             return {**retry(s, "invalid_action"), "budget": seq}
         return {"budget": seq, "call": call, "outcome": "execute"}
 
-    def result_fields(s, out, key):
+    def result_fields(s, out, key, *, action=None):
         status = out.get("status")
         if status not in (
             "ok",
@@ -281,7 +281,13 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             if not isinstance(f.get("text"), str) or not f["text"]:
                 continue
             fid = token("fact_", s["turn_id"], key, index)
-            facts[fid] = {**f, "partial": status != "ok"}
+            # A failing sibling read/calculation is not evidence that a returned cell is
+            # partial. Only these two server handlers establish completeness per fact.
+            individual = action in {"read_table", "compute_batch"} and f.get("partial") is False
+            partial = bool(f.get("partial")) or (
+                status != "ok" and not (status == "partial" and individual)
+            )
+            facts[fid] = {**f, "partial": partial}
             ids.append(fid)
         data = {
             "status": status,
@@ -401,7 +407,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             )
         )
         base = {**s, "facts": {}} if swapped else s
-        facts, public = result_fields(base, out, key)
+        facts, public = result_fields(base, out, key, action=name)
         mem = dict(out.get("state", ctx.state))
         if out["status"] in {"ok", "partial", "ambiguous"}:
             mem["handles"] = [
