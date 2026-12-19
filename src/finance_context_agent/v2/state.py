@@ -27,4 +27,5 @@ class State(TypedDict, total=False):
     satisfactory: bool
     warnings: list
     gaps: list
+    preceding_prompt: dict
     clarification: str

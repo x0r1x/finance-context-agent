@@ -42,12 +42,12 @@ def build_input(
     snapshot: Any, text: str, job_id: str | None, replay_token: str | None = None
 ) -> dict | Command | None:
     ensure_same_job(snapshot, job_id)
+    turn_id = sha256(replay_token.encode()).hexdigest() if replay_token else uuid4().hex
     if interrupts_of(snapshot) or "ask_user" in next_nodes(snapshot):
-        return Command(resume=text)
+        return Command(resume={"text": text, "turn_id": turn_id})
     if next_nodes(snapshot):
         return None
-    turn_id = sha256(replay_token.encode()).hexdigest() if replay_token else uuid4().hex
-    result = {"question": text, "turn_id": turn_id, "clarification": "", "warnings": []}
+    result = {"question": text, "turn_id": turn_id, "clarification": "", "preceding_prompt": {}, "warnings": []}
     if job_id:
         result["job_id"] = job_id
     return result

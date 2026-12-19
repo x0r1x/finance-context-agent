@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -30,6 +31,10 @@ class Args(BaseModel):
 class Find(Args):
     query: str = Field(default="", max_length=100)
     limit: int = Field(default=20, ge=1, le=64)
+
+
+class Status(Args):
+    intent_ref: Name | None = None
 
 
 class AuditScope(Args):
@@ -98,6 +103,8 @@ def analysis_specs():
             Find,
             "Найти зарегистрированные расчёты FAS и их определения; не готовая строка Excel.",
         ),
+        "analysis_status": (Status, "Проверить ранее запрошенный анализ по выданному intent_ref."),
+        "find_audit_rules": (Find, "Искать коды и названия доступных проверок FAS."),
         "run_analysis": (
             Run,
             "Запросить audit, ratios или full в FAS. Для ratios укажи metrics. У full без metrics "
@@ -135,14 +142,31 @@ async def authorized(ctx):
     )
 
 
+def pending_profiles(m):
+    entries = [(m.get("origin_key"), m.get("pending")),
+               *((e["key"], e["action"]) for e in m.get("queue", []))]
+    return [{"intent_ref": ref("i_", key), "phase": action["phase"], "kind": action.get("op_kind"),
+             "profile": {k:v for k,v in action["body"].items() if k in ("type","metrics","rules","scope")}}
+            for key, action in entries if key and action]
+
+
+def advance(m):
+    m.pop("pending", None)
+    old = m.pop("origin_key", None)
+    if m.get("queue"):
+        entry = m["queue"].pop(0)
+        # Never dispatched: its safe retry window starts on promotion, not on queuing.
+        entry["action"]["created"] = time.time()
+        m["origin_key"], m["pending"] = entry["key"], entry["action"]
+    if m.get("target") == old:
+        m["target"] = m.get("origin_key")
+
+
 async def prepare(ctx, args: Run, m):
     import hashlib
     import json
-    import time
 
     owner = owner_key(ctx.client, ctx.user_id)
-    if active := m.get("pending"):
-        return answer("pending", "previous_operation_pending", phase=active["phase"])
     issuer = getattr(ctx, "action_key", None)
     if not issuer:
         return answer("invalid", "missing_server_action_key")
@@ -177,6 +201,13 @@ async def prepare(ctx, args: Run, m):
     # result has already been evicted locally. The transport receives this same key.
     if key in m["actions"]:
         return answer("ok", "", report_ref=m["actions"][key], replay=True)
+    if (key == m.get("origin_key") and m.get("pending")) or any(
+        e["key"] == key for e in m.get("queue", [])
+    ):
+        m["target"] = key
+        return answer("pending", "analysis_already_prepared", intent_ref=ref("i_", key))
+    if len(m.get("queue", [])) >= 4:
+        return answer("unavailable", "too_many_pending_analyses")
     expected = dict(m.get("pinned_request_snapshot") or {})
     if ctx.state.get("fcb_etag"):
         expected["summary_etag"] = ctx.state["fcb_etag"]
@@ -185,7 +216,7 @@ async def prepare(ctx, args: Run, m):
     if expected.get("state_seq") is not None:
         body["min_state_seq"] = expected["state_seq"]
     body["async"] = True
-    m["pending"] = Action(
+    action = Action(
         key=key,
         owner=owner,
         thread=ctx.thread_id,
@@ -195,8 +226,12 @@ async def prepare(ctx, args: Run, m):
         accepted_snapshot=expected,
         selection=args.selection.model_dump(exclude_none=True) if args.selection else {},
     ).model_dump()
-    m["origin_key"] = key
-    return answer("pending", "analysis_prepared", phase="submit")
+    m["target"] = key
+    if m.get("pending"):
+        m.setdefault("queue", []).append({"key": key, "action": action})
+    else:
+        m["pending"], m["origin_key"] = action, key
+    return answer("pending", "analysis_prepared", phase="submit", intent_ref=ref("i_", key))
 
 
 async def read_pinned(ctx, m, key):
@@ -341,6 +376,8 @@ def pin_rendered_findings(memory: dict, rendered_facts: list[dict]) -> dict:
     k = ref("v_", rr, "rendered", *ids)
     retain(m["views"], k, {"report_ref": rr, "fingerprints": ids}, 24)
     m["last_view"] = k
+    views = [v for v in m.get("displayed_views", []) if v["view_ref"] != k]
+    m["displayed_views"] = [*views[-15:], {"view_ref": k, "report_ref": rr, "count": len(ids)}]
     return result
 
 
@@ -353,6 +390,23 @@ async def execute_analysis(name: str, args: dict, ctx: Any) -> dict:
         a = specs[name][0].model_validate(args)
         if not await authorized(ctx):
             return answer("unavailable", "book_or_fas_unavailable")
+        if isinstance(a, Status):
+            choices = pending_profiles(m)
+            if a.intent_ref is None and len(choices) > 1:
+                return answer("ambiguous", "choose_analysis", items=choices)
+            pick = next((v for v in choices if not a.intent_ref or v["intent_ref"] == a.intent_ref), None)
+            if pick is None:
+                return answer("missing", "unknown_pending_intent")
+            keys = [m["origin_key"], *(e["key"] for e in m.get("queue", []))]
+            m["target"] = next(k for k in keys if ref("i_", k) == pick["intent_ref"])
+            return output(ctx, m, answer("pending", "status_requested", intent_ref=pick["intent_ref"]))
+        if isinstance(a, Find) and name == "find_audit_rules":
+            catalog = await ctx.fas.rule_titles(owner_key(ctx.client, ctx.user_id))
+            q = a.query.casefold()
+            matched = [{"code": k, "title": t} for k,t in catalog.items()
+                       if q in (k + " " + str(t)).casefold()]
+            return answer("ok" if matched else "missing", "" if matched else "no_matching_rules",
+                          items=matched[:a.limit], found=len(matched))
         if isinstance(a, Find):
             ids, catalog = await ctx.fas.metric_registry(owner_key(ctx.client, ctx.user_id))
             q = a.query.casefold()
@@ -444,7 +498,10 @@ async def resume_analysis(ctx: Any) -> dict | None:
         if state != "ready":
             # Unknown outcome cannot be silently re-submitted with a fresh key.
             if state == "failed":
-                m.pop("pending", None)
+                other = m.get("target") not in (None, m.get("origin_key"))
+                advance(m)
+                if other and m.get("pending"):
+                    return output(ctx, m, answer("pending", "next_analysis_prepared"))
             elif state == "uncertain" and a.phase == "submit":
                 m["pending"]["phase"] = "reconcile"
                 m["pending"]["blocked_reason"] = reason
@@ -470,7 +527,10 @@ async def resume_analysis(ctx: Any) -> dict | None:
         m["pinned_request_snapshot"] = {
             k: v for k, v in snap.items() if k in ("state_seq", "derive_key", "build_key")
         }
-        m.pop("pending", None)
+        other = m.get("target") not in (None, m.get("origin_key"))
+        advance(m)
+        if other and m.get("pending"):
+            return output(ctx, m, answer("pending", "next_analysis_prepared"))
         if a.body["type"] in ("audit", "full"):
             out = finding_page(body, info, m, ctx.job_id)
             if a.body["type"] == "full":

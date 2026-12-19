@@ -73,7 +73,11 @@ def render(parts: Finish, question: str, facts: dict) -> dict[str, Any]:
                 used.add(ref)
         if part.missing:
             gaps.append("v2:part_unconfirmed")
-    return finish_output(selected, gaps)
+    result = finish_output(selected, gaps)
+    for part in parts.parts:
+        if part.missing:
+            result["draft"] += "\nНе подтверждено по запросу: «" + part.quote + "»"
+    return result
 
 
 def finish_output(selected: list, gaps: list) -> dict:

@@ -14,10 +14,12 @@ from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.pending_op import BOOK_READY, remove_book_build
 from finance_context_agent.v2.books import allowed, books
+from finance_context_agent.v2.focus import previous_focus, remember
 from finance_context_agent.v2.prompts import SYSTEM
 from finance_context_agent.v2.protocol import decode, exchange, finish_output, render
 from finance_context_agent.v2.runtime import Finish, ToolContext, canonical, configured_tools, token
 from finance_context_agent.v2.state import State
+from finance_context_agent.v2.tools.analysis import pending_profiles
 from finance_context_agent.v2.verify import assert_explicit_period, check_meaning
 
 _UPSTREAM = (ModelError, FasError, ParserError, TimeoutError)
@@ -66,7 +68,12 @@ def _handles(data):
 
 def _end(code):
     # A partial fact from an unrelated intermediate action must not masquerade as the answer.
-    return {**finish_output([], ["v2:" + code]), "outcome": "check"}
+    out = {**finish_output([], ["v2:" + code]), "outcome": "check"}
+    if code in {"model_budget", "finish_required", "repair_limit"}:
+        out["draft"] = "Не удалось проверить ответ в пределах этого хода. Это не означает, что данных нет."
+    elif code in {"gateway_unavailable", "operation_unavailable", "operation_not_available"}:
+        out["draft"] = "Ответ не проверен: сервис временно недоступен. Отсутствие данных не установлено."
+    return out
 
 
 def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None, tools=None):
@@ -135,7 +142,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             mem = {"active_job": ctx.job_id}
         focus = {
             "open_book": bool(ctx.job_id),
-            "previous": mem.get("focus", []),
+            "previous": previous_focus(mem, ctx.job_id),
+            "pending_analyses": pending_profiles(mem.get("fas_v2", {})),
+            "saved_analyses": [{"report_ref": k, "profile": v.get("profile")}
+                               for k,v in mem.get("fas_v2", {}).get("reports", {}).items()],
+            "displayed_audits": mem.get("fas_v2", {}).get("displayed_views", []),
             "issued_references": mem.get("handles", []),
         }
         if not ctx.job_id:
@@ -153,12 +164,13 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             {"role": "system", "content": system},
             {
                 "role": "user",
-                "content": canonical({"question": s["question"], "confirmed_focus": focus}),
+                "content": canonical({"question": s["question"], "confirmed_focus": focus,
+                                      "preceding_clarification_exchange": s.get("preceding_prompt", {})}),
             },
         ]
         pending = bool((mem.get("fas_v2") or {}).get("pending"))
-        dest = "poll" if pending and tools.resume else "agent"
-        if settings.v2_suspended and not pending:
+        dest = "poll" if pending and tools.resume and not s["question"].strip() else "agent"
+        if settings.v2_suspended and dest != "poll":
             return {**_end("engine_suspended"), "facts": {}, "transcript": [], "memory": mem}
         return {
             "engine": "v2",
@@ -204,12 +216,23 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         if s["budget"] >= limit:
             return _end("model_budget")
         seq = s["budget"] + 1
+        terminal = seq >= limit - 1
+        messages, visible = s["transcript"], specs
+        if terminal:
+            visible = [spec for spec in specs if spec["function"]["name"] == "finish"]
+            messages = [*messages, {"role": "user", "content": canonical({
+                "stage": "finalize_with_available_evidence",
+                "instruction": "Верни finish. Раздели текущий вопрос на точные цитаты. "
+                               "Выбери только доказанные ответы; пробелы отметь missing=true.",
+            })}]
         try:
             async with asyncio.timeout_at(config["configurable"].get("v2_deadline")):
                 response = await model.complete(
-                    messages=s["transcript"], tools=specs if wire == "native" else None
+                    messages=messages, tools=visible if wire == "native" else None
                 )
             call = decode(response, wire, seq)
+            if terminal and call["name"] != "finish":
+                return {**_end("finish_required"), "budget": seq}
         except _UPSTREAM:
             return {**_end("gateway_unavailable"), "budget": seq}
         except (TypeError, KeyError, ValueError):
@@ -303,6 +326,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                     parts,
                     s["facts"],
                     s["budget"] + 1,
+                    prior=previous_focus(ctx.state, ctx.job_id),
+                    preceding=s.get("preceding_prompt"),
                 )
         except _UPSTREAM + (TypeError, ValueError, KeyError):
             good = False
@@ -316,18 +341,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 ),
             ]
             return {**retry(s, "meaning_unverified", messages), "budget": s["budget"] + 1}
-        focus = list(ctx.state.get("focus", []))
-        if final["satisfactory"]:
-            # Keep only a compact, grounded result (no client-supplied history).
-            focus = [
-                *focus[-3:],
-                {
-                    "question": s["question"][:1400],
-                    "answer": final["draft"][:2000],
-                    "refs": list(s["facts"])[-8:],
-                },
-            ]
-        memory = {**ctx.state, "focus": focus}
+        memory = {**ctx.state, "focus": remember(ctx.state, ctx.job_id, s["question"], parts, s["facts"])}
         if tools.pin_findings is not None:
             refs = dict.fromkeys(r for p in parts.parts for r in p.refs)
             memory = tools.pin_findings(memory, [s["facts"][r] for r in refs])
@@ -389,8 +403,27 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         pending_before = (ctx.state.get("fas_v2") or {}).get("pending") or {}
         if settings.v2_suspended and pending_before.get("phase") == "submit":
             return _end("new_operations_suspended")
+        until = asyncio.get_running_loop().time() + min(float(settings.op_wait_sec), 10.0)
+        deadline = config["configurable"].get("v2_deadline")
+        if deadline is not None:
+            until = min(until, deadline - 1.0)
+        out = None
         try:
-            out = await tools.resume(ctx) if tools.resume else None
+            async with asyncio.timeout_at(deadline):
+                out = await tools.resume(ctx) if tools.resume else None
+                delay = .25
+                # Only a GET of the same confirmed operation may repeat in this node.
+                # Every phase transition / POST is separated by a persisted checkpoint.
+                while out and "operation_running" in out.get("missing", []):
+                    mem = out.get("state", ctx.state)
+                    if (mem.get("fas_v2", {}).get("pending") or {}).get("phase") != "operation":
+                        break
+                    if asyncio.get_running_loop().time() + delay >= until:
+                        break
+                    ctx.state = mem
+                    await asyncio.sleep(delay)
+                    out = await tools.resume(ctx)
+                    delay = min(2.0, delay * 2)
         except _UPSTREAM:
             return _end("operation_unavailable")
         if not out:
@@ -403,7 +436,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         result = {"memory": mem, "facts": facts, "steps": [*s["steps"], "operation_status"]}
         if out["status"] == "pending":
             if (
-                n < 3
+                n < 16
                 and "operation_running" not in public.get("missing", [])
                 and pending != (ctx.state.get("fas_v2", {}).get("pending") or {})
             ):
@@ -437,14 +470,13 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
 
     def ask_user(s: State):
         answer = interrupt(s["user_question"])
-        if not isinstance(answer, str):
+        if not isinstance(answer, dict) or not isinstance(answer.get("text"), str) or not answer.get("turn_id"):
             return _end("invalid_clarification")
-        history = [
-            *s["transcript"],
-            {"role": "assistant", "content": s["user_question"]},
-            {"role": "user", "content": answer[:4096]},
-        ]
-        return {"clarification": answer[:4096], "transcript": history, "outcome": "agent"}
+        # A response may be an actual clarification, or a wholly new request. Treat the
+        # latest utterance as authoritative; show the question that was actually asked separately.
+        return {"question": answer["text"], "turn_id": answer["turn_id"], "clarification": "",
+                "preceding_prompt": {"question": s["question"], "clarifying_question": s["user_question"]},
+                "outcome": "prepare"}
 
     graph = StateGraph(State)
     for name, fn in (
@@ -462,7 +494,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         graph.add_conditional_edges(
             node,
             lambda s: s["outcome"],
-            {d: d for d in ("agent", "execute", "poll", "ask_user", "verify", "check")},
+            {d: d for d in ("prepare", "agent", "execute", "poll", "ask_user", "verify", "check")},
         )
     graph.add_edge("check", END)
     return graph.compile(checkpointer=checkpointer)
