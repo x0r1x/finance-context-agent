@@ -14,12 +14,15 @@ from finance_context_agent.clients.registry import owner_key
 
 from .compute import calculate
 from .data_contract import (
+    CellKind,
     Compute,
+    ComputeBatch,
     Find,
     Formula,
     Gap,
     Overview,
     Read,
+    ReadTable,
     by_period,
     make_ref,
     norm,
@@ -27,7 +30,7 @@ from .data_contract import (
     scene,
 )
 from .question_scope import guard_observation, requested_money_display
-from .trace import inspect_links
+from .trace import inspect_cell_kind, inspect_links
 
 _MAX_SECTIONS = 20
 _MAX_ROWS_STORED = 256
@@ -56,6 +59,21 @@ def data_specs():
             Formula,
             "Показать текст формулы и прямые входы конкретной уже прочитанной ячейки, не "
             "путать зависимость с причиной.",
+        ),
+        "read_table": (
+            ReadTable,
+            "Точные подписи на указанных листах, при необходимости в разделах; общие периоды. "
+            "До 24 пар строка × период. Если подпись неизвестна, сначала find_rows.",
+        ),
+        "compute_batch": (
+            ComputeBatch,
+            "До 12 проверяемых вычислений. В refs можно ссылаться на числовой результат "
+            "раннего шага как @1, @2 (нумерация с единицы), иначе используй выданные ref.",
+        ),
+        "inspect_cell_kind": (
+            CellKind,
+            "По выданной исходной ячейке отличить числовую константу от сохранённого результата "
+            "формулы по графу FCB. Нет формулы в проекции не означает ручной ввод.",
         ),
         "compute": (
             Compute,
@@ -106,6 +124,17 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
             result = await _read(
                 ctx.parser, job, snap, model, st, axes, getattr(ctx, "question", "")
             )
+        elif isinstance(model, ReadTable):
+            result = await _table(
+                ctx.parser, job, snap, model, st, axes, getattr(ctx, "question", "")
+            )
+        elif isinstance(model, ComputeBatch):
+            result = _calculate_batch(model, st, job, snap, getattr(ctx, "question", ""))
+        elif isinstance(model, CellKind):
+            obs = st["obs"].get(model.observation_ref)
+            if not obs or not obs.get("usable") or "lineage" in obs:
+                raise Gap("Нужна ссылка на проверенную исходную ячейку")
+            result = await inspect_cell_kind(ctx.parser, job, obs["citation"])
         elif isinstance(model, Formula):
             result = await _formula(ctx.parser, job, snap, model, st)
         else:
@@ -475,4 +504,109 @@ async def _formula(parser, job, snap, args, st):
         missing=[]
         if complete and len(str(raw)) <= 1000
         else ["Полнота формулы/ссылок не доказана"],
+    )
+
+
+async def _table(parser, job, snap, args, st, axes, question):
+    if len(args.rows) * len(args.periods) > 24:
+        raise Gap("Слишком много пар строка × период")
+    if len(set(map(norm, args.periods))) != len(args.periods):
+        raise Gap("Периоды в таблице должны быть уникальны")
+    catalog = await parser.list_rows(job)
+    groups, facts, gaps = [], [], []
+    for query in args.rows:
+        matches = [
+            r
+            for r in _rows(catalog, query.sheet)
+            if r.get("kind") != "abstract"
+            and norm(r["label"]) == norm(query.label)
+            and (not query.section or norm(query.section) in map(norm, _path(r)))
+        ]
+        scope = {"sheet": query.sheet, "label": query.label, "section": query.section}
+        if len(matches) != 1:
+            status = "ambiguous" if matches else "missing"
+            reason = "несколько строк" if matches else "строка не найдена в указанной области"
+            groups.append({**scope, "status": status, "reason": reason})
+            gaps.append(f"{query.sheet} / {query.label}: {reason}")
+            continue
+        row = matches[0]
+        record = {k: row.get(k) for k in ("row_key", "label", "sheet", "axis_ids", "label_path")}
+        ref = make_ref("row", job, snap, {"exact": record, "scope": scope})
+        _store(st["rows"], _MAX_ROWS_STORED, ref, {**record, "selectable": True})
+        try:
+            res = await _read(
+                parser,
+                job,
+                snap,
+                Read(
+                    row_ref=ref,
+                    periods=args.periods,
+                    **query.model_dump(exclude={"sheet", "label", "section"}),
+                ),
+                st,
+                axes,
+                question,
+            )
+        except Gap as exc:
+            res = reply(exc.status, missing=[exc.reason])
+        compact = [
+            {k: o[k] for k in ("ref", "period_id", "cell", "value", "value_status")}
+            for o in res["data"].get("observations", [])
+        ]
+        groups.append(
+            {
+                **scope,
+                "ref": ref,
+                "status": res["status"],
+                "observations": compact,
+                "unavailable": res["data"].get("unavailable_observations", []),
+            }
+        )
+        facts.extend(res["facts"])
+        gaps.extend(f"{query.sheet} / {query.label}: {g}" for g in res["missing"])
+    status = (
+        (
+            "partial"
+            if facts
+            else "ambiguous"
+            if any(g["status"] == "ambiguous" for g in groups)
+            else "missing"
+        )
+        if gaps
+        else "ok"
+    )
+    return reply(status, {"rows": groups}, facts=facts, missing=gaps)
+
+
+def _calculate_batch(args, st, job, snap, question):
+    if sum(len(step.refs) for step in args.calculations) > 64:
+        raise Gap("Слишком много операндов в пакете")
+    original = set(st["obs"])
+    steps, facts, gaps = [], [], []
+
+    def resolve(token):
+        if token in original:
+            return token
+        if re.fullmatch(r"@[1-9][0-9]?", token):
+            i = int(token[1:]) - 1
+            if i < len(steps) and steps[i].get("ref"):
+                return steps[i]["ref"]
+        raise Gap("Операнд не выдан или предыдущий шаг не вернул число")
+
+    for i, step in enumerate(args.calculations, 1):
+        try:
+            update = {"refs": [resolve(token) for token in step.refs]}
+            if step.threshold_ref:
+                update["threshold_ref"] = resolve(step.threshold_ref)
+            result = calculate(step.model_copy(update=update), st, job, snap, question)
+        except Gap as exc:
+            result = reply(exc.status, missing=[exc.reason])
+        steps.append({"index": i, "status": result["status"], **result["data"]})
+        facts.extend(result["facts"])
+        gaps.extend(f"Шаг {i}: {g}" for g in result["missing"])
+    return reply(
+        ("partial" if facts else "invalid") if gaps else "ok",
+        {"steps": steps},
+        facts=facts,
+        missing=gaps,
     )

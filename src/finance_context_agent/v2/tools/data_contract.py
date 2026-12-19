@@ -22,6 +22,7 @@ Operation = Literal[
     "change_pct",
     "percentage_points",
     "absolute",
+    "median",
     "minimum",
     "maximum",
     "filter",
@@ -54,6 +55,25 @@ class Read(Args):
     currency: Text | None = None
 
 
+class TableRow(Args):
+    sheet: Text
+    label: Text
+    section: Text | None = None
+    axis_id: Text | None = None
+    scenario: Text | None = None
+    basis: Basis | None = None
+    currency: Text | None = None
+
+
+class ReadTable(Args):
+    rows: list[TableRow] = Field(min_length=1, max_length=6)
+    periods: list[Text] = Field(min_length=1, max_length=12)
+
+
+class CellKind(Args):
+    observation_ref: Text
+
+
 class Formula(Args):
     observation_ref: Text
     view: Literal["formula", "precedents", "dependents"] = "formula"
@@ -66,6 +86,10 @@ class Compute(Args):
     comparison: Literal["lt", "le", "eq", "ge", "gt"] | None = None
     threshold_ref: Text | None = None
     threshold_quote: Text | None = None
+
+
+class ComputeBatch(Args):
+    calculations: list[Compute] = Field(min_length=1, max_length=12)
 
 
 class Gap(ValueError):

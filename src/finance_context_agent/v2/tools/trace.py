@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from .data_contract import Gap, reply
+from .data_contract import Gap, dec, reply
 
 _ADDR = re.compile(r"\$?[A-Z]{1,3}\$?[1-9]\d{0,6}", re.ASCII)
 
@@ -82,4 +82,43 @@ async def inspect_links(parser, job, direction, c):
         {"origin": origin, "direction": direction, "addresses": found},
         facts=[{"text": text, "citations": evidence}],
         missing=list(dict.fromkeys(gaps)),
+    )
+
+
+async def inspect_cell_kind(parser, job, c):
+    origin = f"{c['sheet']}!{c['cell']}"
+    doc = await parser.trace(job, origin, direction="precedents", depth=1)
+    if (doc.get("origin"), doc.get("direction"), doc.get("depth")) != (origin, "precedents", 1):
+        raise Gap("Граф не подтвердил запрошенную ячейку", "unavailable")
+    nodes = doc.get("nodes")
+    roots = (
+        [n for n in nodes if isinstance(n, dict) and n.get("depth") == 0]
+        if isinstance(nodes, list)
+        else []
+    )
+    if len(roots) != 1:
+        raise Gap("Нет однозначного исходного узла", "missing")
+    n = roots[0]
+    if (n.get("node_id"), n.get("depth"), n.get("sheet")) != (origin, 0, c["sheet"]) or (
+        n.get("addr") not in (c["cell"], origin)
+        or any(n.get(k) is not None and n[k] != c[k] for k in ("row_key", "period_id"))
+    ):
+        raise Gap("Область узла графа отличается от области наблюдения", "unavailable")
+    if n.get("cached_value") is None or dec(n["cached_value"]) != dec(c["value"]):
+        raise Gap("Нет совпадающего числового значения узла и наблюдения", "missing")
+    formula = n.get("formula")
+    if n.get("node_type") == "calculated" and isinstance(formula, str) and formula.strip():
+        kind, desc = "formula", "формула с сохранённым значением"
+    elif n.get("node_type") == "input" and formula in (None, ""):
+        kind, desc = "literal", "числовая константа"
+    else:
+        raise Gap("Граф не доказывает тип ячейки", "missing")
+    data = {"cell_kind": kind, "origin": origin, "value": c["value"]}
+    if kind == "formula" and len(formula) <= 1000:
+        data["formula"] = formula
+    evidence = {**c, "source_type": "FCB/graph/trace", **data}
+    return reply(
+        "ok",
+        data,
+        facts=[{"text": f"{origin}: {desc}, значение {c['value']}.", "citations": [evidence]}],
     )

@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from decimal import Decimal, localcontext
 from operator import eq, ge, gt, le, lt
+from statistics import median
 
 from .data_contract import Compute, Gap, dec, make_ref, norm, portion, reply, show
-from .question_scope import threshold_from_text, validate_comparator
+from .question_scope import format_money, threshold_from_text, validate_comparator
 
 _SCALES = {"unit": 1, "k": 1000, "m": 1000000, "bn": 1000000000}
 _BINARY = {"difference", "ratio", "change_pct", "percentage_points", "share_pct"}
 _SELECT = {"filter", "exclude_periods", "minimum", "maximum"}
 _LABEL = {
     "sum": "Сумма",
+    "median": "Медиана",
     "difference": "Разность (первое минус второе)",
     "ratio": "Отношение (первое / второе)",
     "absolute": "Модуль",
@@ -105,7 +107,9 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
                 seen.add(key)
     if len(sources) > 64:
         raise Gap("Слишком много входов для проверяемого расчёта")
-    if op in {"minimum", "maximum", "filter", "exclude_periods"}:
+    if op in _SELECT | {"median"}:
+        if len({portion(c["period_id"], c["timeline"]) for c in citations}) != len(citations):
+            raise Gap("Периоды выборки должны быть уникальны")
         if len({c["row_key"] for c in citations}) != 1:
             raise Gap("Выборка по периодам должна относиться к одной строке")
     _align(citations)
@@ -167,7 +171,9 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
                 {"selected": selected, "scope": scope},
                 facts=[{"text": text, "citations": proof}],
             )
-        if op == "sum":
+        if op == "median":
+            result = median(values)
+        elif op == "sum":
             intervals = []
             if len({c["period_id"] for c in citations}) > 1:
                 for c in citations:
@@ -210,13 +216,42 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
         == portion(citations[0]["period_id"], citations[0]["timeline"])
         for c in citations
     )
-    # Historical/combined windows do not acquire a fabricated single-period or cell identity.
+    same_series = len({(c["row_key"], c["timeline"].get("axis_id")) for c in citations}) == 1
+    pair = (
+        same_series
+        and len(citations) == 2
+        and op in {"difference", "change_pct", "ratio", "percentage_points", "share_pct"}
+    )
+    series = make_ref(
+        "series",
+        book,
+        snap,
+        {
+            "operation": op,
+            "rows": [c["row_key"] for c in citations],
+            "scenes": [c.get("scenario") for c in citations],
+            "axes": [c["timeline"].get("axis_id") for c in citations],
+            "dimension": output_kind,
+        },
+    )
+    period = citations[0]["period_id"] if shared else data["ref"]
+    timeline = citations[0]["timeline"] if shared else {"axis_id": data["ref"]}
+    if pair and not shared:
+        # Both dates (in operand order), never a fabricated standalone reporting period.
+        period = " → ".join(c["period_id"] for c in citations)
+        timeline = {
+            "axis_id": series,
+            "operand_periods": [list(portion(c["period_id"], c["timeline"])) for c in citations],
+        }
+    display = format_money(question, result, output_kind) if output_kind[0] == "money" else None
+    if display is False:
+        raise Gap("Не подтверждены единицы вывода: пересчёт между валютами не выполняется")
     witness = {
         "job_id": book,
         "snapshot": snap,
-        "row_key": data["ref"],
-        "period_id": citations[0]["period_id"] if shared else data["ref"],
-        "timeline": citations[0]["timeline"] if shared else {"axis_id": data["ref"]},
+        "row_key": series if shared or pair else data["ref"],
+        "period_id": period,
+        "timeline": timeline,
         "scenario": citations[0]["scenario"],
     }
     if data["ref"] not in store["obs"] and len(store["obs"]) >= 256:
@@ -235,5 +270,10 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
     return reply(
         "ok",
         data,
-        facts=[{"text": f"{_LABEL[op]}: {amount} {unit}. Входы: {inputs}.", "citations": sources}],
+        facts=[
+            {
+                "text": f"{_LABEL[op]}: {display or (amount + chr(32) + unit)}. Входы: {inputs}.",
+                "citations": sources,
+            }
+        ],
     )

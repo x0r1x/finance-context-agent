@@ -30,19 +30,24 @@ def guard_observation(question: str, citation: dict) -> bool:
     ):
         if _quarters(citation["period_id"]) != quarters:
             return False
-    markers = []
-    if re.search(r"\b(?:фактическ\w*|факт|actual)\b", text):
-        markers.append("actual")
-    if re.search(r"\b(?:прогноз\w*|forecast)\b", text):
-        markers.append("forecast")
-    if re.search(r"\b(?:планов\w*|план|plan)\b", text):
-        markers.append("plan")
-    if len(set(markers)) == 1:
-        if re.search(r"(?:без|не|исключ\w*)\s+(?:факт|прогноз|план|actual|forecast|plan)", text):
-            if not citation["scenario"] or scene(citation) in markers:
-                return False
-        elif citation["scenario"] not in markers:
-            return False
+    scope_text = re.sub(r"\bфактическ\w*\s+(?:строк\w*|ячейк\w*|подпис\w*)\b", "", text)
+    required, forbidden = set(), set()
+    for name, words in (
+        ("actual", r"факт(?:ическ\w*)?|actual"),
+        ("forecast", r"прогноз\w*|forecast"),
+        ("plan", r"планов\w*|план|plan"),
+        ("budget", r"бюджет\w*|budget"),
+    ):
+        for m in re.finditer(r"\b(?:" + words + r")\b", scope_text):
+            pre = scope_text[: m.start()]
+            (
+                forbidden
+                if re.search(r"(?:\bбез|\bне|\bисключ\w*|кроме|not|except)\s+$", pre)
+                else required
+            ).add(name)
+    actual = scene(citation)
+    if required and actual not in required or forbidden and (not actual or actual in forbidden):
+        return False
     if re.search(r"\b(?:нарастающим итогом|year.to.date|ytd)\b", text):
         if not by_period(citation["timeline"], "year_to_date"):
             return False
@@ -62,10 +67,25 @@ _NUMBER = re.compile(
 
 def threshold_from_text(quote, question, dimension):
     literal = norm(quote)
-    if not literal or not re.search(
-        r"(?<![\w.,])" + re.escape(literal) + r"(?![\w.,])", norm(question)
-    ):
-        raise Gap("Порог отсутствует в исходном вопросе")
+    # The model must supply an entire numeric token including unit and scale. A
+    # comma or full stop after the complete token is prose; a decimal comma is not.
+    text = norm(question)
+    tokens = []
+    for token in _NUMBER.finditer(text):
+        start, end = token.span()
+        if start and (text[start - 1].isalnum() or text[start - 1] in "_.,+-"):
+            continue
+        if end < len(text) and (
+            text[end].isalnum()
+            and not token[0][-1].isspace()
+            or text[end] in ".,"
+            and text[end + 1 : end + 2].isdigit()
+        ):
+            continue
+        tokens.append(token)
+    matched = [m for m in tokens if m[0].strip().rstrip(".") == literal.rstrip(".")]
+    if not literal or len(matched) != 1:
+        raise Gap("Порог отсутствует либо указан неоднозначно")
     m = _NUMBER.fullmatch(literal)
     if not m:
         raise Gap("Неоднозначная запись порога")
@@ -78,6 +98,31 @@ def threshold_from_text(quote, question, dimension):
         dim = ("money", "EUR")
     elif unit == "%":
         dim = ("percent", "%")
+    elif not unit and m["scale"] and dimension[0] == "money":
+        # Ellipsis only across a directly joined pair ('2 млрд и 3 млрд рублей').
+        # Never borrow currencies from a separate clause, row or unrelated question.
+        current = matched[0]
+        neighbour = [
+            other
+            for other in tokens
+            if other is not current
+            and other["unit"]
+            and other["scale"]
+            and other["scale"].rstrip(".") == m["scale"].rstrip(".")
+            and re.fullmatch(
+                r"\s*(?:и|или|до|–|—)\s*",
+                text[min(current.end(), other.end()) : max(current.start(), other.start())],
+            )
+        ]
+        inferred = {
+            c
+            for c, pattern in _CURR
+            for other in neighbour
+            if re.fullmatch(pattern, other["unit"].rstrip("."))
+        }
+        if inferred != {dimension[1]}:
+            raise Gap("Не подтверждена валюта порога")
+        dim = dimension
     elif unit in {"×", "x", ""} and dimension[0] in {
         "ratio",
         "multiple",
@@ -113,37 +158,84 @@ _CURR = (
 _FACTOR = {"unit": 1, "k": 1000, "m": 1000000, "bn": 1000000000}
 
 
-def requested_money_display(question, citation):
-    """Only explicit output units (not currencies merely named somewhere in the question)."""
+_SCALE = r"тыс\.?|тысячах|млн\.?|миллионах|млрд\.?|миллиардах|thousand|million|billion"
+_OUTPUT = re.compile(
+    r"(?<!\w)(?:в|in)\s+(?:(" + _SCALE + r")\s+)?(" + "|".join(x for _, x in _CURR) + r")(?!\w)",
+    re.I,
+)
+_ONLY_SCALE = re.compile(
+    r"(?:числ\w*|значени\w*|результат\w*|сумм\w*|ответ\w*|выведи|покажи|вырази)"
+    r"\s+в\s+(" + _SCALE + r")(?!\w)",
+    re.I,
+)
+
+
+def money_request(question):
+    text = norm(question)
+    targets = {
+        (code, norm(m[1]))
+        for m in _OUTPUT.finditer(text)
+        for code, form in _CURR
+        if re.fullmatch(form, m[2])
+    }
+    if len(targets) > 1:
+        return False
+    if targets:
+        return targets.pop()
+    named = {norm(m[1]) for m in _ONLY_SCALE.finditer(text)}
+    if len(named) > 1:
+        return False
+    return (None, named.pop()) if named else None
+
+
+def format_money(question, amount, dimension):
+    target = money_request(question)
+    if target is None:
+        return None
+    if target is False:
+        return False
+    currency, scale = target
+    code = dimension[1]
+    if currency and code != currency:
+        return False
+    if scale.startswith(("млн", "миллион", "million")):
+        factor, label = 1000000, "млн "
+    elif scale.startswith(("млрд", "миллиард", "billion")):
+        factor, label = 1000000000, "млрд "
+    elif scale:
+        factor, label = 1000, "тыс. "
+    else:
+        factor, label = 1, ""
+    display = amount / factor
     t = norm(question)
-    for code, spelling in _CURR:
-        money = re.search(
-            r"(?<!\w)(?:в|in)\s+(?:(тыс\.?|тысячах|млн\.?|миллионах|млрд\.?|миллиардах|thousand|million|billion)\s+)?(?:"
-            + spelling
-            + r")(?!\w)",
-            t,
-            re.I,
-        )
-        if not money:
-            continue
-        unit = citation["unit"]
-        if str(unit.get("currency") or "").upper() != code:
-            return False
-        desired = norm(money[1])
-        if not desired:
-            factor, label = 1, ""
-        elif desired.startswith(("млн", "миллион", "million")):
-            factor, label = 1000000, "млн "
-        elif desired.startswith(("млрд", "миллиард", "billion")):
-            factor, label = 1000000000, "млрд "
-        else:
-            factor, label = 1000, "тыс. "
-        s = citation.get("scale_factor")
-        if s is None or _FACTOR.get(unit.get("scale")) != s:
-            return False
-        amount = dec(citation["value"]) * s / factor
-        return f"{show(amount)} {label}{code}"
-    return None
+    precision = re.search(r"(?:до|с)\s+([0-9]|одного|двух|трех|четырех|пяти|шести)\s+знак", t)
+    digits = {"одного": 1, "двух": 2, "трех": 3, "четырех": 4, "пяти": 5, "шести": 6}
+    out = (
+        format(display, "." + str(digits.get(precision[1], precision[1])) + "f")
+        if precision
+        else show(display)
+    )
+    if precision:
+        out = out.replace(".", ",")
+    if display > 0 and re.search(r"\b(?:со знаком|со знаком плюс)\b", t):
+        out = "+" + out
+    return f"{out} {label}{code}"
+
+
+def requested_money_display(question, citation):
+    if money_request(question) is None:
+        return None
+    unit = citation["unit"] or {}
+    code = str(unit.get("currency") or "").upper()
+    s = citation.get("scale_factor")
+    if (
+        not code
+        or norm(unit.get("kind")) not in {"money", "currency", "денежный", ""}
+        or s is None
+        or _FACTOR.get(unit.get("scale")) != s
+    ):
+        return False
+    return format_money(question, dec(citation["value"]) * s, ("money", code))
 
 
 def validate_comparator(question, quote, op):
