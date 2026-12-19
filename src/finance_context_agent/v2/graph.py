@@ -70,9 +70,18 @@ def _end(code):
     # A partial fact from an unrelated intermediate action must not masquerade as the answer.
     out = {**finish_output([], ["v2:" + code]), "outcome": "check"}
     if code in {"model_budget", "finish_required", "repair_limit"}:
-        out["draft"] = "Не удалось проверить ответ в пределах этого хода. Это не означает, что данных нет."
-    elif code in {"gateway_unavailable", "operation_unavailable", "operation_not_available"}:
-        out["draft"] = "Ответ не проверен: сервис временно недоступен. Отсутствие данных не установлено."
+        out["draft"] = (
+            "Не удалось проверить ответ в пределах этого хода. Это не означает, что данных нет."
+        )
+    elif code in {
+        "gateway_unavailable",
+        "operation_unavailable",
+        "operation_not_available",
+        "verification_unavailable",
+    }:
+        out["draft"] = (
+            "Ответ не проверен: сервис временно недоступен. Отсутствие данных не установлено."
+        )
     return out
 
 
@@ -144,8 +153,10 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             "open_book": bool(ctx.job_id),
             "previous": previous_focus(mem, ctx.job_id),
             "pending_analyses": pending_profiles(mem.get("fas_v2", {})),
-            "saved_analyses": [{"report_ref": k, "profile": v.get("profile")}
-                               for k,v in mem.get("fas_v2", {}).get("reports", {}).items()],
+            "saved_analyses": [
+                {"report_ref": k, "profile": v.get("profile")}
+                for k, v in mem.get("fas_v2", {}).get("reports", {}).items()
+            ],
             "displayed_audits": mem.get("fas_v2", {}).get("displayed_views", []),
             "issued_references": mem.get("handles", []),
         }
@@ -164,8 +175,13 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             {"role": "system", "content": system},
             {
                 "role": "user",
-                "content": canonical({"question": s["question"], "confirmed_focus": focus,
-                                      "preceding_clarification_exchange": s.get("preceding_prompt", {})}),
+                "content": canonical(
+                    {
+                        "question": s["question"],
+                        "confirmed_focus": focus,
+                        "preceding_clarification_exchange": s.get("preceding_prompt", {}),
+                    }
+                ),
             },
         ]
         pending = bool((mem.get("fas_v2") or {}).get("pending"))
@@ -220,11 +236,19 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         messages, visible = s["transcript"], specs
         if terminal:
             visible = [spec for spec in specs if spec["function"]["name"] == "finish"]
-            messages = [*messages, {"role": "user", "content": canonical({
-                "stage": "finalize_with_available_evidence",
-                "instruction": "Верни finish. Раздели текущий вопрос на точные цитаты. "
-                               "Выбери только доказанные ответы; пробелы отметь missing=true.",
-            })}]
+            messages = [
+                *messages,
+                {
+                    "role": "user",
+                    "content": canonical(
+                        {
+                            "stage": "finalize_with_available_evidence",
+                            "instruction": "Верни finish. Раздели текущий вопрос на точные цитаты. "
+                            "Выбери только доказанные ответы; пробелы отметь missing=true.",
+                        }
+                    ),
+                },
+            ]
         try:
             async with asyncio.timeout_at(config["configurable"].get("v2_deadline")):
                 response = await model.complete(
@@ -312,13 +336,12 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         if settings.v2_suspended:
             return _end("engine_suspended")
         parts = Finish.model_validate(s["call"]["args"])
-        final = render(parts, s["question"], s["facts"])
         limit = settings.v2_research_calls if ctx.state.get("fas_v2") else settings.v2_model_calls
         if s["budget"] >= limit:
             return _end("model_budget")
         try:
             async with asyncio.timeout_at(config["configurable"].get("v2_deadline")):
-                good = await check_meaning(
+                supported = await check_meaning(
                     model,
                     wire,
                     s["question"],
@@ -329,9 +352,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                     prior=previous_focus(ctx.state, ctx.job_id),
                     preceding=s.get("preceding_prompt"),
                 )
-        except _UPSTREAM + (TypeError, ValueError, KeyError):
-            good = False
-        if not good:
+        except _UPSTREAM:
+            return {**_end("verification_unavailable"), "budget": s["budget"] + 1}
+        except (TypeError, ValueError, KeyError):
+            supported = None
+        if supported is None:
             messages = [
                 *s["transcript"],
                 *exchange(
@@ -341,7 +366,12 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 ),
             ]
             return {**retry(s, "meaning_unverified", messages), "budget": s["budget"] + 1}
-        memory = {**ctx.state, "focus": remember(ctx.state, ctx.job_id, s["question"], parts, s["facts"])}
+        parts = supported
+        final = render(parts, s["question"], s["facts"])
+        memory = {
+            **ctx.state,
+            "focus": remember(ctx.state, ctx.job_id, s["question"], parts, s["facts"]),
+        }
         if tools.pin_findings is not None:
             refs = dict.fromkeys(r for p in parts.parts for r in p.refs)
             memory = tools.pin_findings(memory, [s["facts"][r] for r in refs])
@@ -411,7 +441,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         try:
             async with asyncio.timeout_at(deadline):
                 out = await tools.resume(ctx) if tools.resume else None
-                delay = .25
+                delay = 0.25
                 # Only a GET of the same confirmed operation may repeat in this node.
                 # Every phase transition / POST is separated by a persisted checkpoint.
                 while out and "operation_running" in out.get("missing", []):
@@ -428,7 +458,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             return _end("operation_unavailable")
         if not out:
             return _end("operation_not_available")
-        facts, public = result_fields(s, out, "poll")
+        # Two distinct results in one turn must not overwrite each other's proof handles.
+        identity = (out.get("data") or {}).get("analysis_id") or (out.get("data") or {}).get(
+            "report_ref"
+        )
+        facts, public = result_fields(s, out, token("poll_", identity, pending_before.get("key")))
         mem = out.get("state", ctx.state)
         # One reconciliation step per node, durably persisted before repeating.
         pending = mem.get("fas_v2", {}).get("pending") or {}
@@ -443,7 +477,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 return {**result, "outcome": "poll"}
             return {
                 **result,
-                "draft": "Результат ещё не подтверждён. Состояние запроса сохранено.",
+                "draft": (
+                    "Книга ещё готовится; завершение анализа не подтверждено."
+                    if pending.get("op_kind") == "book.load"
+                    else "Результат ещё не подтверждён. Состояние запроса сохранено."
+                ),
                 "gaps": ["v2:operation_pending"],
                 "satisfactory": False,
                 "outcome": "check",
@@ -470,13 +508,29 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
 
     def ask_user(s: State):
         answer = interrupt(s["user_question"])
-        if not isinstance(answer, dict) or not isinstance(answer.get("text"), str) or not answer.get("turn_id"):
+        if (
+            not isinstance(answer, dict)
+            or not isinstance(answer.get("text"), str)
+            or not answer.get("turn_id")
+        ):
             return _end("invalid_clarification")
         # A response may be an actual clarification, or a wholly new request. Treat the
         # latest utterance as authoritative; show the question that was actually asked separately.
-        return {"question": answer["text"], "turn_id": answer["turn_id"], "clarification": "",
-                "preceding_prompt": {"question": s["question"], "clarifying_question": s["user_question"]},
-                "outcome": "prepare"}
+        return {
+            "question": answer["text"],
+            "turn_id": answer["turn_id"],
+            "clarification": "",
+            "preceding_prompt": {
+                "earlier_exchange": {
+                    k: v
+                    for k, v in s.get("preceding_prompt", {}).items()
+                    if k in ("question", "clarifying_question")
+                },
+                "question": s["question"],
+                "clarifying_question": s["user_question"],
+            },
+            "outcome": "prepare",
+        }
 
     graph = StateGraph(State)
     for name, fn in (

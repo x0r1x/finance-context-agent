@@ -143,11 +143,24 @@ async def authorized(ctx):
 
 
 def pending_profiles(m):
-    entries = [(m.get("origin_key"), m.get("pending")),
-               *((e["key"], e["action"]) for e in m.get("queue", []))]
-    return [{"intent_ref": ref("i_", key), "phase": action["phase"], "kind": action.get("op_kind"),
-             "profile": {k:v for k,v in action["body"].items() if k in ("type","metrics","rules","scope")}}
-            for key, action in entries if key and action]
+    entries = [
+        (m.get("origin_key"), m.get("pending")),
+        *((e["key"], e["action"]) for e in m.get("queue", [])),
+    ]
+    return [
+        {
+            "intent_ref": ref("i_", key),
+            "phase": action["phase"],
+            "kind": action.get("op_kind"),
+            "profile": {
+                k: v
+                for k, v in action["body"].items()
+                if k in ("type", "metrics", "rules", "scope")
+            },
+        }
+        for key, action in entries
+        if key and action
+    ]
 
 
 def advance(m):
@@ -157,7 +170,16 @@ def advance(m):
         entry = m["queue"].pop(0)
         # Never dispatched: its safe retry window starts on promotion, not on queuing.
         entry["action"]["created"] = time.time()
-        m["origin_key"], m["pending"] = entry["key"], entry["action"]
+        a = entry["action"]
+        # A second profile accepted while the book was cold shares the initial published book,
+        # but not the first profile or its report. Pin before its first ever POST.
+        pinned = {**m.get("pinned_request_snapshot", {}), **a["accepted_snapshot"]}
+        a["accepted_snapshot"] = pinned
+        if pinned.get("build_key"):
+            a["body"]["build_key"] = pinned["build_key"]
+        if pinned.get("state_seq") is not None:
+            a["body"]["min_state_seq"] = pinned["state_seq"]
+        m["origin_key"], m["pending"] = entry["key"], a
     if m.get("target") == old:
         m["target"] = m.get("origin_key")
 
@@ -394,19 +416,62 @@ async def execute_analysis(name: str, args: dict, ctx: Any) -> dict:
             choices = pending_profiles(m)
             if a.intent_ref is None and len(choices) > 1:
                 return answer("ambiguous", "choose_analysis", items=choices)
-            pick = next((v for v in choices if not a.intent_ref or v["intent_ref"] == a.intent_ref), None)
+            pick = next(
+                (v for v in choices if not a.intent_ref or v["intent_ref"] == a.intent_ref), None
+            )
             if pick is None:
-                return answer("missing", "unknown_pending_intent")
+                completed = [
+                    (k, r)
+                    for k, r in m["actions"].items()
+                    if r in m["reports"] and (not a.intent_ref or ref("i_", k) == a.intent_ref)
+                ]
+                if len(completed) > 1:
+                    return answer(
+                        "ambiguous",
+                        "choose_analysis",
+                        items=[
+                            {
+                                "intent_ref": ref("i_", k),
+                                "report_ref": rr,
+                                "profile": m["reports"][rr]["profile"],
+                            }
+                            for k, rr in completed
+                        ],
+                    )
+                if not completed:
+                    return answer("missing", "unknown_pending_intent")
+                _, rr = completed[0]
+                info, _ = await read_pinned(ctx, m, rr)
+                return {
+                    **answer("ok", report_ref=rr, analysis_id=info["id"], profile=info["profile"]),
+                    "facts": [
+                        {
+                            "text": "Результат FAS сохранён, анализ завершён.",
+                            "analysis_id": info["id"],
+                            "citations": [],
+                        }
+                    ],
+                }
+
             keys = [m["origin_key"], *(e["key"] for e in m.get("queue", []))]
             m["target"] = next(k for k in keys if ref("i_", k) == pick["intent_ref"])
-            return output(ctx, m, answer("pending", "status_requested", intent_ref=pick["intent_ref"]))
+            return output(
+                ctx, m, answer("pending", "status_requested", intent_ref=pick["intent_ref"])
+            )
         if isinstance(a, Find) and name == "find_audit_rules":
             catalog = await ctx.fas.rule_titles(owner_key(ctx.client, ctx.user_id))
             q = a.query.casefold()
-            matched = [{"code": k, "title": t} for k,t in catalog.items()
-                       if q in (k + " " + str(t)).casefold()]
-            return answer("ok" if matched else "missing", "" if matched else "no_matching_rules",
-                          items=matched[:a.limit], found=len(matched))
+            matched = [
+                {"code": k, "title": t}
+                for k, t in catalog.items()
+                if q in (k + " " + str(t)).casefold()
+            ]
+            return answer(
+                "ok" if matched else "missing",
+                "" if matched else "no_matching_rules",
+                items=matched[: a.limit],
+                found=len(matched),
+            )
         if isinstance(a, Find):
             ids, catalog = await ctx.fas.metric_registry(owner_key(ctx.client, ctx.user_id))
             q = a.query.casefold()

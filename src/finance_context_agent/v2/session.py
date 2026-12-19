@@ -47,7 +47,13 @@ def build_input(
         return Command(resume={"text": text, "turn_id": turn_id})
     if next_nodes(snapshot):
         return None
-    result = {"question": text, "turn_id": turn_id, "clarification": "", "preceding_prompt": {}, "warnings": []}
+    result = {
+        "question": text,
+        "turn_id": turn_id,
+        "clarification": "",
+        "preceding_prompt": {},
+        "warnings": [],
+    }
     if job_id:
         result["job_id"] = job_id
     return result

@@ -62,7 +62,8 @@ def fn(name, args, callid):
 
 def final_list(messages):
     result = json.loads(messages[-1]["content"])
-    return fn("finish", {"parts": [{"quote": "Какие книги?", "refs": result["fact_refs"]}]}, "last")
+    question = json.loads(messages[1]["content"])["question"]
+    return fn("finish", {"parts": [{"quote": question, "refs": result["fact_refs"]}]}, "last")
 
 
 def app_for(replies, *, mode="v2", wire="native", saver=None):
