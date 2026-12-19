@@ -100,6 +100,13 @@ def _parser(**changes: dict[str, Any]) -> FakeParser:
             label="Excess cash flow sweep",
         )
     ]
+    # Полный обход читает значения всех восьми входов, включая косвенные.
+    for key, cell in [
+        ("Model|49|Model!r1", "D49"), ("Model|29|Model!r1", "C29"),
+        ("Model|24|Model!r1", "D24"), ("Assumptions|10|Assumptions!r1", "C10"),
+        ("Model|25|Model!r1", "D25"), ("Model|47|Model!r1", "D47"),
+    ]:
+        parser.observations[JOB, key] = [observation(key, "value", "0", cell)]
     return parser
 
 
@@ -189,6 +196,28 @@ async def test_an_input_is_marked_and_deeper_inputs_go_under_their_row() -> None
     step = next(step for step in snap.values["steps"] if step.get("kind") == "tool")
     assert step["name"] == "trace_precedents"
     assert step["direction"] == "precedents"
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"observations": {}}, {"observations": [{}]},
+    {"observations": [observation("other", "value", "93", "B5")]},
+])
+async def test_an_invalid_input_read_leaves_a_gap_and_other_inputs(payload, monkeypatch) -> None:
+    parser = _parser()
+    read = parser.get_observations
+    key = "Model|26|Model!r1"
+
+    async def broken(*args, **kwargs):
+        result = await read(*args, **kwargs)
+        return payload if kwargs["row_key"] == key else result
+
+    monkeypatch.setattr(parser, "get_observations", broken)
+    ranker = _why().push_answers(_direction("precedents", 0.9))
+    snap = await _ask(_graph(ranker, parser), SWEEP)
+    assert f"observation:{key}" in snap.values["gaps"]
+    assert "29.8" not in snap.values["draft"] and "| 1 |" in snap.values["draft"]
+    assert "| 93 |" not in snap.values["draft"]
+    assert len(parser.observation_calls) == 8
 
 
 async def test_the_numbers_of_the_inputs_pass_the_same_check_as_dependents() -> None:

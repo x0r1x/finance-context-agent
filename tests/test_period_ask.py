@@ -105,6 +105,28 @@ async def test_a_condition_names_the_periods_and_the_values() -> None:
     assert snap.values["satisfactory"] is True
 
 
+@pytest.mark.parametrize("other", [1.50, 8.75])
+async def test_a_repeated_metric_period_is_counted_once_or_refused(other, caplog) -> None:
+    fas = _fas({"2026": 1.5, "2027": 2.0})
+    rows = fas.analyses["dscr"]["result_data"]["ratios"]
+    rows.append({**rows[0], "value_f": other, "axis_id": "annual"})
+    graph = metric._graph(fas, metric._ranker(), parser=_parser())
+    snap = await metric._turn(graph, "Какой средний DSCR?")
+    text = snap.values["draft"]
+    assert "| 2027 | 2.00 |" in text
+    if other == 1.5:
+        assert text.count("| 2026 |") == 1
+        assert "среднее — 1.75" in text
+        assert snap.values["gaps"] == []
+    else:
+        assert "разные значения" in text and "2026" in text
+        assert "1.50" not in text and "8.75" not in text and "1.75" not in text
+        assert "period_conflict:dscr:2026" in snap.values["gaps"]
+        assert snap.values["satisfactory"] is False
+        assert any(r.levelno == logging.WARNING and "period=2026" in r.message
+                   for r in caplog.records)
+
+
 async def test_a_period_without_a_value_is_named_apart_in_the_aggregate() -> None:
     values = {**YEARS, "2028": {"status": "input_absent", "cell_ids": []}}
     snap, _ = await _ask(values, "Какой минимальный DSCR?")

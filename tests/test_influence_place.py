@@ -111,6 +111,22 @@ async def test_several_places_ask_a_numbered_menu_and_the_answer_walks_the_row()
     assert not [gap for gap in snap.values["gaps"] if gap.startswith("choice")]
 
 
+async def test_chosen_place_keeps_a_conflict_separate_from_the_next_period() -> None:
+    parser = _book(_fact(TWIN, LABEL, "Memo", "Notes"))
+    key = "Model|37|Model!r1"
+    parser.observations[JOB, key].extend([
+        observation(key, "value-d", "19", "F37"),
+        observation(key, "value-e", "0", "E37"),
+    ])
+    graph = _off(parser)
+    await _ask(graph, f"На что влияет {LABEL}?")
+    snap = await _reply(graph, "2")
+    assert _traced(parser) == [(ORIGIN, "dependents")]
+    assert f"period_conflict:{key}:value-d" in snap.values["gaps"]
+    assert "| value-d |" not in snap.values["draft"]
+    assert "| value-e | 0 |" in snap.values["draft"]
+
+
 async def test_a_new_question_closes_the_menu() -> None:
     parser = _book(_fact(TWIN, LABEL, "Memo", "Notes"))
     graph = _off(parser)

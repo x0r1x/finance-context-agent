@@ -450,6 +450,8 @@ from finance_context_agent.trace_words import (
 from finance_context_agent.turn import new_turn_input
 
 logger = logging.getLogger(__name__)
+# Статус парсера «явный ноль»: у такой ячейки поля value может не быть.
+_ZERO_EXPLICIT = "zero_explicit"
 
 _TOOL_NAMES = frozenset(
     item["function"]["name"] for item in tool_schemas() if item.get("function")
@@ -1583,6 +1585,12 @@ def build_graph(
                     if (label := absent_periods.get(entry["item"][3]))
                 ]
             return deferrable("period_absent", missing)
+        # Для объяснения и сравнения важны ещё и варианты расчёта. Их неоднозначность
+        # эти пути проверяют отдельно, даже если числа совпали.
+        points = _period_points(shown, metric=True)
+        conflicts = [period for period, point in points.items() if point is None]
+        detail_rows = _metric_detail_rows(shown, points) if why or compare else []
+        shown = [point for point in points.values() if point is not None]
         changes = set(detect_operations(operator_text(meaning, subjects)))
         points_unit = ""
         if OP_CHANGE_POINTS in changes and not why:
@@ -1596,6 +1604,11 @@ def build_graph(
             calculations.append(literals_calculation(label for label, _why in absent))
             table_labels = [*table_labels, *(label for label, _why in absent)]
         ask_gaps: list[str] = list(scope.gaps)
+        for period in conflicts:
+            text += f"\n\n{_conflict_note(metric, period)}"
+            calculations.append(literals_calculation([period]))
+            table_labels.extend([metric, period])
+            ask_gaps.append(f"period_conflict:{metric}:{period}")
         if scope.note:
             text += "\n\n" + scope.note
             calculations.append(literals_calculation([scope.note]))
@@ -1612,18 +1625,15 @@ def build_graph(
         if plan.operations and not unit_block:
             # Операция над рядом показателя (изменение между двумя периодами): тот же расчёт, что
             # у строки; доля и разность двух показателей считаются путём строк.
-            op_series, _op_reasons = _ask_series(rows, shown, targets, unconfirmed, metric)
+            op_series, _op_reasons = _ask_series(rows, points, targets, unconfirmed, metric)
             sides = sides_question(meaning, subjects)
             written = period_spans(sides)
             role, spans = compared_pair(sides, written)
             if written and (len(op_series) == 2 or (role != "listed" and len(op_series) > 2)):
                 # Стороны ищутся по ключам периодов (``_sided_series``), а не по тексту фразы:
                 # «Q3 2025» и «31.12.2025» - это ключи 2025Q3 и 2025.
-                occurrences = Counter(str(row.get("period_id")) for row in shown)
                 sided: list[tuple[str, Any]] = []
-                if any(occurrences[str(period)] > 1 for period, _ in op_series):
-                    sided = []
-                elif role == "listed":
+                if role == "listed":
                     by_period = dict(op_series)
                     sided = [(key, by_period[key])
                              for key in period_pair_order(role, list(by_period))]
@@ -1659,7 +1669,7 @@ def build_graph(
             plan.condition is not None
             and (plan.condition.threshold or plan.limits is not None)
         )):
-            series, reasons = _ask_series(rows, shown, targets, unconfirmed, metric)
+            series, reasons = _ask_series(rows, points, targets, unconfirmed, metric)
             if not any(plan.words):
                 plan.words = await _enough_words(question, metric, plan.condition)
             outcome = answer_ask(plan, metric, series, _rounded_value, reasons)
@@ -1681,7 +1691,7 @@ def build_graph(
             text = f"{plan.limit_note}\n\n{text}"
             calculations = [*calculations, literals_calculation([plan.limit_note])]
         why_gaps: list[str] = []
-        if compare and not unit_block:
+        if compare and not unit_block and detail_rows:
             # Имя открытой книги среди названных — не «другая» книга.
             others = list(
                 dict.fromkeys(
@@ -1703,7 +1713,7 @@ def build_graph(
                     ready_snapshot=ready_snapshot,
                     analysis=analysis,
                     computed=computed,
-                    shown=shown,
+                    shown=detail_rows,
                     unconfirmed=unconfirmed,
                     points_unit=points_unit,
                     requested=changes,
@@ -1714,8 +1724,8 @@ def build_graph(
                     sides_question(meaning, subjects),
                     targets=targets,
                     computed=computed,
-                    shown=shown,
-                    absent=bool(absent),
+                    shown=detail_rows,
+                    absent=bool(absent or (conflicts and not _why_many_variants(detail_rows))),
                     unconfirmed=unconfirmed,
                     points_unit=points_unit,
                     requested=changes,
@@ -1727,12 +1737,12 @@ def build_graph(
             warns = union(warns, pair.get("warnings"))
             if pair["step"]:
                 steps.append(pair["step"])
-        if why:
+        if why and detail_rows:
             section = await _metric_why(
                 owner,
                 job_id,
                 metric,
-                shown=shown,
+                shown=detail_rows,
                 analysis=analysis,
                 unconfirmed=unconfirmed,
                 chain=chain,
@@ -1764,14 +1774,15 @@ def build_graph(
             expected = {
                 period for label, ids in targets for period in (ids or [label])
             }
-            expected.update(str(row.get("period_id") or "") for row in shown)
-            replies = {str(row.get("period_id") or ""): row for row in shown}
+            expected.update(points)
             items = []
             for period in sorted(expected - {""}):
                 item = PlanItem(metric, f"{job_id}/{metric}", "value", period)
-                reply = replies.get(period)
+                reply = points.get(period)
                 reason = f"unconfirmed:{metric}:{period}"
-                if reason in unconfirmed:
+                if period in conflicts:
+                    items.append(explained(item, f"period_conflict:{metric}:{period}"))
+                elif reason in unconfirmed:
                     items.append(explained(item, reason))
                 elif reply:
                     items.append(filled(
@@ -2192,8 +2203,11 @@ def build_graph(
                 literals.extend(only_b)
                 lines.append(f"В {col} есть ещё периоды: {', '.join(only_b)}.")
             rows_pairs = [row for row in computed_b if str(row.get("period_id")) in common]
+            points_b = _period_points(rows_pairs, metric=True)
+            rows_pairs = _metric_detail_rows(rows_pairs, points_b)
             _text, cited_b, calc_b, unconfirmed_b, _labels = _metric_table(
-                metric, rows_pairs, analysis_b.get("citations"), job_id=job_b,
+                metric, [point for point in points_b.values() if point is not None],
+                analysis_b.get("citations"), job_id=job_b,
                 points_unit=points_unit,
             )
             cited.extend(cited_b)
@@ -2207,6 +2221,11 @@ def build_graph(
             no_percent = False
             for period in shown_ids:
                 if period not in common:
+                    continue
+                if points_b[period] is None:
+                    lines.append(f"{col}: {_conflict_note(metric, period)}")
+                    gaps.append(f"period_conflict:{metric}:{period}")
+                    codes.append("many_rows")
                     continue
                 rows_a = [row for row in shown if str(row.get("period_id")) == period]
                 rows_x = [row for row in rows_pairs if str(row.get("period_id")) == period]
@@ -4015,9 +4034,10 @@ def build_graph(
                 row_key=row_key,
                 period_ids=chunk,
                 precedent_depth=depth,
-                limit=len(chunk),
+                # У разных осей одной строки могут совпасть period_id. Оставляем место дублям.
+                limit=_OBSERVATION_PAGE,
             )
-            kept, piece_cut = _kept_observations(document, len(chunk))
+            kept, piece_cut = _kept_observations(document, _OBSERVATION_PAGE)
             found.extend(_in_period_order(kept, chunk))
             cut = cut or piece_cut
         return found, cut
@@ -4046,7 +4066,7 @@ def build_graph(
                     continue
                 items, cut = await _axis_periods(job_id, row_key, keys)
                 _items, assumed, block = _one_scale(items)
-                if not block and (cut or len(items) < len(keys)):
+                if not block and (cut or not set(keys) <= {i.get("period_id") for i in items}):
                     # Ячейка периода не прочитана: её единицу не доказать (шкала цитаты не
                     # говорит о валюте) - сравнения нет. Разная шкала цитат - причина точнее.
                     factors = {
@@ -4991,6 +5011,21 @@ def build_graph(
                         len(stamped) - len(on_scope),
                     )
                 stamped = on_scope
+            row_periods = keys if _own_axis(row) else list(dict.fromkeys(
+                str(item.get("period_id") or "") for item in stamped
+            ))
+            conflicts: list[str] = []
+            if aspect not in _ASPECT_ASKED and aspect != "input_values":
+                if cut:
+                    logger.warning("row read partial reason=truncated")
+                    window_failures.append((f"row_truncated:{row_key}", _PARTIAL_INTERVAL))
+                points = _period_points(stamped)
+                conflicts = [period for period, point in points.items() if point is None]
+                for period in conflicts:
+                    window_failures.append((
+                        f"period_conflict:{row_key}:{period}", _conflict_note(row_label, period),
+                    ))
+                stamped = [point for point in points.values() if point is not None]
             quantities = None
             if strict_extremum:
                 quantities = prepare_row_quantities(
@@ -5027,9 +5062,6 @@ def build_graph(
                     )
                     continue
             raw.extend(stamped)
-            row_periods = keys if _own_axis(row) else [
-                str(item.get('period_id') or '') for item in stamped
-            ]
             if plan_items is not None and row_periods:
                 part = (row_parts or {}).get(book_key(row_label), MAIN_PART)
                 exact_reads.append((part, row_key, row_periods, stamped))
@@ -5041,7 +5073,9 @@ def build_graph(
             if scope.quarter_keys and _own_axis(row) and aspect == "values":
                 sheet = str(row.get("sheet") or "")
                 row_place = f"{sheet} / {row_label}" if sheet else row_label
-                for quarter in (key for key in scope.quarter_keys if key in keys):
+                for quarter in (
+                    key for key in scope.quarter_keys if key in keys and key not in conflicts
+                ):
                     observations = [item for item in stamped if item.get("period_id") == quarter]
                     if any(not _observation_blank(item) for item in observations):
                         continue
@@ -5072,7 +5106,7 @@ def build_graph(
                     )
                 if not unit_block:
                     series_by_row[name] = _row_series(
-                        whole, [*keys, *absent] if _own_axis(row) else [],
+                        whole, [*keys, *absent] if _own_axis(row) else row_periods,
                     )
                 unit_by_row[name] = _series_unit(stamped)
                 # Порог из книги при неполных единицах строки не сравниваем: ниже будет отказ.
@@ -5087,7 +5121,7 @@ def build_graph(
                     logger.info("row quantities legacy reason=book_threshold")
                 elif not unit_block and (plan.aggregates or plan.condition is not None):
                     quantities_by_row[name] = quantities or prepare_row_quantities(
-                        stamped, [*keys, *absent] if _own_axis(row) else [], operators,
+                        stamped, [*keys, *absent] if _own_axis(row) else row_periods, operators,
                         threshold=plan.condition.threshold if plan.condition is not None else None,
                         raw_question=question,
                     )
@@ -5109,6 +5143,9 @@ def build_graph(
             )
             if kept_items:
                 kept.extend(kept_items)
+            elif conflicts:
+                # Скаляр не может подменить противоречивые данные строки.
+                logger.warning("row scalar skipped reason=period_conflict")
             else:
                 empty_rows.append(row)
                 if not no_cache:
@@ -5116,6 +5153,8 @@ def build_graph(
         failed_window_gaps = list(dict.fromkeys(gap for gap, _ in window_failures))
         failed_window_note = " ".join(dict.fromkeys(note for _, note in window_failures))
         if window_failures and not raw:
+            if plan_items is not None:
+                _row_plan_items(plan_items, job_id, exact_reads, aspect, failed_window_gaps)
             return _spoken(
                 messages, failed_window_note, steps=steps, job_id=job_id, book_name=book_name,
                 evidence=evidence, gaps=failed_window_gaps,
@@ -5144,7 +5183,7 @@ def build_graph(
             # Таблицы аспекта нет (или аспект — значения): решают прочитанные значения.
             scalar, scalar_values, scalar_keys = await _scalar_lines(job_id, empty_rows)
             uncached = [i for i in uncached if str(i.get("row_key") or "") not in scalar_keys]
-            if not kept and not scalar and not quarter_notes and not uncached:
+            if not (kept or scalar or quarter_notes or uncached or window_failures):
                 if aspect in _ASPECT_ASKED:
                     logger.info("row read not_found aspect=%s raw=%d", aspect, len(raw))
                 else:
@@ -5237,8 +5276,8 @@ def build_graph(
                 )))
                 uncached_gap = f"row_value_uncached:{named}"
                 logger.warning("row read value_uncached cells=%d kept=%d", len(uncached), len(kept))
-            if partial:
-                shown = f"{shown}\n\nПоказана только часть интервала."
+            if partial and aspect in _ASPECT_ASKED:
+                shown = f"{shown}\n\n{_PARTIAL_INTERVAL}"
             blank_gap = ""
             # Строка, чьё значение показала таблица скаляров, не пустая: решает идентичность
             # строки (``row_key``), а не вхождение подписи в текст таблицы другой строки.
@@ -5631,6 +5670,10 @@ def build_graph(
                 axes = await _book_axes(job_id)
                 period_keys = axis_keys(axes, [str(a) for a in row.get("axis_ids") or []])
                 items, _cut = await _axis_periods(job_id, row_key, period_keys)
+                conflicts = [key for key, point in _period_points(items).items() if point is None]
+                if conflicts:
+                    logger.warning("condition threshold book empty kind=period_conflict")
+                    return "empty", None, label, f"разные значения за {', '.join(conflicts)}"
                 if any(_one_scale(items)[1:]):
                     logger.info("condition threshold book empty kind=mixed_scale")
                     return "empty", None, label, "у части её периодов не указана единица"
@@ -8255,6 +8298,46 @@ def build_graph(
             return None, None, ("Не удалось прочитать граф зависимостей.", ["schema"])
         return document, walked, None
 
+    async def _related_observations(
+        job_id: str, key: str, *, depth: int = 0,
+    ) -> tuple[list[dict[str, Any]], bool] | None:
+        """Одно чтение для трассы и сравнения. Ошибка относится только к этой строке.
+
+        ``depth`` - входы формулы: нужны только таблице «на что влияет» (столбец sources).
+        """
+        try:
+            document = await parser.get_observations(
+                job_id, row_key=key, precedent_depth=depth,
+                limit=settings.dependent_observation_limit,
+            )
+        except ParserError as exc:
+            logger.warning(
+                "trace dependent read failed job_id=%s status=%s code=%s",
+                job_id, exc.status, exc.code or "-",
+            )
+            return None
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("trace dependent read failed job_id=%s error=%s",
+                           job_id, type(exc).__name__)
+            return None
+        items = document.get("observations") if isinstance(document, dict) else None
+        if not isinstance(items, list) or any(
+            not isinstance(item, dict) or item.get("row_key") != key
+            or not isinstance(item.get("period_id"), str) or not item["period_id"].strip()
+            or not isinstance(item.get("unit") or {}, dict)
+            or isinstance(item.get("value"), (list, dict, bool))
+            or not isinstance(item.get("formula") or {}, dict)
+            or not isinstance((item.get("formula") or {}).get("precedents") or [], list)
+            or ("value" not in item and item.get("value_status") != _ZERO_EXPLICIT)
+            for item in items
+        ):
+            logger.warning("trace dependent read failed job_id=%s reason=schema", job_id)
+            return None
+        cut = document.get("truncated") is True
+        if cut:
+            logger.warning("trace dependent read partial job_id=%s reason=truncated", job_id)
+        return items, cut
+
     async def _influence_turn(
         state: dict[str, Any],
         messages: list[dict[str, Any]],
@@ -8350,47 +8433,50 @@ def build_graph(
         labels = _influence_labels(catalog, walked)
         blocks: dict[str, str] = {}
         failures: dict[str, str] = {}
+        read_gaps: list[str] = []
+        conflict_periods: list[str] = []
         shown = walked["rows"][:row_cap]
         # Значения читаются у первых строк, которым хватает бюджета; остальные строки цепочки
         # названы без чисел (их число ответ называет).
         readable = shown[: settings.max_dependent_rows]
         for row in ([] if scoped else readable):
             key = str(row["row_key"])
-            try:
-                observed = await parser.get_observations(
-                    job_id,
-                    row_key=key,
-                    # Входы формулы нужны столбцу sources таблицы «на что влияет». У входов строки
-                    # («из чего считается») их нет: проверка «почему» требовала бы объяснить и их.
-                    precedent_depth=1 if direction == "dependents" else 0,
-                    limit=settings.dependent_observation_limit,
-                )
-            except ParserError as exc:
-                logger.warning(
-                    "trace dependent read failed job_id=%s status=%s code=%s",
-                    job_id,
-                    exc.status,
-                    exc.code or "-",
-                )
+            # Входы формулы нужны столбцу sources таблицы «на что влияет». У входов строки
+            # («из чего считается») их нет: проверка «почему» требовала бы объяснить и их.
+            observed = await _related_observations(
+                job_id, key, depth=1 if direction == "dependents" else 0
+            )
+            if observed is None:
                 failures[key] = f"Строку {labels.get(key) or key} прочитать не удалось."
                 continue
-            items = _observation_items(observed)
+            items, cut = observed
             if not _catalog_label(catalog, key):
                 observed_label = _observation_label(items)
                 if observed_label:
                     labels[key] = observed_label
             meta = dict(_catalog_match(catalog, key) or {})
             meta["label"] = labels.get(key) or key
-            stamped = [_stamp(item, meta) for item in items]
-            evidence.extend(stamped)
+            points = _period_points(items)
+            notes = []
+            stamped = []
+            for period, point in points.items():
+                if point is None:
+                    notes.append(_conflict_note(meta["label"], period))
+                    read_gaps.append(f"period_conflict:{key}:{period}")
+                    conflict_periods.append(period)
+                elif not _observation_blank(point):
+                    stamped.append(_stamp(point, meta))
+            if cut:
+                notes.append(_PARTIAL_INTERVAL)
+                read_gaps.append(f"trace:truncated:{key}")
             if not stamped:
+                logger.warning("trace dependent read empty job_id=%s items=%d", job_id, len(items))
+                if None not in points.values():
+                    notes.insert(0, f"У строки «{meta['label']}» нет значений.")
+                failures[key] = "\n\n".join(notes)
                 continue
-            table = _values_table(stamped)
-            if not table or table == "не нашёл":
-                continue
-            if isinstance(observed, dict) and observed.get("truncated") is True:
-                table = f"{table}\n\nПоказана только часть интервала."
-            blocks[key] = table
+            evidence.extend(stamped)
+            blocks[key] = "\n\n".join([_values_table(stamped), *notes])
         text, gaps, said = _compose_influence(
             walked,
             labels=labels,
@@ -8401,10 +8487,11 @@ def build_graph(
             origin_label=_catalog_label(catalog, origin) or origin,
             deep_depth=depth if deep else 0,
         )
+        gaps.extend(read_gaps)
         if not scoped and deep and len(shown) > len(readable):
             logger.info("trace chain values skipped rows=%d", len(shown) - len(readable))
             text = (
-                f"{text}\n\nЗначения прочитаны у {len(readable)} из {len(shown)} строк цепочки, "
+                f"{text}\n\nЗначения прочитаны у {len(blocks)} из {len(shown)} строк цепочки, "
                 "остальные названы без чисел."
             )
             gaps = [*gaps, "trace:values"]
@@ -8439,6 +8526,10 @@ def build_graph(
             # Подписи строк берутся из каталога и вписаны в текст кодом.
             shown=said,
         )
+        if conflict_periods:
+            answer["calculations"] = [
+                *list(state.get("calculations") or []), literals_calculation(conflict_periods),
+            ]
         # Прочитана хотя бы одна строка обхода: в ответе есть её таблица. Упавшее и пустое чтение
         # строку не запоминает.
         if mark_row and blocks:
@@ -8611,37 +8702,42 @@ def build_graph(
         calculations: list[dict[str, Any]] = (
             [literals_calculation([scope.note])] if scope.note else []
         )
+        reads = [await _related_observations(job_id, key) for key in keys]
+        targets = _periods_in_question(
+            period_text, [item for read in reads if read is not None for item in read[0]]
+        )
+        scoped = bool(targets or scope.keys)
+        wanted = set(scope.keys).union(pid for _label, ids in targets for pid in ids)
         values: list[dict[str, dict[str, Any]]] = []
-        for row, name, key in zip(rows, names, keys, strict=True):
-            by_period: dict[str, dict[str, Any]] = {}
-            try:
-                observed = await parser.get_observations(
-                    job_id,
-                    row_key=key,
-                    # Таблица сравнения - периоды, значения и разница: входы формулы ей не нужны.
-                    precedent_depth=0,
-                    limit=settings.dependent_observation_limit,
-                )
-            except (ParserError, httpx.HTTPError, ValueError) as exc:
-                logger.warning("compare rows read failed error=%s", type(exc).__name__)
+        for row, name, key, observed in zip(rows, names, keys, reads, strict=True):
+            if observed is None:
                 lines.append(f"Строку «{name}» прочитать не удалось.")
                 gaps.append("compare_rows:read_failed")
-                values.append(by_period)
+                values.append({})
                 continue
-            for item in _observation_items(observed):
-                stamped = _stamp(item, row)
-                period = str(stamped.get("period_id") or "")
-                if period and _full_value(_shown_value(stamped)) is not None:
-                    by_period.setdefault(period, stamped)
+            items, cut = observed
+            if cut:
+                lines.append(f"«{name}». {_PARTIAL_INTERVAL}")
+                gaps.append("compare_rows:truncated")
+            points = _period_points(
+                [item for item in items if item["period_id"] in wanted] if scoped else items
+            )
+            by_period: dict[str, dict[str, Any]] = {}
+            for period, point in points.items():
+                if point is None:
+                    note = _conflict_note(name, period)
+                    lines.append(note)
+                    calculations.append(literals_calculation([note]))
+                    gaps.append(f"period_conflict:{key}:{period}")
+                elif not _observation_blank(point) and _full_value(_shown_value(point)) is not None:
+                    by_period[period] = _stamp(point, row)
+            if not by_period and None not in points.values() and (not scoped or not items):
+                logger.warning("compare rows read empty job_id=%s items=%d", job_id, len(items))
+                lines.append(f"У строки «{name}» значений нет: сравнивать нечего.")
+                gaps.append("compare_rows:no_values")
             values.append(by_period)
-        targets = _periods_in_question(
-            period_text, [item for side in values for item in side.values()]
-        )
         common = [period for period in values[0] if period in values[1]]
-        scoped = bool(targets or scope.keys)
         if scoped:
-            wanted = set(scope.keys).union(pid for _label, ids in targets for pid in ids)
-            common = [period for period in common if period in wanted]
             confirmed = set(common)
             missing = [label for label, ids in targets if not confirmed.intersection(ids)]
             missing.extend(key for key in scope.keys if key not in confirmed and key not in missing)
@@ -8652,12 +8748,8 @@ def build_graph(
                 gaps.extend(f"period_absent:{label}" for label in missing)
         evidence.extend(side[period] for period in common for side in values)
         text_parts: list[str] = []
-        for name, by_period in zip(names, values, strict=True):
-            if not by_period and "compare_rows:read_failed" not in gaps:
-                lines.append(f"У строки «{name}» значений нет: сравнивать нечего.")
-                gaps.append("compare_rows:no_values")
         if not values[0] or not values[1]:
-            pass
+            logger.info("compare rows skipped reason=missing_values")
         elif not common:
             logger.info("compare rows skipped reason=no_common_period")
             lines.append(
@@ -14848,6 +14940,7 @@ def _note_clm_unavailable(step: str, exc: ModelError) -> None:
     logger.warning("clm unavailable step=%s status=%s", step, exc.status)
 
 _OBSERVATION_PAGE = 48
+_PARTIAL_INTERVAL = "Показана только часть интервала."
 _ROW_AGREEMENT_PLACES = 3
 _ROW_WINDOW_PROOF_READS = 3
 _ROW_AGREEMENT_NOTES = {
@@ -17044,6 +17137,61 @@ def _annual_extremum_axis(
     )
 
 
+def _row_value(item: dict[str, Any]) -> Any:
+    raw = item.get("normalized_value")
+    return raw if raw not in (None, "") else _shown_value(item)
+
+
+def _period_points(
+    items: list[dict[str, Any]], *, metric: bool = False,
+) -> dict[str, dict[str, Any] | None]:
+    """Один ряд в порядке ответа. Конфликт остаётся пропуском даже после третьего повтора."""
+    points: dict[str, dict[str, Any] | None] = {}
+    for item in items:
+        period = str(item.get("period_id") or "")
+        if not period:
+            logger.warning("series point skipped reason=no_period")
+            continue
+        if period not in points:
+            points[period] = item
+            continue
+        previous = points[period]
+        if previous is None:
+            logger.info("series point skipped reason=already_conflicting period=%s", period)
+            continue
+        if metric:
+            same = _same_amount(previous["value_f"], item["value_f"])
+        elif _observation_blank(previous) or _observation_blank(item):
+            same = _observation_blank(previous) and _observation_blank(item)
+        else:
+            # Проверяем и число таблицы, и приведённое число расчёта.
+            same = (
+                _same_amount(_shown_value(previous), _shown_value(item))
+                and _same_amount(_row_value(previous), _row_value(item))
+                and previous.get("unit") == item.get("unit")
+            )
+        if same:
+            logger.info("series duplicate collapsed period=%s", period)
+        else:
+            logger.warning("series point refused reason=period_conflict period=%s", period)
+            points[period] = None
+    return points
+
+
+def _conflict_note(label: str, period: str) -> str:
+    return f"«{label}» за {period}: получены разные значения, выбрать одно нельзя."
+
+
+def _metric_detail_rows(
+    rows: list[dict[str, Any]], points: dict[str, dict[str, Any] | None],
+) -> list[dict[str, Any]]:
+    """Разные варианты расчёта оставляем для явного отказа в сравнении и разложении."""
+    if _why_many_variants(rows):
+        logger.info("metric details kept reason=multiple_variants")
+        return rows
+    return [point for point in points.values() if point is not None]
+
+
 def _row_series(
     items: list[dict[str, Any]], keys: list[str]
 ) -> list[tuple[str, str | None]]:
@@ -17052,16 +17200,12 @@ def _row_series(
     ``keys`` — запрошенные периоды в порядке оси: те, которых парсер не вернул, идут без значения.
     Значение — ``normalized_value`` ячейки (как показывает таблица), без пересчёта шкалы.
     """
-    found: dict[str, str | None] = {}
-    for item in items:
-        period = str(item.get("period_id") or "")
-        if not period or period in found:
-            continue
-        raw = item.get("normalized_value")
-        shown = raw if raw not in (None, "") else item.get("value")
-        found[period] = None if _observation_blank(item) else fold_decimal(shown)
-    ordered = [*keys, *[period for period in found if period not in keys]]
-    return [(period, found.get(period)) for period in ordered]
+    points = _period_points(items)
+    return [
+        (period, fold_decimal(_row_value(item))
+         if (item := points.get(period)) and not _observation_blank(item) else None)
+        for period in dict.fromkeys([*keys, *points])
+    ]
 
 
 def _one_scale(
@@ -17152,7 +17296,7 @@ def _row_reasons(series: list[tuple[str, str | None]]) -> dict[str, str]:
 
 def _ask_series(
     rows: list[dict[str, Any]],
-    shown: list[dict[str, Any]],
+    points: dict[str, dict[str, Any] | None],
     targets: list[tuple[str, list[str]]],
     unconfirmed: list[str],
     metric: str,
@@ -17165,35 +17309,24 @@ def _ask_series(
     """
     series: list[tuple[str, str | None]] = []
     reasons: dict[str, str] = {}
-    seen: set[str] = set()
-    for row in shown:
-        period = str(row.get("period_id") or "")
-        if period in seen:
-            continue
-        seen.add(period)
-        if f"unconfirmed:{metric}:{period}" in unconfirmed:
+    for period, row in points.items():
+        if row is None:
+            series.append((period, None))
+            reasons[period] = " (разные значения)"
+        elif f"unconfirmed:{metric}:{period}" in unconfirmed:
             series.append((period, None))
             reasons[period] = " (не подтверждено)"
-            continue
-        series.append((period, _full_value(row.get("value_f"))))
-    if targets:
-        # Названные периоды с ``status`` не computed есть среди строк, но не среди показанных.
-        shown_ids = set(seen)
-        for _label, ids in targets:
-            for period in ids:
-                if period in shown_ids:
-                    continue
-                shown_ids.add(period)
-                series.append((period, None))
-                reasons[period] = _absence_reason(rows, [period])
-    else:
-        # Период не назван: ряд — все периоды, в том числе без значения.
-        for row in rows:
-            period = str(row.get("period_id") or "")
-            if period and period not in seen:
-                seen.add(period)
-                series.append((period, None))
-                reasons[period] = _absence_reason(rows, [period])
+        else:
+            series.append((period, _full_value(row.get("value_f"))))
+    # Дополняем ряд периодами без расчёта. Конфликт уже получил собственную причину.
+    expected = (
+        [period for _label, ids in targets for period in ids] if targets
+        else [str(row.get("period_id") or "") for row in rows]
+    )
+    for period in dict.fromkeys(expected):
+        if period and period not in points:
+            series.append((period, None))
+            reasons[period] = _absence_reason(rows, [period])
     return series, reasons
 
 
@@ -18293,6 +18426,11 @@ def _row_plan_items(
         for entry in TurnPlan.resolved_items(part, f"{job_id}/{row_key}", required, periods):
             field, period = entry.aspect, entry.period
             observations = subjects.get(period, [])
+            conflict = f"period_conflict:{row_key}:{period}"
+            if conflict in gaps:
+                logger.info("row plan explained reason=period_conflict period=%s", period)
+                entries.append(explained(entry, conflict))
+                continue
             nonblank = [row for row in observations if not _observation_blank(row)]
             formula_rows = observations if aspect in ("formula", "input_values") else [
                 row for row in observations if row in nonblank or _value_uncached(row)
@@ -18445,18 +18583,21 @@ def _row_sources_complete(item: dict[str, Any]) -> bool:
 
 def _sources(item: dict[str, Any]) -> str:
     face = _shown_value(item)
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    order: list[str] = []
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for precedent in _directs(item):
         label = str(precedent.get("label") or "").strip()
+        address = ""
         if not label:
-            continue
-        if label not in grouped:
-            grouped[label] = []
-            order.append(label)
-        grouped[label].append(precedent)
+            address = str(precedent.get("cell") or "").strip()
+            if not address:
+                logger.warning("formula source skipped reason=no_label_or_cell")
+                continue
+            logger.info("formula source address reason=no_label")
+        # Полный адрес отличает одноимённые ячейки разных листов и не смешивается с подписью.
+        grouped.setdefault((label, address), []).append(precedent)
     return ", ".join(
-        piece for label in order if (piece := _source_piece(label, grouped[label], face))
+        address or _source_piece(label, group, face)
+        for (label, address), group in grouped.items()
     )
 
 
@@ -19901,15 +20042,6 @@ def _observation_label(items: list[dict[str, Any]]) -> str:
         if label:
             return label
     return ""
-
-
-def _observation_items(document: Any) -> list[dict[str, Any]]:
-    if not isinstance(document, dict):
-        return []
-    raw = document.get("observations")
-    if not isinstance(raw, list):
-        return []
-    return [item for item in raw if isinstance(item, dict)]
 
 
 def _influence_labels(

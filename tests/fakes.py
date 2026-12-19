@@ -159,7 +159,7 @@ class FakeParser:
         self.traces: dict[tuple[str, str], dict[str, Any]] = {}
         self.direction_traces: dict[tuple[str, str, str], dict[str, Any]] = {}
         self.observation_calls: list[dict[str, Any]] = []
-        self.observation_errors: dict[tuple[str, str], ParserError] = {}
+        self.observation_errors: dict[tuple[str, str], Exception] = {}
         self.trace_calls: list[dict[str, Any]] = []
         self.trace_error: ParserError | dict[tuple[str, str], ParserError] | None = None
         self.catalog_calls: list[dict[str, Any]] = []

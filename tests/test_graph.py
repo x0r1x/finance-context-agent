@@ -1,5 +1,6 @@
 import logging
 
+import httpx
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -1136,6 +1137,79 @@ async def test_a_named_label_reads_every_period_without_the_model() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("values", [("701", "802", "701"), ("802", "701", "802")])
+async def test_conflicting_period_is_not_a_value_even_if_repeated(values, caplog) -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [catalog_row("rev", "Выручка")]
+    parser.axes = _forecast("2023", "2024")
+    parser.observations["job-1", "rev"] = [
+        observation("rev", "2023", values[0], "C1"),
+        observation("rev", "2023", values[1], "D1"),
+        observation("rev", "2023", values[2], "E1"),
+        observation("rev", "2024", "903", "F1"),
+    ]
+    snap = await _turn(_graph(parser, ScriptedModel(), FakeRanker()), "Выручка по годам")
+    text = snap.values["draft"]
+    assert "2023" in text and "разные значения" in text
+    assert "903" in text and "701" not in text and "802" not in text
+    assert "period_conflict:rev:2023" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert any(r.levelno == logging.WARNING and "period=2023" in r.message for r in caplog.records)
+    assert len(parser.observation_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_only_period_with_conflicting_normalized_values_is_refused() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [catalog_row("rev", "Выручка")]
+    parser.axes = _forecast("2023")
+    parser.observations["job-1", "rev"] = [
+        observation("rev", "2023", "17", "C1", normalized="17000"),
+        observation("rev", "2023", "17", "D1", normalized="17"),
+    ]
+    snap = await _turn(_graph(parser, ScriptedModel(), FakeRanker()), "Выручка за 2023")
+    assert "period_conflict:rev:2023" in snap.values["gaps"]
+    assert "разные значения" in snap.values["draft"]
+    assert "| 17 |" not in snap.values["draft"]
+    assert not snap.values["evidence"]
+
+
+@pytest.mark.asyncio
+async def test_a_cut_observation_page_cannot_confirm_the_complete_row() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [catalog_row("rev", "Выручка")]
+    parser.axes = _forecast("2023")
+    parser.observations["job-1", "rev"] = [observation("rev", "2023", "17", "C1")]
+    parser.force_truncated = True
+    snap = await _turn(_graph(parser, ScriptedModel(), FakeRanker()), "Выручка за 2023")
+    assert "Показана только часть интервала." in snap.values["draft"]
+    assert "row_truncated:rev" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+
+
+@pytest.mark.asyncio
+async def test_equal_period_values_collapse_and_unlabelled_direct_inputs_keep_addresses() -> None:
+    parser = FakeParser()
+    parser.rows["job-1"] = [catalog_row("rev", "Выручка")]
+    parser.axes = _forecast("2023")
+    refs = [
+        {"label": " ", "cell": "Inputs!C7", "depth": 1},
+        {"cell": "Other!C7"},
+        {"label": "Итого", "cell": "Inputs!D8"},
+        {"cell": "Inputs!E9", "depth": 2},
+    ]
+    parser.observations["job-1", "rev"] = [
+        observation("rev", "2023", "", "C1", status="zero_explicit", precedents=refs),
+        observation("rev", "2023", "0.00", "D1", precedents=refs),
+    ]
+    snap = await _turn(_graph(parser, ScriptedModel(), FakeRanker()), "Выручка за 2023")
+    text = snap.values["draft"]
+    assert text.count("| 2023 |") == 1 and "| 0 |" in text
+    assert "Inputs!C7, Other!C7, Итого D8" in text and "E9" not in text
+    assert snap.values["gaps"] == []
+
+
+@pytest.mark.asyncio
 async def test_a_question_without_the_label_does_not_read_cells() -> None:
     parser = FakeParser()
     parser.rows["job-1"] = [catalog_row("traffic", "Traffic Evolution")]
@@ -1722,7 +1796,7 @@ async def test_a_long_axis_is_cut_per_row_and_says_so() -> None:
     asked = {period for call in parser.observation_calls for period in call["period_ids"]}
     header = "| sheet | section | label | period_id | value | formula | sources |"
     assert lengths == [30, 30]
-    assert limits == [30, 30]
+    assert limits == [48, 48]
     assert "Y25" in asked
     assert "99" in draft
     assert "10" in draft
@@ -1751,7 +1825,7 @@ async def test_an_axis_longer_than_the_tool_cap_is_read_whole() -> None:
     draft = snap.values["draft"]
     call = parser.observation_calls
     assert [item["period_ids"] for item in call] == [keys[:48], keys[48:]]
-    assert [item["limit"] for item in call] == [48, 12]
+    assert [item["limit"] for item in call] == [48, 48]
     assert "Y60" in draft
     assert "77" in draft
     assert "Показана только часть интервала." not in draft
@@ -1872,7 +1946,7 @@ async def test_a_row_without_an_axis_keeps_its_own_periods() -> None:
     assert all(call["period_ids"] == [] for call in native)
     assert all(call["limit"] == 48 for call in native)
     assert all(len(call["period_ids"]) == 40 for call in yearly)
-    assert all(call["limit"] == 40 for call in yearly)
+    assert all(call["limit"] == 48 for call in yearly)
     assert all("Y25" in call["period_ids"] and "Y40" in call["period_ids"] for call in yearly)
 
 
@@ -2673,6 +2747,8 @@ async def test_observation_truncation_follows_the_flag() -> None:
         thread="thread-trunc",
     )
     assert "Показана только часть интервала." in snap.values["draft"]
+    assert "trace:truncated:ocf" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
 
 
 @pytest.mark.asyncio
@@ -2794,6 +2870,30 @@ async def test_an_unreached_row_is_not_printed_as_a_value() -> None:
     assert "Связь со строкой Spare в рёбрах графа не подтверждена." in text
     assert "trace:edge" in snap.values["gaps"]
     assert _EMPTY_LINKS not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [httpx.ReadTimeout("timeout"), ValueError("bad json"), None])
+async def test_missing_second_dependent_keeps_the_first_value(error, caplog) -> None:
+    document = _trace(
+        [_trace_node("Model!C10", "ebitda"), _trace_node("OCF!D20", "ocf", 1),
+         _trace_node("DSCR!E30", "dscr", 2)],
+        [_trace_edge("OCF!D20", "Model!C10"), _trace_edge("DSCR!E30", "OCF!D20")],
+    )
+    parser = _influence_parser(
+        [_value_row("ebitda", "EBITDA"), _value_row("ocf", "OCF"), _value_row("dscr", "DSCR")],
+        document,
+    )
+    parser.observations["job-1", "ocf"] = [observation("ocf", "Y1", "913", "D20")]
+    if error is not None:
+        parser.observation_errors["job-1", "dscr"] = error
+    snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
+    assert [call["row_key"] for call in parser.observation_calls] == ["ocf", "dscr"]
+    assert "913" in snap.values["draft"] and "DSCR" in snap.values["draft"]
+    assert "observation:dscr" in snap.values["gaps"]
+    assert snap.values["satisfactory"] is False
+    assert any(r.levelno == logging.WARNING and "dependent read" in r.message
+               for r in caplog.records)
 
 
 @pytest.mark.asyncio

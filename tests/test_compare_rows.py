@@ -74,6 +74,39 @@ async def test_two_rows_are_compared_by_value_difference_and_trace(
     assert "compare rows periods=1 shared_inputs=1" in [r.getMessage() for r in caplog.records]
 
 
+async def test_truncated_values_keep_the_comparison_with_a_warning() -> None:
+    parser = _book()
+    parser.force_truncated = True
+    snap = await _ask(_graph(_why(), parser), QUESTION)
+    assert "| 2027 | 29.8 | 45.5 | 15.70 |" in snap.values["draft"]
+    assert "Показана только часть интервала." in snap.values["draft"]
+    assert "compare_rows:truncated" in snap.values["gaps"]
+    assert len(parser.observation_calls) == 2
+
+
+async def test_a_conflict_on_either_side_excludes_only_that_period() -> None:
+    parser = _book()
+    parser.observations[JOB, REPAYMENT].append(observation(REPAYMENT, "2027", "99", "E49"))
+    for key, value, cell in [(ORIGIN, "0", "F27"), (REPAYMENT, "12", "F49")]:
+        parser.observations[JOB, key].extend([observation(key, "2028", value, cell)] * 2)
+    snap = await _ask(_graph(_why(), parser), QUESTION)
+    assert "| 2027 |" not in snap.values["draft"]
+    assert snap.values["draft"].count("| 2028 | 0 | 12 | 12.00 |") == 1
+    assert f"period_conflict:{REPAYMENT}:2027" in snap.values["gaps"]
+
+
+async def test_conflicts_outside_the_requested_comparison_are_not_reported() -> None:
+    parser = _book()
+    parser.observations[JOB, REPAYMENT].extend([
+        observation(REPAYMENT, "2028", value, cell)
+        for value, cell in [("70", "F49"), ("90", "G49")]
+    ])
+    snap = await _ask(_graph(_why(), parser), QUESTION[:-1] + " за 2027?")
+    assert "| 2027 | 29.8 | 45.5 | 15.70 |" in snap.values["draft"]
+    assert "2028" not in snap.values["draft"]
+    assert not any(gap.startswith("period_conflict:") for gap in snap.values["gaps"])
+
+
 async def test_the_premise_is_checked_against_the_values() -> None:
     snap = await _ask(_graph(_why(), _book("60", "45.5")), QUESTION)
     text = snap.values["draft"]
