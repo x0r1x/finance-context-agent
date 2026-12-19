@@ -21,6 +21,9 @@ class State(TypedDict, total=False):
     call: dict
     outcome: str
     steps: list
+    checked_clarification: bool
+    deferred_ask: dict
+    last_direct_cell: dict | None
     user_question: str
     draft: str
     citations: list

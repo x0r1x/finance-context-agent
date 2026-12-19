@@ -50,6 +50,7 @@ def remember(memory, job, question, parts, facts):
                     "quote": part.quote,
                     "text": fact["text"][:640],
                     "analysis_id": fact.get("analysis_id"),
+                    "direct_read": bool(fact.get("direct_read")),
                     "partial": bool(part.missing or fact.get("partial")),
                     "sources": [source_scope(c) for c in fact.get("citations", [])],
                 }

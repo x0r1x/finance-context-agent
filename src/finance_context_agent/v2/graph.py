@@ -14,6 +14,12 @@ from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.pending_op import BOOK_READY, remove_book_build
 from finance_context_agent.v2.books import allowed, books
+from finance_context_agent.v2.clarification import (
+    inspect_before_asking,
+    last_direct_cell,
+    recovery_query_matches,
+    recovery_result_matches,
+)
 from finance_context_agent.v2.focus import previous_focus, remember
 from finance_context_agent.v2.prompts import SYSTEM
 from finance_context_agent.v2.protocol import decode, exchange, finish_output, render
@@ -195,6 +201,9 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             "pending_op": {} if build.get("kind") == "book_build" else build,
             "memory": mem,
             "budget": 0,
+            "checked_clarification": False,
+            "deferred_ask": {},
+            "last_direct_cell": last_direct_cell(s, mem, ctx.job_id),
             "repairs": 0,
             "facts": {},
             "seen": [],
@@ -287,7 +296,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             partial = bool(f.get("partial")) or (
                 status != "ok" and not (status == "partial" and individual)
             )
-            facts[fid] = {**f, "partial": partial}
+            facts[fid] = {
+                **f,
+                "partial": partial,
+                "direct_read": action in {"read_series", "read_table"},
+            }
             ids.append(fid)
         data = {
             "status": status,
@@ -312,6 +325,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 [*s["transcript"], *exchange(call, {"status": "invalid", "code": code}, wire)],
             )
 
+        deferred = s.get("deferred_ask") or {}
         if name not in tools.specs:
             return invalid("unknown_action")
         try:
@@ -323,6 +337,10 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             return _end("book_not_available")
         if settings.v2_suspended:
             return _end("engine_suspended")
+        if deferred and (
+            name not in deferred["allow"] or not recovery_query_matches(deferred, args)
+        ):
+            return resume_ask(deferred)
         if name == "finish":
             parts = Finish.model_validate(call["args"])
             try:
@@ -332,8 +350,27 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 return invalid(str(exc))
             return {"outcome": "verify"}
         if name == "clarify":
+            limit = (
+                settings.v2_research_calls if ctx.state.get("fas_v2") else settings.v2_model_calls
+            )
+            hint = inspect_before_asking(s, ctx, args.slot, limit, tools)
+            if hint:
+                allow = hint.pop("allow")
+                return {
+                    "user_question": "",
+                    "checked_clarification": True,
+                    "deferred_ask": {"question": args.question, "allow": allow, **hint},
+                    "transcript": [
+                        *s["transcript"],
+                        *exchange(call, {"status": "check_before_asking", **hint}, wire),
+                    ],
+                    "outcome": "agent",
+                }
             return {"user_question": args.question, "outcome": "ask_user"}
-        return await execute_tool(s, ctx, args, call, invalid)
+        result = await execute_tool(s, ctx, args, call, invalid, deferred)
+        if deferred:
+            result["deferred_ask"] = {}
+        return result
 
     async def verify(s: State, config: RunnableConfig):
         ctx = context(s, config)
@@ -383,7 +420,10 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             memory = tools.pin_findings(memory, [s["facts"][r] for r in refs])
         return {**final, "memory": memory, "outcome": "check", "budget": s["budget"] + 1}
 
-    async def execute_tool(s, ctx, args, call, invalid):
+    def resume_ask(deferred):
+        return {"user_question": deferred["question"], "deferred_ask": {}, "outcome": "ask_user"}
+
+    async def execute_tool(s, ctx, args, call, invalid, deferred):
         name = call["name"]
         key = token("step_", ctx.job_id, ctx.state.get("fcb_etag"), name, args.model_dump())
         if key in s["seen"]:
@@ -397,6 +437,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 out = await tools.handlers[name](name, args.model_dump(), ctx)
         except _UPSTREAM:
             out = {"status": "unavailable", "missing": ["upstream_unavailable"]}
+        if deferred:
+            if out["status"] == "unavailable":
+                return _end("gateway_unavailable")
+            if not recovery_result_matches(deferred, out):
+                return resume_ask(deferred)
         # Only the server's book adapter can change the active book.
         swapped = (
             name == "open_book"

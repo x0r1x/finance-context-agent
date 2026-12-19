@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -30,6 +30,7 @@ class Open(Arguments):
 
 class Clarify(Arguments):
     question: BoundedText
+    slot: Literal["book", "sheet", "row", "period", "scenario", "method", "other"] = "other"
 
 
 class Part(Arguments):
@@ -78,7 +79,11 @@ class ToolRegistry:
         self.specs: dict[str, Definition] = {
             "list_books": (Empty, "List books available to this user; returns book references."),
             "open_book": (Open, "Open the selected book_ref from list_books."),
-            "clarify": (Clarify, "Ask a short clarifying question; never assert an answer."),
+            "clarify": (
+                Clarify,
+                "Укажи slot: что именно должен выбрать пользователь. "
+                "Уточняй только после проверки доступного контекста; не утверждай ответ.",
+            ),
             "finish": (
                 Finish,
                 "Return ordered answer parts. Copy exact contiguous quotes of the "
