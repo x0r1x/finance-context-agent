@@ -193,6 +193,39 @@ def money_request(question):
     return (None, named.pop()) if named else None
 
 
+_PRECISION_WORDS = {
+    word: count
+    for count, words in enumerate(
+        (
+            ("нуля", "нулем"),
+            ("одного", "одним"),
+            ("двух", "двумя"),
+            ("трех", "тремя"),
+            ("четырех", "четырьмя"),
+            ("пяти", "пятью"),
+            ("шести", "шестью"),
+            ("семи", "семью"),
+            ("восьми", "восемью", "восьмью"),
+            ("девяти", "девятью"),
+        )
+    )
+    for word in words
+}
+_DIGITS = r"([0-9]|" + "|".join(_PRECISION_WORDS) + r")"
+_PLACES = r"\s+(?:десятичн\w*\s+)?знак(?:а|ов|ами|ом)?\b"
+_PRECISION = re.compile(
+    r"\b(?:(?:до|со?)\s+" + _DIGITS + _PLACES + r"|" + _DIGITS + _PLACES + r"\s+после запятой\b)"
+)
+
+
+def _money_precision(text):
+    counts = set()
+    for match in _PRECISION.finditer(text):
+        word = match[1] or match[2]
+        counts.add(int(word) if word.isdigit() else _PRECISION_WORDS[word])
+    return counts.pop() if len(counts) == 1 else None
+
+
 def format_money(question, amount, dimension):
     target = money_request(question)
     if target is None:
@@ -213,15 +246,8 @@ def format_money(question, amount, dimension):
         factor, label = 1, ""
     display = amount / factor
     t = norm(question)
-    precision = re.search(r"(?:до|с)\s+([0-9]|одного|двух|трех|четырех|пяти|шести)\s+знак", t)
-    digits = {"одного": 1, "двух": 2, "трех": 3, "четырех": 4, "пяти": 5, "шести": 6}
-    out = (
-        format(display, "." + str(digits.get(precision[1], precision[1])) + "f")
-        if precision
-        else show(display)
-    )
-    if precision:
-        out = out.replace(".", ",")
+    places = _money_precision(t)
+    out = show(display) if places is None else format(display, f".{places}f").replace(".", ",")
     if display > 0 and re.search(r"\b(?:со знаком|со знаком плюс)\b", t):
         out = "+" + out
     return f"{out} {label}{code}"

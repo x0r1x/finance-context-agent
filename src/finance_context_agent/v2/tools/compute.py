@@ -6,7 +6,7 @@ from decimal import Decimal, localcontext
 from operator import eq, ge, gt, le, lt
 from statistics import median
 
-from .data_contract import Compute, Gap, dec, make_ref, norm, portion, reply, show
+from .data_contract import Compute, Gap, dec, make_ref, norm, portion, reply, show, source_label
 from .question_scope import (
     format_money,
     threshold_from_text,
@@ -272,7 +272,7 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
         "amount": amount,
     }
     inputs = "; ".join(
-        f"{c['sheet']}!{c['cell']} ({c['label']}, {c['period_id']})" for c in sources
+        f"{c['sheet']}!{c['cell']} ({source_label(c)}, {c['period_id']})" for c in sources
     )
 
     return reply(

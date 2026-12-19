@@ -28,6 +28,7 @@ from .data_contract import (
     norm,
     reply,
     scene,
+    source_label,
 )
 from .question_scope import guard_observation, requested_money_display
 from .trace import inspect_cell_kind, inspect_links
@@ -481,7 +482,7 @@ async def _read(parser, job, snap, args, st, axes, question):
         presented = display or f"{val} {u}"
         facts.append(
             {
-                "text": f"{row['label']}, {period}: {presented} ({src['sheet']}!{src['cell']}).",
+                "text": f"{source_label(c)}, {period}: {presented} ({src['sheet']}!{src['cell']}).",
                 "citations": [c],
             }
         )

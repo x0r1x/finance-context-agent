@@ -109,6 +109,15 @@ def norm(raw: Any) -> str:
     return " ".join(str(raw or "").casefold().replace("ё", "е").split())
 
 
+def source_label(citation: dict) -> str:
+    """Render the published path, not the query terms used to find this row."""
+    leaf = citation["label"]
+    path = list(citation.get("label_path") or [])
+    if path and norm(path[-1]) == norm(leaf):
+        path.pop()
+    return " / ".join([*path, leaf])
+
+
 def dec(raw: Any) -> Decimal:
     # Reject oversized scientific exponents BEFORE rendering a decimal as a string.
     t = str(raw).strip().replace("\xa0", "").replace(" ", "").removesuffix("%")
