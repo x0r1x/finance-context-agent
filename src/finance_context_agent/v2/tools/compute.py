@@ -154,7 +154,7 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
                         raise Gap("Для порога нужна исходная ячейка или цитата пользователя")
                     threshold_c = limit_operand["citation"]
                     validate_ref_comparator(
-                        question, args.comparison, threshold_c, citations[0].get("label")
+                        question, args.comparison, limit_operand, citations[0].get("label")
                     )
                     tdim, threshold = _kind(threshold_c)
                     if tdim != dimension or threshold_c.get("scenario") != citations[0].get(

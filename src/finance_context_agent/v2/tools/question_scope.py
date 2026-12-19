@@ -263,12 +263,25 @@ _OP = {
 _OP_AT_END = {key: re.compile(r"(?<![\w<>=!])(?:" + form + r")\s*$") for key, form in _OP.items()}
 
 
-def _operator(prefix):
-    # Prefer the longest complete phrase; a second unmatched negation/operator is
-    # not silently erased. Unsupported Russian/English constructions remain unknown.
+def _operator_span(prefix):
+    # A mathematical sign may directly follow a field name, whereas a word
+    # comparator needs a word boundary. Do not recognize '=' inside '!='.
+    symbols = {
+        "<=": "le",
+        "≤": "le",
+        ">=": "ge",
+        "≥": "ge",
+        "<": "lt",
+        ">": "gt",
+        "=": "eq",
+        "==": "eq",
+    }
     matches = [
         (m.start(), op) for op, pattern in _OP_AT_END.items() if (m := pattern.search(prefix))
     ]
+    sign = re.search(r"(?<![!<>≤≥=])(?:<=|>=|==|[<>=≤≥])\s*$", prefix)
+    if sign:
+        matches.append((sign.start(), symbols[sign[0].strip()]))
     if not matches:
         return None
     begin, op = min(matches)
@@ -279,7 +292,12 @@ def _operator(prefix):
         p.search(before[: join.start()]) for p in _OP_AT_END.values()
     ):
         return None
-    return op
+    return begin, op
+
+
+def _operator(prefix):
+    span = _operator_span(prefix)
+    return span[1] if span else None
 
 
 def validate_comparator(question, quote, op, label=None):
@@ -317,7 +335,10 @@ def validate_comparator(question, quote, op, label=None):
         )
         scope = text[start : token.start()]
         lhs = norm(label)
-        phrase = min(m.start() for pattern in _OP_AT_END.values() if (m := pattern.search(scope)))
+        span = _operator_span(scope)
+        if span is None:
+            raise Gap("Не удалось локализовать условие")
+        phrase, _ = span
         subject = scope[:phrase].strip(" :")
         named = (
             "«" + lhs + "»" in subject
@@ -328,34 +349,66 @@ def validate_comparator(question, quote, op, label=None):
             raise Gap("Не доказано, к какой строке относится этот порог")
 
 
-def validate_ref_comparator(question, op, limit_cell, subject):
-    """A cell ref must not let the caller override a user's operator or literal."""
-    text = norm(question)
-    # If the question names a numerical bound, a cell cannot silently replace
-    # it, even when today's values happen to match. Use threshold_quote instead.
-    if any(_operator(text[: t.start()]) for t in _numeric_tokens(text)):
-        raise Gap("Для явно указанного числового порога нужна его точная цитата")
-    # Restrict cell bounds to a single unambiguous, explicitly named right side.
-    # Do not infer a row from an unrelated number, a pronoun or an unscoped label.
-    alternatives = [
-        norm(limit_cell.get("label")),
-        norm(f"{limit_cell.get('sheet')}!{limit_cell.get('cell')}"),
-    ]
-    occurrences = [
-        (m, label)
-        for label in alternatives
-        if label
-        for m in re.finditer(r"(?<!\w)" + re.escape(label) + r"(?!\w)", text)
-    ]
-    linked = [
-        (m, label)
-        for m, label in occurrences
-        if _operator(text[: m.start()].rstrip('«" ')) is not None
-    ]
-    if len(linked) != 1:
-        raise Gap("Не подтверждена явная ссылка на ячейку или строку порога")
-    match, _ = linked[0]
-    if _operator(text[: match.start()].rstrip('«" ')) != op:
-        raise Gap("Направление сравнения не подтверждено вопросом")
-    if not norm(subject) or norm(subject) not in text[: match.start()]:
-        raise Gap("Не подтверждена строка, для которой выполняется сравнение")
+def _quoted(value):
+    # Excel label or sheet, not a search query or an arbitrary substring.
+    return (
+        "(?:" + "|".join(re.escape(x) for x in (value, "«" + value + "»", '"' + value + '"')) + ")"
+    )
+
+
+def _bound_subject(text, op, subject):
+    span = _operator_span(text.rstrip())
+    if not span or span[1] != op or not subject:
+        return False
+    left = text[: span[0]].strip(" :")
+    left = re.sub(
+        r"^(?:где|когда|в\s+каки(?:е|х)\s+(?:год[ыа]|годах|квартал(?:ы|ах)|"
+        r"период(?:ы|ах)|месяц(?:ы|ах)))\s+",
+        "",
+        left,
+    )
+    return re.fullmatch(_quoted(norm(subject)) + r"(?:\s+был[аио]?)?", left) is not None
+
+
+def validate_ref_comparator(question, op, operand, subject):
+    """Bind the right operand to an explicit coordinate or a proven named period."""
+    c = operand["citation"]
+    sheet, cell, label, period = (norm(c.get(k)) for k in ("sheet", "cell", "label", "period_id"))
+    if not sheet or not cell:
+        raise Gap("Порог без подтверждённого адреса")
+    coord = (
+        "(?:"
+        + "|".join(
+            re.escape(x) for x in (sheet + "!" + cell, "'" + sheet.replace("'", "''") + "'!" + cell)
+        )
+        + ")"
+    )
+    when = r"(?:за|в)\s+" + re.escape(period) + r"(?:\s+год[ау]?)?"
+    where = r"на\s+листе\s+" + _quoted(sheet)
+    # Place qualifiers only on the RHS. A date, label or sheet in the other part
+    # of a compound request cannot authorize a same-valued but different limit.
+    rights = [coord + (r"(?:\s+" + when + ")?" if period else "")]
+    unique = operand.get("row_scope") or {}
+    if label and period and operand.get("period_unique") and unique.get("sheet"):
+        named = r"(?:строк[аиуы]\s+)?" + _quoted(label)
+        rights.extend(
+            [named + r"\s+" + where + r"\s+" + when, named + r"\s+" + when + r"\s+" + where]
+        )
+        if unique.get("book"):
+            rights.append(named + r"\s+" + when)
+    rhs = re.compile(r"(?<![\w'])" + "(?:" + "|".join(rights) + r")\s*[.!]?$")
+    pieces = re.split(r"[;?]+|,\s*(?:а|но)\s+|(?<=\.)\s+(?=(?:где|когда|в\s+каки))", norm(question))
+    matched = []
+    for piece in pieces:
+        # If user supplied a numeric bound to this condition, it can't be
+        # replaced by a cell merely because their amounts happen to agree.
+        if any(_operator(piece[: t.start()]) for t in _numeric_tokens(piece)):
+            continue
+        m = rhs.search(piece.strip())
+        if m is None:
+            continue
+        prefix = piece.strip()[: m.start()].rstrip()
+        if _bound_subject(prefix, op, subject):
+            matched.append(piece)
+    if len(matched) != 1:
+        raise Gap("Не подтверждены строка, период, лист или знак сравнения для ячейки порога")

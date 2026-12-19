@@ -168,6 +168,20 @@ def _rows(catalog, sheet):
         yield row
 
 
+def _row_uniqueness(catalog, row):
+    # Catalog is the complete paginated public FCB catalogue. Exclusions/sections
+    # used for the lookup cannot turn a sheet-local name into a global one.
+    matches = [
+        r
+        for r in _rows(catalog, None)
+        if r.get("kind") != "abstract" and norm(r["label"]) == norm(row["label"])
+    ]
+    return {
+        "book": len(matches) == 1,
+        "sheet": sum(norm(r["sheet"]) == norm(row["sheet"]) for r in matches) == 1,
+    }
+
+
 def _path(row):
     return [str(s) for s in row.get("label_path") or [] if isinstance(s, str) and s.strip()]
 
@@ -304,7 +318,11 @@ async def _find(parser, job, snap, args, st, axes):
             st["rows"],
             _MAX_ROWS_STORED,
             ref,
-            {**data, "selectable": allowed},
+            {
+                **data,
+                "selectable": allowed,
+                "uniqueness": _row_uniqueness(catalog, row) if allowed else {},
+            },
         )
         row_axes = _axes(row, axes)
         result.append(
@@ -388,6 +406,9 @@ async def _read(parser, job, snap, args, st, axes, question):
         raise Gap("FCB обрезал ряд: единственность и полнота не подтверждены", "partial")
     facts, observations, missing, states = [], [], [], []
     ambiguous = False
+    unqualified = args.model_copy(
+        update={"axis_id": None, "scenario": None, "basis": None, "currency": None}
+    )
     for text, period in local.items():
         options = [
             o
@@ -436,7 +457,24 @@ async def _read(parser, job, snap, args, st, axes, question):
             missing.append(f"{text}: не подтверждены запрошенная валюта или масштаб")
             continue
         ref = make_ref("obs", job, snap, c)
-        _store(st["obs"], _MAX_OBS_STORED, ref, {"citation": c, "usable": True})
+        unique_period = (
+            sum(
+                o.get("period_id") == period and _scope(o, row, unqualified)
+                for o in doc.get("observations") or []
+            )
+            == 1
+        )
+        _store(
+            st["obs"],
+            _MAX_OBS_STORED,
+            ref,
+            {
+                "citation": c,
+                "usable": True,
+                "row_scope": row.get("uniqueness") or {},
+                "period_unique": unique_period,
+            },
+        )
         scale_words = {"k": "тыс.", "m": "млн", "bn": "млрд", "unit": ""}
         scale = scale_words.get(unit.get("scale"), unit.get("scale") or "")
         u = " ".join(str(s) for s in [scale, unit.get("currency") or unit.get("kind")] if s)
@@ -532,7 +570,12 @@ async def _table(parser, job, snap, args, st, axes, question):
         row = matches[0]
         record = {k: row.get(k) for k in ("row_key", "label", "sheet", "axis_ids", "label_path")}
         ref = make_ref("row", job, snap, {"exact": record, "scope": scope})
-        _store(st["rows"], _MAX_ROWS_STORED, ref, {**record, "selectable": True})
+        _store(
+            st["rows"],
+            _MAX_ROWS_STORED,
+            ref,
+            {**record, "selectable": True, "uniqueness": _row_uniqueness(catalog, row)},
+        )
         try:
             res = await _read(
                 parser,

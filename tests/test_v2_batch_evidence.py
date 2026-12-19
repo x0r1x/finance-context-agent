@@ -340,3 +340,124 @@ async def test_registered_batch_filter_boundary_and_exact_sources(ctx, phrase, q
         for cell, value, year in zip(cells, values, years, strict=True)
     ]
     assert proof["citations"][-1] == {"source_type": "user_threshold", "quote": quote}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True])
+async def test_cell_threshold_cannot_borrow_neighbor_year_or_row(ctx, batch):
+    ctx.parser.obs = pts()
+    data = await table(ctx, [ROW], PERIODS)
+    refs = [o["ref"] for o in data["data"]["rows"][0]["observations"]]
+
+    async def ask(question, ref, op):
+        ctx.question = question
+        step = {"operation": "filter", "comparison": op, "refs": refs, "threshold_ref": ref}
+        return await tool(
+            ctx,
+            "compute_batch" if batch else "compute",
+            **({"calculations": [step]} if batch else step),
+        )
+
+    assert not (await ask("Где долг не больше Долг за 2023?", refs[0], "le"))["facts"]
+    assert not (await ask("Где долг не больше Баланс!D5 за 2023?", refs[0], "le"))["facts"]
+    assert not (await ask("Где чистый долг не больше Баланс!D5?", refs[0], "le"))["facts"]
+    assert not (await ask("Где долг не больше Баланс!F5?", refs[0], "le"))["facts"]
+    assert (await ask("Где долг не больше Баланс!F5 за 2023?", refs[2], "le"))["status"] == "ok"
+    assert (await ask("Долг<=Баланс!E5?", refs[1], "le"))["status"] == "ok"
+    assert not (await ask("Долг!=Баланс!E5?", refs[1], "eq"))["facts"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate_sheet", [False, True])
+async def test_named_limit_must_prove_right_row_year_and_sheet_with_equal_values(
+    ctx, duplicate_sheet
+):
+    ctx.parser.rows.append(
+        {
+            "row_key": "limit",
+            "sheet": "Баланс",
+            "label": "Лимит",
+            "label_path": [],
+            "axis_ids": ["fy"],
+        }
+    )
+    ctx.parser.obs = pts() + [
+        point(period=p, cell=col + "8", value="24")
+        | {"row_key": "limit", "label": "Лимит", "source": {"cell": col + "8", "sheet": "Баланс"}}
+        for p, col in zip(PERIODS, ["D", "E", "F"], strict=True)
+    ]
+    if duplicate_sheet:
+        ctx.parser.rows.append(
+            {
+                "row_key": "another_limit",
+                "sheet": "Ограничения",
+                "label": "Лимит",
+                "label_path": [],
+                "axis_ids": ["fy"],
+            }
+        )
+    data = await table(ctx, [ROW, {"sheet": "Баланс", "label": "Лимит"}], PERIODS)
+    operands, limits = [[o["ref"] for o in r["observations"]] for r in data["data"]["rows"]]
+
+    async def check(q, threshold_ref):
+        ctx.question = q
+        result = await tool(
+            ctx,
+            "compute_batch",
+            calculations=[
+                {
+                    "operation": "filter",
+                    "comparison": "le",
+                    "refs": operands,
+                    "threshold_ref": threshold_ref,
+                }
+            ],
+        )
+        if result["facts"]:
+            assert result["facts"][0]["citations"][-1]["cell"] == "F8"
+            assert result["facts"][0]["citations"][-1]["period_id"] == "2023"
+        return result["status"]
+
+    q = "В какие годы «Долг» не больше «Лимит» за 2023 год?"
+    assert (await check(q, limits[2]) == "ok") == (not duplicate_sheet)
+    assert await check(q, limits[0]) != "ok"
+    scoped = "В какие годы «Долг» не больше строки «Лимит» на листе «Баланс» за 2023 год?"
+    assert await check(scoped, limits[2]) == "ok"
+    assert await check(scoped, limits[0]) != "ok"
+    assert await check(scoped.replace("«Баланс»", "«Ограничения»"), limits[2]) != "ok"
+    assert await check(scoped.replace("«Долг»", "«Чистый долг»"), limits[2]) != "ok"
+    assert await check(scoped.replace("2023 год", "последние 12 месяцев"), limits[2]) != "ok"
+    assert await check("Укажи «Лимит» за 2023; где долг не больше значения?", limits[2]) != "ok"
+    assert (
+        await check(
+            "Где долг не больше 24 тыс. рублей; где чистый долг не больше Баланс!F8?", limits[2]
+        )
+        != "ok"
+    )
+    assert (
+        await check(
+            "Где чистый долг не больше 24 тыс. рублей; где долг не больше Баланс!F8?", limits[2]
+        )
+        == "ok"
+    )
+
+
+@pytest.mark.asyncio
+async def test_same_period_multiple_scenarios_cannot_authorize_unqualified_named_limit(ctx):
+    ctx.parser.rows.append(
+        {"row_key": "l", "sheet": "Баланс", "label": "Предел", "label_path": [], "axis_ids": ["fy"]}
+    )
+    ctx.parser.obs = pts() + [
+        point(period="2023", cell=k, value="24")
+        | {"row_key": "l", "label": "Предел", "scenario": sc}
+        for k, sc in (("F20", "actual"), ("F21", "plan"))
+    ]
+    data = await table(
+        ctx, [ROW, {"sheet": "Баланс", "label": "Предел", "scenario": "actual"}], ["2023"]
+    )
+    base, limit = [r["observations"][0]["ref"] for r in data["data"]["rows"]]
+    ctx.question = "Где долг не больше Предел за 2023?"
+    args = {"refs": [base], "operation": "filter", "comparison": "le", "threshold_ref": limit}
+    assert not (await tool(ctx, "compute", **args))["facts"]
+    ctx.question = "Где долг не больше Баланс!F20?"
+    assert (await tool(ctx, "compute", **args))["facts"]
