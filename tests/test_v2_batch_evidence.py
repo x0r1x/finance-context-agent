@@ -51,6 +51,7 @@ async def test_exact_scope_and_partial_batch(ctx):
     assert neutral["status"] == "ambiguous" and not neutral["facts"]
     result = await table(ctx, [ROW | {"section": "Первый"}, ROW | {"section": "Иной"}], PERIODS)
     assert result["status"] == "partial"
+    assert result["missing"] and all(f.get("partial") is False for f in result["facts"])
     assert [c["cell"] for f in result["facts"] for c in f["citations"]] == ["D5", "E5", "F5"]
     assert not (await table(ctx, [ROW | {"section": "Первы"}], PERIODS))["facts"]
     assert not (await table(ctx, [ROW | {"sheet": "Иной"}], PERIODS))["facts"]
@@ -74,6 +75,7 @@ async def test_chained_typed_intervals_and_median(ctx):
     ]
     result = await tool(ctx, "compute_batch", calculations=steps)
     assert result["status"] == "partial"
+    assert result["missing"] and all(f.get("partial") is False for f in result["facts"])
     steps = result["data"]["steps"]
     assert [x.get("value") for x in steps] == ["13000", "16000", None, "14500", None]
     assert steps[2]["selected"] == [
@@ -198,3 +200,83 @@ def test_actual_row_wording_vs_explicit_scenario():
         assert not guard_observation(q, c | {"scenario": "forecast"})
         assert guard_observation(q, c | {"scenario": "actual"})
     assert not guard_observation("Не прогноз", c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["compute", "compute_batch"])
+@pytest.mark.parametrize(
+    ("words", "expected", "periods"),
+    [
+        ("не больше", "le", ["2021", "2022"]),
+        ("не меньше", "ge", ["2022", "2023"]),
+        ("не был выше", "le", ["2021", "2022"]),
+        ("больше", "gt", ["2023"]),
+        ("меньше", "lt", ["2021"]),
+        ("не меньше и не больше", None, []),
+        ("не вовсе больше", None, []),
+        ("!=", None, []),
+        ("не равен", None, []),
+        ("at most", "le", ["2021", "2022"]),
+        ("≤", "le", ["2021", "2022"]),
+    ],
+)
+async def test_operator_is_grounded_without_reversing_negation(ctx, path, words, expected, periods):
+    ctx.parser.obs = pts()
+    ctx.question = f"В какие годы долг {words} 24 тыс. рублей?"
+    data = await table(ctx, [ROW], PERIODS)
+    refs = [obs["ref"] for obs in data["data"]["rows"][0]["observations"]]
+    for op in ("le", "ge", "lt", "gt", "eq"):
+        step = {
+            "operation": "filter",
+            "comparison": op,
+            "refs": refs,
+            "threshold_quote": "24 тыс. рублей",
+        }
+        out = await tool(
+            ctx, path, **({"calculations": [step]} if path == "compute_batch" else step)
+        )
+        if op == expected:
+            result = out["data"]["steps"][0] if path == "compute_batch" else out["data"]
+            assert [s["period_id"] for s in result["selected"]] == periods
+        else:
+            assert out["status"] != "ok" and not out["facts"]
+
+
+@pytest.mark.asyncio
+async def test_named_equality_boundary_and_lender_confusion(ctx):
+    ctx.parser.obs = pts()
+    data = await table(ctx, [ROW], PERIODS)
+    refs = [obs["ref"] for obs in data["data"]["rows"][0]["observations"]]
+
+    async def check(q, quote, op):
+        ctx.question = q
+        return await tool(
+            ctx, "compute", operation="filter", comparison=op, refs=refs, threshold_quote=quote
+        )
+
+    q = "«Долг» не больше 24 тыс. рублей, а «Чистый долг» больше 11 тыс. рублей."
+    assert (await check(q, "24 тыс. рублей", "le"))["status"] == "ok"
+    assert not (await check(q, "11 тыс. рублей", "gt"))["facts"]
+    # Even with no comma the earlier subject cannot authorize the second comparison.
+    assert not (await check(q.replace(", а", " и"), "11 тыс. рублей", "gt"))["facts"]
+    # Repeated threshold with different inclusive direction is ambiguous.
+    assert not (await check(q.replace("11 тыс.", "24 тыс."), "24 тыс. рублей", "le"))["facts"]
+    ctx.question = q
+    # Substitution of a real cell with the same amount must not bypass the user's comparator.
+    assert not (
+        await tool(
+            ctx, "compute", operation="filter", comparison="gt", refs=refs, threshold_ref=refs[1]
+        )
+    )["facts"]
+
+
+@pytest.mark.asyncio
+async def test_explicit_cell_as_threshold_remains_scoped(ctx):
+    ctx.parser.obs = pts()
+    refs = [o["ref"] for o in (await table(ctx, [ROW], PERIODS))["data"]["rows"][0]["observations"]]
+    ctx.question = "Где долг не больше Баланс!E5?"
+    for op in ("gt", "le"):
+        r = await tool(
+            ctx, "compute", refs=refs, operation="filter", comparison=op, threshold_ref=refs[1]
+        )
+        assert bool(r["facts"]) == (op == "le")

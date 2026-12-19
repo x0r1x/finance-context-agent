@@ -7,7 +7,12 @@ from operator import eq, ge, gt, le, lt
 from statistics import median
 
 from .data_contract import Compute, Gap, dec, make_ref, norm, portion, reply, show
-from .question_scope import format_money, threshold_from_text, validate_comparator
+from .question_scope import (
+    format_money,
+    threshold_from_text,
+    validate_comparator,
+    validate_ref_comparator,
+)
 
 _SCALES = {"unit": 1, "k": 1000, "m": 1000000, "bn": 1000000000}
 _BINARY = {"difference", "ratio", "change_pct", "percentage_points", "share_pct"}
@@ -138,7 +143,9 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
                 if not args.comparison or bool(args.threshold_ref) == bool(args.threshold_quote):
                     raise Gap("Нужен один подтверждённый порог")
                 if args.threshold_quote:
-                    validate_comparator(question, args.threshold_quote, args.comparison)
+                    validate_comparator(
+                        question, args.threshold_quote, args.comparison, citations[0].get("label")
+                    )
                     threshold = threshold_from_text(args.threshold_quote, question, dimension)
                     threshold_c = {"source_type": "user_threshold", "quote": args.threshold_quote}
                 elif args.threshold_ref in store["obs"]:
@@ -146,6 +153,9 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
                     if "lineage" in limit_operand:
                         raise Gap("Для порога нужна исходная ячейка или цитата пользователя")
                     threshold_c = limit_operand["citation"]
+                    validate_ref_comparator(
+                        question, args.comparison, threshold_c, citations[0].get("label")
+                    )
                     tdim, threshold = _kind(threshold_c)
                     if tdim != dimension or threshold_c.get("scenario") != citations[0].get(
                         "scenario"

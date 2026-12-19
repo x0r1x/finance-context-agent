@@ -65,11 +65,7 @@ _NUMBER = re.compile(
 )
 
 
-def threshold_from_text(quote, question, dimension):
-    literal = norm(quote)
-    # The model must supply an entire numeric token including unit and scale. A
-    # comma or full stop after the complete token is prose; a decimal comma is not.
-    text = norm(question)
+def _numeric_tokens(text):
     tokens = []
     for token in _NUMBER.finditer(text):
         start, end = token.span()
@@ -83,6 +79,15 @@ def threshold_from_text(quote, question, dimension):
         ):
             continue
         tokens.append(token)
+    return tokens
+
+
+def threshold_from_text(quote, question, dimension):
+    literal = norm(quote)
+    # The model must supply an entire numeric token including unit and scale. A
+    # comma or full stop after the complete token is prose; a decimal comma is not.
+    text = norm(question)
+    tokens = _numeric_tokens(text)
     matched = [m for m in tokens if m[0].strip().rstrip(".") == literal.rstrip(".")]
     if not literal or len(matched) != 1:
         raise Gap("Порог отсутствует либо указан неоднозначно")
@@ -238,21 +243,119 @@ def requested_money_display(question, citation):
     return format_money(question, dec(citation["value"]) * s, ("money", code))
 
 
-def validate_comparator(question, quote, op):
-    # Check the words immediately before THE supplied threshold, not other parts of a compound turn.
-    text = norm(question)
-    i = text.find(norm(quote))
-    if i < 0 or text.find(norm(quote), i + len(norm(quote))) >= 0:
-        raise Gap("Уточните, к какому порогу относится условие")
-    window = text[max(0, i - 50) : i].rstrip()
-    for pat, expected in (
-        (r"(?:не ниже|не менее|at least|>=|≥)", "ge"),
-        (r"(?:не выше|не более|at most|<=|≤)", "le"),
-        (r"(?:выше|больше|greater than|above|>)", "gt"),
-        (r"(?:ниже|меньше|less than|below|<)", "lt"),
-        (r"(?:равен|равно|equals|=)", "eq"),
+# Match the complete comparative expression nearest the value, not a suffix such as
+# "больше" in "не больше". The value comes from the user, not from the tool caller.
+_OP = {
+    "le": (
+        r"<=|≤|не\s+(?:был[иова]?\s+)?(?:выше|более|больше|превыша(?:л[аио]?|ет|ют|ть))|"
+        r"(?:меньше|ниже)\s+(?:или\s+равн\w*|либо\s+равн\w*)|"
+        r"at\s+most|(?:no|not)\s+(?:more\s+than|greater\s+than|above)|less\s+than\s+or\s+equal\s+to"
+    ),
+    "ge": (
+        r">=|≥|не\s+(?:был[иова]?\s+)?(?:ниже|менее|меньше)|"
+        r"(?:больше|выше)\s+(?:или\s+равн\w*|либо\s+равн\w*)|"
+        r"at\s+least|(?:no|not)\s+(?:less\s+than|below)|greater\s+than\s+or\s+equal\s+to"
+    ),
+    "lt": r"<|ниже|меньше|менее|less\s+than|below",
+    "gt": r">|выше|больше|более|превыша(?:л[аио]?|ет|ют|ть)|greater\s+than|more\s+than|above",
+    "eq": r"==|=|равн(?:о|а|ы|ял\w*)|равен|equals|equal\s+to",
+}
+_OP_AT_END = {key: re.compile(r"(?<![\w<>=!])(?:" + form + r")\s*$") for key, form in _OP.items()}
+
+
+def _operator(prefix):
+    # Prefer the longest complete phrase; a second unmatched negation/operator is
+    # not silently erased. Unsupported Russian/English constructions remain unknown.
+    matches = [
+        (m.start(), op) for op, pattern in _OP_AT_END.items() if (m := pattern.search(prefix))
+    ]
+    if not matches:
+        return None
+    begin, op = min(matches)
+    before = prefix[:begin].rstrip()
+    if re.search(r"(?:(?:\bне|\bnot)(?:\s+\w+){0,3}|[!<>=≤≥])$", before):
+        return None
+    if (join := re.search(r"\s+(?:и|или|либо|and|or)$", before)) and any(
+        p.search(before[: join.start()]) for p in _OP_AT_END.values()
     ):
-        if re.search(pat + r"\s*$", window):
-            if op != expected:
-                raise Gap("Сравнение противоречит явному порогу в вопросе")
-            return
+        return None
+    return op
+
+
+def validate_comparator(question, quote, op, label=None):
+    text, literal = norm(question), norm(quote)
+    tokens = _numeric_tokens(text)
+    target = [t for t in tokens if t[0].strip().rstrip(".") == literal.rstrip(".")]
+    if len(target) != 1:
+        raise Gap("Уточните, к какому порогу относится условие")
+    token = target[0]
+    if _operator(text[: token.start()]) != op:
+        raise Gap("Направление сравнения не подтверждено вопросом")
+    # Distinct thresholds for distinct subjects must not be swapped. Delimiters
+    # inside decimal numbers are not clause boundaries. A second clause without
+    # a provable subject is deliberately unsupported rather than silently borrowed.
+    explicit = [t for t in tokens if _operator(text[: t.start()]) is not None]
+    if len(explicit) > 1:
+        if not label:
+            raise Gap("Нет подтверждённой строки для составного условия")
+        start = max(
+            (
+                m.end()
+                for m in re.finditer(
+                    r";|,(?!\d)|\b(?:а|но|тогда как|whereas|but)\s+", text[: token.start()]
+                )
+            ),
+            default=0,
+        )
+        # Never borrow an earlier bound's named row, even without punctuation
+        # ("«X» ниже A и «Y» больше B").
+        start = max(
+            start,
+            max(
+                (earlier.end() for earlier in explicit if earlier.end() <= token.start()), default=0
+            ),
+        )
+        scope = text[start : token.start()]
+        lhs = norm(label)
+        phrase = min(m.start() for pattern in _OP_AT_END.values() if (m := pattern.search(scope)))
+        subject = scope[:phrase].strip(" :")
+        named = (
+            "«" + lhs + "»" in subject
+            or '"' + lhs + '"' in subject
+            or re.fullmatch(re.escape(lhs) + r"(?:\s+был[аио]?)?", subject)
+        )
+        if not named:
+            raise Gap("Не доказано, к какой строке относится этот порог")
+
+
+def validate_ref_comparator(question, op, limit_cell, subject):
+    """A cell ref must not let the caller override a user's operator or literal."""
+    text = norm(question)
+    # If the question names a numerical bound, a cell cannot silently replace
+    # it, even when today's values happen to match. Use threshold_quote instead.
+    if any(_operator(text[: t.start()]) for t in _numeric_tokens(text)):
+        raise Gap("Для явно указанного числового порога нужна его точная цитата")
+    # Restrict cell bounds to a single unambiguous, explicitly named right side.
+    # Do not infer a row from an unrelated number, a pronoun or an unscoped label.
+    alternatives = [
+        norm(limit_cell.get("label")),
+        norm(f"{limit_cell.get('sheet')}!{limit_cell.get('cell')}"),
+    ]
+    occurrences = [
+        (m, label)
+        for label in alternatives
+        if label
+        for m in re.finditer(r"(?<!\w)" + re.escape(label) + r"(?!\w)", text)
+    ]
+    linked = [
+        (m, label)
+        for m, label in occurrences
+        if _operator(text[: m.start()].rstrip('«" ')) is not None
+    ]
+    if len(linked) != 1:
+        raise Gap("Не подтверждена явная ссылка на ячейку или строку порога")
+    match, _ = linked[0]
+    if _operator(text[: match.start()].rstrip('«" ')) != op:
+        raise Gap("Направление сравнения не подтверждено вопросом")
+    if not norm(subject) or norm(subject) not in text[: match.start()]:
+        raise Gap("Не подтверждена строка, для которой выполняется сравнение")

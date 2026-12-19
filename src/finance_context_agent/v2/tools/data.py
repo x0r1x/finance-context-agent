@@ -562,7 +562,9 @@ async def _table(parser, job, snap, args, st, axes, question):
                 "unavailable": res["data"].get("unavailable_observations", []),
             }
         )
-        facts.extend(res["facts"])
+        # A returned _read fact is exactly one certified observation; other
+        # absent cells are reported below, not a weakening of that observation.
+        facts.extend({**fact, "partial": False} for fact in res["facts"])
         gaps.extend(f"{query.sheet} / {query.label}: {g}" for g in res["missing"])
     status = (
         (
@@ -602,7 +604,8 @@ def _calculate_batch(args, st, job, snap, question):
         except Gap as exc:
             result = reply(exc.status, missing=[exc.reason])
         steps.append({"index": i, "status": result["status"], **result["data"]})
-        facts.extend(result["facts"])
+        # Step-level provenance does not claim that other requested steps succeeded.
+        facts.extend({**fact, "partial": result["status"] != "ok"} for fact in result["facts"])
         gaps.extend(f"Шаг {i}: {g}" for g in result["missing"])
     return reply(
         ("partial" if facts else "invalid") if gaps else "ok",
