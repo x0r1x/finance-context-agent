@@ -16,6 +16,7 @@ from finance_context_agent.pending_op import BOOK_READY, remove_book_build
 from finance_context_agent.v2.books import allowed, books
 from finance_context_agent.v2.clarification import (
     inspect_before_asking,
+    keep_independent_parts,
     last_direct_cell,
     named_scope,
     recovery_finish_matches,
@@ -353,11 +354,13 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 render(parts, s["question"], s["facts"])
                 assert_explicit_period(parts, s["facts"])
                 scope = s.get("recovered_scope") or {}
-                if scope and not recovery_finish_matches(scope, parts, s["facts"]):
-                    return resume_ask(scope)
+                if scope:
+                    parts = keep_independent_parts(scope, parts, s["facts"])
+                    if not recovery_finish_matches(scope, parts, s["facts"]):
+                        return resume_ask(scope)
             except ValueError as exc:
                 return invalid(str(exc))
-            return {"outcome": "verify"}
+            return {"outcome": "verify", "call": {**call, "args": parts.model_dump()}}
         if name == "clarify":
             limit = (
                 settings.v2_research_calls if ctx.state.get("fas_v2") else settings.v2_model_calls

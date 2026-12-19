@@ -18,6 +18,7 @@ _PERIOD_ONLY = re.compile(
 _QUOTED = re.compile(r'«([^«»]{1,180})»|"([^"]{1,180})"')
 _PERIOD_KEY = re.compile(r"((?:19|20)\d{2})(?:Q([1-4]))?", re.I)
 _BASES = ("standalone_quarter", "year_to_date", "full_year")
+_UNSUPPORTED_BASIS = "unsupported"
 _EXPLICIT_SCOPE = re.compile(r"\b(?:лист\w*|раздел\w*|книг\w*|вкладк\w*)\b|!", re.I)
 
 
@@ -44,10 +45,7 @@ def last_direct_cell(s, mem, job):
         return None
     # read_series/read_table arguments are model proposals, not user instructions.
     basis = _requested_basis(fact["quote"])
-    if basis:
-        if basis not in _verified_bases(source):
-            return None
-    elif not fact.get("period_unique"):
+    if not _basis_ok(fact, source, basis):
         return None
     return {**source, "basis": basis}
 
@@ -55,13 +53,6 @@ def last_direct_cell(s, mem, job):
 def _requested_basis(fragment):
     # Quoted row/sheet names can contain these words without requesting a basis.
     text = _QUOTED.sub(" ", norm(fragment))
-    # A basis mentioned for another clause is not permission to narrow this one.
-    if re.search(
-        r"\b(?:не|без|кроме|или|и|затем|также|сравн\w*|not|without|except|or|and|then|compare)\b"
-        r"|[;!?](?=\s*\S)|\.(?=\s+\w)",
-        text,
-    ):
-        return None
     matches = [
         basis
         for basis, pattern in (
@@ -74,7 +65,18 @@ def _requested_basis(fragment):
         )
         if re.search(pattern, text)
     ]
-    return matches[0] if len(matches) == 1 else None
+    if not matches:
+        return None
+    if len(matches) != 1:
+        return _UNSUPPORTED_BASIS
+    # A basis mentioned for another clause is not permission to narrow this one.
+    if re.search(
+        r"\b(?:не|без|кроме|или|и|затем|также|сравн\w*|not|without|except|or|and|then|compare)\b"
+        r"|[;!?](?=\s*\S)|\.(?=\s+\w)",
+        text,
+    ):
+        return _UNSUPPORTED_BASIS
+    return matches[0]
 
 
 def _verified_bases(source):
@@ -174,7 +176,9 @@ def _period_source_matches(hint, fresh):
 
 
 def _basis_ok(fact, source, basis):
-    return basis in _verified_bases(source) if basis else fact.get("period_unique") is True
+    if basis is None:
+        return fact.get("period_unique") is True
+    return basis in _verified_bases(source)
 
 
 def recovery_result_matches(hint, out):
@@ -207,16 +211,55 @@ def recovery_result_matches(hint, out):
     )
 
 
+def _named_parts(hint, parts):
+    label = norm(hint["lookup_text"])
+    return [
+        part
+        for part in parts.parts
+        if label in {norm(a or b) for a, b in _QUOTED.findall(part.quote)}
+    ]
+
+
+def keep_independent_parts(hint, parts, facts):
+    """In a compound answer suppress unsupported basis only; verify the survivor normally."""
+    if hint["phase"] != "named_read":
+        return parts
+    blocked = {
+        id(part)
+        for part in _named_parts(hint, parts)
+        if part.refs and _requested_basis(part.quote) == _UNSUPPORTED_BASIS
+    }
+    if blocked:
+        # A sibling using the same row (including a calculation with that cell in
+        # its lineage) is not independent and cannot survive this basis gap.
+        blocked.update(
+            id(part)
+            for part in parts.parts
+            if any(
+                _same_row(source, hint["scope"])
+                for ref in part.refs
+                for source in facts.get(ref, {}).get("citations", [])
+            )
+        )
+    # If nothing answerable remains, the ordinary clarification guard asks the user.
+    if not blocked or not any(part.refs and id(part) not in blocked for part in parts.parts):
+        return parts
+    return parts.model_copy(
+        update={
+            "parts": [
+                part.model_copy(update={"refs": [], "missing": True})
+                if id(part) in blocked
+                else part
+                for part in parts.parts
+            ]
+        }
+    )
+
+
 def recovery_finish_matches(hint, parts, facts):
     """Check the affected answer fragment; unrelated fragments keep normal verification."""
     named = hint["phase"] == "named_read"
-    related = parts.parts
-    if named:
-        related = [
-            part
-            for part in related
-            if norm(hint["lookup_text"]) in {norm(a or b) for a, b in _QUOTED.findall(part.quote)}
-        ]
+    related = _named_parts(hint, parts) if named else parts.parts
     for part in related:
         basis = _requested_basis(part.quote) if named else hint["previous_cell"]["basis"]
         for ref in part.refs:

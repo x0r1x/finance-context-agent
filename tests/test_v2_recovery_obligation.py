@@ -128,7 +128,7 @@ NEXT_Q2 = "А за следующий квартал?"
 QUARTERLY = " отдельно за квартал"
 
 
-def basis_app(wire, prior, model_basis, *, sole=False, missing_left=False):
+def basis_app(wire, prior, model_basis, *, sole=False, missing_left=False, negated_compound=False):
     p = Parser()
     p.rows = [
         dict(row_key=key, label=name, sheet="Баланс", label_path=[], axis_ids=["fy"])
@@ -146,10 +146,19 @@ def basis_app(wire, prior, model_basis, *, sole=False, missing_left=False):
     p.obs = [
         observation("2038Q1", "E3", "33", "2038-01-01"),
         observation("2038Q2", "F3", "120", "2038-04-01"),
-        observation("2038Q2", "F18", "18", "2038-04-01", key="c", label="Гарантии"),
+        observation(
+            "2038Q2",
+            "F18",
+            "18",
+            "2038-01-01" if negated_compound else "2038-04-01",
+            key="c",
+            label="Гарантии",
+        ),
     ]
-    if not sole:
+    if not sole or model_basis == "year_to_date":
         p.obs.append(observation("2038Q2", "G3", "153", "2038-01-01"))
+    if sole and model_basis == "year_to_date":
+        p.obs = [obs for obs in p.obs if obs["source"]["cell"] != "F3"]
     if missing_left:
         p.obs[1].update(value=None, value_status="empty")
 
@@ -171,7 +180,12 @@ def basis_app(wire, prior, model_basis, *, sole=False, missing_left=False):
             facts = [r["fact_refs"] for r in results if r.get("fact_refs")]
             if facts:
                 refs = facts[-1]
-                if missing_left:
+                if negated_compound:
+                    parts = [
+                        {"quote": NEGATED_Q2, "refs": refs[:1]},
+                        {"quote": "И Гарантии за 2038Q2.", "refs": refs[1:]},
+                    ]
+                elif missing_left:
                     parts = [
                         {"quote": BASIS_Q2, "missing": True},
                         {"quote": "И Гарантии за 2038Q2.", "refs": refs},
@@ -181,7 +195,9 @@ def basis_app(wire, prior, model_basis, *, sole=False, missing_left=False):
                 return self.call("finish", {"parts": parts})
             if q == NEXT_Q2:
                 return self.call(*read(period="2038Q2", basis=model_basis))
-            if missing_left and any((r.get("data") or {}).get("rows") for r in results):
+            if (missing_left or negated_compound) and any(
+                (r.get("data") or {}).get("rows") for r in results
+            ):
                 return self.call(
                     "read_table",
                     {
@@ -257,4 +273,39 @@ async def test_missing_named_row_does_not_hide_distinct_proven_sibling(wire):
 def test_literal_names_compounds_or_negation_are_not_explicit_inheritance(text):
     from finance_context_agent.v2.clarification import _requested_basis
 
-    assert _requested_basis(text) is None
+    assert _requested_basis(text) == (None if text.startswith("Покажи строку") else "unsupported")
+
+
+NEGATED_Q2 = BASIS_Q2.rstrip(".") + " не нарастающим итогом."
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("negated", [True, False])
+async def test_negation_blocks_even_a_unique_cumulative_value(wire, negated):
+    app = basis_app(wire, BASIS_Q1, "year_to_date", sole=True)
+    answer = (await chat(app, NEGATED_Q2 if negated else BASIS_Q2, job="b1")).json()
+    if negated:
+        assert answer["awaiting_user"] and not answer["satisfactory"] and not answer["citations"]
+    else:
+        assert answer["satisfactory"] and not answer["awaiting_user"]
+        assert [(c["cell"], c["value"]) for c in answer["citations"]] == [("G3", "153")]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_unsupported_basis_part_does_not_suppress_independent_sibling(wire):
+    app = basis_app(wire, BASIS_Q1, "year_to_date", sole=True, negated_compound=True)
+    question = NEGATED_Q2 + " И Гарантии за 2038Q2."
+    answer = (await chat(app, question, job="b1")).json()
+    assert not answer["satisfactory"] and not answer["awaiting_user"]
+    assert [(c["cell"], c["value"]) for c in answer["citations"]] == [("F18", "18")]
+    assert "v2:part_unconfirmed" in answer["gaps"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_unsupported_basis_from_preceding_answer_cannot_be_inherited(wire):
+    prior = BASIS_Q1.rstrip(".") + " не нарастающим итогом."
+    app = basis_app(wire, prior, "year_to_date", sole=True)
+    # The ordinary non-recovery route is unchanged; no extrapolation from its one Q1 cell.
+    assert (await chat(app, prior, job="b1")).json()["satisfactory"]
+    answer = (await chat(app, NEXT_Q2, job="b1")).json()
+    assert answer["awaiting_user"] and not answer["satisfactory"] and not answer["citations"]
