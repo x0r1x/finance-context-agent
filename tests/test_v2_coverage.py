@@ -334,3 +334,125 @@ async def test_filter_proves_only_the_original_inputs_and_the_exact_selected_sub
     assert result["facts"][0]["missing_keys"] == ([omit] if omit else [])
     narrower = await tool(ctx, "compute", operation="minimum", refs=refs[1:])
     assert narrower["status"] == "partial"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("omit", [None, "2031"])
+async def test_later_read_extends_calendar_but_not_a_previous_aggregate(reverse, omit):
+    wire = "json" if reverse else "native"
+    q = "Lowest revenue." if reverse else "Минимум выручки."
+    prior = []
+
+    def read(years, name):
+        periods = years[::-1] if reverse else years
+        return action(wire, "read_table", dict(rows=[ROW], periods=periods), name)
+
+    def minimum(messages):
+        refs = [o["ref"] for o in cells(json.loads(messages[-1]["content"]))]
+        return action(wire, "compute", dict(operation="minimum", refs=refs), "min")
+
+    def widen(messages):
+        result = json.loads(messages[-1]["content"])
+        assert result["status"] == "ok"
+        prior.extend(result["fact_refs"])
+        return read(YEARS, "wider")
+
+    def done(messages):
+        result = json.loads(messages[-1]["content"])
+        assert result["status"] == ("partial" if omit else "ok")
+        return finish(wire, q, prior)
+
+    app = application(book(omit), [read(YEARS[1:], "read"), minimum, widen, done], wire)
+    result = (await chat(app, q, job="b1")).json()
+    assert not result["satisfactory"] and "v2:missing_period:2031" in result["gaps"]
+    assert {c["period_id"] for c in result["citations"]} == set(YEARS[1:])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_an_ordinal_is_not_reapplied_to_the_first_surviving_year(reverse, mixed):
+    q = "Минимум без первого прогнозного года." if mixed else "Minimum without the first year."
+    ctx = context(book(mixed=mixed), q)
+    raw = await tool(ctx, "read_table", rows=[ROW], periods=YEARS[::-1] if reverse else YEARS)
+    rows = cells(raw)
+    first, next_year = YEARS[int(mixed) : int(mixed) + 2]
+
+    def exclude(items, year):
+        return dict(
+            operation="exclude_periods", refs=[o["ref"] for o in items], excluded_periods=[year]
+        )
+
+    selected = await tool(ctx, "compute", **exclude(rows, first))
+    assert selected["status"] == "ok"
+    remaining = selected["data"]["selected"][::-1]
+    result = await tool(
+        ctx,
+        "compute_batch",
+        calculations=[
+            exclude(remaining, next_year),
+            dict(
+                operation="minimum",
+                refs=[o["ref"] for o in remaining if o["period_id"] != next_year],
+            ),
+            dict(operation="minimum", refs=[o["ref"] for o in remaining]),
+        ],
+    )
+    steps = result["data"]["steps"]
+    assert [s["status"] for s in steps] == ["invalid", "partial", "ok"]
+    assert steps[-1]["selected"][0]["period_id"] == ("2031" if mixed else "2032")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("count", [1, 2])
+async def test_only_the_named_series_can_use_a_local_exclusion_without_task(reverse, count):
+    q = "Выручка за все годы. EBITDA без первого года."
+    parser = book()
+    other = dict(ROW, label="EBITDA")
+    parser.rows.append(dict(other, row_key="e", axis_ids=["fy"]))
+    for o in book(row=other).obs:
+        o["source"]["cell"] = o["source"]["cell"].replace("38", "19")
+        parser.obs.append(dict(o, row_key="e"))
+    ctx = context(parser, q)
+    requested = [other, ROW] if reverse else [ROW, other]
+    raw = await tool(ctx, "read_table", rows=requested[:count], periods=YEARS)
+    steps = [
+        dict(
+            operation="exclude_periods",
+            refs=[o["ref"] for o in row["observations"]],
+            excluded_periods=YEARS[:1],
+        )
+        for row in raw["data"]["rows"]
+    ]
+    result = await tool(ctx, "compute_batch", calculations=steps)
+    expected = ["ok", "invalid"] if reverse else ["invalid", "ok"]
+    assert [s["status"] for s in result["data"]["steps"]] == expected[:count]
+
+
+@pytest.mark.parametrize("sheet", ["Свод в млн USD", "Sales in million USD"])
+@pytest.mark.parametrize("quoted", [True, False])
+async def test_compute_uses_the_complete_published_sheet_name(sheet, quoted):
+    title = f'"{sheet}"' if quoted else sheet
+    row = dict(ROW, sheet=sheet)
+    ctx = context(book(row=row), f"Absolute value on sheet {title}.")
+    raw = await tool(ctx, "read_table", rows=[row], periods=YEARS[:1])
+    result = await tool(ctx, "compute", operation="absolute", refs=[cells(raw)[0]["ref"]])
+    assert result["status"] == "ok" and result["data"]["unit"] == "RUB"
+
+
+def test_pointwise_does_not_borrow_an_old_or_untyped_fact():
+    from finance_context_agent.v2.runtime import Finish
+    from finance_context_agent.v2.task import check_answer
+
+    q = "Дай модули по годам."
+    source = dict(job_id="b", snapshot="e", sheet="FY", row_key="r", label="Выручка", timeline={})
+    first = dict(source, cell="K4", period_id="2031")
+    other = dict(source, cell="M4", period_id="2032")
+    facts = {
+        "calculated": dict(parts=[1], citations=[first], reduction=False),
+        "older": dict(parts=[1], citations=[other]),
+        "read": dict(parts=[1], part=1, citations=[other], direct_read=True),
+    }
+    parts = Finish(parts=[dict(quote=q, refs=list(facts))])
+    task = dict(parts=[dict(quote=q, periods=["2031", "2032"])])
+    checked = check_answer(task, parts, facts)
+    assert checked["calculated"]["missing_keys"] == ["2032"]

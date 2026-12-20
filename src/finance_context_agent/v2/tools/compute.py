@@ -12,10 +12,12 @@ from .period_scope import source_interval
 from .question_scope import (
     check_exclusions,
     format_money,
+    scoped_text,
     threshold_from_text,
     validate_comparator,
     validate_ref_comparator,
 )
+from .selection import local_question
 from .sum_scope import check_sum
 
 _SCALES = {"unit": 1, "k": 1000, "m": 1000000, "bn": 1000000000}
@@ -107,7 +109,13 @@ def _ratio(a, b):
 
 
 def calculate(
-    args: Compute, store: dict, book: str, snap: str, question: str = "", task: dict | None = None
+    args: Compute,
+    store: dict,
+    book: str,
+    snap: str,
+    question: str = "",
+    task: dict | None = None,
+    catalog=(),
 ) -> dict:
     task = task or {}
     refs = args.refs
@@ -154,17 +162,26 @@ def calculate(
         check_sum(operands, sources)
     # Calculated row keys describe expressions, not the underlying series.
     _align(sources if op == "sum" else citations, op)
-    evidence = assess(task, operands, sources, op in _SELECT | {"sum", "median"}, store)
+    reduction = op in _SELECT | {"sum", "median"} or any(o.get("reduction") for o in operands)
+    evidence = assess(task, operands, sources, reduction, store)
     if task.get("parts") and len(evidence["parts"]) == 1:
         fragment = task["parts"][evidence["parts"][0] - 1]["quote"]
         question = fragment + " " + question if task.get("parent") else fragment
+    elif (
+        not task.get("parts")
+        and len({c["row_key"] for c in sources}) == 1
+        and not args.threshold_ref
+    ):
+        question = local_question(question, sources[0], catalog)
+    if not args.threshold_ref and len({c["sheet"] for c in sources}) == 1:
+        question = scoped_text(question, {"sheet": sources[0]["sheet"]}) or ""
 
     def result_with_evidence(data, text, proof):
         missing = evidence["missing_keys"]
         return reply(
             "partial" if missing else "ok",
             data,
-            facts=[{"text": text, "citations": proof, **evidence}],
+            facts=[{"text": text, "citations": proof, "input_count": len(sources), **evidence}],
             missing=[f"{key}: нет подтверждённого входа расчёта" for key in missing],
         )
 
@@ -186,7 +203,13 @@ def calculate(
                 exclusions = {norm(p) for p in args.excluded_periods}
                 if not exclusions or exclusions - {norm(c["period_id"]) for c in citations}:
                     raise Gap("Исключаемый период отсутствует в переданной выборке")
-                check_exclusions(question, citations, exclusions)
+                # Resolve ordinal exclusions on the parent calendar. The first
+                # surviving point must not become another "first year".
+                prior = evidence["excluded"]
+                if any(ref not in store["obs"] for ref in prior):
+                    raise Gap("Исходная выборка исключения не подтверждена")
+                original = citations + [store["obs"][ref]["citation"] for ref in prior]
+                check_exclusions(question, original, exclusions)
                 chosen = [
                     i for i, c in enumerate(citations) if norm(c["period_id"]) not in exclusions
                 ]

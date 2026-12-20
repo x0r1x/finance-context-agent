@@ -157,26 +157,31 @@ def check_answer(task, parts, facts) -> dict:
             fact = facts[ref]
             if not fact.get("direct_read"):
                 indices = fact.get("parts") or []
-                if fact.get("reduction") is False:
-                    # Pointwise transformations may jointly cover a series. They
-                    # cannot supply missing inputs to an already computed aggregate.
-                    sources = [
-                        c
-                        for r in item.refs
-                        if facts[r].get("parts") == indices
-                        for c in facts[r]["citations"]
-                        if c.get("row_key")
-                    ]
-                    scopes = obligations(task, indices, [], fact["citations"])
-                    missing = list(
-                        dict.fromkeys(
-                            key
-                            for scope in scopes
-                            for key in missing_keys(scope, sources, fact["excluded"])
-                        )
+                if "reduction" in fact:
+                    # Later reads can extend the required calendar. Only pointwise
+                    # outputs may share witnesses. A filter's threshold is not a point.
+                    inputs = fact["citations"][: fact.get("input_count")]
+                    sources = (
+                        inputs
+                        if fact["reduction"]
+                        else [
+                            c
+                            for r in item.refs
+                            if facts[r].get("parts") == indices
+                            and facts[r].get("reduction") is False
+                            for c in facts[r].get("citations", [])
+                        ]
                     )
+                    scopes = obligations(task, indices, [], inputs)
+                    missing = list(fact.get("missing_keys", []))
+                    for scope in scopes:
+                        missing.extend(missing_keys(scope, sources, fact.get("excluded", [])))
                     if missing:
-                        checked[ref] = {**fact, "partial": True, "missing_keys": missing}
+                        checked[ref] = {
+                            **fact,
+                            "partial": True,
+                            "missing_keys": list(dict.fromkeys(missing)),
+                        }
                 if len(goals) > 1 and indices and not task.get("parent"):
                     if not any(norm(item.quote) == norm(goals[i - 1]["quote"]) for i in indices):
                         raise ValueError("wrong_task_part")

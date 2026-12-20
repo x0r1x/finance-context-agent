@@ -144,9 +144,12 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
                 for refs, _ in checks
                 for ref in refs
             )
+            split_question = st.get("split_question_turn") == task["turn"]
             catalog = (
                 await ctx.parser.list_rows(job)
-                if prior_input or (question and not task.get("parts") and len(st["rows"]) > 1)
+                if prior_input
+                or split_question
+                or (question and not task.get("parts") and len(st["rows"]) > 1)
                 else []
             )
             for refs, comparator in checks:
@@ -162,7 +165,7 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
         elif isinstance(model, ReadTable):
             result = await _table(ctx.parser, job, snap, model, st, axes, question, task, summary)
         elif isinstance(model, ComputeBatch):
-            result = _calculate_batch(model, st, job, snap, question, task)
+            result = _calculate_batch(model, st, job, snap, question, task, catalog)
         elif isinstance(model, CellKind):
             obs = st["obs"].get(model.observation_ref)
             if not obs or not obs.get("usable") or "lineage" in obs:
@@ -171,7 +174,7 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
         elif isinstance(model, Formula):
             result = await _formula(ctx.parser, job, snap, model, st)
         else:
-            result = calculate(model, st, job, snap, question, task)
+            result = calculate(model, st, job, snap, question, task, catalog)
         _, after, _, cat_after = await _snapshot(ctx.parser, job)
         if (after, cat_after) != (snap, cat):
             raise Gap("Книга обновилась во время чтения; результат не использован", "unavailable")
@@ -416,6 +419,9 @@ async def _read(parser, job, snap, args, st, axes, question, task, summary, cata
     periods = list(dict.fromkeys(args.periods))
     declared = part.get("periods")
     if not structured and norm(part["quote"]) != norm(question):
+        # A later calculation needs the same catalog even if the other
+        # independently named series has not been fetched yet.
+        st["split_question_turn"] = task["turn"]
         # A table has a shared list of periods. Each independently named clause
         # can ask for a subset of those keys.
         declared = sorted(quarter_keys(part["quote"]))
@@ -776,7 +782,7 @@ async def _table(parser, job, snap, args, st, axes, question, task, summary):
     return reply(status, {"rows": groups}, facts=facts, missing=gaps)
 
 
-def _calculate_batch(args, st, job, snap, question, task):
+def _calculate_batch(args, st, job, snap, question, task, catalog):
     if sum(len(step.refs) for step in args.calculations) > 64:
         raise Gap("Слишком много операндов в пакете")
     original = set(st["obs"])
@@ -799,7 +805,9 @@ def _calculate_batch(args, st, job, snap, question, task):
             update = {"refs": [resolve(token) for token in step.refs]}
             if step.threshold_ref:
                 update["threshold_ref"] = resolve(step.threshold_ref)
-            result = calculate(step.model_copy(update=update), st, job, snap, question, task)
+            result = calculate(
+                step.model_copy(update=update), st, job, snap, question, task, catalog
+            )
         except Gap as exc:
             result = reply(exc.status, missing=[exc.reason])
         steps.append({"index": i, "status": result["status"], **result["data"]})
