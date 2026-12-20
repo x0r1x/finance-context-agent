@@ -388,3 +388,61 @@ def test_separate_as_of_dates_and_literal_titles_are_not_a_range():
     assert_explicit_period(request, {"f": {"citations": sources}})
     with pytest.raises(ValueError, match="explicit_date_not_supported"):
         assert_explicit_period(request, {"f": {"citations": sources[1:]}})
+
+
+@pytest.mark.parametrize("answer,ok", [("Свод", True), ("План", False)])
+@pytest.mark.parametrize("derived", [False, True])
+async def test_old_witness_must_match_bare_reply_to_sheet_clarification(answer, ok, derived):
+    ctx = context(parser_for([item("B9", 92)]), "Выручка за 2025Q3.")
+    ctx.task = {"turn": "one"}
+    read = await tool(ctx, "read_table", rows=[ROW], periods=[Q])
+    ref = read["data"]["rows"][0]["observations"][0]["ref"]
+    if derived:
+        ref = (await tool(ctx, "compute", operation="absolute", refs=[ref]))["data"]["ref"]
+    ctx.task = {
+        "turn": "three",
+        "parent": "two",
+        "slot": "sheet",
+        "parts": [dict(quote="Модуль выручки за 2025Q3.", label=ROW["label"])],
+    }
+    ctx.question = answer
+    result = await tool(ctx, "compute", operation="absolute", refs=[ref])
+    assert bool(result["facts"]) == ok
+
+
+@pytest.mark.parametrize(
+    "question,ok",
+    [
+        ("Модуль выручки. Не используй 2025Q4.", True),
+        ("Модуль выручки. Не используй 2025Q3.", False),
+        ("Модуль фактической выручки.", False),
+        ("Модуль выручки на листе «Кредит».", False),
+        ("Модуль строки «Расходы».", False),
+    ],
+)
+async def test_first_action_rechecks_old_reference_without_a_proposed_task(question, ok):
+    parser = parser_for([item("D44", 115)])
+    parser.rows.append(dict(parser.rows[0], label="Расходы", row_key="other"))
+    ctx = context(parser, "Покажи выручку.")
+    ctx.task = {"turn": "one"}
+    r = await tool(ctx, "read_table", rows=[ROW], periods=[Q])
+    ref = r["data"]["rows"][0]["observations"][0]["ref"]
+    ctx.task = {"turn": "two"}
+    ctx.question = question
+    result = await tool(ctx, "compute", operation="absolute", refs=[ref])
+    assert bool(result["facts"]) == ok
+
+
+@pytest.mark.parametrize("key", ["2024Q4", "2024-12-31"])
+@pytest.mark.parametrize("restriction", ["Не выводи", "Не используй"])
+def test_only_excluded_key_loses_its_year_requirement(key, restriction):
+    from finance_context_agent.v2.runtime import Finish
+    from finance_context_agent.v2.verify import assert_explicit_period
+
+    q = f"Покажи выручку за {key} и 2025Q1. {restriction} {key}."
+    records = {"f": {"citations": [dict(period_id="2025Q1", value="92")]}}
+    assert_explicit_period(Finish(parts=[dict(quote=q, refs=["f"])]), records)
+    with pytest.raises(ValueError, match="explicit_year_not_supported"):
+        assert_explicit_period(
+            Finish(parts=[dict(quote=q + " И за 2024 год.", refs=["f"])]), records
+        )

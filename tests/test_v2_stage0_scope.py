@@ -50,6 +50,7 @@ def sources(answer):
 
 async def ask(wire, question, observations, *actions):
     """Only use references returned to the planner. Gateway's verifier always agrees."""
+
     class ObservedAxes(Parser):
         async def get_axes(self, job):
             data, version = await super().get_axes(job)

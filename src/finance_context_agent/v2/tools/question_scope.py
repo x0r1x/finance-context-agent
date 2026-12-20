@@ -12,6 +12,7 @@ from .period_scope import (
     quarter_keys,
     requested_basis,
     source_interval,
+    split_restrictions,
     verified_bases,
 )
 
@@ -80,11 +81,12 @@ def guard_observation(question: str, citation: dict) -> bool:
     text = scoped_text(question, citation)
     if text is None:
         return False
-    quarters = quarter_keys(text)
-    spans, dates = date_constraints(text)
+    calendar_text, _ = split_restrictions(text)
+    quarters = quarter_keys(calendar_text)
+    spans, dates = date_constraints(calendar_text)
     if spans and not dates and source_interval(citation) not in spans:
         return False
-    if re.search(r"\b(?:19|20)\d{2}\b", text) and not re.search(
+    if re.search(r"\b(?:19|20)\d{2}\b", calendar_text) and not re.search(
         r"(?:19|20)\d{2}", str(citation.get("period_id") or "")
     ):
         return False
@@ -92,7 +94,7 @@ def guard_observation(question: str, citation: dict) -> bool:
         r"предыдущ|прошл|сравн|измен|относительно|разниц|раздел|previous|compar|change|versus",
         text,
     ):
-        years = set(re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", text))
+        years = set(re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", calendar_text))
         if len(years) == 1 and next(iter(years)) not in str(citation.get("period_id")):
             return False
         if len(quarters) == 1 and not matches_period(next(iter(quarters)), citation):

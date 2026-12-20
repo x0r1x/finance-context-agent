@@ -129,11 +129,24 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
         if prior and prior.get("identity") != ident:
             raise Gap("Книга или версия предыдущего выбора изменилась", "unavailable")
         st = copy.deepcopy(prior) if prior else {"identity": ident, "rows": {}, "obs": {}}
-        if isinstance(model, (Compute, ComputeBatch)):
-            for step in model.calculations if isinstance(model, ComputeBatch) else [model]:
-                check_inputs(task, question, [*step.refs, step.threshold_ref], st)
-        elif isinstance(model, (CellKind, Formula)):
-            check_inputs(task, question, [model.observation_ref], st)
+        if isinstance(model, (Compute, ComputeBatch, CellKind, Formula)):
+            if isinstance(model, (CellKind, Formula)):
+                checks = [([model.observation_ref], False)]
+            else:
+                steps = model.calculations if isinstance(model, ComputeBatch) else [model]
+                checks = [
+                    ([*step.refs, step.threshold_ref], bool(step.threshold_ref)) for step in steps
+                ]
+            prior_input = any(
+                ref in st["obs"] and st["obs"][ref].get("turn") != task.get("turn")
+                for refs, _ in checks
+                for ref in refs
+            )
+            catalog = await ctx.parser.list_rows(job) if prior_input else []
+            for refs, comparator in checks:
+                check_inputs(
+                    task, question, refs, st, catalog, summary.get("sheets") or (), comparator
+                )
         if isinstance(model, Overview):
             result = await _overview(ctx.parser, job, snap, model, summary, axes)
         elif isinstance(model, Find):
@@ -527,6 +540,7 @@ async def _read(parser, job, snap, args, st, axes, question, task, summary, cata
             ref,
             {
                 "citation": c,
+                "turn": task.get("turn"),
                 "usable": True,
                 "row_scope": row.get("uniqueness") or {},
                 "period_unique": unique_period,

@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import re
-
 from .tools.data_contract import Gap, Subject, norm
-from .tools.period_scope import matches_period
-from .tools.question_scope import guard_observation
-from .tools.selection import matches_dimensions
+from .tools.period_scope import matches_period, split_restrictions
+from .tools.question_scope import guard_observation, names_sheet
+from .tools.selection import check_subject, matches_dimensions
 
 
 def initial_task(state, job: str) -> dict:
@@ -74,13 +72,9 @@ def subject_for(task, args, row, question) -> tuple[int, dict]:
 
 def with_restrictions(part: dict) -> dict:
     part = dict(part)
-    for field, pattern in (
-        ("forbidden_inputs", r"\b(?:не используй\w*|не включай\w* в расчет|do not use)\s+"),
-        ("excluded_outputs", r"\b(?:не выводи\w*|не показывай\w*|do not show)\s+"),
-    ):
-        extra = re.findall(pattern + r"(\d{4}(?:[qк][1-4]|-\d\d-\d\d)?)\b", norm(part["quote"]))
-        if extra:
-            part[field] = list(dict.fromkeys([*part.get(field, []), *(p.upper() for p in extra)]))
+    _, limits = split_restrictions(part["quote"])
+    for field, extra in limits.items():
+        part[field] = list(dict.fromkeys([*part.get(field, []), *extra]))
     return part
 
 
@@ -94,7 +88,16 @@ def _subjects(task, question, source):
         if any(part.get(k) and norm(part[k]) != norm(source.get(k)) for k in ("sheet", "label")):
             continue
         if task.get("parent"):
-            part = {**part, "quote": part["quote"].rstrip(".!? ") + " " + question}
+            reply = question
+            if task.get("slot") == "sheet":
+                # An old witness already has a published sheet. A bare response
+                # must match it literally before reusing that witness.
+                sheet = source.get("sheet")
+                if sheet and norm(question).strip(' .!?«»"“”') == norm(sheet):
+                    reply = f"на листе «{sheet}»"
+                elif not sheet or not names_sheet(question, sheet):
+                    continue
+            part = {**part, "quote": part["quote"].rstrip(".!? ") + " " + reply}
         yield with_restrictions(part)
 
 
@@ -106,7 +109,7 @@ def _prohibited(task, question, source, field):
     return any(restricted(p.get(field, []), source) for p in parts)
 
 
-def check_inputs(task, question, refs, store):
+def check_inputs(task, question, refs, store, catalog, sheets, comparator):
     """Old refs and derived values retain their original sources across turns."""
     for ref in refs:
         item = store["obs"].get(ref)
@@ -114,7 +117,13 @@ def check_inputs(task, question, refs, store):
             for source in item.get("lineage") or [item["citation"]]:
                 if _prohibited(task, question, source, "forbidden_inputs"):
                     raise Gap("Источник запрещён для текущего расчёта")
-                if task.get("parts") and not any(
+                # A cell comparator has two different subjects. The operator checks
+                # the exact left and right phrases, including the threshold address.
+                if comparator and not task.get("parts"):
+                    continue
+                if catalog and not task.get("parts"):
+                    check_subject({"quote": question}, source, catalog, sheets=sheets)
+                if not any(
                     matches_dimensions(source, part)
                     and (not part.get("periods") or restricted(part["periods"], source))
                     and guard_observation(part["quote"], source)
@@ -131,6 +140,8 @@ def check_answer(task, parts, facts) -> None:
             fact = facts[ref]
             if not fact.get("direct_read"):
                 for source in fact.get("citations", []):
+                    if _prohibited(task, task.get("question", ""), source, "forbidden_inputs"):
+                        raise ValueError("forbidden_input")
                     if _prohibited(task, task.get("question", ""), source, "excluded_outputs"):
                         raise ValueError("excluded_output")
                 continue

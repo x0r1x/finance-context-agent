@@ -52,6 +52,29 @@ def requested_basis(fragment: str) -> str | None:
 _YEAR_KEY = re.compile(r"(?:19|20)\d{2}")
 _QUARTER_KEY = re.compile(r"((?:19|20)\d{2})\s*[-/]?\s*[qк]\s*([1-4])", re.I)
 _ISO_KEY = re.compile(r"\d{4}-\d{2}-\d{2}")
+_PERIOD_TOKEN = r"\b(\d{4}(?:[qк][1-4]|-\d\d-\d\d)?)\b"
+_RESTRICTIONS = {
+    "forbidden_inputs": r"\b(?:не используй\w*|не включай\w* в расчет|do not use)\s+",
+    "excluded_outputs": r"\b(?:не выводи\w*|не показывай\w*|do not show)\s+",
+}
+
+
+def split_restrictions(text):
+    """Keep negative period clauses out of positive calendar requirements."""
+    text = norm(text)
+    limits = {}
+    for field, prefix in _RESTRICTIONS.items():
+        matches = re.findall(prefix + _PERIOD_TOKEN, text)
+        if matches:
+            limits[field] = [key.upper() for key in matches]
+            text = re.sub(prefix + _PERIOD_TOKEN, " ", text)
+    return text, limits
+
+
+def without_excluded_keys(text, exclusions):
+    # Remove only whole excluded keys. The year of an excluded quarter must
+    # neither require that year nor erase a separately requested annual point.
+    return re.sub(_PERIOD_TOKEN, lambda m: " " if m[1].upper() in exclusions else m[0], norm(text))
 
 
 def explicit_dates(text: str) -> set[str]:
