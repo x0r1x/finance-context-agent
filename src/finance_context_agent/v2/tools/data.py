@@ -827,7 +827,11 @@ def _calculate_batch(args, st, job, snap, question, task, catalog):
                 if n and n < i:
                     incomplete.add(n)
     facts = [
-        {**fact, "partial": i in incomplete or steps[i - 1]["status"] != "ok"}
+        {
+            **fact,
+            "partial": i in incomplete or steps[i - 1]["status"] != "ok",
+            "incomplete_sum": i in incomplete,
+        }
         for i, proof in enumerate(proofs, 1)
         for fact in proof
     ]

@@ -298,6 +298,49 @@ async def test_split_reads_supply_exact_inputs_for_transforms_and_exclusions(
     ) - {omit}
 
 
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("case", ["complete", "missing", "dropped", "failed_sum"])
+async def test_finish_rechecks_periods_of_earlier_pointwise_batches(wire, case):
+    q = (
+        "Покажи модули выручки по всем годам."
+        if wire == "native"
+        else "Show absolute revenue by year."
+    )
+    years = YEARS if wire == "native" else YEARS[::-1]
+    key = years[2]
+    first = dict(rows=[ROW], periods=years[:2], task=[dict(quote=q, periods=YEARS, **ROW)])
+    refs = []
+
+    def calculate(messages):
+        points = cells(json.loads(messages[-1]["content"]))
+        steps = [dict(operation="absolute", refs=[p["ref"]]) for p in points]
+        if case == "failed_sum" and not refs:
+            steps.append(dict(operation="sum", refs=["@1", points[0]["ref"]]))
+        return action(wire, "compute_batch", dict(calculations=steps), f"batch{len(refs)}")
+
+    def read_more(messages):
+        batch = json.loads(messages[-1]["content"])
+        assert batch["status"] == "partial"
+        refs.extend(batch["fact_refs"])
+        return action(wire, "read_table", dict(rows=[ROW], periods=years[2:]), "second")
+
+    def done(messages):
+        tail = json.loads(messages[-1]["content"])["fact_refs"]
+        return finish(wire, q, refs + (tail[1:] if case == "dropped" else tail))
+
+    steps = [action(wire, "read_table", first, "first"), calculate, read_more, calculate, done]
+    parser = book(key if case == "missing" else None)
+    result = (await chat(application(parser, steps, wire), q, job="b1")).json()
+    assert result["satisfactory"] == (case == "complete")
+    gaps = [] if case == "complete" else ["v2:partial_source"]
+    expected = set(YEARS)
+    if case in {"missing", "dropped"}:
+        gaps.append(f"v2:missing_period:{key}")
+        expected.remove(key)
+    assert result["gaps"] == gaps
+    assert {c["period_id"] for c in result["citations"]} == expected
+
+
 @pytest.mark.parametrize("axis,scenario", [("fy", "base"), ("other", "base"), ("fy", "stress")])
 async def test_recovered_key_needs_the_same_axis_and_scenario(axis, scenario):
     parser = book()

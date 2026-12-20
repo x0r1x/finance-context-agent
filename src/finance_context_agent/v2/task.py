@@ -174,12 +174,17 @@ def check_answer(task, parts, facts) -> dict:
                     )
                     scopes = obligations(task, indices, [], inputs)
                     missing = list(fact.get("missing_keys", []))
+                    if fact["reduction"] is False and missing:
+                        # Recheck newly bound keys against the points actually
+                        # selected for this answer. Keep gaps outside these reads.
+                        bound = {k for scope in scopes for k in scope.get("bound", {})}
+                        missing = [k for k in missing if k not in bound]
                     for scope in scopes:
                         missing.extend(missing_keys(scope, sources, fact.get("excluded", [])))
-                    if missing:
+                    if missing or fact.get("missing_keys"):
                         checked[ref] = {
                             **fact,
-                            "partial": True,
+                            "partial": bool(missing or fact.get("incomplete_sum")),
                             "missing_keys": list(dict.fromkeys(missing)),
                         }
                 if len(goals) > 1 and indices and not task.get("parent"):
