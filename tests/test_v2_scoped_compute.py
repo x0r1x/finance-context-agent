@@ -1,0 +1,287 @@
+"""Read snapshot -> strict scoped computation. No model or HTTP adapters."""
+
+from copy import deepcopy
+
+import pytest
+from pydantic import ValidationError
+
+from finance_context_agent.v2.tools.coverage import source_ref
+from finance_context_agent.v2.tools.data_contract import Gap, ScopedCompute
+from finance_context_agent.v2.tools.scoped_compute import (
+    calculate_scoped,
+    parameters,
+    save_scope,
+)
+
+YEARS = ["2023", "2024", "2025", "2026", "2027"]
+QUESTION = "Теперь без первых двух прогнозных лет. Где минимум?"
+
+
+def snapshot(
+    values=(100, 120, 65, 90, 110),
+    *,
+    reverse=False,
+    window=YEARS,
+    scenario=None,
+    missing_key=None,
+    quote="Ряд EBITDA за годы модели",
+):
+    st = {"identity": ["tenant", "analyst", "thread", "book", "version", "catalog"], "obs": {}}
+    headers, observed, bound = [], {}, {}
+    sheet = "Inputs" if reverse else "План"
+    cells = ["Z49", "Q49", "M49", "F49", "B49"] if reverse else [c + "12" for c in "DEFGH"]
+    for index, key in enumerate(YEARS):
+        phase = "actual" if index == 0 else "forecast"
+        timeline = {
+            "start_date": key + "-01-01",
+            "end_date": key + "-12-31",
+            "flags": {phase: True},
+        }
+        headers.append({**timeline, "period_key": key})
+        if key not in window or key == missing_key:
+            continue
+        value = values[index]
+        c = {
+            "job_id": "book",
+            "snapshot": "version",
+            "sheet": sheet,
+            "cell": cells[index],
+            "label": "EBITDA без субсидий",
+            "row_key": "ebitda",
+            "period_id": key,
+            "phase": phase,
+            "scenario": "stress" if scenario == key else "base",
+            "timeline": {**timeline, "axis_id": "fy"},
+            "unit": {"kind": "money", "scale": "m", "currency": "RUB"},
+            "scale_factor": 1000000,
+            "value": value,
+            "value_status": "empty" if value is None else "cached",
+        }
+        observed[key] = {**c, "source": {"cell": c["cell"]}}
+        if value is not None:
+            bound[key] = source_ref(c)
+            st["obs"][bound[key]] = {"citation": c, "usable": True, "turn": "read"}
+    keys = window[::-1] if reverse else window
+    coverage = {
+        "part": 1,
+        "sheet": sheet,
+        "row_key": "ebitda",
+        "snapshot": "version",
+        "dimensions": {"axis_id": "fy"},
+        "expected": keys,
+        "required": keys,
+        "bound": bound,
+        "unavailable": [k for k in keys if k not in bound],
+    }
+    for item in st["obs"].values():
+        item["coverage"] = coverage
+    row_axes = [{"id": "fy", "periods": headers[::-1] if reverse else headers}]
+    data = save_scope(
+        st,
+        "book",
+        "version",
+        coverage,
+        row_axes,
+        observed,
+        quote,
+        {},
+        missing=[f"{k}: нет данных" for k in keys if k not in bound],
+    )
+    return st, data["refs"], bound, coverage
+
+
+def edge(q=QUESTION, origin="calendar", action="exclude"):
+    ref = next(k for k, p in parameters(q).items() if p["unit"] == "year")
+    return {action: {"first": ref, "by": "year", "from": origin, "where": {"phase": "forecast"}}}
+
+
+def run(st, refs, q=QUESTION, steps=None, expr=None, task=None):
+    call = ScopedCompute.model_validate(
+        {
+            "scope": refs["scope_ref"],
+            "select": steps or [],
+            "expr": expr or {"min": refs["series_ref"]},
+        }
+    )
+    return calculate_scoped(call, st, "book", "version", q, task or {"turn": "calc"})
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("first", "last", "result", "periods"),
+    [
+        (100, 110, "90000000", ["2026"]),
+        (75, 110, "75000000", ["2023"]),
+        (100, 90, "90000000", ["2026", "2027"]),
+        (None, 110, "90000000", ["2026"]),
+        (100, None, "90000000", ["2026"]),
+    ],
+)
+def test_ordered_scope_replay_ties_and_restore(reverse, first, last, result, periods):
+    st, root, _, coverage = snapshot((first, 120, 65, 90, last), reverse=reverse)
+    frozen = deepcopy(st)
+    task = {"turn": "calc", "reads": [coverage]}
+    out = run(st, root, steps=[edge()], task=task)
+    assert out == run(st, root, steps=[edge()], task=task)
+    data = out["data"]
+    assert (data["value"], data["periods"]) == (result, periods)
+    assert out["status"] == ("partial" if None in (first, last) else "ok")
+    assert data["coverage"]["used"] == [
+        k for k in ("2023", "2026", "2027") if k in coverage["bound"]
+    ]
+    assert list(data["coverage"]["excluded"]) == ["2024", "2025"]
+    assert set(data["coverage"]["unknown"]) == set(coverage["unavailable"])
+    if first == 100 and last == 110:
+        assert ("Inputs!F49" if reverse else "План!G12") in out["facts"][0]["text"]
+    child = data["refs"]
+    assert child["parent_ref"] == root["scope_ref"]
+    assert len(st["scopes"]) == 2
+    assert st["series"] == frozen["series"]
+    assert st["scopes"][root["scope_ref"]] == frozen["scopes"][root["scope_ref"]]
+    other = run(st, child, "А максимум?", expr={"max": child["series_ref"]})["data"]
+    assert other["refs"]["scope_ref"] == child["scope_ref"]
+    assert other["refs"]["result_ref"] != child["result_ref"]
+    assert other["value"] == str(max(x for x in (first, 90, last) if x) * 1000000)
+    assert run(st, root, "Сними исключение")["data"]["value"] == "65000000"
+
+
+@pytest.mark.parametrize(
+    ("origin", "value"), [("calendar", "90000000"), ("selection", "110000000")]
+)
+def test_calendar_not_window(origin, value):
+    st, root, *_ = snapshot(window=YEARS[2:])
+    q = "Find the minimum excluding the first two forecast years."
+    assert run(st, root, q, [edge(q, origin)])["data"]["value"] == value
+
+
+def test_omitted_read_year_still_required_even_after_narrower_retry():
+    st, root, *_ = snapshot(window=YEARS[1:], quote="Покажи последние пять лет")
+    out = run(st, root, steps=[edge()])
+    assert out["status"] == "partial"
+    assert out["facts"][0]["missing_keys"] == ["2023"]
+
+
+def test_scenario_and_stale_or_cross_scope_refs():
+    st, root, bound, _ = snapshot(scenario="2026")
+    with pytest.raises(Gap, match="сценари"):
+        run(st, root, steps=[edge()])
+    with pytest.raises(Gap, match="принадлежит"):
+        run(st, root, "Минимум", expr={"min": "r_" + "f" * 24})
+    old = deepcopy(st)
+    old["identity"][2] = "other"
+    with pytest.raises(Gap, match="сессии"):
+        run(old, root)
+    st["obs"][bound["2023"]]["citation"]["value"] = 9999
+    with pytest.raises(Gap, match="недоступно"):
+        run(st, root)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        {"median": "r_" + "0" * 24},
+        {"min": "../read.xlsx"},
+        {"min": "r_" + "0" * 24, "max": "r_" + "0" * 24},
+        {"sub": ["obs_" + "1" * 24]},
+        {"pct_change": [1, 2]},
+        {"min": {"sub": ["a", "b"]}},
+    ],
+)
+def test_only_known_operands_and_single_operation(expr):
+    with pytest.raises(ValidationError):
+        ScopedCompute(scope="s_" + "3" * 24, expr=expr)
+
+
+@pytest.mark.parametrize(
+    ("op", "order", "value"),
+    [
+        ("pct_change", ["2027", "2023"], "0.25"),
+        ("pct_change", ["2023", "2027"], "-0.2"),
+        ("sub", ["2027", "2023"], "20000000"),
+        ("sub", ["2023", "2027"], "-20000000"),
+    ],
+)
+def test_fraction_and_order(op, order, value):
+    st, root, bound, _ = snapshot((80, 120, 65, 90, 100))
+    args = [bound[k] for k in order]
+    out = run(st, root, "Сравни два периода", expr={op: args})
+    assert out["status"] == "ok"
+    assert out["data"]["value"] == value
+    assert [v["ref"] for v in out["data"]["inputs"]] == args
+    expected = ["current", "base"] if op == "pct_change" else ["minuend", "subtrahend"]
+    assert [v["role"] for v in out["data"]["inputs"]] == expected
+
+
+@pytest.mark.parametrize("base", [0, -10])
+def test_non_positive_base(base):
+    st, root, bound, _ = snapshot((base, 120, 65, 90, 100))
+    with pytest.raises(Gap, match="база"):
+        run(st, root, "Изменение", expr={"pct_change": [bound["2027"], bound["2023"]]})
+
+
+@pytest.mark.parametrize(
+    "q,count",
+    [
+        ("Без первых трёх кварталов", 3),
+        ("Без первого года", 1),
+        ("Без первого одного года", 1),
+        ("Keep the last two months", 2),
+    ],
+)
+def test_ordinal_count(q, count):
+    [p] = parameters(q).values()
+    assert p["value"] == count
+
+
+def test_required_rule_cannot_be_omitted_reversed_repeated_or_reapplied():
+    st, root, *_ = snapshot()
+    with pytest.raises(Gap, match="условия отбора"):
+        run(st, root)
+    with pytest.raises(Gap, match="уже применено"):
+        run(st, root, steps=[edge(), edge(origin="selection")])
+    with pytest.raises(Gap, match="фаза"):
+        run(st, root, steps=[{"exclude": {**edge()["exclude"], "where": {"phase": "actual"}}}])
+    selected = run(st, root, steps=[edge()])["data"]["refs"]
+    with pytest.raises(Gap, match="уже применено"):
+        run(st, selected, steps=[edge(origin="selection")])
+
+
+def test_known_exclusion_can_discard_an_unknown_without_waiving_unrelated_gaps():
+    st, root, _, coverage = snapshot(missing_key="2024")
+    out = run(st, root, steps=[edge()], task={"reads": [coverage]})
+    assert out["status"] == "ok"
+    assert out["data"]["coverage"]["used"] == ["2023", "2026", "2027"]
+
+
+def test_equal_values_do_not_justify_inverting_roles_and_only_endpoints_are_needed():
+    st, root, bound, coverage = snapshot((100, 120, None, 90, 100))
+    q = "Изменение с 2023 по 2027"
+    task = {"reads": [coverage]}
+    with pytest.raises(Gap, match="Порядок"):
+        run(st, root, q, expr={"pct_change": [bound["2023"], bound["2027"]]}, task=task)
+    out = run(st, root, q, expr={"pct_change": [bound["2027"], bound["2023"]]}, task=task)
+    assert out["data"]["coverage"]["unused"] == YEARS[1:4]
+    assert out["status"] == "ok"
+    assert out["data"]["value"] == "0"
+
+
+def test_keep_range_then_exclude_and_anchor():
+    st, root, *_ = snapshot()
+    q = "Оставь 2025–2027, убери первые два прогнозных года внутри окна."
+    keep = {
+        "keep": {"periods": next(k for k, p in parameters(q).items() if p["unit"] == "periods")}
+    }
+    with pytest.raises(Gap, match="отсчёта"):
+        run(st, root, q, [keep, edge(q)])
+    assert run(st, root, q, [keep, edge(q, "selection")])["data"]["periods"] == ["2027"]
+    with pytest.raises(Gap):
+        run(st, root, q, [edge(q, "selection"), keep])
+
+
+def test_phase_and_last():
+    st, root, *_ = snapshot()
+    q = "Оставь прогноз"
+    assert run(st, root, q, [{"keep": {"phase": "forecast"}}])["data"]["periods"] == ["2025"]
+    q = "Оставь последние два года"
+    step = {"keep": {"last": next(iter(parameters(q))), "by": "year", "from": "selection"}}
+    assert run(st, root, q, [step])["data"]["coverage"]["used"] == YEARS[-2:]

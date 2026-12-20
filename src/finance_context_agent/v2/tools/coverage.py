@@ -10,6 +10,13 @@ def source_ref(source):
     return make_ref("obs", source["job_id"], source["snapshot"], source)
 
 
+def unbound_exclusion(scope, key):
+    """A proven calendar exclusion can precede the publication of a cell value."""
+    return make_ref("excluded", scope["row_key"], scope["snapshot"], {
+        "sheet":scope["sheet"], "dimensions":scope.get("dimensions"),"period":key
+    })
+
+
 def _same_series(scope, source):
     dims = scope.get("dimensions", {})
     return (
@@ -34,7 +41,9 @@ def missing_keys(scope, sources, excluded=()):
         if ref:
             if ref not in matching and ref not in excluded:
                 missing.append(key)
-        elif not any(matches_period(key, c) for c in matching.values()):
+        elif not any(matches_period(key, c) for c in matching.values()) and (
+            not excluded or unbound_exclusion(scope,key) not in excluded
+        ):
             missing.append(key)
     return missing
 

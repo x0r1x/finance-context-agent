@@ -11,7 +11,8 @@ _ACTION = rf"(?P<exclude>{_EXCLUDE})|(?P<keep>{_KEEP})"
 _PHASE = r"прогноз\w*|факт(?:ическ\w*)?|forecast|actual"
 _ORDINAL = re.compile(
     rf"(?:(?:{_ACTION}))?(?P<quote>\b(?P<edge>перв\w*|последн\w*|first|last)\s+"
-    r"(?:(?P<count>\d{1,2}|дв[ауе]х?|тр[ие]х?|четыр[ее]х?|пят[ьи]|one|two|three|four|five)\s+)?"
+    r"(?:(?P<count>\d{1,2}|один|одного|дв[ае]|двух|три|трех|четыре|четырех|пят[ьи]|"
+    r"one|two|three|four|five)\s+)?"
     rf"(?:(?P<phase>{_PHASE})\s+)?"
     r"(?P<unit>лет|год\w*|квартал\w*|месяц\w*|years?|quarters?|months?)"
     r"(?:\s+(?P<trailing>прогноза|факта))?\b)"
@@ -44,21 +45,26 @@ def parameters(question: str) -> dict:
             else next(
                 i
                 for i, prefix in enumerate(
-                    ("one", "дв|two", "тр|three", "четыр|four", "пят|five"), 1
+                    ("од|one", "дв|two", "тр|three", "четыр|four", "пят|five"), 1
                 )
                 if re.match(prefix, count)
             )
         )
-        if not 1 <= number <= 32:
-            continue
         unit = match["unit"]
         by = "year"
         if unit.startswith(("квартал", "quarter")):
             by = "quarter"
         elif unit.startswith(("месяц", "month")):
             by = "month"
+        anchor = {}
+        tail = text[match.end() :]
+        if re.match(r"\s+(?:всей модели|(?:of|in) the (?:whole |entire )?model)\b", tail):
+            anchor = {"origin": "calendar"}
+        elif re.match(r"\s+(?:внутри окна|в выборке|within the (?:window|selection))\b", tail):
+            anchor = {"origin": "selection"}
         add(
             {
+                **anchor,
                 "quote": match["quote"],
                 "value": number,
                 "unit": by,
@@ -82,7 +88,7 @@ def parameters(question: str) -> dict:
                     "action": "exclude" if match["exclude"] else "keep",
                 }
             )
-    return result
+    return dict(sorted(result.items(), key=lambda pair: text.index(pair[1]["quote"])))
 
 
 def group(point, by):
@@ -131,6 +137,8 @@ def _match(rule, action, keys, calendar, params, question):
     phase = (rule.get("where") or {}).get("phase")
     if p.get("position") != field or p["unit"] != rule["by"] or p["phase"] != phase:
         raise Gap("Отсчёт, фаза или единица не соответствуют параметру")
+    if p.get("origin", rule["from"]) != rule["from"] or not 1 <= p["value"] <= 32:
+        raise Gap("Не подтверждены начало отсчёта или размер группы")
     pool = list(calendar) if rule["from"] == "calendar" else keys
     pool = _filtered(pool, calendar, phase)
     groups = {k: group(calendar[k], rule["by"]) for k in pool}
@@ -146,14 +154,35 @@ def select(parent, calendar, steps, question):
     keys = parent["selected"]
     removed = dict(parent["excluded"])
     reasons = []
+    inherited = parent.get("parameters", [])
+    required = [p for p in params.values() if p not in inherited]
     for step in steps:
         [(action, rule)] = step.items()
         chosen, param = _match(rule, action, keys, calendar, params, question)
+        if param in reasons or param in inherited:
+            raise Gap("Условие отбора уже применено")
         reasons.append(param)
         for key in keys:
             if (key in chosen) == (action == "exclude"):
                 removed[key] = {"action": action, "rule": rule}
         keys = [k for k in keys if k not in removed]
+    applied = [p for p in reasons if "quote" in p]
+    if applied != required:
+        # A read may itself already be exactly the requested time window.
+        if len(required) != 1 or applied or required[0]["action"] != "keep":
+            raise Gap("Не выполнены условия отбора в порядке вопроса")
+        p = required[0]
+        if p["unit"] == "periods":
+            matches = {norm(k) for k in keys} == set(p["value"])
+        else:
+            keys_in_phase = _filtered(list(calendar), calendar, p["phase"])
+            groups = {k: group(calendar[k], p["unit"]) for k in keys_in_phase}
+            order = sorted(set(groups.values()), reverse=p["position"] == "last")
+            matches = len(order) >= p["value"] and set(keys) == {
+                k for k, g in groups.items() if g in order[: p["value"]]
+            }
+        if not matches:
+            raise Gap("Отбор по вопросу не выполнен")
     if not keys:
         raise Gap("В выборке не осталось периодов", "missing")
-    return keys, removed, reasons
+    return keys, removed, [*inherited, *reasons]
