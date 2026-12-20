@@ -1,0 +1,126 @@
+"""Calendar evidence shared by reads and clarification recovery."""
+
+from __future__ import annotations
+
+import calendar
+import re
+from datetime import date
+
+from .data_contract import by_period, norm
+
+_QUOTED = re.compile(r'«[^«»]+»|"[^"]+"|[„“][^“”]+[“”]')
+_YTD = r"(?:нарастающим итогом|с начала года|year[ -]to[ -]date|ytd)"
+_QUARTER = r"(?:(?:отдельно|только) за квартал|standalone[ -]quarter)"
+_YEAR = r"(?:за (?:весь|полный) год|full[ -]year)"
+_QUARTER_CONTEXT = re.compile(
+    r"\b(?:\d{4}\s*[-/]?\s*)?[qк][1-4]\b|\b(?:квартал\w*|quarter)\b"
+    r"|\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})\b"
+)
+
+
+def requested_basis(fragment: str) -> str | None:
+    """Read one obligation. Unscoped modifiers in a compound cannot narrow a row."""
+    plain = _QUOTED.sub("…", norm(fragment))
+    # Excluding YTD alone does not say whether a month, quarter or other span is wanted.
+    text, negated = re.subn(rf"\b(?:не|not) {_YTD}\b", " ", plain)
+    if negated and not _QUARTER_CONTEXT.search(plain):
+        return "unsupported"
+    bases = {
+        basis
+        for basis, pattern in (
+            ("standalone_quarter", _QUARTER),
+            ("year_to_date", _YTD),
+            ("full_year", _YEAR),
+        )
+        if re.search(rf"\b{pattern}\b", text)
+    }
+    if negated:
+        bases.add("standalone_quarter")
+    if not bases:
+        return None
+    if len(bases) != 1 or re.search(
+        r"\b(?:не|без|кроме|или|и|затем|также|сравн\w*|not|without|except|or|and|then|compare)\b"
+        r"|[;!?](?=\s*\S)|\.(?=\s+\S)"
+        rf"|,\s*(?!(?:{_QUARTER}|{_YTD}|{_YEAR}|только)\b)[^\s.?!]",
+        text,
+    ):
+        return "unsupported"
+    return bases.pop()
+
+
+_YEAR_KEY = re.compile(r"(?:19|20)\d{2}")
+_QUARTER_KEY = re.compile(r"((?:19|20)\d{2})\s*[-/]?\s*[qк]\s*([1-4])", re.I)
+_ISO_KEY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _end(key: str) -> date | None:
+    if _YEAR_KEY.fullmatch(key):
+        return date(int(key), 12, 31)
+    if match := _QUARTER_KEY.fullmatch(key):
+        year, month = int(match[1]), int(match[2]) * 3
+        return date(year, month, calendar.monthrange(year, month)[1])
+    if _ISO_KEY.fullmatch(key):
+        return date.fromisoformat(key)
+    return None
+
+
+def _key(source: dict) -> str:
+    return norm(source.get("period_id", source.get("period_key")))
+
+
+def _consistent(key: str, timeline: dict) -> bool:
+    """Missing dates allow literal lookup. Contradictory dates do not."""
+    try:
+        end = _end(key)
+        if end is None:
+            return True
+        if timeline.get("end_date") and date.fromisoformat(timeline["end_date"]) != end:
+            return False
+        if timeline.get("start_date"):
+            start = date.fromisoformat(timeline["start_date"])
+            if start > end:
+                return False
+            if _YEAR_KEY.fullmatch(key):
+                return start == date(end.year, 1, 1)
+            if _QUARTER_KEY.fullmatch(key):
+                return start in (date(end.year, 1, 1), date(end.year, end.month - 2, 1))
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def verified_bases(source: dict) -> list[str]:
+    """Only whole published intervals can establish a basis, including ISO keys."""
+    key = _key(source)
+    timeline = source.get("timeline") or source
+    if not _consistent(key, timeline) or _end(key) is None:
+        return []
+    bases = []
+    if not _YEAR_KEY.fullmatch(key):
+        if by_period(timeline, "standalone_quarter"):
+            bases.append("standalone_quarter")
+        if by_period(timeline, "year_to_date"):
+            bases.append("year_to_date")
+    if not _QUARTER_KEY.fullmatch(key) and by_period(timeline, "full_year"):
+        bases.append("full_year")
+    return bases
+
+
+def matches_period(requested: str, source: dict) -> bool:
+    """Allow a calendar alias only with both dates and a matching interval."""
+    wanted, key = norm(requested), _key(source)
+    if not key or not wanted or not _consistent(key, source.get("timeline") or source):
+        return False
+    if wanted == key:
+        return True
+    try:
+        if _end(key) is None or _end(wanted) != _end(key):
+            return False
+    except ValueError:
+        return False
+    bases = verified_bases(source)
+    if _YEAR_KEY.fullmatch(wanted):
+        return "full_year" in bases
+    if _QUARTER_KEY.fullmatch(wanted):
+        return "standalone_quarter" in bases or "year_to_date" in bases
+    return bool(bases)

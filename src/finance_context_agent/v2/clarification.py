@@ -5,20 +5,21 @@ from __future__ import annotations
 import re
 
 from finance_context_agent.v2.focus import previous_focus, source_scope
-from finance_context_agent.v2.tools.data_contract import by_period, norm
+from finance_context_agent.v2.tools.data_contract import norm
+from finance_context_agent.v2.tools.period_scope import matches_period, verified_bases
+from finance_context_agent.v2.tools.period_scope import requested_basis as _requested_basis
 
 # Only an entire temporal follow-up may inherit a subject automatically. An added subject,
 # book, operation, scenario or qualifier leaves the ordinary planner in control.
 _PERIOD_ONLY = re.compile(
-    r"(?:(?:а|и|теперь|тогда)\s+)*(?:(?:за|в|на)\s+)?"
-    r"(?:(?:19|20)\d{2}(?:\s*[-/]?\s*[qк][1-4]|\s+год(?:у)?)?|"
+    r"(?:(?:а|и|теперь|тогда|and)\s+)*(?:(?:за|в|на|for|on)\s+)?"
+    r"(?:(?:19|20)\d{2}(?:\s*[-/]?\s*[qк][1-4]|\s+год(?:у)?|-\d{2}-\d{2})?|"
+    r"\d{2}\.\d{2}\.(?:19|20)\d{2}|"
     r"(?:прошл|предыдущ|следующ)\w*\s+(?:квартал|год)\w*)[?!.]*",
     re.I,
 )
 _QUOTED = re.compile(r'«([^«»]{1,180})»|"([^"]{1,180})"')
 _PERIOD_KEY = re.compile(r"((?:19|20)\d{2})(?:Q([1-4]))?", re.I)
-_BASES = ("standalone_quarter", "year_to_date", "full_year")
-_UNSUPPORTED_BASIS = "unsupported"
 _EXPLICIT_SCOPE = re.compile(r"\b(?:лист\w*|раздел\w*|книг\w*|вкладк\w*)\b|!", re.I)
 
 
@@ -50,60 +51,27 @@ def last_direct_cell(s, mem, job):
     return {**source, "basis": basis}
 
 
-def _requested_basis(fragment):
-    # Quoted row/sheet names can contain these words without requesting a basis.
-    text = _QUOTED.sub(" ", norm(fragment))
-    matches = [
-        basis
-        for basis, pattern in (
-            (
-                "standalone_quarter",
-                r"\b(?:отдельно|только)\s+за\s+квартал\b|\bstandalone quarter\b",
-            ),
-            ("year_to_date", r"\bнарастающим итогом\b|\byear.to.date\b|\bytd\b"),
-            ("full_year", r"\bза\s+(?:весь|полный)\s+год\b|\bfull year\b"),
-        )
-        if re.search(pattern, text)
-    ]
-    if not matches:
-        return None
-    if len(matches) != 1:
-        return _UNSUPPORTED_BASIS
-    # A basis mentioned for another clause is not permission to narrow this one.
-    if re.search(
-        r"\b(?:не|без|кроме|или|и|затем|также|сравн\w*|not|without|except|or|and|then|compare)\b"
-        r"|[;!?](?=\s*\S)|\.(?=\s+\w)",
-        text,
-    ):
-        return _UNSUPPORTED_BASIS
-    return matches[0]
-
-
-def _verified_bases(source):
-    period = _PERIOD_KEY.fullmatch(str(source.get("period_id", "")))
-    timeline = source.get("timeline") or {}
-    if not period:
-        return []
-    year, quarter = period.groups()
-    month = int(quarter) * 3 if quarter else 12
-    # Dates must actually end in the requested period, not just describe *a* full quarter/year.
-    if not str(timeline.get("end_date", "")).startswith(f"{year}-{month:02d}-"):
-        return []
-    bases = [b for b in _BASES if by_period(timeline, b)]
-    if not quarter:
-        return ["full_year"] if "full_year" in bases else []
-    return [b for b in bases if b != "full_year"]
-
-
-def _period(text, prior):
+def _period(text, source):
     if not _PERIOD_ONLY.fullmatch(text):
         return None
+    if day := re.search(r"\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4}", text):
+        key = "-".join(reversed(day[0].split(".")))
+        return key if matches_period(key, {"period_id": key}) else None
     year = re.search(r"(?:19|20)\d{2}", text)
     if year:
         quarter = re.search(r"[qк]([1-4])", text, re.I)
         return year[0] + ("Q" + quarter[1] if quarter else "")
-    prior = _PERIOD_KEY.fullmatch(prior)
+    key = source["period_id"]
     quarter = "квартал" in text.casefold()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", key):
+        # Relative shifts need evidence of the previous granularity, not just its end.
+        if quarter:
+            key = f"{key[:4]}Q{int(key[5:7]) // 3}"
+        else:
+            key = key[:4]
+        if not matches_period(key, source):
+            return None
+    prior = _PERIOD_KEY.fullmatch(key)
     if not prior or bool(prior[2]) != quarter:
         return None
     delta = 1 if "следующ" in text.casefold() else -1
@@ -163,22 +131,28 @@ def _named_group(sheet, label, scope):
 
 def _period_source_matches(hint, fresh):
     previous = hint["previous_cell"]
+    prior = verified_bases(previous)
+    current = verified_bases(fresh)
     return (
         _same_row(fresh, previous)
-        and fresh.get("scenario") == previous.get("scenario")
-        and norm(fresh.get("period_id")) == norm(hint["wanted_period"])
+        and all(
+            fresh.get(k) == previous.get(k) for k in ("scenario", "phase", "perimeter", "report")
+        )
+        and matches_period(previous["period_id"], previous)
+        and matches_period(hint["wanted_period"], fresh)
         and (previous.get("timeline") or {}).get("axis_id")
         == (fresh.get("timeline") or {}).get("axis_id")
         and (previous.get("unit") or {}).get("currency")
         == (fresh.get("unit") or {}).get("currency")
-        and bool(_verified_bases(fresh))
+        and bool(current)
+        and (not prior or not set(prior).isdisjoint(current))
     )
 
 
 def _basis_ok(fact, source, basis):
     if basis is None:
-        return fact.get("period_unique") is True
-    return basis in _verified_bases(source)
+        return fact.get("period_unique") is True and matches_period(source.get("period_id"), source)
+    return basis in verified_bases(source)
 
 
 def recovery_result_matches(hint, out):
@@ -221,13 +195,19 @@ def _named_parts(hint, parts):
 
 
 def keep_independent_parts(hint, parts, facts):
-    """In a compound answer suppress unsupported basis only; verify the survivor normally."""
+    """A missing or wrong interval need not suppress a proven, independent row."""
     if hint["phase"] != "named_read":
         return parts
     blocked = {
         id(part)
         for part in _named_parts(hint, parts)
-        if part.refs and _requested_basis(part.quote) == _UNSUPPORTED_BASIS
+        if (basis := _requested_basis(part.quote))
+        and any(
+            basis not in verified_bases(source)
+            for ref in part.refs
+            for source in facts.get(ref, {}).get("citations", [])
+            if _same_row(source, hint["scope"])
+        )
     }
     if blocked:
         # A sibling using the same row (including a calculation with that cell in
@@ -297,7 +277,7 @@ def inspect_before_asking(s, ctx, slot, limit, tools):
         source
         and source["job_id"] == ctx.job_id
         and source["snapshot"] == ctx.state.get("fcb_etag")
-        and (wanted := _period(q, source["period_id"]))
+        and (wanted := _period(q, source))
         and "read_table" in tools.handlers
         and remaining >= 3
     ):
