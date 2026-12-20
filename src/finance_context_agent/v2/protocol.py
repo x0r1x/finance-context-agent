@@ -242,11 +242,17 @@ def render(parts: Finish, question: str, facts: dict) -> dict[str, Any]:
 
 def finish_output(selected: list, gaps: list) -> dict:
     lines, citations = [], []
+    named = set()
     for fact in selected:
         lines.append(fact["text"])
         citations.extend(fact.get("citations") or [])
         if fact.get("partial"):
             gaps.append("v2:partial_source")
+        missing = tuple(fact.get("missing_keys") or [])
+        if missing and missing not in named:
+            named.add(missing)
+            lines.append("Охват неполный. Не подтверждены периоды " + ", ".join(missing) + ".")
+            gaps.extend(f"v2:missing_period:{key}" for key in missing)
     if gaps:
         lines.append("Часть запроса не подтверждена данными книги.")
     if not lines:

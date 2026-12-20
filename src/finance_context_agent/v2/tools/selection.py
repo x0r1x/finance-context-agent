@@ -12,8 +12,8 @@ from .question_scope import guard_observation, names_sheet, scoped_text
 def local_question(question, row, catalog):
     """For old clients, use only independently identifiable parts of a compound."""
     text = norm(question)
-    if not text:
-        return ""
+    if not text or not catalog or not row.get("label"):
+        return question
     label = norm(row["label"])
     fragments = re.split(r"(?:[;!?]|\.(?=\s)|\s+(?:и|а|and|but)\s+)", text)
     exact = [p for p in fragments if label in p]

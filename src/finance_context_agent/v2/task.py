@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from .tools.coverage import missing_keys, obligations
 from .tools.data_contract import Gap, Subject, norm
 from .tools.period_scope import matches_period, split_restrictions
-from .tools.question_scope import guard_observation, names_sheet
-from .tools.selection import check_subject, matches_dimensions
+from .tools.question_scope import guard_observation, names_sheet, without_titles
+from .tools.selection import check_subject, local_question, matches_dimensions
 
 
 def initial_task(state, job: str) -> dict:
@@ -25,6 +26,10 @@ def initial_task(state, job: str) -> dict:
             "slot": prior["awaiting"],
             "turn": state["turn_id"],
             "parts": prior.get("parts") or [{"quote": prior["question"]}],
+            "prior_reads": [
+                {k: v for k, v in r.items() if k != "bound"}
+                for r in prior.get("reads") or prior.get("prior_reads", [])
+            ],
             "reads": [],
         }
     return {"turn": state["turn_id"], "job": job, "question": state["question"], "reads": []}
@@ -52,7 +57,7 @@ def accept_task(task: dict, proposed: list[Subject] | None, question: str) -> di
     return {**task, "parts": parts, "parent": None}
 
 
-def subject_for(task, args, row, question) -> tuple[int, dict]:
+def subject_for(task, args, row, question, catalog) -> tuple[int, dict]:
     parts = task.get("parts") or [{"quote": question}]
     if args.part is None and len(parts) > 1:
         raise Gap("Для строки нужен номер части поручения")
@@ -60,6 +65,8 @@ def subject_for(task, args, row, question) -> tuple[int, dict]:
     if index > len(parts):
         raise Gap("Часть поручения не найдена")
     part = dict(parts[index - 1])
+    if not task.get("parts"):
+        part["quote"] = local_question(question, row, catalog)
     for key in ("sheet", "label"):
         if part.get(key) and norm(part[key]) != norm(row.get(key)):
             raise Gap("Источник не соответствует предмету поручения")
@@ -72,7 +79,7 @@ def subject_for(task, args, row, question) -> tuple[int, dict]:
 
 def with_restrictions(part: dict) -> dict:
     part = dict(part)
-    _, limits = split_restrictions(part["quote"])
+    _, limits = split_restrictions(without_titles(part["quote"]))
     for field, extra in limits.items():
         part[field] = list(dict.fromkeys([*part.get(field, []), *extra]))
     return part
@@ -82,9 +89,9 @@ def restricted(periods: list, source: dict) -> bool:
     return any(matches_period(p, source) for p in periods)
 
 
-def _subjects(task, question, source):
-    parts = task.get("parts") or [{"quote": question}]
-    for part in parts:
+def _subjects(task, question, source, catalog=()):
+    parts = task.get("parts") or [{"quote": local_question(question, source, catalog)}]
+    for index, part in enumerate(parts, 1):
         if any(part.get(k) and norm(part[k]) != norm(source.get(k)) for k in ("sheet", "label")):
             continue
         if task.get("parent"):
@@ -98,15 +105,7 @@ def _subjects(task, question, source):
                 elif not sheet or not names_sheet(question, sheet):
                     continue
             part = {**part, "quote": part["quote"].rstrip(".!? ") + " " + reply}
-        yield with_restrictions(part)
-
-
-def _prohibited(task, question, source, field):
-    parts = list(_subjects(task, question, source))
-    if not parts:
-        # An unmatched subject cannot clear a ban on an old or derived reference.
-        parts = [with_restrictions({"quote": question}), *(task.get("parts") or [])]
-    return any(restricted(p.get(field, []), source) for p in parts)
+        yield index, with_restrictions(part)
 
 
 def _matches_input(source, part, catalog, sheets):
@@ -128,36 +127,90 @@ def check_inputs(task, question, refs, store, catalog, sheets, comparator):
     for ref in refs:
         item = store["obs"].get(ref)
         if item:
+            subjects = set()
             for source in item.get("lineage") or [item["citation"]]:
-                if _prohibited(task, question, source, "forbidden_inputs"):
-                    raise Gap("Источник запрещён для текущего расчёта")
                 # A cell comparator has two different subjects. The operator checks
                 # the exact left and right phrases, including the threshold address.
-                if comparator and not task.get("parts"):
-                    continue
-                if not any(
-                    _matches_input(source, part, catalog, sheets)
-                    for part in _subjects(task, question, source)
-                ):
+                matches = {
+                    index
+                    for index, part in _subjects(task, question, source, catalog)
+                    if not restricted(part.get("forbidden_inputs", []), source)
+                    and (
+                        comparator
+                        and not task.get("parts")
+                        or _matches_input(source, part, catalog, sheets)
+                    )
+                }
+                if not matches:
                     raise Gap("Источник вне текущего поручения")
+                subjects.update(matches)
+            item["parts"] = sorted(subjects)
 
 
-def check_answer(task, parts, facts) -> None:
-    """A direct result cannot be reassigned to a different question fragment."""
+def check_answer(task, parts, facts) -> dict:
+    """Bind each answer to its own question fragment and the actual selected inputs."""
     goals = task.get("parts") or []
+    checked = dict(facts)
     for item in parts.parts:
+        direct = [facts[r] for r in item.refs if facts[r].get("direct_read")]
         for ref in item.refs:
             fact = facts[ref]
             if not fact.get("direct_read"):
+                indices = fact.get("parts") or []
+                if fact.get("reduction") is False:
+                    # Pointwise transformations may jointly cover a series. They
+                    # cannot supply missing inputs to an already computed aggregate.
+                    sources = [
+                        c
+                        for r in item.refs
+                        if facts[r].get("parts") == indices
+                        for c in facts[r]["citations"]
+                        if c.get("row_key")
+                    ]
+                    scopes = obligations(task, indices, [], fact["citations"])
+                    missing = list(
+                        dict.fromkeys(
+                            key
+                            for scope in scopes
+                            for key in missing_keys(scope, sources, fact["excluded"])
+                        )
+                    )
+                    if missing:
+                        checked[ref] = {**fact, "partial": True, "missing_keys": missing}
+                if len(goals) > 1 and indices and not task.get("parent"):
+                    if not any(norm(item.quote) == norm(goals[i - 1]["quote"]) for i in indices):
+                        raise ValueError("wrong_task_part")
                 for source in fact.get("citations", []):
-                    if _prohibited(task, task.get("question", ""), source, "forbidden_inputs"):
-                        raise ValueError("forbidden_input")
-                    if _prohibited(task, task.get("question", ""), source, "excluded_outputs"):
+                    if not source.get("period_id"):
+                        continue
+                    eligible = [
+                        part
+                        for i, part in _subjects(task, task.get("question", ""), source)
+                        if (not indices or i in indices)
+                        and (
+                            task.get("parent")
+                            or len(goals) <= 1
+                            or norm(item.quote) == norm(part["quote"])
+                        )
+                    ]
+                    if eligible and all(
+                        restricted(
+                            p.get("forbidden_inputs", []) + p.get("excluded_outputs", []), source
+                        )
+                        for p in eligible
+                    ):
                         raise ValueError("excluded_output")
                 continue
+            n = fact.get("part")
+            if fact.get("coverage"):
+                sources = [c for f in direct if f.get("part") == n for c in f["citations"]]
+                scopes = obligations(task, [n], [], fact["citations"])
+                missing = list(
+                    dict.fromkeys(k for scope in scopes for k in missing_keys(scope, sources))
+                )
+                checked[ref] = {**fact, "partial": bool(missing), "missing_keys": missing}
             if not goals:
                 continue
-            n = fact.get("part")
             if not n or n > len(goals):
                 raise ValueError("unscoped_read")
             goal = goals[n - 1]
@@ -170,6 +223,7 @@ def check_answer(task, parts, facts) -> None:
                     raise ValueError("wrong_task_part")
             if any(restricted(goal.get("excluded_outputs", []), c) for c in fact["citations"]):
                 raise ValueError("excluded_output")
+    return checked
 
 
 def after_read(task: dict, out: dict) -> dict:

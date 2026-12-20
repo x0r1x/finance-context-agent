@@ -19,10 +19,13 @@ from finance_context_agent.v2.tools.period_scope import (
     matches_period,
     quarter_keys,
     source_interval,
-    split_restrictions,
     without_excluded_keys,
 )
-from finance_context_agent.v2.tools.question_scope import scoped_text
+from finance_context_agent.v2.tools.question_scope import (
+    scoped_text,
+    waived_keys,
+    without_titles,
+)
 
 _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
 
@@ -56,9 +59,12 @@ def assert_explicit_period(parts: Finish, facts: dict) -> None:
                 text = clean
         # An exclusion must occur in the user's own fragment. A planner-supplied
         # exclusion alone cannot waive an explicit key, including for derived facts.
-        _, stated = split_restrictions(text)
-        exclusions = {key for keys in stated.values() for key in keys}
-        text = without_excluded_keys(text, exclusions)
+        text = without_titles(text)
+        exclusions = waived_keys(text)
+        # A reported gap is not an assertion of a value for that key. Leave
+        # all other period vetoes intact, including for independent answers.
+        gaps = {key.upper() for f in records for key in f.get("missing_keys", [])}
+        text = without_excluded_keys(text, exclusions | gaps)
         requested = quarter_keys(text)
         periods = [str(c.get("period_id") or "") for c in sources]
         actual = set().union(*(quarter_keys(p) for p in periods))

@@ -6,9 +6,11 @@ from decimal import Decimal, localcontext
 from operator import eq, ge, gt, le, lt
 from statistics import median
 
+from .coverage import assess, record_selection
 from .data_contract import Compute, Gap, dec, make_ref, norm, portion, reply, show, source_label
 from .period_scope import source_interval
 from .question_scope import (
+    check_exclusions,
     format_money,
     threshold_from_text,
     validate_comparator,
@@ -104,7 +106,10 @@ def _ratio(a, b):
     return a / b
 
 
-def calculate(args: Compute, store: dict, book: str, snap: str, question: str = "") -> dict:
+def calculate(
+    args: Compute, store: dict, book: str, snap: str, question: str = "", task: dict | None = None
+) -> dict:
+    task = task or {}
     refs = args.refs
     if len(set(refs)) != len(refs):
         raise Gap("Повтор одного операнда требует отдельного подтверждения")
@@ -149,6 +154,20 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
         check_sum(operands, sources)
     # Calculated row keys describe expressions, not the underlying series.
     _align(sources if op == "sum" else citations, op)
+    evidence = assess(task, operands, sources, op in _SELECT | {"sum", "median"}, store)
+    if task.get("parts") and len(evidence["parts"]) == 1:
+        fragment = task["parts"][evidence["parts"][0] - 1]["quote"]
+        question = fragment + " " + question if task.get("parent") else fragment
+
+    def result_with_evidence(data, text, proof):
+        missing = evidence["missing_keys"]
+        return reply(
+            "partial" if missing else "ok",
+            data,
+            facts=[{"text": text, "citations": proof, **evidence}],
+            missing=[f"{key}: нет подтверждённого входа расчёта" for key in missing],
+        )
+
     with localcontext() as context:
         context.prec = 96
         pairs = [
@@ -167,6 +186,7 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
                 exclusions = {norm(p) for p in args.excluded_periods}
                 if not exclusions or exclusions - {norm(c["period_id"]) for c in citations}:
                     raise Gap("Исключаемый период отсутствует в переданной выборке")
+                check_exclusions(question, citations, exclusions)
                 chosen = [
                     i for i, c in enumerate(citations) if norm(c["period_id"]) not in exclusions
                 ]
@@ -206,11 +226,9 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
             if op == "filter":
                 text += f" Порог: {args.comparison} {show(threshold)} {dimension[1]}."
             proof = list(sources) + ([threshold_c] if op == "filter" else [])
-            return reply(
-                "ok",
-                {"selected": selected, "scope": scope},
-                facts=[{"text": text, "citations": proof}],
-            )
+            if op in {"filter", "exclude_periods"}:
+                record_selection(task, store, evidence, operands, chosen)
+            return result_with_evidence({"selected": selected, "scope": scope}, text, proof)
         if op == "median":
             result = median(values)
         elif op == "sum":
@@ -290,18 +308,14 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
         "reused_source": reused,
         "dimension": output_kind,
         "amount": amount,
+        **evidence,
     }
     inputs = "; ".join(
         f"{c['sheet']}!{c['cell']} ({source_label(c)}, {c['period_id']})" for c in sources
     )
 
-    return reply(
-        "ok",
+    return result_with_evidence(
         data,
-        facts=[
-            {
-                "text": f"{_LABEL[op]}: {display or (amount + chr(32) + unit)}. Входы: {inputs}.",
-                "citations": sources,
-            }
-        ],
+        f"{_LABEL[op]}: {display or (amount + chr(32) + unit)}. Входы: {inputs}.",
+        sources,
     )

@@ -32,11 +32,10 @@ from .data_contract import (
     source_label,
 )
 from .period_scope import matches_period, quarter_keys, verified_bases
-from .question_scope import requested_money_display
+from .question_scope import requested_money_display, scoped_text, waived_keys
 from .selection import (
     check_subject,
     consistent,
-    local_question,
     matches_dimensions,
     read_basis,
     resolve_reply,
@@ -121,6 +120,9 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
         if not job or job not in await ctx.registry.jobs(owner_key(ctx.client, ctx.user_id)):
             raise Gap("Нет доступной открытой книги", "unavailable")
         summary, snap, axes, cat = await _snapshot(ctx.parser, job)
+        if not task.get("turn"):
+            # A direct tool consumer may have no graph turn identifier.
+            task = {**task, "turn": make_ref("question", job, snap, question)}
         state = dict(ctx.state)
         if state.get("fcb_etag") and state["fcb_etag"] != snap:
             raise Gap("Публикация книги изменилась; заново откройте книгу", "unavailable")
@@ -142,7 +144,11 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
                 for refs, _ in checks
                 for ref in refs
             )
-            catalog = await ctx.parser.list_rows(job) if prior_input else []
+            catalog = (
+                await ctx.parser.list_rows(job)
+                if prior_input or (question and not task.get("parts") and len(st["rows"]) > 1)
+                else []
+            )
             for refs, comparator in checks:
                 check_inputs(
                     task, question, refs, st, catalog, summary.get("sheets") or (), comparator
@@ -156,7 +162,7 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
         elif isinstance(model, ReadTable):
             result = await _table(ctx.parser, job, snap, model, st, axes, question, task, summary)
         elif isinstance(model, ComputeBatch):
-            result = _calculate_batch(model, st, job, snap, getattr(ctx, "question", ""))
+            result = _calculate_batch(model, st, job, snap, question, task)
         elif isinstance(model, CellKind):
             obs = st["obs"].get(model.observation_ref)
             if not obs or not obs.get("usable") or "lineage" in obs:
@@ -165,7 +171,7 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
         elif isinstance(model, Formula):
             result = await _formula(ctx.parser, job, snap, model, st)
         else:
-            result = calculate(model, st, job, snap, getattr(ctx, "question", ""))
+            result = calculate(model, st, job, snap, question, task)
         _, after, _, cat_after = await _snapshot(ctx.parser, job)
         if (after, cat_after) != (snap, cat):
             raise Gap("Книга обновилась во время чтения; результат не использован", "unavailable")
@@ -403,9 +409,7 @@ async def _read(parser, job, snap, args, st, axes, question, task, summary, cata
     if catalog is None and question:
         catalog = await parser.list_rows(job)
     task = resolve_reply(task, question, row, catalog or [])
-    index, part = subject_for(task, args, row, question)
-    if not task.get("parts"):
-        part["quote"] = local_question(question, row, catalog or [])
+    index, part = subject_for(task, args, row, question, catalog or [])
     structured = bool(task.get("parts"))
     check_subject(part, row, catalog, structured, summary.get("sheets") or ())
     part["basis"] = read_basis(part, row, args, structured)
@@ -459,7 +463,18 @@ async def _read(parser, job, snap, args, st, axes, question, task, summary, cata
     if doc.get("truncated"):
         raise Gap("FCB обрезал ряд: единственность и полнота не подтверждены", "partial")
     facts, observations, missing, states = [], [], [], []
-    covered = set()
+    covered = {}
+    exempt = waived_keys(scoped_text(part["quote"], row) or "")
+    optional = {p for p in expected if p.upper() in exempt}
+    for p in expected:
+        aliases = [
+            entry
+            for axis in row_axes
+            for entry in axis.get("periods", [])
+            if matches_period(p, entry)
+        ]
+        if aliases and all(restricted(exempt, a) for a in aliases):
+            optional.add(p)
     ambiguous = False
     unqualified = args.model_copy(update={"axis_id": None, "currency": None})
     legacy = args.model_copy(update={"axis_id": None})
@@ -521,12 +536,12 @@ async def _read(parser, job, snap, args, st, axes, question, task, summary, cata
             "phase": phase_and_scenario(o)[0],
             **{k: o[k] for k in ("report", "perimeter") if o.get(k)},
         }
-        display = requested_money_display(part["quote"], c)
+        display = requested_money_display(scoped_text(part["quote"], c) or "", c)
         if display is False:
             missing.append(f"{text}: не подтверждены запрошенная валюта или масштаб")
             continue
         ref = make_ref("obs", job, snap, c)
-        covered.update(p for p in expected if matches_period(p, c))
+        covered.update({p: ref for p in expected if matches_period(p, c)})
         unique_period = (
             sum(
                 o.get("period_id") in keys and _scope(o, row, unqualified)
@@ -553,6 +568,8 @@ async def _read(parser, job, snap, args, st, axes, question, task, summary, cata
         if any(item["ref"] == ref for item in observations):
             raise Gap("Повторное чтение одного периода под разными ключами", "ambiguous")
         observations.append({"ref": ref, **c})
+        if restricted(exempt, c):
+            optional.update(p for p in expected if matches_period(p, c))
         if restricted(outputs, c):
             continue
         facts.append(
@@ -570,6 +587,8 @@ async def _read(parser, job, snap, args, st, axes, question, task, summary, cata
         "label": row["label"],
         "snapshot": snap,
         "expected": expected,
+        "required": [p for p in expected if p not in optional],
+        "bound": covered,
         "unavailable": [p for p in expected if p not in covered and p not in banned],
         "forbidden_inputs": forbidden,
         "excluded_outputs": outputs,
@@ -588,8 +607,14 @@ async def _read(parser, job, snap, args, st, axes, question, task, summary, cata
             if part.get(key, getattr(args, key))
         },
     }
+    observed_axes = {o["timeline"].get("axis_id") for o in observations}
+    if len(observed_axes) == 1 and None not in observed_axes:
+        coverage["dimensions"]["axis_id"] = observed_axes.pop()
+    for entry in observations:
+        st["obs"][entry["ref"]]["coverage"] = coverage
     for fact in facts:
         fact["coverage"] = coverage
+        fact["missing_keys"] = [p for p in coverage["required"] if p not in covered]
     for p in coverage["unavailable"]:
         if p not in local:
             missing.append(f"{p}: точка поручения не прочитана")
@@ -751,7 +776,7 @@ async def _table(parser, job, snap, args, st, axes, question, task, summary):
     return reply(status, {"rows": groups}, facts=facts, missing=gaps)
 
 
-def _calculate_batch(args, st, job, snap, question):
+def _calculate_batch(args, st, job, snap, question, task):
     if sum(len(step.refs) for step in args.calculations) > 64:
         raise Gap("Слишком много операндов в пакете")
     original = set(st["obs"])
@@ -774,7 +799,7 @@ def _calculate_batch(args, st, job, snap, question):
             update = {"refs": [resolve(token) for token in step.refs]}
             if step.threshold_ref:
                 update["threshold_ref"] = resolve(step.threshold_ref)
-            result = calculate(step.model_copy(update=update), st, job, snap, question)
+            result = calculate(step.model_copy(update=update), st, job, snap, question, task)
         except Gap as exc:
             result = reply(exc.status, missing=[exc.reason])
         steps.append({"index": i, "status": result["status"], **result["data"]})

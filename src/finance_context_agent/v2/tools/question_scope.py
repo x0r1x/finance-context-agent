@@ -22,7 +22,7 @@ from .period_scope import (
 _SHEET = re.compile(
     r"""(?:\b(?:листе|лист|вкладке|sheet|worksheet|tab)\s+"""
     r"""(?:[«"“']([^»"”']+)[»"”']|([\w.-]+))"""
-    r"""|(?:\bon (?:the )?)(?:[«"“']([^»"”']+)[»"”']|([\w.-]+))\s+(?:sheet|tab)\b)"""
+    r"""|(?:\bon (?:the )?)(?:[«"“']([^»"”']+)[»"”']|([\w.-]+))\s+(?:sheet|worksheet|tab)\b)"""
 )
 _SCENES = {
     "actual": r"факт(?:ическ\w*)?|actual",
@@ -32,6 +32,80 @@ _SCENES = {
     "stress": r"стресс(?:ов\w*)?|stress",
     "base": r"базов\w* сценар\w*|в базе|base scenario",
 }
+
+_EXCLUDE = (
+    r"(?<!не )(?<!not )\b(?:без|кроме|за исключением|исключи(?:те|в)?|убери\w*|пропуст\w*|"
+    r"except|exclud(?:e|ing)|omit(?:ting)?|skip(?:ping)?|without)\s+(?:the )?"
+)
+_POSITION = re.compile(
+    _EXCLUDE + r"(?P<edge>перв\w*|последн\w*|first|last)\s+"
+    r"(?:(?P<count>\d{1,2}|дв[ауе]х?|тр[ие]х?|четыр[её]х?|пят[ьи]|one|two|three|four|five)\s+)?"
+    r"(?P<unit>(?:(?:прогноз\w*|фактическ\w*|forecast|actual)\s+)?"
+    r"(?:лет|год\w*|квартал\w*|years?|quarters?)(?:\s+(?:прогноза|плана))?|прогноз(?:а|ов)?)\b"
+)
+_PERIOD = r"\b\d{4}(?:[qк][1-4]|-\d\d-\d\d)?\b"
+_EXPLICIT = re.compile(_EXCLUDE + rf"({_PERIOD}(?:(?:\s*,\s*|\s+(?:и|and)\s+){_PERIOD})*)")
+_ORDINAL = r"(?:перв\w*|втор\w*|трет\w*|четверт\w*|пят\w*|first|second|third|fourth|fifth)"
+_LIST = re.compile(_EXCLUDE + rf"({_ORDINAL}(?:\s+(?:и|and)\s+{_ORDINAL})*)\s+(?:год\w*|years?)\b")
+
+
+def waived_keys(fragment):
+    text = without_titles(fragment)
+    _, limits = split_restrictions(text)
+    return {p for keys in limits.values() for p in keys} | {
+        p.upper() for clause in _EXPLICIT.findall(text) for p in re.findall(_PERIOD, clause)
+    }
+
+
+def check_exclusions(question, citations, exclusions):
+    """An operation cannot authorize its own narrowing of a user's calendar."""
+    text = scoped_text(question, citations[0]) or ""
+    explicit = waived_keys(text)
+    if explicit and exclusions == {
+        norm(c["period_id"]) for c in citations if any(matches_period(p, c) for p in explicit)
+    }:
+        return
+    ordered = sorted(citations, key=lambda c: c["timeline"].get("end_date") or c["period_id"])
+    if match := _POSITION.search(text):
+        unit = match["unit"]
+        if re.search(r"прогноз|forecast|плана", unit):
+            ordered = [c for c in ordered if c.get("phase") == "forecast"]
+        elif re.search(r"фактическ|actual", unit):
+            ordered = [c for c in ordered if c.get("phase") == "actual"]
+        if match["edge"].startswith(("последн", "last")):
+            ordered.reverse()
+        count = match["count"] or "1"
+        size = (
+            int(count)
+            if count.isdigit()
+            else next(
+                i
+                for i, p in enumerate(("one", "дв|two", "тр|three", "четыр|four", "пят|five"), 1)
+                if re.match(p, count)
+            )
+        )
+        basis = "standalone_quarter" if re.search(r"quarter|квартал", unit) else "full_year"
+        if (
+            len(ordered) >= size
+            and all(basis in verified_bases(c) for c in ordered)
+            and exclusions == {norm(c["period_id"]) for c in ordered[:size]}
+        ):
+            return
+    elif match := _LIST.search(text):
+        positions = {
+            i
+            for i, pattern in enumerate(
+                ("перв|first", "втор|second", "трет|third", "четверт|fourth", "пят|fifth")
+            )
+            if re.search(pattern, match[1])
+        }
+        if (
+            max(positions) < len(ordered)
+            and all("full_year" in verified_bases(c) for c in ordered)
+            and exclusions == {norm(ordered[i]["period_id"]) for i in positions}
+        ):
+            return
+    raise Gap("Исключение периодов не подтверждено условиями вопроса")
 
 
 def names_sheet(question, sheet):
@@ -45,6 +119,11 @@ def names_sheet(question, sheet):
             for hit in _SHEET.finditer(text)
         )
     )
+
+
+def without_titles(question: str) -> str:
+    """Remove sheet references before looking for amounts, dates or restrictions."""
+    return _SHEET.sub(" ", norm(question))
 
 
 def scoped_text(question: str, row: dict, catalog=(), sheets=()) -> str | None:
@@ -69,7 +148,8 @@ def scoped_text(question: str, row: dict, catalog=(), sheets=()) -> str | None:
         for hit in _SHEET.finditer(text):
             if norm(next(g for g in hit.groups() if g)).rstrip(".,") != sheet:
                 return None
-        text = _SHEET.sub(" ", text)
+        text = without_titles(text)
+        text = re.sub(rf"""(?:[«"“']{escaped}[»"”']|(?<!\w){escaped}(?=!))""", " ", text)
     label = norm(row.get("label"))
     if label:
         text = re.sub(r'[«"“„]' + re.escape(label) + r'[»"”“]', " ", text)
@@ -81,7 +161,7 @@ def guard_observation(question: str, citation: dict) -> bool:
     text = scoped_text(question, citation)
     if text is None:
         return False
-    calendar_text, _ = split_restrictions(text)
+    calendar_text, _ = split_restrictions(_EXPLICIT.sub(" ", text))
     quarters = quarter_keys(calendar_text)
     spans, dates = date_constraints(calendar_text)
     if spans and not dates and source_interval(citation) not in spans:
@@ -106,13 +186,7 @@ def guard_observation(question: str, citation: dict) -> bool:
         return False
     # A qualifier inside an ordinal exclusion describes the excluded subset.
     # It does not narrow the parent series being read.
-    text = re.sub(
-        r"\b(?:без|кроме|исключ\w*|except|excluding|without)\s+(?:the )?"
-        r"(?:перв\w*|последн\w*|first|last)\s+(?:\w+\s+)?"
-        r"(?:прогноз\w*|фактическ\w*|forecast|actual)\s+(?:лет|год\w*|квартал\w*|years?|quarters?)\b",
-        " ",
-        text,
-    )
+    text = _POSITION.sub(" ", text)
     for actual, choices in (
         (phase, {"actual", "forecast"}),
         (scenario, _SCENES.keys() - {"actual", "forecast"}),
@@ -172,7 +246,7 @@ def threshold_from_text(quote, question, dimension):
     literal = norm(quote)
     # The model must supply an entire numeric token including unit and scale. A
     # comma or full stop after the complete token is prose; a decimal comma is not.
-    text = norm(question)
+    text = without_titles(question)
     tokens = _numeric_tokens(text)
     matched = [m for m in tokens if m[0].strip().rstrip(".") == literal.rstrip(".")]
     if not literal or len(matched) != 1:
@@ -262,7 +336,7 @@ _ONLY_SCALE = re.compile(
 
 
 def money_request(question):
-    text = norm(question)
+    text = without_titles(question)
     targets = {
         (code, norm(m[1]))
         for m in _OUTPUT.finditer(text)
@@ -331,7 +405,7 @@ def format_money(question, amount, dimension):
     else:
         factor, label = 1, ""
     display = amount / factor
-    t = norm(question)
+    t = without_titles(question)
     places = _money_precision(t)
     out = show(display) if places is None else format(display, f".{places}f").replace(".", ",")
     if display > 0 and re.search(r"\b(?:со знаком|со знаком плюс)\b", t):
@@ -413,7 +487,7 @@ def _operator(prefix):
 
 
 def validate_comparator(question, quote, op, label=None):
-    text, literal = norm(question), norm(quote)
+    text, literal = without_titles(question), norm(quote)
     tokens = _numeric_tokens(text)
     target = [t for t in tokens if t[0].strip().rstrip(".") == literal.rstrip(".")]
     if len(target) != 1:

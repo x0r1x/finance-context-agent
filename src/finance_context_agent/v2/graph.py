@@ -407,8 +407,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             parts = Finish.model_validate(call["args"])
             try:
                 render(parts, s["question"], s["facts"])
-                assert_explicit_period(parts, s["facts"])
-                check_answer(ctx.task, parts, s["facts"])
+                checked = check_answer(ctx.task, parts, s["facts"])
+                assert_explicit_period(parts, checked)
                 scope = s.get("recovered_scope") or {}
                 if scope:
                     parts = keep_independent_parts(scope, parts, s["facts"])
@@ -416,7 +416,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                         return resume_ask(scope)
             except ValueError as exc:
                 return invalid(str(exc))
-            return {"outcome": "verify", "call": {**call, "args": parts.model_dump()}}
+            return {
+                "outcome": "verify",
+                "call": {**call, "args": parts.model_dump()},
+                "facts": checked,
+            }
         if name == "clarify":
             paused = {**ctx.task, "awaiting": args.slot}
             limit = (
