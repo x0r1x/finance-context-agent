@@ -97,6 +97,13 @@ class Replay:
     def repeated(self) -> bool:
         return bool(self.answer or self.poll or self.continuing or self.uploads)
 
+    def required_jobs(self, snapshot: Any) -> set[str]:
+        jobs = set(self.record["jobs"]) if self.repeated else set()
+        # Unkeyed retries can also resume after list_books, before finish.
+        if not self.answer and next_nodes(snapshot) and not interrupts_of(snapshot):
+            jobs.update(_books(snapshot.values or {}))
+        return jobs
+
     @property
     def record(self) -> dict:
         return self.state["records"][self.key]
@@ -161,7 +168,6 @@ def begin(
             return replay
         if running and active == key:
             replay.continuing = True
-            record["jobs"] = sorted(set(record["jobs"]).union(_books(values)))
             return replay
         raise ReplayError("unfinished_request")
     if running:

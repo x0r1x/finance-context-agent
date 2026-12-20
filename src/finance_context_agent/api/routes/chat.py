@@ -484,10 +484,11 @@ async def _run_locked(
             )
         except replay.ReplayError as exc:
             return error(exc.status, exc.code)
-        if receipt.repeated:
+        if attachments and settings.v2_suspended and not receipt.repeated:
+            return error(409, "new_operations_suspended")
+        if jobs := receipt.required_jobs(snapshot):
             owner = owner_key(identity.client, identity.user_id)
-            jobs = await request.app.state.registry.jobs(owner)
-            if not set(receipt.record["jobs"]).issubset(jobs):
+            if not jobs.issubset(await request.app.state.registry.jobs(owner)):
                 return error(403, "book_not_available")
         if receipt.key and attachments:
             attachments = list(attachments)
@@ -532,7 +533,7 @@ async def _run_locked(
             receipt.record["uploads"] = [accepted, problems]
             # The same book may be attached to a clarification. A check-node
             # write at this point would consume that interrupt before resume.
-            if not interrupts_of(peeked):
+            if len(attachments) > 1 or not interrupts_of(peeked):
                 await graph.aupdate_state(config, {"replay": receipt.state}, as_node="check")
 
         async def remember_builds(builds: dict[str, Any]) -> None:
@@ -586,7 +587,8 @@ async def _run_locked(
             )
             if taken.warnings:
                 completion["warnings"] = list(taken.warnings)
-            if receipt.key and not taken.pending_op:
+            incomplete = taken.pending_op or "v2:new_operations_suspended" in taken.gaps
+            if receipt.key and not incomplete:
                 receipt.intake_response(completion)
             if receipt.state:
                 await graph.aupdate_state(config, {"replay": receipt.state}, as_node="check")
@@ -765,7 +767,13 @@ async def _take_files(
     if restore:
         accepted, problems = restore
         gaps = [INTAKE_REFUSED] * len(problems)
-    for item in ([] if restore else attachments):
+    # Accepted and rejected items together form a durable prefix of the
+    # fingerprinted attachment list. Only the suffix can still require POST.
+    for item in attachments[len(accepted) + len(problems):]:
+        if require_owner and state.settings.v2_suspended:
+            problems = [*problems, "Загрузка остальных файлов приостановлена."]
+            gaps.append("v2:new_operations_suspended")
+            break
         if item.data is not None:
             logger.info(
                 "intake attachment name=%r source=inline size=%d", item.filename, len(item.data)
@@ -798,11 +806,11 @@ async def _take_files(
         if not job:
             problems.append(problem)
             gaps.append(INTAKE_REFUSED)
-            continue
-        await state.registry.add(owner, str(job["job_id"]))
-        accepted.append((item.filename, str(job["job_id"]), job.get("status")))
-    if save and not restore:
-        await save(accepted, problems)
+        else:
+            await state.registry.add(owner, str(job["job_id"]))
+            accepted.append((item.filename, str(job["job_id"]), job.get("status")))
+        if save:
+            await save(accepted, problems)
     saved = pending
     if remember is not None:
         # После первого кадра клиент может уйти: к этому моменту работа уже записана.

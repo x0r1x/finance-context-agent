@@ -165,6 +165,7 @@ async def test_pending_upload_is_polled_after_restart_without_resubmission():
     assert first.status_code == 200 and "[DONE]" in first.text
     app.state.parser.create_job.assert_awaited_once()
     app, _, _ = app_for([], saver=store)
+    app.state.settings.v2_suspended = True
     app.state.parser = SimpleNamespace(get_job=AsyncMock(return_value={"status": "succeeded"}))
     completed = (await ask(app, content=UPLOAD)).json()
     assert "План.xlsx загружена" in completed["choices"][0]["message"]["content"]
@@ -172,7 +173,41 @@ async def test_pending_upload_is_polled_after_restart_without_resubmission():
     app.state.parser.get_job.assert_awaited_once_with("a")
 
 
-async def test_disconnected_turn_resumes_at_saved_node_not_the_first_model_call():
+async def test_suspended_intake_reads_accepted_prefix_and_resumes_only_the_suffix():
+    store = MemorySaver()
+    app, _, _ = app_for([], saver=store)
+    files = [
+        *UPLOAD,
+        {"type": "file", "file": {"filename": "Б.xlsx", "file_data": "data:;base64,Yg=="}},
+    ]
+    app.state.parser = SimpleNamespace(
+        create_job=AsyncMock(
+            side_effect=[{"job_id": "a", "status": "running"}, httpx.ReadError("disconnect")]
+        )
+    )
+    assert (await ask(app, content=files)).status_code == 503
+    app, _, _ = app_for([], saver=store)
+    app.state.settings.v2_suspended = True
+    app.state.parser = SimpleNamespace(
+        create_job=AsyncMock(return_value={"job_id": "b", "status": "succeeded"}),
+        get_job=AsyncMock(return_value={"status": "succeeded"}),
+    )
+    for key in ("fresh", []):
+        assert (await ask(app, key, UPLOAD)).status_code == 409
+    assert (await ask(app, content=files[::-1])).status_code == 409
+    paused = (await ask(app, content=files)).json()
+    assert "v2:new_operations_suspended" in paused["gaps"]
+    app.state.parser.create_job.assert_not_awaited()
+    app.state.parser.get_job.assert_awaited_once_with("a")
+    app.state.settings.v2_suspended = False
+    completed = (await ask(app, content=files)).json()
+    assert "План.xlsx, Б.xlsx" in completed["choices"][0]["message"]["content"]
+    assert (await ask(app, content=files)).json() == completed
+    app.state.parser.create_job.assert_awaited_once_with("Б.xlsx", b"b")
+
+
+@pytest.mark.parametrize("key", ["k", []])
+async def test_disconnected_turn_resumes_at_saved_node_not_the_first_model_call(key):
     store = MemorySaver()
     app, _, model = app_for(LIST, saver=store)
 
@@ -182,13 +217,21 @@ async def test_disconnected_turn_resumes_at_saved_node_not_the_first_model_call(
         return LIST[0]
 
     model.complete = fail_once
-    assert (await ask(app)).status_code == 503
+    assert (await ask(app, key)).status_code == 503
     app, _, model = app_for([final_list], saver=store)
     assert (await ask(app, "new")).status_code == 409
     assert (await ask(app, content="А выручка?")).status_code == 409
-    assert (await ask(app, [])).status_code == 409
-    result = (await ask(app)).json()
-    assert result["satisfactory"] and (await ask(app)).json() == result
+    if key:
+        assert (await ask(app, [])).status_code == 409
+    jobs = app.state.registry.jobs
+    app.state.registry.jobs = AsyncMock(return_value=[])
+    assert (await ask(app, key)).status_code == 403
+    assert not model.history
+    app.state.registry.jobs = jobs
+    result = (await ask(app, key)).json()
+    assert result["satisfactory"]
+    if key:
+        assert (await ask(app, key)).json() == result
     assert len(model.history) == 1 and len(model.history[0]) > 2
 
 
