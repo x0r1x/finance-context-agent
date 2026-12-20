@@ -1,0 +1,179 @@
+"""Stage 0. Synthetic gateway contract checks. Live tests require explicit opt-in."""
+
+import json
+import os
+
+import httpx
+import pytest
+from langgraph.checkpoint.memory import MemorySaver
+
+from finance_context_agent.app import create_app
+from finance_context_agent.clients.gateway import model_tls_context
+from finance_context_agent.clients.llm import OpenAIChat
+from finance_context_agent.clients.registry import MemoryBookRegistry
+from finance_context_agent.settings import Settings
+from finance_context_agent.v2.graph import build_v2_graph
+from finance_context_agent.v2.protocol import decode
+from finance_context_agent.v2.runtime import ToolRegistry, canonical
+from finance_context_agent.v2.tools.data import data_specs, execute_data
+from tests.test_v2_data import Parser, point
+from tests.test_v2_engine import Legacy, Lock, chat
+
+WIRES = ("native", "json")
+CASES = ("lookup", "repair", "clarify")
+
+
+def response(name, arguments, wire, uid):
+    """Emulate the gateway HTTP envelope before OpenAIChat normalizes it."""
+    if wire == "json":
+        message = {"content": canonical({"name": name, "arguments": arguments})}
+    else:
+        fn = {"name": name, "arguments": canonical(arguments)}
+        message = {"tool_calls": [{"id": uid, "type": "function", "function": fn}]}
+    return httpx.Response(200, json={"choices": [{"message": message}]})
+
+
+def gateway(wire, case):
+    def handler(request):
+        payload = json.loads(request.content)
+        assert ("tools" in payload) == (wire == "native")
+        history = payload["messages"]
+        user = json.loads(history[1]["content"])
+        if "user_question" in user:
+            return response("verify_answer", {"decision": "supported"}, wire, "judge")
+        if len(history) == 2:
+            args = {"query": "Долг"}
+            if case != "clarify":
+                args["sheet"] = "Баланс"
+            return response("find_rows", args, wire, "search")
+        result = json.loads(history[-1]["content"])
+        if result["status"] == "ambiguous":
+            return response(
+                "clarify",
+                {"question": "На листе Баланс или Долг?", "slot": "sheet"},
+                wire,
+                "ask",
+            )
+        if "rows" in result.get("data", {}):
+            ref = result["data"]["rows"][0]["ref"]
+            return response("read_series", {"row_ref": ref, "periods": ["2025Q3"]}, wire, "read")
+        if result["status"] == "invalid":
+            assert result["code"] == "arguments_do_not_match_schema"
+            ref = json.loads(history[-3]["content"])["data"]["rows"][0]["ref"]
+            args = {"row_ref": ref, "periods": ["2025Q3"]}
+            return response("read_series", args, wire, "corrected")
+        assert result["status"] == "ok"
+        part = {"quote": user["question"], "refs": result["fact_refs"]}
+        return response("finish", {"parts": [part]}, wire, "finish")
+
+    return handler
+
+
+class Probe:
+    """Record actions. In the repair probe seed one malformed read before the next turn."""
+
+    def __init__(self, model, wire, case):
+        self.model, self.wire, self.case = model, wire, case
+        self.actions = []
+        self.ids = set()
+        self.ref = None
+
+    async def complete(self, *, messages, tools=None):
+        if len(messages) > 2 and self.wire == "native" and messages[-1]["role"] == "tool":
+            previous = messages[-2]["tool_calls"][0]["id"]
+            assert messages[-1]["tool_call_id"] == previous and previous in self.ids
+        if self.actions == ["find_rows"] and self.case == "repair":
+            # Send the issued reference but deliberately omit the mandatory periods.
+            args = {"row_ref": self.ref}
+            if self.wire == "json":
+                result = {"content": canonical({"name": "read_series", "arguments": args})}
+            else:
+                call = {"id": "injected", "name": "read_series", "arguments": args}
+                result = {"tool_calls": [call]}
+        else:
+            result = await self.model.complete(messages=messages, tools=tools)
+        call = decode(result, self.wire, len(self.actions) + 1)
+        assert call["id"] not in self.ids
+        self.ids.add(call["id"])
+        self.actions.append(call["name"])
+        if call["name"] == "read_series":
+            assert call["args"]["row_ref"] == self.ref
+        return result
+
+    def record(self, result):
+        if result["status"] == "ok" and "rows" in result["data"]:
+            self.ref = result["data"]["rows"][0]["ref"]
+
+
+async def exercise(model, wire, case):
+    # Only synthetic book data and read-only tools. No external parser or FAS.
+    parser = Parser()
+    parser.obs = [point()]
+    probe = Probe(model, wire, case)
+
+    async def read(name, args, ctx):
+        result = await execute_data(name, args, ctx)
+        probe.record(result)
+        return result
+
+    tools = ToolRegistry()
+    tools.register({k: data_specs()[k] for k in ("find_rows", "read_series")}, read)
+    settings = Settings(_env_file=None, agent_engine="v2", v2_tool_mode=wire, auth_disabled=True)
+    registry = MemoryBookRegistry({"local:local": ["b1"]})
+    graph = build_v2_graph(parser, probe, MemorySaver(), settings, registry=registry, tools=tools)
+    old = Legacy()
+    app = create_app(settings, graph=old, v2_graph=graph, registry=registry, lock=Lock())
+    question = "Покажи строку «Долг» за 2025Q3"
+    if case != "clarify":
+        question += " на листе «Баланс»"
+    reply = await chat(app, question, job="b1")
+    assert reply.status_code == 200 and not old.calls
+    answer = reply.json()
+    if case == "clarify":
+        assert probe.actions == ["find_rows", "clarify"]
+        assert answer["awaiting_user"] and not answer["satisfactory"] and not answer["citations"]
+        assert parser.lookups == 0
+    else:
+        assert probe.actions == (
+            ["find_rows"]
+            + ["read_series"] * (2 if case == "repair" else 1)
+            + ["finish", "verify_answer"]
+        )
+        assert probe.ref and parser.lookups == 1
+        assert answer["satisfactory"] and not answer["gaps"]
+        (citation,) = answer["citations"]
+        assert (citation["sheet"], citation["cell"], citation["period_id"]) == (
+            "Баланс",
+            "J4",
+            "2025Q3",
+        )
+        assert citation["value"] == "120" and citation["scale_factor"] == 1000
+        assert "120" in answer["choices"][0]["message"]["content"]
+
+
+@pytest.mark.parametrize("wire", WIRES)
+@pytest.mark.parametrize("case", CASES)
+async def test_gateway_contract(wire, case):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway(wire, case))) as client:
+        await exercise(OpenAIChat("https://gateway.invalid", "", "test", client=client), wire, case)
+
+
+@pytest.mark.skipif(os.getenv("FCA_V2_LIVE_GATEWAY") != "1", reason="opt-in synthetic LiteLLM")
+@pytest.mark.parametrize("wire", WIRES)
+@pytest.mark.parametrize("case", CASES)
+async def test_live_gateway_contract(wire, case):
+    if not os.getenv("LLM_BASE_URL") or not os.getenv("LLM_MODEL"):
+        pytest.fail("Set LLM_BASE_URL and LLM_MODEL in the approved test environment")
+    cfg = Settings(_env_file=None)
+    model = OpenAIChat(
+        cfg.llm_base_url,
+        cfg.llm_api_key,
+        cfg.llm_model,
+        timeout=cfg.llm_timeout_sec,
+        tls_context=model_tls_context(cfg.tls_cert_path),
+        temperature=cfg.llm_temperature,
+    )
+    try:
+        await exercise(model, wire, case)
+    finally:
+        await model.aclose()
