@@ -1,6 +1,7 @@
 """Public HTTP boundary. Set FCA_V2_TEST_REDIS to run with independent Redis clients."""
 
 import asyncio
+import json
 import os
 from contextlib import asynccontextmanager
 from uuid import uuid4
@@ -248,22 +249,35 @@ async def test_suspended_can_read_existing_operation_but_never_submit_after_load
             assert body["satisfactory"] and body["citations"]
 
 
-@pytest.mark.parametrize("event", ["empty", "other_profile", "operation_404", "report_503"])
+@pytest.mark.parametrize(
+    "event",
+    ["empty", "other_profile", "operation_404", "report_503", "queue_404", "queue_wrong_id"],
+)
 async def test_original_request_tracks_its_report_across_turns_and_read_errors(event):
     store = Store()
     posts, gets = [], []
     ready = False
+    queued = event.startswith("queue_")
+    two_profiles = event == "other_profile" or queued
 
     def handler(request):
         if request.method == "POST":
             posts.append(request.headers["Idempotency-Key"])
             if len(posts) == 1:
                 return httpx.Response(202, json={"id": "op-a", "kind": "analysis"})
-            assert event == "other_profile" and len(posts) == 2
+            assert two_profiles and len(posts) == 2
+            assert json.loads(request.content)["scope"] == {"sheets": ["Юг"]}
             return httpx.Response(200, json=saved("B"))
         gets.append(request.url.path)
         if gets[-1].endswith("/operations/op-a"):
-            if not ready and event == "operation_404":
+            if len(gets) == 2 and event == "queue_wrong_id":
+                return httpx.Response(
+                    200,
+                    json={"id": "wrong", "status": "succeeded", "result": {"analysis_id": "wrong"}},
+                )
+            if (not ready and event == "operation_404") or (
+                len(gets) == 2 and event == "queue_404"
+            ):
                 return httpx.Response(404, json={"code": "not_found"})
             if not ready and event != "report_503":
                 return httpx.Response(200, json={"id": "op-a", "status": "running"})
@@ -289,12 +303,21 @@ async def test_original_request_tracks_its_report_across_turns_and_read_errors(e
         if event == "empty":
             done = (await http.send(store.request(key=None, question=""))).json()
             assert done["satisfactory"]
-        if event == "other_profile":
+        if two_profiles:
             args = {"type": "audit", "scope": {"sheets": ["Юг"]}}
             model.replies.extend([fn("run_analysis", args, "run-b"), finish])
             done = (await http.send(store.request(key="other"))).json()
-            assert done["satisfactory"] and {c["analysis_id"] for c in done["citations"]} == {"B"}
+            if queued:
+                assert "v2:operation_pending" in done["gaps"] and len(posts) == 1
+            else:
+                assert done["satisfactory"] and {c["analysis_id"] for c in done["citations"]} == {
+                    "B"
+                }
     async with store.app(handler, Gateway([])) as (_, http):
+        if two_profiles:
+            other = (await http.send(store.request(key="other"))).json()
+            assert other["id"] == done["id"] and other["satisfactory"]
+            assert {c["analysis_id"] for c in other["citations"]} == {"B"}
         response = await http.send(store.request())
         assert response.status_code == 200
         original = response.json()
@@ -302,4 +325,4 @@ async def test_original_request_tracks_its_report_across_turns_and_read_errors(e
         assert {c["analysis_id"] for c in original["citations"]} == {"A"}
         before = list(gets)
         assert (await http.send(store.request())).json() == original and gets == before
-    assert len(posts) == len(set(posts)) == (2 if event == "other_profile" else 1)
+    assert len(posts) == len(set(posts)) == (2 if two_profiles else 1)

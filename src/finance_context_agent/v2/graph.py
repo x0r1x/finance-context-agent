@@ -644,11 +644,14 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         ):
             # A receipt with an operation/analysis ID can still be read after a transient
             # error. Do not let an unrelated finish turn this into a completed response.
+            requested = target or analysis.get("target") or origin
             if receipts.get("active"):
-                result["replay"] = {**receipts, "poll_target": origin}
+                # A's operation can still be running while the client is waiting for B.
+                # Pin the requested profile before any queue promotion or parking.
+                result["replay"] = {**receipts, "poll_target": requested}
             return {
                 **result,
-                "draft": "FAS принял запрос. Результат пока не удалось подтвердить.",
+                "draft": "Запрос сохранён. Результат пока не удалось подтвердить.",
                 "gaps": ["v2:operation_pending", "v2:operation_unavailable"],
                 "satisfactory": False,
                 "outcome": "check",
