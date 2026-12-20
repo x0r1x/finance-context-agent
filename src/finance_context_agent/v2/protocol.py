@@ -10,6 +10,11 @@ from typing import Any
 from finance_context_agent.clients.llm import OpenAIChat
 from finance_context_agent.v2.runtime import Finish, canonical
 
+# No valid call can have an empty ID. If an invalid response exceeds the
+# reservation budget, do not let any later native call bypass the ledger.
+_ID_OVERFLOW = ""
+_MAX_PROPOSED_IDS = 32
+
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict:
     obj = dict(pairs)
@@ -43,16 +48,25 @@ async def complete(model, *, messages: list[dict], tools: list[dict] | None = No
         # In-process models already return the normalized call format.
         return await model.complete(messages=messages, tools=tools)
     response = await model.completion_response(messages=messages, tools=tools)
-    choices = _object(response.content).get("choices")
+    # Keep all choices until proposed_ids has seen even the rejected calls.
+    try:
+        return {"choices": _object(response.content).get("choices")}
+    except ValueError:
+        # The envelope is never eligible for dispatch. Recover only native IDs.
+        return {"choices": None, "rejected_ids": _rejected_ids(response.content) if tools else []}
+
+
+def _message(choices: Any, mode: str) -> dict:
     if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
         raise ValueError("expected_one_choice")
     choice = choices[0]
     message = choice.get("message")
-    if choice.get("finish_reason") in ("length", "content_filter") or not isinstance(message, dict):
+    expected = "tool_calls" if mode == "native" else "stop"
+    if choice.get("finish_reason", expected) != expected or not isinstance(message, dict):
         raise ValueError("incomplete_message")
     if message.get("role", "assistant") != "assistant" or message.get("refusal"):
         raise ValueError("unexpected_message")
-    if tools and not _single_call(message).get("function"):
+    if mode == "native" and not _single_call(message).get("function"):
         raise ValueError("expected_function")
     return message
 
@@ -64,24 +78,68 @@ def _single_call(response: dict) -> dict:
     return calls[0]
 
 
-def _call_id(call: dict) -> str:
-    call_id = call.get("id")
+def _call_id(call_id: Any) -> str:
     if not isinstance(call_id, str) or len(call_id) > 200 or not call_id.strip():
         raise ValueError("invalid_call_id")
     call_id.encode()
     return call_id
 
 
+def _rejected_ids(raw: bytes) -> list[str]:
+    """Keep duplicate keys intact when extracting IDs from an invalid envelope."""
+    ids: dict[str, None] = {}
+
+    def collect(pairs):
+        for key, calls in pairs:
+            if key != "tool_calls" or not isinstance(calls, list):
+                continue
+            for call in calls:
+                if isinstance(call, tuple):
+                    for value in call:
+                        _reserve(ids, value)
+        return tuple(value for key, value in pairs if key == "id")
+
+    try:
+        json.loads(raw, object_pairs_hook=collect)
+    except (ValueError, RecursionError):
+        pass
+    return list(ids)
+
+
+def _reserve(ids: dict[str, None], value: Any) -> None:
+    if _ID_OVERFLOW in ids:
+        return
+    try:
+        ids[_call_id(value)] = None
+    except ValueError:
+        return
+    if len(ids) > _MAX_PROPOSED_IDS:
+        ids.clear()
+        ids[_ID_OVERFLOW] = None
+
+
 def proposed_ids(response: dict) -> list[str]:
-    """Reserve a native ID even when its arguments fail validation on this turn."""
-    if not isinstance(response, dict) or not response.get("tool_calls"):
+    """Reserve every identifiable call, even in incomplete or ambiguous responses."""
+    if not isinstance(response, dict):
         return []
-    return [_call_id(_single_call(response))]
+    choices = response.get("choices", [{"message": response}])
+    if not isinstance(choices, list):
+        return response.get("rejected_ids", [])
+    ids: dict[str, None] = {}
+    for choice in choices:
+        message = choice.get("message") if isinstance(choice, dict) else None
+        calls = message.get("tool_calls") if isinstance(message, dict) else None
+        if not isinstance(calls, list):
+            continue
+        for call in calls:
+            if isinstance(call, dict):
+                _reserve(ids, call.get("id"))
+    return list(ids)
 
 
 def _native(response: dict) -> tuple[str, str, dict]:
     call = _single_call(response)
-    call_id = _call_id(call)
+    call_id = _call_id(call.get("id"))
     if response.get("content") not in (None, "") or call.get("error") is not None:
         raise ValueError("ambiguous_tool_call")
     if "function" in call:
@@ -104,11 +162,13 @@ def _native(response: dict) -> tuple[str, str, dict]:
 
 
 def decode(response: dict, mode: str, seq: int, *, seen_ids: Collection[str] = ()) -> dict:
+    if isinstance(response, dict) and "choices" in response:
+        response = _message(response["choices"], mode)
     if not isinstance(response, dict) or response.get("function_call") is not None:
         raise ValueError("unexpected_message")
     if mode == "native":
         call_id, name, args = _native(response)
-        if call_id in seen_ids:
+        if _ID_OVERFLOW in seen_ids or call_id in seen_ids:
             raise ValueError("repeated_call_id")
     elif mode == "json":
         content = response.get("content")

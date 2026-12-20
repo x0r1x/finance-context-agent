@@ -80,6 +80,17 @@ async def test_outer_response_checked_before_fields_can_disappear(change):
         await read(raw.replace(*change))
 
 
+async def test_invalid_outer_envelope_reserves_both_duplicate_ids_but_cannot_dispatch():
+    body = envelope({"tool_calls": [native_call(id="second")]})
+    raw = body.replace('"id":', '"id":"first","id":')
+    async with client_for(raw) as client:
+        model = OpenAIChat("https://gateway.invalid", "", "synthetic", client=client)
+        rejected = await complete(model, messages=[], tools=[{}])
+    assert proposed_ids(rejected) == ["first", "second"]
+    with pytest.raises(ValueError):
+        decode(rejected, "native", 1)
+
+
 @pytest.mark.parametrize("mode", ["native", "json"])
 async def test_cannot_choose_one_of_several_completions(mode):
     message = (
@@ -90,6 +101,33 @@ async def test_cannot_choose_one_of_several_completions(mode):
     raw = json.dumps({"choices": [{"message": message}, {"message": {}}]})
     with pytest.raises(ValueError, match="expected_one_choice"):
         await read(raw, mode)
+
+
+@pytest.mark.parametrize("mode", ["native", "json"])
+@pytest.mark.parametrize("reason", ["tool_calls", "stop", "error", [], None, "length"])
+async def test_finish_reason_must_confirm_the_selected_protocol(mode, reason):
+    native = mode == "native"
+    message = (
+        {"tool_calls": [native_call(id="x")]}
+        if native
+        else {"content": '{"name":"find_rows","arguments":{"query":"Долг"}}'}
+    )
+    raw = json.dumps({"choices": [{"message": message, "finish_reason": reason}]})
+    if reason == ("tool_calls" if native else "stop"):
+        assert (await read(raw, mode))["name"] == "find_rows"
+    else:
+        with pytest.raises(ValueError, match="incomplete_message"):
+            await read(raw, mode)
+
+
+def test_rejected_response_reserves_valid_ids_across_choices_with_bounded_storage():
+    messages = [{"tool_calls": [None, native_call(id=uid)]} for uid in ("a", "", "b", "a")]
+    assert proposed_ids({"choices": [{"message": m} for m in messages]}) == ["a", "b"]
+    many = [native_call(id=str(i)) for i in range(100)]
+    ids = proposed_ids({"tool_calls": many})
+    assert len(ids) <= 32
+    with pytest.raises(ValueError):
+        decode({"tool_calls": [many[-1]]}, "native", 2, seen_ids=ids)
 
 
 @pytest.mark.parametrize(
@@ -164,3 +202,19 @@ async def test_verifier_cannot_override_a_veto_or_reuse_an_agent_id(uid, argumen
                 model, "native", "Debt", "", parts, {"r": {"text": "Debt: 1"}}, 3, seen_ids=ids
             )
     assert uid in ids
+
+
+@pytest.mark.parametrize("reason", ["length", "error", []])
+async def test_incomplete_verdict_reserves_its_id_before_repair(reason):
+    fn = {"name": "verify_answer", "arguments": '{"decision":"supported"}'}
+    message = {"tool_calls": [native_call(id="judge", function=fn)]}
+    raw = json.dumps({"choices": [{"message": message, "finish_reason": reason}]})
+    parts = Finish.model_validate({"parts": [{"quote": "Debt", "refs": ["r"]}]})
+    ids = ["finish"]
+    async with client_for(raw) as client:
+        model = OpenAIChat("https://gateway.invalid", "", "synthetic", client=client)
+        with pytest.raises(ValueError, match="incomplete_message"):
+            await check_meaning(
+                model, "native", "Debt", "", parts, {"r": {"text": "Debt: 1"}}, 2, seen_ids=ids
+            )
+    assert ids == ["finish", "judge"]

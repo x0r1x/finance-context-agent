@@ -122,14 +122,24 @@ async def test_two_action_names_cannot_dispatch_the_last_one(wire):
     assert (discoveries, reads) == (0, 0)
 
 
+@pytest.mark.parametrize("failure", ["arguments", "truncated", "multiple", "same"])
 @pytest.mark.parametrize(("new_id", "executes"), [("a", False), ("b", True)])
-async def test_repair_after_malformed_arguments_must_use_fresh_id(new_id, executes):
+async def test_repair_after_rejected_response_must_use_fresh_id(failure, new_id, executes):
     attempts = []
 
     def handler(request):
         attempts.append(request.url.path)
         if len(attempts) == 1:
-            return raw_find("native", '{"query":', "a")
+            if failure == "arguments":
+                return raw_find("native", '{"query":', "a")
+            raw = raw_find("native", '{"query":"Долг","sheet":"Баланс"}', "a").json()
+            choice = raw["choices"][0]
+            if failure == "truncated":
+                choice["finish_reason"] = "length"
+            else:
+                calls = choice["message"]["tool_calls"]
+                calls.insert(0, {**calls[0], "id": "a" if failure == "same" else "other"})
+            return httpx.Response(200, json=raw)
         if len(attempts) == 2:
             return response("find_rows", {"query": "Долг", "sheet": "Баланс"}, "native", new_id)
         raise httpx.ReadTimeout("stop after repair", request=request)
