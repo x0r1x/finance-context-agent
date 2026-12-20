@@ -175,6 +175,7 @@ async def test_identical_arguments_replay_saved_answer_without_replanning():
                 strict=True, raises=LostIntent, reason="P1.5: request_in_progress loses intent"
             ),
         ),
+        (409, "builder_unstable"),
         (422, "invalid_request"),
         (504, "timeout"),
     ],
@@ -186,7 +187,8 @@ async def test_analysis_status_after_restore_distinguishes_rejection_and_pending
         assert req.method == "POST" and req.url.path == f"/v1/books/{JOB}/analyses"
         assert req.headers["X-User-Id"] == "c:ig"
         posts.append((req.headers["Idempotency-Key"], json.loads(req.content)))
-        return httpx.Response(status, json={"code": code, "retryable": status != 422})
+        retryable = code in {"request_in_progress", "timeout"}
+        return httpx.Response(status, json={"code": code, "retryable": retryable})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as wire:
         fas = FasClient("http://fas", client=wire)
@@ -200,14 +202,15 @@ async def test_analysis_status_after_restore_distinguishes_rejection_and_pending
     assert key and posts == [(key, BODY)]
     assert not outcome["facts"] and not check["facts"]
     pending = after.state["fas_v2"].get("pending")
-    if status == 422 or (status == 409 and not pending):
+    if code in {"builder_unstable", "invalid_request"} or (status == 409 and not pending):
         assert not pending and outcome["status"] == "unavailable"
         assert outcome["missing"] == [f"submission_rejected_{status}"]
         assert check["status"] == "missing" and check["missing"] == ["unknown_pending_intent"]
-        if status == 409:
+        if code == "request_in_progress":
             raise LostIntent("request_in_progress became submission_rejected_409, intent lost")
         return
     assert pending["key"] == key and pending["body"] == BODY
+    assert outcome["status"] == "pending" and "submission_rejected_409" not in outcome["missing"]
     assert check["status"] == "pending" and check["data"]["intent_ref"] == intent
     if status == 504:
         assert outcome["status"] == "pending" and outcome["missing"] == ["temporarily_unavailable"]

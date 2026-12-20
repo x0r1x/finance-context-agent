@@ -50,7 +50,14 @@ def sources(answer):
 
 async def ask(wire, question, observations, *actions):
     """Only use references returned to the planner. Gateway's verifier always agrees."""
-    parser = Parser()
+    class ObservedAxes(Parser):
+        async def get_axes(self, job):
+            data, version = await super().get_axes(job)
+            periods = dict.fromkeys(o["period_id"] for o in self.obs)
+            data["axes"][0]["periods"] = [{"period_key": key} for key in sorted(periods)]
+            return data, version
+
+    parser = ObservedAxes()
     label = observations[0]["label"]
     parser.rows = [
         dict(sheet="Баланс", label=label, row_key="b", label_path=[label], axis_ids=["fy"])

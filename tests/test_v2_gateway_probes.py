@@ -69,6 +69,17 @@ def gateway(wire, case):
     return handler
 
 
+def strict_json(raw):
+    def unique(pairs):
+        assert len(pairs) == len(dict(pairs)), "duplicate gateway field"
+        return dict(pairs)
+
+    def reject_constant(_):
+        raise AssertionError("non-JSON numeric constant")
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant)
+
+
 class Probe:
     """Record actions. In the repair probe seed one malformed read before the next turn."""
 
@@ -76,12 +87,32 @@ class Probe:
         self.model, self.wire, self.case = model, wire, case
         self.actions = []
         self.ids = set()
+        self.original_id = None
+        self.last_id = None
         self.ref = None
+        self.choices = set()
+
+    async def capture(self, reply):
+        # A locally synthesized call-0 must not pass for an ID issued by the gateway.
+        if not reply.is_success:
+            return
+        (choice,) = strict_json(await reply.aread())["choices"]
+        assert choice.get("finish_reason") not in {"length", "content_filter"}
+        message = choice["message"]
+        if self.wire == "native":
+            (call,) = message["tool_calls"]
+            self.original_id = call.get("id")
+            assert isinstance(self.original_id, str) and self.original_id.strip()
+            assert isinstance(strict_json(call["function"]["arguments"]), dict)
+        else:
+            assert not message.get("tool_calls")
+            body = strict_json(message["content"])
+            assert set(body) == {"name", "arguments"} and isinstance(body["arguments"], dict)
 
     async def complete(self, *, messages, tools=None):
         if len(messages) > 2 and self.wire == "native" and messages[-1]["role"] == "tool":
             previous = messages[-2]["tool_calls"][0]["id"]
-            assert messages[-1]["tool_call_id"] == previous and previous in self.ids
+            assert messages[-1]["tool_call_id"] == previous == self.last_id
         if self.actions == ["find_rows"] and self.case == "repair":
             # Send the issued reference but deliberately omit the mandatory periods.
             args = {"row_ref": self.ref}
@@ -90,24 +121,45 @@ class Probe:
             else:
                 call = {"id": "injected", "name": "read_series", "arguments": args}
                 result = {"tool_calls": [call]}
+                self.original_id = call["id"]
         else:
+            self.original_id = None
             result = await self.model.complete(messages=messages, tools=tools)
         call = decode(result, self.wire, len(self.actions) + 1)
+        if self.wire == "native":
+            assert call["id"] == self.original_id
         assert call["id"] not in self.ids
         self.ids.add(call["id"])
+        self.last_id = call["id"]
         self.actions.append(call["name"])
         if call["name"] == "read_series":
             assert call["args"]["row_ref"] == self.ref
+        if call["name"] == "clarify":
+            assert call["args"]["slot"] == "sheet"
         return result
 
     def record(self, result):
+        if self.case == "clarify":
+            assert result["status"] == "ambiguous"
+            rows = result["data"]["rows"]
+            assert len(rows) == 2 and all(r["label"] == "Долг" for r in rows)
+            self.choices = {r["sheet"] for r in rows}
+            assert self.choices == {"Баланс", "Долг"}
+            assert all(not r["selectable"] and r["axes"] for r in rows)
         if result["status"] == "ok" and "rows" in result["data"]:
             self.ref = result["data"]["rows"][0]["ref"]
 
 
 async def exercise(model, wire, case):
     # Only synthetic book data and read-only tools. No external parser or FAS.
-    parser = Parser()
+    class TwoSheets(Parser):
+        async def get_axes(self, job):
+            data, version = await super().get_axes(job)
+            data["axes"].append({**data["axes"][0], "id": "debt", "sheet": "Долг"})
+            return data, version
+
+    parser = TwoSheets()
+    parser.rows[0]["axis_ids"] = ["debt"]
     parser.obs = [point()]
     probe = Probe(model, wire, case)
 
@@ -126,12 +178,19 @@ async def exercise(model, wire, case):
     question = "Покажи строку «Долг» за 2025Q3"
     if case != "clarify":
         question += " на листе «Баланс»"
-    reply = await chat(app, question, job="b1")
+    hooks = model._client.event_hooks["response"]
+    hooks.append(probe.capture)
+    try:
+        reply = await chat(app, question, job="b1")
+    finally:
+        hooks.remove(probe.capture)
     assert reply.status_code == 200 and not old.calls
     answer = reply.json()
     if case == "clarify":
         assert probe.actions == ["find_rows", "clarify"]
         assert answer["awaiting_user"] and not answer["satisfactory"] and not answer["citations"]
+        question = answer["choices"][0]["message"]["content"].casefold()
+        assert probe.choices and all(sheet.casefold() in question for sheet in probe.choices)
         assert parser.lookups == 0
     else:
         assert probe.actions == (
