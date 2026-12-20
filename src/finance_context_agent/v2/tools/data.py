@@ -33,7 +33,14 @@ from .data_contract import (
 )
 from .period_scope import matches_period, quarter_keys, verified_bases
 from .question_scope import requested_money_display
-from .selection import check_subject, consistent, local_question, read_basis, resolve_reply
+from .selection import (
+    check_subject,
+    consistent,
+    local_question,
+    matches_dimensions,
+    read_basis,
+    resolve_reply,
+)
 from .trace import inspect_cell_kind, inspect_links
 
 _MAX_SECTIONS = 20
@@ -132,9 +139,9 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
         elif isinstance(model, Find):
             result = await _find(ctx.parser, job, snap, model, st, axes)
         elif isinstance(model, Read):
-            result = await _read(ctx.parser, job, snap, model, st, axes, question, task)
+            result = await _read(ctx.parser, job, snap, model, st, axes, question, task, summary)
         elif isinstance(model, ReadTable):
-            result = await _table(ctx.parser, job, snap, model, st, axes, question, task)
+            result = await _table(ctx.parser, job, snap, model, st, axes, question, task, summary)
         elif isinstance(model, ComputeBatch):
             result = _calculate_batch(model, st, job, snap, getattr(ctx, "question", ""))
         elif isinstance(model, CellKind):
@@ -374,7 +381,7 @@ def _scope(obs, row, args):
     return True
 
 
-async def _read(parser, job, snap, args, st, axes, question, task, catalog=None):
+async def _read(parser, job, snap, args, st, axes, question, task, summary, catalog=None):
     row = st["rows"].get(args.row_ref)
     if not row:
         raise Gap("Инструмент принимает только ранее выданную строку")
@@ -387,7 +394,7 @@ async def _read(parser, job, snap, args, st, axes, question, task, catalog=None)
     if not task.get("parts"):
         part["quote"] = local_question(question, row, catalog or [])
     structured = bool(task.get("parts"))
-    check_subject(part, row, catalog, structured)
+    check_subject(part, row, catalog, structured, summary.get("sheets") or ())
     part["basis"] = read_basis(part, row, args, structured)
     periods = list(dict.fromkeys(args.periods))
     declared = part.get("periods")
@@ -399,19 +406,23 @@ async def _read(parser, job, snap, args, st, axes, question, task, catalog=None)
     forbidden = part.get("forbidden_inputs", [])
     outputs = part.get("excluded_outputs", [])
     row_axes = _axes(row, axes)
+    banned = {
+        p
+        for p in expected
+        if restricted(forbidden, {"period_id": p})
+        or any(
+            matches_period(p, entry) and restricted(forbidden, entry)
+            for a in row_axes
+            for entry in a.get("periods", [])
+        )
+    }
     local = {}
     for text in periods:
         # Request all evidenced aliases, including possible competitors. The
         # actual observation must independently confirm its own key and dates.
         if restricted(forbidden, {"period_id": text}):
             continue
-        candidates = [
-            p
-            for a in row_axes
-            if not args.axis_id or args.axis_id == a["id"]
-            for p in a.get("periods", [])
-            if matches_period(text, p)
-        ]
+        candidates = [p for a in row_axes for p in a.get("periods", []) if matches_period(text, p)]
         if (
             declared
             and not restricted(declared, {"period_id": text})
@@ -438,16 +449,21 @@ async def _read(parser, job, snap, args, st, axes, question, task, catalog=None)
     covered = set()
     ambiguous = False
     unqualified = args.model_copy(update={"axis_id": None, "currency": None})
+    legacy = args.model_copy(update={"axis_id": None})
+    proposed = args.model_dump()
+    # Action hints can reject a mismatch, never settle a tie left by the accepted task.
+    filters = {**proposed, "basis": None}
     for text, keys in local.items():
         options = [
             o
             for o in doc.get("observations") or []
             if o.get("period_id") in keys
-            and _scope(o, row, args)
+            and _scope(o, row, unqualified if structured else legacy)
             and matches_period(text, o)
             and restricted(expected, o)
             and not restricted(forbidden, o)
-            and consistent(o, row, args, part, row_axes)
+            and consistent(o, row, part, row_axes)
+            and (structured or matches_dimensions(o, {**filters, "interval": None}))
         ]
         if len(options) != 1:
             ambiguous |= len(options) > 1
@@ -457,6 +473,9 @@ async def _read(parser, job, snap, args, st, axes, question, task, catalog=None)
             )
             continue
         o = options[0]
+        if not _scope(o, row, args) or not matches_dimensions(o, filters):
+            missing.append(f"{text}: выбор действия расходится с подтверждённой областью")
+            continue
         if not part["basis"] and args.basis and args.basis not in verified_bases(o):
             missing.append(f"{text}: не подтверждён базис периода")
             continue
@@ -530,7 +549,6 @@ async def _read(parser, job, snap, args, st, axes, question, task, catalog=None)
                 "citations": [c],
             }
         )
-    proposed = args.model_dump()
     coverage = {
         "part": index,
         "row_key": row["row_key"],
@@ -538,9 +556,7 @@ async def _read(parser, job, snap, args, st, axes, question, task, catalog=None)
         "label": row["label"],
         "snapshot": snap,
         "expected": expected,
-        "unavailable": [
-            p for p in expected if p not in covered and not restricted(forbidden, {"period_id": p})
-        ],
+        "unavailable": [p for p in expected if p not in covered and p not in banned],
         "forbidden_inputs": forbidden,
         "excluded_outputs": outputs,
         "dimensions": {
@@ -624,7 +640,7 @@ async def _formula(parser, job, snap, args, st):
     )
 
 
-async def _table(parser, job, snap, args, st, axes, question, task):
+async def _table(parser, job, snap, args, st, axes, question, task, summary):
     if len(args.rows) * len(args.periods) > 24:
         raise Gap("Слишком много пар строка × период")
     if len(set(map(norm, args.periods))) != len(args.periods):
@@ -682,6 +698,7 @@ async def _table(parser, job, snap, args, st, axes, question, task):
                 axes,
                 question,
                 task,
+                summary,
                 catalog,
             )
         except Gap as exc:

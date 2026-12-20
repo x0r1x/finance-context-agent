@@ -6,6 +6,8 @@ import re
 
 from .tools.data_contract import Gap, Subject, norm
 from .tools.period_scope import matches_period
+from .tools.question_scope import guard_observation
+from .tools.selection import matches_dimensions
 
 
 def initial_task(state, job: str) -> dict:
@@ -86,13 +88,22 @@ def restricted(periods: list, source: dict) -> bool:
     return any(matches_period(p, source) for p in periods)
 
 
-def _prohibited(task, question, source, field):
-    for part in task.get("parts") or [{"quote": question}]:
+def _subjects(task, question, source):
+    parts = task.get("parts") or [{"quote": question}]
+    for part in parts:
         if any(part.get(k) and norm(part[k]) != norm(source.get(k)) for k in ("sheet", "label")):
             continue
-        if restricted(with_restrictions(part).get(field, []), source):
-            return True
-    return False
+        if task.get("parent"):
+            part = {**part, "quote": part["quote"].rstrip(".!? ") + " " + question}
+        yield with_restrictions(part)
+
+
+def _prohibited(task, question, source, field):
+    parts = list(_subjects(task, question, source))
+    if not parts:
+        # An unmatched subject cannot clear a ban on an old or derived reference.
+        parts = [with_restrictions({"quote": question}), *(task.get("parts") or [])]
+    return any(restricted(p.get(field, []), source) for p in parts)
 
 
 def check_inputs(task, question, refs, store):
@@ -103,6 +114,13 @@ def check_inputs(task, question, refs, store):
             for source in item.get("lineage") or [item["citation"]]:
                 if _prohibited(task, question, source, "forbidden_inputs"):
                     raise Gap("Источник запрещён для текущего расчёта")
+                if task.get("parts") and not any(
+                    matches_dimensions(source, part)
+                    and (not part.get("periods") or restricted(part["periods"], source))
+                    and guard_observation(part["quote"], source)
+                    for part in _subjects(task, question, source)
+                ):
+                    raise Gap("Источник вне текущего поручения")
 
 
 def check_answer(task, parts, facts) -> None:

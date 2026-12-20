@@ -15,11 +15,13 @@ from finance_context_agent.v2.protocol import complete, decode, proposed_ids
 from finance_context_agent.v2.runtime import Arguments, Finish, canonical
 from finance_context_agent.v2.task import with_restrictions
 from finance_context_agent.v2.tools.period_scope import (
-    explicit_dates,
+    date_constraints,
     matches_date,
     matches_period,
     quarter_keys,
+    source_interval,
 )
+from finance_context_agent.v2.tools.question_scope import scoped_text
 
 _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
 
@@ -46,25 +48,32 @@ def assert_explicit_period(parts: Finish, facts: dict) -> None:
         # Literal period vetos are for numerical answers, not for an inventory/summary of periods.
         if not sources or not any(c.get("value") is not None for c in sources):
             continue
-        stated = with_restrictions({"quote": part.quote})
+        text = part.quote
+        for c in sources:
+            clean = scoped_text(text, c)
+            if clean is not None:
+                text = clean
+        stated = with_restrictions({"quote": text})
         exclusions = set()
         for field in ("forbidden_inputs", "excluded_outputs"):
             exclusions.update(
                 set(stated.get(field, []))
                 & set.intersection(*(set(f.get("coverage", {}).get(field, [])) for f in records))
             )
-        requested = quarter_keys(part.quote) - exclusions
+        requested = quarter_keys(text) - exclusions
         periods = [str(c.get("period_id") or "") for c in sources]
         actual = set().union(*(quarter_keys(p) for p in periods))
         if any(not any(matches_period(key, c) for c in sources) for key in requested - actual):
             raise ValueError("explicit_quarter_not_supported")
-        years = set(_YEAR.findall(part.quote)) - exclusions
-        if any(
-            not any(matches_date(key, c) for c in sources)
-            for key in explicit_dates(part.quote) - exclusions
-        ):
+        spans, dates = date_constraints(text)
+        if spans - {source_interval(c) for c in sources}:
+            raise ValueError("explicit_interval_not_supported")
+        years = set(_YEAR.findall(text)) - exclusions
+        if any(not any(matches_date(key, c) for c in sources) for key in dates - exclusions):
             raise ValueError("explicit_date_not_supported")
         source_years = set().union(*(set(_YEAR.findall(p)) for p in periods))
+        for start, end in spans:
+            source_years.update((start[:4], end[:4]))
         if years and not years.issubset(source_years):
             raise ValueError("explicit_year_not_supported")
 

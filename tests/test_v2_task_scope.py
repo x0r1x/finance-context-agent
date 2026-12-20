@@ -293,3 +293,98 @@ async def test_a_common_scenario_does_not_override_a_phase_conflict(reverse):
     refs = [r["observations"][0]["ref"] for r in result["data"]["rows"]]
     result = await tool(ctx, "compute", operation="ratio", refs=refs[::-1] if reverse else refs)
     assert result["status"] == "invalid" and not result["facts"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Выручка с 01.07.2025 по 30.09.2025.",
+        "Show revenue from 2025-07-01 to 2025-09-30.",
+    ],
+)
+@pytest.mark.parametrize("wrong", [True, False])
+async def test_two_boundaries_require_one_witness_at_read_and_finish(wire, question, wrong):
+    parser = parser_for([item("M37", 170), item("T37", 520, "2025-01-01", "ytd")])
+    interval = {"start_date": "2025-01-01" if wrong else "2025-07-01", "end_date": ISO}
+    args = dict(rows=[ROW], periods=[Q], task=[dict(quote=question, interval=interval)])
+
+    def finish(messages):
+        result = json.loads(messages[-1]["content"])
+        assert bool(result["fact_refs"]) == (not wrong)
+        part = dict(quote=question, refs=result["fact_refs"], missing=wrong)
+        return action(wire, "finish", {"parts": [part]}, "done")
+
+    app = application(parser, [action(wire, "read_table", args, "read"), finish], wire)
+    result = (await chat(app, question, job="b1")).json()
+    assert result["satisfactory"] == (not wrong)
+    assert [c["cell"] for c in result["citations"]] == ([] if wrong else ["M37"])
+
+
+@pytest.mark.parametrize("structured", [False, True])
+@pytest.mark.parametrize(
+    "hints", [{"axis_id": "ytd"}, {"interval": {"start_date": "2025-01-01", "end_date": ISO}}]
+)
+async def test_action_hint_does_not_break_a_tie_between_ytd_and_quarter(hints, structured):
+    question = "Выручка за 2025Q3."
+    parser = parser_for([item("M37", 170), item("T37", 520, "2025-01-01", "ytd")])
+    task = [dict(quote=question, periods=[Q])] if structured else None
+    r = await tool(
+        context(parser, question), "read_table", rows=[dict(ROW, **hints)], periods=[Q], task=task
+    )
+    assert r["status"] == "ambiguous" and not r["facts"]
+
+
+@pytest.mark.parametrize("blank", [True, False])
+async def test_sheet_selection_needs_a_sheet_reference_and_all_published_names(blank):
+    title = "План" if blank else "Выручка"
+    q = "Выручка на листе План 2 за 2025Q3." if blank else "Выручка за 2025Q3."
+    parser = parser_for([item("E11", 180)])
+    parser.get_summary = AsyncMock(return_value=({"sheets": [title, "План 2"]}, "summary-A"))
+    parser.rows[0]["sheet"] = parser.obs[0]["source"]["sheet"] = title
+    if not blank:
+        parser.rows.append(dict(parser.rows[0], sheet="План 2", row_key="other"))
+    result = await tool(
+        context(parser, q),
+        "read_table",
+        rows=[dict(ROW, sheet=title)],
+        periods=[ISO],
+        task=[dict(quote=q)],
+    )
+    assert not parser.lookups and not result["facts"]
+
+
+@pytest.mark.parametrize("bad", ["phase", "sheet", "label", "clarification", None])
+async def test_reuse_previous_derived_witness_under_current_subject(bad):
+    ctx = context(parser_for([item("B9", 92)]), "Покажи выручку.")
+    read = await tool(ctx, "read_table", rows=[ROW], periods=[Q])
+    ref = read["data"]["rows"][0]["observations"][0]["ref"]
+    calc = await tool(ctx, "compute", operation="absolute", refs=[ref])
+    task = dict(quote="Модуль выручки.", label=ROW["label"])
+    if bad and bad != "clarification":
+        task[bad] = "actual" if bad == "phase" else "Другой"
+    ctx.task = {"parts": [task]}
+    ctx.question = task["quote"]
+    if bad == "clarification":
+        ctx.task["parent"] = "prior"
+        ctx.question = "Не используй 2025Q3."
+    for key in (ref, calc["data"]["ref"]):
+        result = await tool(
+            ctx, "compute_batch", calculations=[dict(operation="absolute", refs=[key])]
+        )
+        assert bool(result["facts"]) == (bad is None)
+
+
+def test_separate_as_of_dates_and_literal_titles_are_not_a_range():
+    from finance_context_agent.v2.runtime import Finish
+    from finance_context_agent.v2.verify import assert_explicit_period
+
+    question = "«План 2024-01-01» на листе «2022Q3» на 01.07.2025 и 30.09.2025."
+    request = Finish(parts=[dict(quote=question, refs=["f"])])
+    sources = [
+        dict(sheet="2022Q3", label="План 2024-01-01", period_id=p, value="20")
+        for p in ["2025-07-01", ISO]
+    ]
+    assert_explicit_period(request, {"f": {"citations": sources}})
+    with pytest.raises(ValueError, match="explicit_date_not_supported"):
+        assert_explicit_period(request, {"f": {"citations": sources[1:]}})

@@ -61,6 +61,24 @@ def explicit_dates(text: str) -> set[str]:
     return dates
 
 
+_DATE = r"(?<!\d)(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})(?!\d)"
+_RANGE = re.compile(rf"\b(?:с|со|from)\s+({_DATE})\s+(?:по|до|to|through)\s+({_DATE})", re.I)
+
+
+def date_constraints(text: str) -> tuple[set[tuple[str, str]], set[str]]:
+    """A stated interval needs one witness. Two standalone dates can have two witnesses."""
+    spans = {
+        (explicit_dates(start).pop(), explicit_dates(end).pop())
+        for start, end in _RANGE.findall(text)
+    }
+    return spans, explicit_dates(_RANGE.sub(" ", text))
+
+
+def source_interval(source):
+    timeline = source.get("timeline") or {}
+    return timeline.get("start_date"), timeline.get("end_date")
+
+
 def quarter_keys(text: str) -> set[str]:
     keys = {
         f"{y}Q{q}"

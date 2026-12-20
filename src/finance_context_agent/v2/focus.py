@@ -40,9 +40,21 @@ def previous_focus(memory, job):
 def main_series(memory, selected):
     """A one-cell detail or a formula lookup leaves the confirmed series intact."""
     previous = memory.get("main_series", [])
-    current = {
-        canonical(f["coverage"]): f["coverage"] for f in selected if f.get("coverage")
-    }
+    current = {}
+    for fact in selected:
+        if coverage := fact.get("coverage"):
+            scope = current.setdefault(canonical(coverage), {**coverage, "points": []})
+            for c in fact.get("citations", []):
+                # Only selected witnesses. The same point may be requested by
+                # another calendar alias or with fewer redundant qualifiers.
+                point = {
+                    k: c[k]
+                    for k in ("period_id", "cell", "phase", "scenario", "report", "perimeter")
+                    if k in c
+                }
+                point["axis_id"] = (c.get("timeline") or {}).get("axis_id")
+                if point not in scope["points"]:
+                    scope["points"].append(point)
     scopes = list(current.values())
     if not scopes:
         return previous
@@ -51,8 +63,8 @@ def main_series(memory, selected):
         if any(
             old["row_key"] == point["row_key"]
             and old["snapshot"] == point["snapshot"]
-            and old["dimensions"] == point["dimensions"]
-            and point["expected"][0] in old["expected"]
+            and point["points"]
+            and all(p in old.get("points", []) for p in point["points"])
             for old in previous
         ):
             return previous

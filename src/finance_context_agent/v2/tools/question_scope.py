@@ -6,11 +6,12 @@ import re
 
 from .data_contract import Gap, dec, norm, phase_and_scenario, show
 from .period_scope import (
-    explicit_dates,
+    date_constraints,
     matches_date,
     matches_period,
     quarter_keys,
     requested_basis,
+    source_interval,
     verified_bases,
 )
 
@@ -32,12 +33,26 @@ _SCENES = {
 }
 
 
-def scoped_text(question: str, row: dict, catalog=()) -> str | None:
+def names_sheet(question, sheet):
+    text = norm(question)
+    return bool(
+        re.search(
+            rf"\b(?:листе|лист|вкладке|sheet|worksheet|tab)\s+{re.escape(norm(sheet))}(?!\w)", text
+        )
+        or any(
+            norm(next(g for g in hit.groups() if g)).rstrip(".,") == norm(sheet)
+            for hit in _SHEET.finditer(text)
+        )
+    )
+
+
+def scoped_text(question: str, row: dict, catalog=(), sheets=()) -> str | None:
     """Check explicit sheet names and keep them out of dimension recognition."""
     text = norm(question)
     sheet = norm(row.get("sheet"))
     if sheet:
         titles = {norm(r.get("sheet")) for r in catalog or []}
+        titles.update(norm(name) for name in sheets if isinstance(name, str))
         for marker in re.finditer(r"\b(?:листе|лист|вкладке|sheet|worksheet|tab)\s+", text):
             tail = text[marker.end() :]
             matches = [
@@ -66,7 +81,9 @@ def guard_observation(question: str, citation: dict) -> bool:
     if text is None:
         return False
     quarters = quarter_keys(text)
-    dates = explicit_dates(text)
+    spans, dates = date_constraints(text)
+    if spans and not dates and source_interval(citation) not in spans:
+        return False
     if re.search(r"\b(?:19|20)\d{2}\b", text) and not re.search(
         r"(?:19|20)\d{2}", str(citation.get("period_id") or "")
     ):
@@ -114,6 +131,8 @@ def guard_observation(question: str, citation: dict) -> bool:
     for pattern, variants in (
         (r"\b(?:консолидированн\w*|consolidated|по группе)\b", {"group", "группа", "consolidated"}),
         (r"\b(?:по заводу|for the plant)\b", {"завод", "plant"}),
+        (r"\b(?:по филиалу|for the branch)\b", {"филиал", "branch"}),
+        (r"\b(?:по проекту|for the project)\b", {"проект", "project"}),
         (r"\b(?:отдельн\w+ отчетност\w*|standalone accounts)\b", {"standalone", "отдельная"}),
     ):
         if re.search(pattern, text) and norm(citation.get("perimeter")) not in variants:

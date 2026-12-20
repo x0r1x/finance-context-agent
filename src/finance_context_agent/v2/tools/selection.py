@@ -6,7 +6,7 @@ import re
 
 from .data_contract import Gap, norm, phase_and_scenario
 from .period_scope import requested_basis, verified_bases
-from .question_scope import guard_observation, scoped_text
+from .question_scope import guard_observation, names_sheet, scoped_text
 
 
 def local_question(question, row, catalog):
@@ -49,14 +49,14 @@ def resolve_reply(task, question, row, catalog):
     return task
 
 
-def check_subject(part, row, catalog, structured=False):
-    text = scoped_text(part["quote"], {"sheet": row["sheet"]}, catalog)
+def check_subject(part, row, catalog, structured=False, sheets=()):
+    text = scoped_text(part["quote"], {"sheet": row["sheet"]}, catalog, sheets)
     if text is None:
         raise Gap("Выбран другой лист", "missing")
     if (
         structured
         and row.get("uniqueness", {}).get("book") is False
-        and not _mentioned(norm(part["quote"]), norm(row["sheet"]))
+        and not names_sheet(part["quote"], row["sheet"])
     ):
         raise Gap("Для одноимённых строк нужен подтверждённый источник", "ambiguous")
     # Only a unique literal catalog match can establish an unstructured subject.
@@ -100,29 +100,30 @@ def axis_matches(obs, axes):
     return True
 
 
-def consistent(obs, row, args, part, axes):
-    if not axis_matches(obs, axes):
-        return False
+def matches_dimensions(obs, request):
     actual = phase_and_scenario(obs)
     if "conflicting" in actual:
         return False
-    for request in (part, args.model_dump()):
-        if any(
-            (obs.get("timeline") or {}).get(k) != value
-            for k, value in (request.get("interval") or {}).items()
-        ):
-            return False
-        for observed, wanted in zip(actual, phase_and_scenario(request), strict=True):
-            if wanted and observed != wanted:
-                return False
-        for key in ("perimeter", "report"):
-            if request.get(key) and norm(request[key]) != norm(obs.get(key)):
-                return False
-    source = {**obs, "sheet": row["sheet"]}
-    basis = part.get("basis")
-    if basis and basis not in verified_bases(obs):
+    if any(
+        (obs.get("timeline") or {}).get(k) != value
+        for k, value in (request.get("interval") or {}).items()
+    ):
         return False
-    return guard_observation(part["quote"], source)
+    for observed, wanted in zip(actual, phase_and_scenario(request), strict=True):
+        if wanted and observed != wanted:
+            return False
+    for key in ("perimeter", "report"):
+        if request.get(key) and norm(request[key]) != norm(obs.get(key)):
+            return False
+    return not request.get("basis") or request["basis"] in verified_bases(obs)
+
+
+def consistent(obs, row, part, axes):
+    return (
+        axis_matches(obs, axes)
+        and matches_dimensions(obs, part)
+        and guard_observation(part["quote"], {**obs, "sheet": row["sheet"]})
+    )
 
 
 def read_basis(part, row, args, structured):
