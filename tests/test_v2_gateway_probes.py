@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 
 import httpx
 import pytest
@@ -50,7 +51,7 @@ def gateway(wire, case):
         if result["status"] == "ambiguous":
             return response(
                 "clarify",
-                {"question": "На листе Баланс или Долг?", "slot": "sheet"},
+                {"question": "На листе Баланс или Финансирование?", "slot": "sheet"},
                 wire,
                 "ask",
             )
@@ -144,7 +145,7 @@ class Probe:
             rows = result["data"]["rows"]
             assert len(rows) == 2 and all(r["label"] == "Долг" for r in rows)
             self.choices = {r["sheet"] for r in rows}
-            assert self.choices == {"Баланс", "Долг"}
+            assert self.choices == {"Баланс", "Финансирование"}
             assert all(not r["selectable"] and r["axes"] for r in rows)
         if result["status"] == "ok" and "rows" in result["data"]:
             self.ref = result["data"]["rows"][0]["ref"]
@@ -153,12 +154,17 @@ class Probe:
 async def exercise(model, wire, case):
     # Only synthetic book data and read-only tools. No external parser or FAS.
     class TwoSheets(Parser):
+        async def get_summary(self, job):
+            return {"sheets": [r["sheet"] for r in self.rows]}, self.etag
+
         async def get_axes(self, job):
             data, version = await super().get_axes(job)
-            data["axes"].append({**data["axes"][0], "id": "debt", "sheet": "Долг"})
+            data["axes"].append({**data["axes"][0], "id": "debt", "sheet": self.rows[0]["sheet"]})
             return data, version
 
     parser = TwoSheets()
+    # A mention of the row label must not count as a choice of sheet.
+    parser.rows[0]["sheet"] = "Финансирование"
     parser.rows[0]["axis_ids"] = ["debt"]
     parser.obs = [point()]
     probe = Probe(model, wire, case)
@@ -190,7 +196,9 @@ async def exercise(model, wire, case):
         assert probe.actions == ["find_rows", "clarify"]
         assert answer["awaiting_user"] and not answer["satisfactory"] and not answer["citations"]
         question = answer["choices"][0]["message"]["content"].casefold()
-        assert probe.choices and all(sheet.casefold() in question for sheet in probe.choices)
+        assert probe.choices and all(
+            re.search(rf"\b{re.escape(sheet.casefold())}\b", question) for sheet in probe.choices
+        )
         assert parser.lookups == 0
     else:
         assert probe.actions == (
