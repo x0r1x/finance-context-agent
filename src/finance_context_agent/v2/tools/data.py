@@ -32,8 +32,15 @@ from .data_contract import (
     scene,
     source_label,
 )
-from .period_scope import matches_period, quarter_keys, verified_bases
-from .question_scope import requested_money_display, scoped_text, waived_keys
+from .period_scope import matches_period, quarter_keys, split_restrictions, verified_bases
+from .question_scope import (
+    names_sheet,
+    requested_money_display,
+    scoped_text,
+    waived_keys,
+    without_titles,
+)
+from .row_search import probe_perimeter, qualifier_conflict, rank_candidate, requested_perimeters
 from .scoped_compute import ScopedCompute, calculate_scoped, save_scope
 from .selection import (
     check_subject,
@@ -144,6 +151,10 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
         if prior and prior.get("identity") != ident:
             raise Gap("Книга или версия предыдущего выбора изменилась", "unavailable")
         st = copy.deepcopy(prior) if prior else {"identity": ident, "rows": {}, "obs": {}}
+        if isinstance(model, (Overview, Find, ReadTable)) or isinstance(model, Read) and question:
+            catalog = await turn_rows(ctx, ident)
+        else:
+            catalog = None
         if isinstance(model, (Compute, ComputeBatch, CellKind, Formula)):
             if isinstance(model, (CellKind, Formula)):
                 checks = [([model.observation_ref], False)]
@@ -159,7 +170,7 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
             )
             split_question = st.get("split_question_turn") == task["turn"]
             catalog = (
-                await ctx.parser.list_rows(job)
+                await turn_rows(ctx, ident)
                 if prior_input
                 or split_question
                 or (question and not task.get("parts") and len(st["rows"]) > 1)
@@ -170,20 +181,46 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
                     task, question, refs, st, catalog, summary.get("sheets") or (), comparator
                 )
         if isinstance(model, Overview):
-            result = await _overview(ctx.parser, job, snap, model, summary, axes)
+            result = await _overview(ctx.parser, job, snap, model, summary, axes, catalog)
         elif isinstance(model, Find):
-            result = await _find(ctx.parser, job, snap, model, st, axes)
+            result = await _find(ctx.parser, job, snap, model, st, axes, question, task, catalog)
         elif isinstance(model, Read):
             result = await _read(
-                ctx.parser, job, snap, model, st, axes, question, task, summary, scoped=scoped
+                ctx.parser,
+                job,
+                snap,
+                model,
+                st,
+                axes,
+                question,
+                task,
+                summary,
+                catalog,
+                scoped=scoped,
             )
         elif isinstance(model, ReadTable):
             result = await _table(
-                ctx.parser, job, snap, model, st, axes, question, task, summary, scoped=scoped
+                ctx.parser,
+                job,
+                snap,
+                model,
+                st,
+                axes,
+                question,
+                task,
+                summary,
+                catalog,
+                scoped=scoped,
             )
         elif isinstance(model, ScopedCompute):
             result = calculate_scoped(
-                model, st, job, snap, question, task, await turn_rows(ctx, ident),
+                model,
+                st,
+                job,
+                snap,
+                question,
+                task,
+                await turn_rows(ctx, ident),
                 summary.get("sheets") or (),
             )
         elif isinstance(model, ComputeBatch):
@@ -244,10 +281,9 @@ def _path(row):
     return [str(s) for s in row.get("label_path") or [] if isinstance(s, str) and s.strip()]
 
 
-async def _overview(parser, job, snap, args, summary, axes):
+async def _overview(parser, job, snap, args, summary, axes, rows):
     from .overview import describe
 
-    rows = await parser.list_rows(job)
     sections = {}
     probes = {}
     linked = {}
@@ -304,24 +340,6 @@ async def _overview(parser, job, snap, args, summary, axes):
     )
 
 
-def _matches(row, queries):
-    folded = norm(row["label"])
-    tokens = set(re.findall(r"\w+", folded))
-    best = 0
-    for q in queries:
-        q = norm(q)
-        if not q:
-            continue
-        qt = set(re.findall(r"\w+", q))
-        if folded == q:
-            best = max(best, 3)
-        elif qt and qt <= tokens:
-            best = max(best, 2)
-        elif len(q) >= 3 and q in folded:
-            best = max(best, 1)
-    return best
-
-
 def _axes(row, axes):
     return [
         a
@@ -331,15 +349,33 @@ def _axes(row, axes):
     ]
 
 
-async def _find(parser, job, snap, args, st, axes):
-    catalog = await parser.list_rows(job)
+def _sheet_chosen(question, sheet, task):
+    return names_sheet(question, sheet) or (
+        task.get("parent")
+        and task.get("slot") == "sheet"
+        and norm(question).strip(' .!?«»"“”') == norm(sheet)
+    )
+
+
+async def _find(parser, job, snap, args, st, axes, question, task, catalog):
     ranked = []
-    for row in _rows(catalog, args.sheet):
+    text = without_titles(question or args.query)
+    wanted = requested_perimeters(text)
+    # Probe all competitors, even when a planner guessed one sheet or section.
+    narrow = (
+        not question or not wanted or (args.sheet and _sheet_chosen(question, args.sheet, task))
+    )
+    queries = [args.query, *args.alternatives]
+    for row in _rows(catalog, args.sheet if narrow else None):
         if row.get("kind") == "abstract" or (
-            args.section and norm(args.section) not in [norm(s) for s in _path(row)]
+            narrow and args.section and norm(args.section) not in [norm(s) for s in _path(row)]
         ):
             continue
-        rank = _matches(row, [args.query, *args.alternatives])
+        rank = rank_candidate(row, queries)
+        if rank and (
+            qualifier_conflict(text, row["label"]) or qualifier_conflict(args.query, row["label"])
+        ):
+            rank = 1
         if rank:
             ranked.append((rank, row))
     if not ranked:
@@ -352,9 +388,42 @@ async def _find(parser, job, snap, args, st, axes):
             pair[1]["row_key"],
         )
     )
-    ambiguous = ranked[0][0] < 2 or (len(ranked) > 1 and ranked[1][0] == ranked[0][0])
+    # A full label may still represent multiple reports or legal entities.
+    exact = [r for rank, r in ranked if rank == 3]
+    confirmed = {}
+    selected = None
+    if wanted:
+        # Do not fetch unrestricted observations when some inputs are forbidden.
+        _, limits = split_restrictions(text)
+        restricted_inputs = limits.get("forbidden_inputs") or any(
+            p.get("forbidden_inputs") for p in task.get("parts", [])
+        )
+        if (
+            len(wanted) == 1
+            and "unsupported" not in wanted
+            and len(exact) <= 6
+            and not restricted_inputs
+        ):
+            for candidate in exact:
+                confirmed[candidate["row_key"]] = await probe_perimeter(
+                    parser, job, candidate, _scope
+                )
+            matches = [r for r in exact if confirmed[r["row_key"]] in wanted]
+            if len(matches) == 1 and all(confirmed.values()):
+                selected = matches[0]
+    elif len(exact) == 1:
+        selected = exact[0]
+    uniqueness = _row_uniqueness(catalog, selected) if selected else {}
+    if selected and task.get("question") and not uniqueness["book"]:
+        # Tool hints cannot stand in for the analyst's choice of a duplicate.
+        if not wanted and not (
+            uniqueness["sheet"] and _sheet_chosen(question, selected["sheet"], task)
+        ):
+            selected = None
+    ambiguous = selected is None
+    ranked.sort(key=lambda pair: pair[1] is not selected)
     result = []
-    for score, row in islice(ranked, args.limit):
+    for _, row in islice(ranked, args.limit):
         data = {k: row.get(k) for k in ("row_key", "label", "sheet", "axis_ids", "label_path")}
         ref = make_ref(
             "row",
@@ -369,7 +438,8 @@ async def _find(parser, job, snap, args, st, axes):
             },
         )
         # All unresolved candidates are discovery only. The model must refine (sheet/section/label).
-        allowed = not ambiguous and score >= 2 and score == ranked[0][0]
+        allowed = row is selected
+        perimeter = confirmed.get(row["row_key"])
         _store(
             st["rows"],
             _MAX_ROWS_STORED,
@@ -377,7 +447,8 @@ async def _find(parser, job, snap, args, st, axes):
             {
                 **data,
                 "selectable": allowed,
-                "uniqueness": _row_uniqueness(catalog, row) if allowed else {},
+                "uniqueness": uniqueness if allowed else {},
+                **({"confirmed_perimeter": perimeter} if allowed and perimeter else {}),
             },
         )
         row_axes = _axes(row, axes)
@@ -388,6 +459,7 @@ async def _find(parser, job, snap, args, st, axes):
                 "sheet": row["sheet"],
                 "section": _path(row),
                 "selectable": allowed,
+                **({"perimeter": perimeter} if perimeter else {}),
                 "axes": [
                     {
                         "id": a["id"],
@@ -399,14 +471,17 @@ async def _find(parser, job, snap, args, st, axes):
                 ],
             }
         )
+    reason = "Уточните подпись, лист или раздел"
+    if wanted and exact:
+        reason = "Не подтверждён единственный источник для запрошенного периметра"
     return reply(
         "ambiguous" if ambiguous else "ok",
         {"rows": result, "total": len(ranked), "truncated": len(result) < len(ranked)},
-        missing=["Уточните подпись, лист или раздел"] if ambiguous else [],
+        missing=[reason] if ambiguous else [],
     )
 
 
-def _scope(obs, row, args):
+def _scope(obs, row, args=None):
     src = obs.get("source") or {}
     if obs.get("row_key") != row["row_key"] or norm(src.get("sheet")) != norm(row["sheet"]):
         return False
@@ -418,9 +493,13 @@ def _scope(obs, row, args):
     axis = timeline.get("axis_id")
     if row.get("axis_ids") and axis not in row["axis_ids"]:
         return False
-    if args.axis_id and args.axis_id != axis:
+    if args and args.axis_id and args.axis_id != axis:
         return False
-    if args.currency and norm(args.currency) != norm((obs.get("unit") or {}).get("currency")):
+    if (
+        args
+        and args.currency
+        and norm(args.currency) != norm((obs.get("unit") or {}).get("currency"))
+    ):
         return False
     return True
 
@@ -433,8 +512,6 @@ async def _read(
         raise Gap("Инструмент принимает только ранее выданную строку")
     if not row["selectable"]:
         raise Gap("Строка не была однозначно выбрана", "ambiguous")
-    if catalog is None and question:
-        catalog = await parser.list_rows(job)
     task = resolve_reply(task, question, row, catalog or [])
     index, part = subject_for(task, args, row, question, catalog or [])
     structured = bool(task.get("parts"))
@@ -727,12 +804,13 @@ async def _formula(parser, job, snap, args, st):
     )
 
 
-async def _table(parser, job, snap, args, st, axes, question, task, summary, *, scoped=False):
+async def _table(
+    parser, job, snap, args, st, axes, question, task, summary, catalog, *, scoped=False
+):
     if len(args.rows) * len(args.periods) > 24:
         raise Gap("Слишком много пар строка × период")
     if len(set(map(norm, args.periods))) != len(args.periods):
         raise Gap("Периоды в таблице должны быть уникальны")
-    catalog = await parser.list_rows(job)
     groups, facts, gaps = [], [], []
     for query in args.rows:
         matches = [

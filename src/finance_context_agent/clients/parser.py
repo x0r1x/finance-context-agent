@@ -211,15 +211,19 @@ class ParserClient:
         )
         return body
 
-    async def list_rows(self, job_id: str) -> list[dict[str, Any]]:
+    async def list_rows(
+        self, job_id: str, *, expected_etag: str | None = None
+    ) -> list[dict[str, Any]]:
         """Every labeled catalog row, under one timeout for all pages."""
         try:
             async with asyncio.timeout(self._timeout):
-                return await self._list_rows(job_id)
+                return await self._list_rows(job_id, expected_etag)
         except (TimeoutError, httpx.TimeoutException):
             raise ParserError(504, "catalog_timeout") from None
 
-    async def _list_rows(self, job_id: str) -> list[dict[str, Any]]:
+    async def _list_rows(
+        self, job_id: str, expected_etag: str | None
+    ) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         offset = 0
         expected_total: int | None = None
@@ -233,7 +237,23 @@ class ParserClient:
             page = body.get("rows")
             if not isinstance(page, list):
                 raise ParserError(502, "bad_catalog")
+            # catalog-2 paginates by offset and uses one ETag for the publication.
+            # A short page alone cannot prove the absence of further candidates.
+            if expected_etag is not None and (
+                _etag != expected_etag
+                or type(body.get("total")) is not int
+                or body.get("offset", offset) != offset
+                or body.get("truncated") and offset + len(page) >= body["total"]
+            ):
+                raise ParserError(502, "bad_catalog")
             for row in page:
+                if expected_etag is not None and (
+                    not isinstance(row, dict)
+                    or not isinstance(row.get("label"), str)
+                    or not row.get("row_key")
+                    or not row.get("sheet")
+                ):
+                    raise ParserError(502, "bad_catalog")
                 if not isinstance(row, dict):
                     continue
                 label = str(row.get("label") or "").strip()

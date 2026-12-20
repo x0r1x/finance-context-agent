@@ -7,6 +7,7 @@ import re
 from .data_contract import Gap, norm, phase_and_scenario
 from .period_scope import requested_basis, verified_bases
 from .question_scope import guard_observation, names_sheet, scoped_text
+from .row_search import qualifier_conflict, requested_perimeters
 
 
 def local_question(question, row, catalog):
@@ -53,10 +54,13 @@ def check_subject(part, row, catalog, structured=False, sheets=()):
     text = scoped_text(part["quote"], {"sheet": row["sheet"]}, catalog, sheets)
     if text is None:
         raise Gap("Выбран другой лист", "missing")
+    if qualifier_conflict(text, row.get("label")):
+        raise Gap("Подпись противоречит условию вопроса", "missing")
     if (
         structured
         and row.get("uniqueness", {}).get("book") is False
         and not names_sheet(part["quote"], row["sheet"])
+        and requested_perimeters(text) != {row.get("confirmed_perimeter")}
     ):
         raise Gap("Для одноимённых строк нужен подтверждённый источник", "ambiguous")
     # Only a unique literal catalog match can establish an unstructured subject.

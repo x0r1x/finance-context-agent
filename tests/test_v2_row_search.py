@@ -1,0 +1,195 @@
+"""Full-catalogue selection and bounded, versioned reuse at the HTTP boundary."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from finance_context_agent.clients.parser import ParserClient
+from finance_context_agent.v2.tools.catalog_cache import catalog_turn
+from tests.test_v2_data import point, tool
+
+RU = "EBITDA без субсидий"
+EN = "EBITDA excluding subsidies"
+
+
+def row(key, title, sheet, **extra):
+    return dict(row_key=key, label=title, sheet=sheet, axis_ids=[key], **extra)
+
+
+class Pages:
+    def __init__(self, label=RU):
+        self.rows = [
+            row("first", label, "A"),
+            row("other", "EBITDA с субсидиями", "B", label_path=["Блок №7"]),
+            row("last", label, "Я"),
+        ]
+        self.roles = {"first": "plant", "other": "group", "last": "group"}
+        self.tags = {"summary": "S1", "catalog": "C1"}
+        self.fault = None
+        self.calls = Counter()
+
+    def __call__(self, request):
+        name = request.url.path.split("/")[-1]
+        params = request.url.params
+        tag = self.tags.get(name, "obs")
+        self.calls[name if name != "catalog" or "offset" in params else "axes"] += 1
+        if name == "summary":
+            body = {"sheets": [r["sheet"] for r in self.rows]}
+        elif name == "catalog":
+            offset = int(params.get("offset", 0))
+            axes = [
+                dict(id=r["row_key"], sheet=r["sheet"], periods=[dict(period_key="2025")])
+                for r in self.rows
+            ]
+            body = dict(
+                axes=axes, offset=offset, total=len(self.rows), rows=self.rows[offset : offset + 1]
+            )
+            if offset and self.fault == "etag":
+                tag = "different"
+            if offset and self.fault == "offset":
+                body["offset"] = 0
+            if offset and self.fault == "empty":
+                body["rows"] = []
+            if self.fault == "no_total":
+                body.pop("total")
+            if self.fault == "short":
+                body.update(total=1, truncated=True)
+        else:
+            assert name == "observations"
+            key = params["row_key"]
+            r = next(r for r in self.rows if r["row_key"] == key)
+            obs = point("2025", value="81") | {
+                "source": {"sheet": r["sheet"], "cell": "M93" if key == "last" else "H43"},
+                "label": r["label"],
+                "row_key": key,
+                "timeline": {"axis_id": key},
+                "perimeter": self.roles[key],
+            }
+            if self.fault == "other_axis" and key == "first":
+                obs["timeline"]["axis_id"] = "last"
+            body = dict(observations=[obs], truncated=self.fault == "truncated")
+        return httpx.Response(200, json=body, headers={"ETag": tag})
+
+
+@asynccontextmanager
+async def session(pages, question):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(pages)) as client:
+        yield SimpleNamespace(
+            parser=ParserClient("http://synthetic", client=client),
+            registry=SimpleNamespace(jobs=AsyncMock(return_value=["book"])),
+            client="local",
+            user_id="me",
+            job_id="book",
+            thread_id="chat",
+            turn_id="turn",
+            state={},
+            question=question,
+        )
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("label, suffix", [(RU, "по группе"), (EN, "for the group")])
+async def test_confirmed_source_not_first_or_highest_value(reverse, label, suffix):
+    pages = Pages(label)
+    if reverse:
+        pages.rows.reverse()
+    question = f"{label} {suffix}"
+    async with session(pages, question) as ctx:
+        with catalog_turn():
+            found = await tool(ctx, "find_rows", query=question, alternatives=["EBITDA"], limit=1)
+            assert found["status"] == "ok" and found["data"]["truncated"]
+            (selected,) = found["data"]["rows"]
+            assert selected["sheet"] == "Я" and selected["selectable"]
+            assert not found["facts"] and "M93" not in str(found)
+            out = await tool(ctx, "read_series", row_ref=selected["ref"], periods=["2025"])
+            assert out["status"] == "ok"
+            (source,) = out["facts"][0]["citations"]
+            assert (source["cell"], source["label"], source["value"]) == ("M93", label, "81")
+            assert pages.calls == {"catalog": 3, "axes": 4, "summary": 4, "observations": 3}
+            ctx.question = "А по заводу?"
+            ref = out["data"]["observations"][0]["ref"]
+            reused = await tool(ctx, "compute", operation="minimum", refs=[ref])
+            assert not reused["facts"]
+
+
+@pytest.mark.parametrize("fault", ["empty", "no_total", "short", "offset", "etag"])
+async def test_partial_publication_never_grants_or_caches_a_choice(fault):
+    pages = Pages()
+    pages.fault = fault
+    async with session(pages, RU) as ctx:
+        with catalog_turn():
+            bad = await tool(ctx, "find_rows", query=RU)
+            assert bad["status"] == "unavailable" and not ctx.state
+            pages.fault = None
+            found = await tool(ctx, "find_rows", query=RU, limit=1)
+            assert found["status"] == "ambiguous" and found["data"]["total"] == 2
+            assert not found["data"]["rows"][0]["selectable"]
+
+
+@pytest.mark.parametrize("fault", ["truncated", "other_axis", "unknown", "tie", "negated"])
+async def test_no_choice_by_title_value_or_incomplete_witness(fault):
+    pages = Pages()
+    pages.rows[-1]["sheet"] = "Группа"
+    pages.fault = fault
+    if fault in {"unknown", "tie"}:
+        pages.roles["first"] = None if fault == "unknown" else "group"
+    question = RU + (" не по группе" if fault == "negated" else " по группе")
+    async with session(pages, question) as ctx:
+        result = await tool(ctx, "find_rows", query=RU, limit=1)
+        assert result["status"] == "ambiguous" and not result["data"]["rows"][0]["selectable"]
+
+
+@pytest.mark.parametrize("query", ["EBITDA", "Блок №7", "other", "EBITDA с субсидиями"])
+async def test_weak_or_opposite_match_never_selectable(query):
+    pages = Pages()
+    pages.rows = [pages.rows[1]]
+    async with session(pages, RU) as ctx:
+        found = await tool(ctx, "find_rows", query=query)
+        assert found["status"] == "ambiguous"
+        (candidate,) = found["data"]["rows"]
+        assert not candidate["selectable"]
+        rejected = await tool(ctx, "read_series", row_ref=candidate["ref"], periods=["2025"])
+        assert not rejected["facts"]
+        rejected = await tool(
+            ctx,
+            "read_table",
+            rows=[dict(sheet="B", label=pages.rows[0]["label"])],
+            periods=["2025"],
+        )
+        assert not rejected["facts"] and not pages.calls["observations"]
+
+
+async def test_cache_is_scoped_to_authorization_turn_and_snapshot():
+    pages = Pages()
+    pages.rows = [pages.rows[-1]]
+    async with session(pages, RU) as ctx:
+
+        async def lookup():
+            return await tool(ctx, "find_rows", query=RU)
+
+        with catalog_turn():
+            await asyncio.gather(lookup(), lookup())
+            assert pages.calls["catalog"] == 1
+            ctx.registry.jobs.return_value = []
+            assert (await lookup())["status"] == "unavailable"
+            ctx.registry.jobs.return_value = ["book"]
+            for field in ["client", "user_id", "thread_id", "turn_id"]:
+                ctx.state = {}
+                setattr(ctx, field, "new")
+                assert (await lookup())["status"] == "ok"
+            for field in ["summary", "catalog"]:
+                pages.tags[field] += "2"
+                assert (await lookup())["status"] == "unavailable"
+                ctx.state = {}
+                assert (await lookup())["status"] == "ok"
+            assert pages.calls["catalog"] == 7
+        with catalog_turn():
+            assert (await lookup())["status"] == "ok"
+        assert pages.calls["catalog"] == 8

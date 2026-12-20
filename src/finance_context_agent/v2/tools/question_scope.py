@@ -15,6 +15,7 @@ from .period_scope import (
     split_restrictions,
     verified_bases,
 )
+from .row_search import observed_perimeter, requested_perimeters
 
 # Literal workbook references are separate from scenario predicates.
 
@@ -204,15 +205,9 @@ def guard_observation(question: str, citation: dict) -> bool:
         report = norm(citation.get("report"))
         if not report or report not in text:
             return False
-    for pattern, variants in (
-        (r"\b(?:консолидированн\w*|consolidated|по группе)\b", {"group", "группа", "consolidated"}),
-        (r"\b(?:по заводу|for the plant)\b", {"завод", "plant"}),
-        (r"\b(?:по филиалу|for the branch)\b", {"филиал", "branch"}),
-        (r"\b(?:по проекту|for the project)\b", {"проект", "project"}),
-        (r"\b(?:отдельн\w+ отчетност\w*|standalone accounts)\b", {"standalone", "отдельная"}),
-    ):
-        if re.search(pattern, text) and norm(citation.get("perimeter")) not in variants:
-            return False
+    wanted = requested_perimeters(text)
+    if wanted and wanted != {observed_perimeter(citation.get("perimeter"))}:
+        return False
     basis = requested_basis(text)
     return not basis or basis in verified_bases(citation)
 
