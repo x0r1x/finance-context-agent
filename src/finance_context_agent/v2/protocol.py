@@ -3,31 +3,131 @@
 from __future__ import annotations
 
 import json
+import math
+from collections.abc import Collection
 from typing import Any
 
+from finance_context_agent.clients.llm import OpenAIChat
 from finance_context_agent.v2.runtime import Finish, canonical
 
 
-def decode(response: dict, mode: str, seq: int) -> dict:
+def _unique(pairs: list[tuple[str, Any]]) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate_json_key")
+    return obj
+
+
+def _finite(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError("nonfinite_number")
+    return number
+
+
+def _object(raw: str | bytes) -> dict:
+    try:
+        obj = json.loads(
+            raw, object_pairs_hook=_unique, parse_constant=_finite, parse_float=_finite
+        )
+    except RecursionError as exc:
+        raise ValueError("json_too_deep") from exc
+    if not isinstance(obj, dict):
+        raise ValueError("expected_object")
+    return obj
+
+
+async def complete(model, *, messages: list[dict], tools: list[dict] | None = None) -> dict:
+    """Read the original message before legacy decoding can discard keys or invent IDs."""
+    if not isinstance(model, OpenAIChat):
+        # In-process models already return the normalized call format.
+        return await model.complete(messages=messages, tools=tools)
+    response = await model.completion_response(messages=messages, tools=tools)
+    choices = _object(response.content).get("choices")
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        raise ValueError("expected_one_choice")
+    choice = choices[0]
+    message = choice.get("message")
+    if choice.get("finish_reason") in ("length", "content_filter") or not isinstance(message, dict):
+        raise ValueError("incomplete_message")
+    if message.get("role", "assistant") != "assistant" or message.get("refusal"):
+        raise ValueError("unexpected_message")
+    if tools and not _single_call(message).get("function"):
+        raise ValueError("expected_function")
+    return message
+
+
+def _single_call(response: dict) -> dict:
+    calls = response.get("tool_calls")
+    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+        raise ValueError("expected_one_tool")
+    return calls[0]
+
+
+def _call_id(call: dict) -> str:
+    call_id = call.get("id")
+    if not isinstance(call_id, str) or len(call_id) > 200 or not call_id.strip():
+        raise ValueError("invalid_call_id")
+    call_id.encode()
+    return call_id
+
+
+def proposed_ids(response: dict) -> list[str]:
+    """Reserve a native ID even when its arguments fail validation on this turn."""
+    if not isinstance(response, dict) or not response.get("tool_calls"):
+        return []
+    return [_call_id(_single_call(response))]
+
+
+def _native(response: dict) -> tuple[str, str, dict]:
+    call = _single_call(response)
+    call_id = _call_id(call)
+    if response.get("content") not in (None, "") or call.get("error") is not None:
+        raise ValueError("ambiguous_tool_call")
+    if "function" in call:
+        fn = call["function"]
+        if (
+            call.get("type") != "function"
+            or "name" in call
+            or "arguments" in call
+            or not isinstance(fn, dict)
+        ):
+            raise ValueError("expected_function")
+        args = fn.get("arguments")
+        return call_id, fn.get("name"), _object(args) if isinstance(args, str) else args
+
+    # A normalized adapter may also provide the original argument string.
+    args = call.get("arguments")
+    if "raw" in call and canonical(_object(call["raw"])) != canonical(args):
+        raise ValueError("inconsistent_arguments")
+    return call_id, call.get("name"), args
+
+
+def decode(response: dict, mode: str, seq: int, *, seen_ids: Collection[str] = ()) -> dict:
+    if not isinstance(response, dict) or response.get("function_call") is not None:
+        raise ValueError("unexpected_message")
     if mode == "native":
-        calls = response.get("tool_calls") or []
-        if len(calls) != 1:
-            raise ValueError("expected_one_tool")
-        call = calls[0]
-        if call.get("error"):
-            raise ValueError("invalid_tool_arguments")
-        call_id, name, args = call.get("id"), call.get("name"), call.get("arguments")
-    else:
-        if response.get("tool_calls"):
+        call_id, name, args = _native(response)
+        if call_id in seen_ids:
+            raise ValueError("repeated_call_id")
+    elif mode == "json":
+        content = response.get("content")
+        if response.get("tool_calls") not in (None, []) or not isinstance(content, str):
             raise ValueError("unexpected_wire_format")
-        message = json.loads(response.get("content") or "")
-        if not isinstance(message, dict) or set(message) != {"name", "arguments"}:
+        message = _object(content)
+        if set(message) != {"name", "arguments"}:
             raise ValueError("expected_action_object")
         name, args, call_id = message["name"], message["arguments"], f"json-{seq}"
-    if not isinstance(name, str) or not isinstance(args, dict) or not isinstance(call_id, str):
+    else:
+        raise ValueError("unexpected_wire_format")
+    if not isinstance(name, str) or not name.strip() or not isinstance(args, dict):
         raise ValueError("invalid_action_shape")
-    if not 0 < len(call_id) <= 200 or len(name) > 80 or len(canonical(args)) > 16000:
+    encoded = canonical(args)
+    if len(name) > 80 or len(encoded) > 16000:
         raise ValueError("oversize_action")
+    # Reject unpaired surrogates before writing messages or a checkpoint.
+    name.encode()
+    encoded.encode()
     return {"id": call_id, "name": name, "args": args}
 
 

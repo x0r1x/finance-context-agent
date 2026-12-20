@@ -11,7 +11,7 @@ from typing import Literal
 from pydantic import Field
 
 from finance_context_agent.v2.focus import source_scope
-from finance_context_agent.v2.protocol import decode
+from finance_context_agent.v2.protocol import complete, decode, proposed_ids
 from finance_context_agent.v2.runtime import Arguments, Finish, canonical
 
 _QUARTER = re.compile(r"\b((?:19|20)\d{2})\s*[-/ ]?\s*[QКК]\s*([1-4])\b", re.I)
@@ -62,7 +62,17 @@ def assert_explicit_period(parts: Finish, facts: dict) -> None:
 
 
 async def check_meaning(
-    model, mode, question, clarification, parts, facts, seq, *, prior=(), preceding=None
+    model,
+    mode,
+    question,
+    clarification,
+    parts,
+    facts,
+    seq,
+    *,
+    prior=(),
+    preceding=None,
+    seen_ids: list[str] | None = None,
 ):
     if all(part.missing and not part.refs for part in parts.parts):
         return parts
@@ -116,8 +126,11 @@ async def check_meaning(
         {"role": "system", "content": prompt},
         {"role": "user", "content": canonical(payload)},
     ]
-    response = await model.complete(messages=messages, tools=[spec] if mode == "native" else None)
-    call = decode(response, mode, seq)
+    response = await complete(model, messages=messages, tools=[spec] if mode == "native" else None)
+    prior_ids = tuple(seen_ids or ())
+    if seen_ids is not None:
+        seen_ids.extend(proposed_ids(response))
+    call = decode(response, mode, seq, seen_ids=prior_ids)
     if call["name"] != "verify_answer":
         return None
     verdict = Verdict.model_validate(call["args"], strict=True)

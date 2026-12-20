@@ -88,6 +88,20 @@ class OpenAIChat:
         tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """One chat completion. ``tool_calls`` is empty when the model returned text."""
+        response = await self.completion_response(messages=messages, tools=tools)
+        message = _message(response.json())
+        return {
+            "content": _content_text(message.get("content")),
+            "tool_calls": _tool_calls(message.get("tool_calls")),
+        }
+
+    async def completion_response(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> httpx.Response:
+        """Leave the response intact for callers that enforce a strict wire protocol."""
         payload: dict[str, Any] = {
             "model": self._model,
             "temperature": self._temperature,
@@ -102,12 +116,8 @@ class OpenAIChat:
                 status=response.status_code,
                 body=self._gateway.response_body(response.text),
             )
-        message = _message(response.json())
         logger.info("llm post %s %s", self._url, self._model)
-        return {
-            "content": _content_text(message.get("content")),
-            "tool_calls": _tool_calls(message.get("tool_calls")),
-        }
+        return response
 
 
 def _message(payload: Any) -> dict[str, Any]:

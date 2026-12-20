@@ -25,7 +25,14 @@ from finance_context_agent.v2.clarification import (
 )
 from finance_context_agent.v2.focus import previous_focus, remember
 from finance_context_agent.v2.prompts import SYSTEM
-from finance_context_agent.v2.protocol import decode, exchange, finish_output, render
+from finance_context_agent.v2.protocol import (
+    complete,
+    decode,
+    exchange,
+    finish_output,
+    proposed_ids,
+    render,
+)
 from finance_context_agent.v2.runtime import Finish, ToolContext, canonical, configured_tools, token
 from finance_context_agent.v2.state import State
 from finance_context_agent.v2.tools.analysis import pending_profiles
@@ -92,6 +99,21 @@ def _end(code):
             "Ответ не проверен: сервис временно недоступен. Отсутствие данных не установлено."
         )
     return out
+
+
+def _prior_ids(s: State) -> list[str]:
+    # A checkpoint created before the ID ledger may resume in the middle of a turn.
+    if "call_ids" in s:
+        return list(s["call_ids"])
+    ids = [
+        c["id"]
+        for m in s.get("transcript", [])
+        for c in m.get("tool_calls", ())
+        if c.get("id")
+    ]
+    if s.get("call", {}).get("id"):
+        ids.append(s["call"]["id"])
+    return ids
 
 
 def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None, tools=None):
@@ -211,6 +233,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             "repairs": 0,
             "facts": {},
             "seen": [],
+            "call_ids": [],
             "transcript": messages,
             "draft": "",
             "gaps": [],
@@ -237,6 +260,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         return {"repairs": count, "transcript": history, "outcome": "agent"}
 
     async def agent(s: State, config: RunnableConfig):
+        if settings.v2_suspended:
+            return _end("engine_suspended")
         deferred = s.get("deferred_ask") or {}
         limit = (
             settings.v2_research_calls
@@ -263,12 +288,15 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                     ),
                 },
             ]
+        prior_ids = _prior_ids(s)
+        updated_ids = prior_ids
         try:
             async with asyncio.timeout_at(config["configurable"].get("v2_deadline")):
-                response = await model.complete(
-                    messages=messages, tools=visible if wire == "native" else None
+                response = await complete(
+                    model, messages=messages, tools=visible if wire == "native" else None
                 )
-            call = decode(response, wire, seq)
+            updated_ids = [*prior_ids, *proposed_ids(response)]
+            call = decode(response, wire, seq, seen_ids=prior_ids)
             if terminal and call["name"] != "finish":
                 result = resume_ask(deferred) if deferred else _end("finish_required")
                 return {**result, "budget": seq}
@@ -276,8 +304,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             return {**_end("gateway_unavailable"), "budget": seq}
         except (TypeError, KeyError, ValueError):
             result = resume_ask(deferred) if deferred else retry(s, "invalid_action")
-            return {**result, "budget": seq}
-        return {"budget": seq, "call": call, "outcome": "execute"}
+            return {**result, "budget": seq, "call_ids": updated_ids}
+        return {"budget": seq, "call": call, "call_ids": updated_ids, "outcome": "execute"}
 
     def result_fields(s, out, key, *, action=None):
         status = out.get("status")
@@ -391,6 +419,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         limit = settings.v2_research_calls if ctx.state.get("fas_v2") else settings.v2_model_calls
         if s["budget"] >= limit:
             return _end("model_budget")
+        ids = _prior_ids(s)
         try:
             async with asyncio.timeout_at(config["configurable"].get("v2_deadline")):
                 supported = await check_meaning(
@@ -403,6 +432,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                     s["budget"] + 1,
                     prior=previous_focus(ctx.state, ctx.job_id),
                     preceding=s.get("preceding_prompt"),
+                    seen_ids=ids,
                 )
         except _UPSTREAM:
             return {**_end("verification_unavailable"), "budget": s["budget"] + 1}
@@ -417,7 +447,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                     wire,
                 ),
             ]
-            return {**retry(s, "meaning_unverified", messages), "budget": s["budget"] + 1}
+            return {
+                **retry(s, "meaning_unverified", messages),
+                "budget": s["budget"] + 1,
+                "call_ids": ids,
+            }
         parts = supported
         final = render(parts, s["question"], s["facts"])
         memory = {

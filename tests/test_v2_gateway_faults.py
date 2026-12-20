@@ -16,10 +16,6 @@ from tests.test_v2_engine import Legacy, Lock, chat
 from tests.test_v2_gateway_probes import WIRES, response
 
 
-class UnexpectedExecution(AssertionError):
-    """The malformed request actually reached a data tool."""
-
-
 def raw_find(wire, arguments, call_id):
     if wire == "native":
         fn = {"name": "find_rows", "arguments": arguments}
@@ -76,7 +72,6 @@ async def test_invalid_gateway_turn_never_returns_evidence(wire, fault):
         assert 1 <= len(attempts) <= 3 and "v2:repair_limit" in gaps
 
 
-@pytest.mark.xfail(strict=True, raises=UnexpectedExecution, reason="Stage 1a: duplicate JSON keys")
 @pytest.mark.parametrize("wire", WIRES)
 async def test_duplicate_key_cannot_pick_another_sheet(wire):
     attempts = []
@@ -88,12 +83,10 @@ async def test_duplicate_key_cannot_pick_another_sheet(wire):
         raise httpx.ReadTimeout("stop after one proposal", request=request)
 
     gaps, discoveries, reads = await run_fault(handler, wire)
-    assert attempts and gaps and reads == 0
-    if discoveries:
-        raise UnexpectedExecution("A repeated sheet key reached the catalogue")
+    assert len(attempts) == 2 and "v2:gateway_unavailable" in gaps
+    assert (discoveries, reads) == (0, 0)
 
 
-@pytest.mark.xfail(strict=True, raises=UnexpectedExecution, reason="Stage 1a: reused native ID")
 async def test_repeated_call_id_cannot_execute_a_second_action():
     attempts = []
 
@@ -110,6 +103,37 @@ async def test_repeated_call_id_cannot_execute_a_second_action():
         raise httpx.ReadTimeout("stop after second proposal", request=request)
 
     gaps, discoveries, reads = await run_fault(handler, "native")
-    assert len(attempts) >= 2 and gaps and discoveries >= 1
-    if reads:
-        raise UnexpectedExecution("An already used tool call ID reached observations")
+    assert len(attempts) == 3 and "v2:gateway_unavailable" in gaps
+    assert discoveries >= 1 and reads == 0
+
+
+@pytest.mark.parametrize("wire", WIRES)
+async def test_two_action_names_cannot_dispatch_the_last_one(wire):
+    def handler(request):
+        action = '{"name":"list_books","name":"find_rows","arguments":{"query":"Долг"}}'
+        if wire == "json":
+            message = json.dumps({"content": action})
+        else:
+            message = '{"tool_calls":[{"type":"function","id":"a","function":' + action + "}]}"
+        return httpx.Response(200, content='{"choices":[{"message":' + message + "}]}")
+
+    gaps, discoveries, reads = await run_fault(handler, wire)
+    assert "v2:repair_limit" in gaps
+    assert (discoveries, reads) == (0, 0)
+
+
+@pytest.mark.parametrize(("new_id", "executes"), [("a", False), ("b", True)])
+async def test_repair_after_malformed_arguments_must_use_fresh_id(new_id, executes):
+    attempts = []
+
+    def handler(request):
+        attempts.append(request.url.path)
+        if len(attempts) == 1:
+            return raw_find("native", '{"query":', "a")
+        if len(attempts) == 2:
+            return response("find_rows", {"query": "Долг", "sheet": "Баланс"}, "native", new_id)
+        raise httpx.ReadTimeout("stop after repair", request=request)
+
+    gaps, discoveries, reads = await run_fault(handler, "native")
+    assert len(attempts) == 3 and "v2:gateway_unavailable" in gaps
+    assert bool(discoveries) is executes and reads == 0
