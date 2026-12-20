@@ -167,6 +167,44 @@ async def test_openwebui_file_owner_and_bytes_are_rechecked_before_replay():
     app.state.parser.create_job.assert_awaited_once_with("Бюджет.xlsx", b"original")
 
 
+@pytest.mark.parametrize("stream", [False, True])
+async def test_upload_during_clarification_survives_first_poll_error(stream):
+    store = MemorySaver()
+    app, _, _ = app_for(
+        [fn("clarify", {"question": "Какую книгу открыть?"}, "ask")], saver=store
+    )
+    assert (await ask(app, "start")).json()["awaiting_user"]
+    parser = SimpleNamespace(
+        create_job=AsyncMock(return_value={"job_id": "a", "status": "queued"}),
+        get_job=AsyncMock(side_effect=[httpx.ReadError("disconnected"), {"status": "succeeded"}]),
+    )
+    app.state.parser = parser
+    error = await ask(app, content=UPLOAD, stream=stream)
+    assert "error" in error.text
+    app, _, model = app_for([], saver=store)
+    app.state.parser = parser
+    completed = (await ask(app, content=UPLOAD)).json()
+    assert "План.xlsx загружена" in completed["choices"][0]["message"]["content"]
+    assert (await ask(app, content=UPLOAD)).json() == completed
+    parser.create_job.assert_awaited_once()
+    assert parser.get_job.await_count == 2 and not model.history
+
+
+async def test_ready_book_reattached_to_reply_preserves_clarification():
+    prompt = "Уточните, какой период взять?"
+    app, _, model = app_for([fn("clarify", {"question": prompt}, "ask"), *LIST])
+    assert (await ask(app, "start", "Покажи бюджет", job_id="a")).json()["awaiting_user"]
+    app.state.parser = SimpleNamespace(
+        create_job=AsyncMock(return_value={"job_id": "a", "status": "succeeded"})
+    )
+    reply = [*UPLOAD, {"type": "text", "text": "За 2026 год"}]
+    result = (await ask(app, content=reply)).json()
+    assert not result["awaiting_user"] and "За 2026 год" in str(model.history[1])
+    assert prompt in str(model.history[1])
+    assert (await ask(app, content=reply)).json() == result
+    app.state.parser.create_job.assert_awaited_once()
+
+
 async def test_pending_upload_is_polled_after_restart_without_resubmission():
     store = MemorySaver()
     app, _, _ = app_for([], saver=store)

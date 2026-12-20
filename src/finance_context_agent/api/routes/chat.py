@@ -532,9 +532,18 @@ async def _run_locked(
             receipt.state.pop("active", None)
             receipt.record["jobs"] = [job for _, job, _ in accepted]
             receipt.record["uploads"] = [accepted, problems]
-            # The same book may be attached to a clarification. A check-node
-            # write at this point would consume that interrupt before resume.
-            if len(attachments) > 1 or not interrupts_of(peeked):
+            # A check-node write consumes the interrupt. Keep it only for an
+            # immediate reply on the bound book. Any job that needs polling
+            # must be durable before the first GET, even during clarification.
+            resume_reply = (
+                len(attachments) == 1
+                and len(accepted) == 1
+                and accepted[0][1] == values.get("job_id")
+                and accepted[0][2] in BOOK_READY
+                and text.strip()
+                and interrupts_of(peeked)
+            )
+            if not resume_reply:
                 await graph.aupdate_state(config, {"replay": receipt.state}, as_node="check")
 
         async def remember_builds(builds: dict[str, Any]) -> None:
