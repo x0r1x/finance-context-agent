@@ -227,3 +227,63 @@ def scene(observation: dict) -> str | None:
     """Preserve the legacy scenario field when a publication only specifies phase."""
     phase, scenario = phase_and_scenario(observation)
     return "conflicting" if "conflicting" in (phase, scenario) else scenario or phase
+
+
+ScopeRef = Annotated[str, StringConstraints(pattern=r"^s_[a-f0-9]{24}$")]
+SeriesRef = Annotated[str, StringConstraints(pattern=r"^r_[a-f0-9]{24}$")]
+PointRef = Annotated[str, StringConstraints(pattern=r"^obs_[a-f0-9]{24}$")]
+ParameterRef = Annotated[str, StringConstraints(pattern=r"^p_[a-f0-9]{24}$")]
+
+
+class Phase(Args):
+    phase: Literal["actual", "forecast"]
+
+
+class Periods(Args):
+    periods: ParameterRef
+
+
+class Edge(Args):
+    by: Literal["year", "quarter", "month"]
+    origin: Literal["calendar", "selection"] = Field(alias="from")
+    where: Phase | None = None
+
+
+class First(Edge):
+    first: ParameterRef
+
+
+class Last(Edge):
+    last: ParameterRef
+
+
+class Keep(Args):
+    keep: First | Last | Phase | Periods
+
+
+class Exclude(Args):
+    exclude: First | Last | Phase | Periods
+
+
+class Minimum(Args):
+    min: SeriesRef
+
+
+class Maximum(Args):
+    max: SeriesRef
+
+
+class Subtract(Args):
+    sub: list[PointRef] = Field(min_length=2, max_length=2)
+
+
+class PercentChange(Args):
+    pct_change: list[PointRef] = Field(min_length=2, max_length=2)
+
+
+class ScopedCompute(Args):
+    """One result, with ordered narrowing of an already-issued series."""
+
+    scope: ScopeRef
+    select: list[Keep | Exclude] = Field(default_factory=list, max_length=8)
+    expr: Minimum | Maximum | Subtract | PercentChange

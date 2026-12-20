@@ -6,6 +6,7 @@ from decimal import Decimal, localcontext
 from operator import eq, ge, gt, le, lt
 from statistics import median
 
+from .arithmetic import extreme, subtract
 from .coverage import assess, record_selection
 from .data_contract import Compute, Gap, dec, make_ref, norm, portion, reply, show, source_label
 from .period_scope import source_interval
@@ -197,8 +198,7 @@ def calculate(
         values = [v for _, v in pairs]
         if op in _SELECT:
             if op in {"minimum", "maximum"}:
-                target = (min if op == "minimum" else max)(values)
-                chosen = [i for i, v in enumerate(values) if v == target]
+                _, chosen = extreme(values, "min" if op == "minimum" else "max")
             elif op == "exclude_periods":
                 exclusions = {norm(p) for p in args.excluded_periods}
                 if not exclusions or exclusions - {norm(c["period_id"]) for c in citations}:
@@ -261,7 +261,7 @@ def calculate(
         elif op == "absolute":
             result = abs(values[0])
         elif op == "difference":
-            result = values[0] - values[1]
+            result = subtract(values[0], values[1])
         elif op == "change_pct":
             result = _ratio(values[1] - values[0], values[0]) * 100
         elif op == "percentage_points":
