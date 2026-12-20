@@ -128,7 +128,8 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
     citations = [o["citation"] for o in operands]
     sources = []
     seen = set()
-    reused = any(o.get("reused_source") for o in operands)
+    # Older checkpoints kept only unique citations. Their multiplicity is unknown.
+    reused = any("lineage" in o and o.get("reused_source") is not False for o in operands)
     for operand in operands:
         for c in operand.get("lineage") or [operand["citation"]]:
             key = (c["job_id"], c["snapshot"], c["sheet"], c["cell"], c["period_id"])
@@ -286,7 +287,7 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
         "citation": witness,
         "usable": True,
         "lineage": sources,
-        **({"reused_source": True} if reused else {}),
+        "reused_source": reused,
         "dimension": output_kind,
         "amount": amount,
     }

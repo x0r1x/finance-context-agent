@@ -4,7 +4,7 @@ import pytest
 
 from tests.test_v2_batch_evidence import evidence_context as evidence_context
 from tests.test_v2_data import tool
-from tests.test_v2_stage0_scope import END, QUARTER, YTD, cells, observation
+from tests.test_v2_stage0_scope import END, QUARTER, YTD, ask, cells, observation, read
 
 
 def flow(
@@ -31,7 +31,7 @@ async def refs(ctx, *items):
                 sheet="Баланс",
                 row_key=o["row_key"],
                 label=o["label"],
-                label_path=[o["label"]],
+                label_path=[*o.get("sections", []), o["label"]],
                 axis_ids=["fy"],
             )
             for o in items
@@ -58,7 +58,19 @@ def step(op, *args):
     return dict(operation=op, refs=list(args))
 
 
-@pytest.mark.parametrize("label", ["Сборы", "Revenue", "Чистый денежный поток", "Cash flow"])
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Сборы",
+        "Revenue",
+        "Чистый денежный поток",
+        "Cash flow",
+        "Операционные расходы",
+        "Operating expenses",
+        "Выручка от продажи товаров",
+        "Net sales",
+    ],
+)
 @pytest.mark.parametrize("reverse", [False, True])
 async def test_adjacent_flow_with_derived_input(ctx, label, reverse):
     a, b = await refs(ctx, flow(label, "Z44"), next_quarter(label, "G44"))
@@ -133,17 +145,69 @@ async def test_cumulative_and_quarter_stay_overlapping_after_derivation(ctx, sam
         assert not out["facts"] and "перекрывающиеся" in out["missing"][0]
 
 
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_intermediate_answers_cannot_complete_a_failed_sum(wire):
+    def batch(table):
+        a, b = (item["ref"] for item in cells(table))
+        return "compute_batch", {
+            "calculations": [
+                step("absolute", a),
+                step("absolute", b),
+                step("absolute", "@2"),
+                step("sum", "@3", "@1"),
+            ]
+        }
+
+    response, (_, result) = await ask(
+        wire,
+        "Сложи поступления без двойного учёта.",
+        [next_quarter(), flow("Поступления", "J20", "2025Q3", 310, "2025-01-01", END)],
+        read("Поступления", ["2025Q3"], YTD, QUARTER),
+        batch,
+    )
+    assert result["status"] == "partial" and len(result["fact_refs"]) == 3
+    assert not response["satisfactory"] and "v2:partial_source" in response["gaps"]
+    assert "420000" not in response["choices"][0]["message"]["content"]
+
+
+async def test_failed_sum_leaves_unrelated_batch_results_complete(ctx):
+    first, second, other = await refs(
+        ctx, flow(), next_quarter(), flow("Платежи", "J20", row="payments")
+    )
+    result = await tool(
+        ctx,
+        "compute_batch",
+        calculations=[
+            step("absolute", first),
+            step("absolute", other),
+            step("absolute", "@1"),
+            step("sum", first, "@3"),
+            step("sum", first, second),
+        ],
+    )
+    assert [f["partial"] for f in result["facts"]] == [True, False, True, False]
+    assert [s.get("value") for s in result["data"]["steps"]] == [
+        "140000",
+        "140000",
+        "140000",
+        None,
+        "250000",
+    ]
+
+
 @pytest.mark.parametrize(
-    "label,other",
+    "label,other,extra",
     [
-        ("Аренда", "Логистика"),
-        ("Wages", "Materials"),
-        ("Кредиты", "Облигации"),
+        ("Аренда", "Логистика", "Охрана"),
+        ("Wages", "Materials", "Rent"),
+        ("Кредиты", "Облигации", "Займы"),
+        ("Остаток кредита на конец", "Остаток на конец по займам", "Остаток на конец по лизингу"),
+        ("Closing cash balance", "Closing securities balance", "Closing loan balance"),
     ],
 )
-async def test_distinct_components_once_even_inside_subtotal(ctx, label, other):
+async def test_distinct_components_once_even_inside_subtotal(ctx, label, other, extra):
     a, b, c = await refs(
-        ctx, flow(label), flow(other, "J9", row="other"), flow("Прочие статьи", "M3", row="extra")
+        ctx, flow(label), flow(other, "J9", row="other"), flow(extra, "M3", row="extra")
     )
     subtotal = await tool(ctx, "compute", **step("sum", b, a))
     assert subtotal["data"]["value"] == "280000"
@@ -168,6 +232,31 @@ async def test_distinct_components_once_even_inside_subtotal(ctx, label, other):
         "420000",
     ]
     assert [c["cell"] for c in batch["facts"][-1]["citations"]] == ["M3", "J9", "E20"]
+
+
+@pytest.mark.parametrize(
+    "left,right,sections",
+    [
+        ("Кредиты", "Выручка", ("", "")),
+        ("Loans outstanding", "Revenue", ("", "")),
+        ("Остаток денежных средств на начало", "Остаток денег на конец", ("", "")),
+        ("Opening balance", "Closing balance", ("", "")),
+        ("Остаток на конец", "Выручка", ("Остатки и обороты", "Остатки и обороты")),
+        ("Выручка за квартал", "Выручка нарастающим итогом", ("", "")),
+        ("Quarterly Revenue", "Revenue YTD", ("", "")),
+        ("Выручка", "Продажи", ("За квартал", "Нарастающим итогом")),
+        ("Revenue", "Sales", ("Quarterly", "YTD")),
+    ],
+)
+async def test_shared_column_does_not_cancel_conflicting_roles(ctx, left, right, sections):
+    a, b = await refs(
+        ctx,
+        flow(left) | {"sections": [sections[0]]},
+        flow(right, "Q2", row="other") | {"sections": [sections[1]]},
+    )
+    for first, second in ((a, b), (b, a)):
+        out = await tool(ctx, "compute", **step("sum", first, second))
+        assert not out["facts"] and out["missing"]
 
 
 @pytest.mark.parametrize(
@@ -221,16 +310,39 @@ async def test_deduplication_cannot_hide_repetition_inside_a_derived_value(ctx):
     )
     assert [s["status"] for s in result["data"]["steps"]] == ["ok", "ok", "ok", "invalid"]
     assert len(result["facts"]) == 3
+    ref = result["data"]["steps"][2]["ref"]
+    ctx.state["data_v2"]["obs"][ref].pop("reused_source")  # retained pre-2b evidence
+    replay = await tool(
+        ctx,
+        "compute_batch",
+        calculations=[
+            step("sum", ref, c),
+            step("absolute", ref),
+            step("sum", "@2", c),
+        ],
+    )
+    assert [s["status"] for s in replay["data"]["steps"]] == ["invalid", "ok", "invalid"]
 
 
 @pytest.mark.parametrize("label", ["Выручка от реализации", "Operating profit"])
-async def test_only_whole_flows_can_cross_a_year_boundary(ctx, label):
+async def test_flows_can_cross_a_year_boundary(ctx, label):
     previous = flow(label, "H20", "2024Q4", 160, "2024-10-01", "2024-12-31")
     first = flow(label, "R20", "2025Q1", 90, "2025-01-01", "2025-03-31")
-    ytd = flow(label, "G20", "2025Q2", 130, "2025-01-01", "2025-06-30")
-    a, b, c = await refs(ctx, previous, first, ytd)
+    a, b = await refs(ctx, previous, first)
     assert (await tool(ctx, "compute", **step("sum", a, b)))["data"]["value"] == "250000"
-    assert not (await tool(ctx, "compute", **step("sum", a, c)))["facts"]
+
+
+@pytest.mark.parametrize("label", ["Продажи", "Sales"])
+async def test_year_total_from_disjoint_ytd_and_quarters(ctx, label):
+    first_half = flow(label, "G20", "2025Q2", 240, "2025-01-01", "2025-06-30")
+    third = flow(label, "M20", "2025Q3", 150, "2025-07-01", END)
+    ytd = flow(label, "D20", "2025Q3", 390, "2025-01-01", END)
+    last = flow(label, "S20", "2025Q4", 210, "2025-10-01", "2025-12-31")
+    a, b, c, d = await refs(ctx, first_half, third, ytd, last)
+    for args in ((a, b, d), (d, c)):
+        out = await tool(ctx, "compute", **step("sum", *args))
+        assert out["data"]["value"] == "600000"
+    assert not (await tool(ctx, "compute", **step("sum", b, c, d)))["facts"]
 
 
 @pytest.mark.parametrize(

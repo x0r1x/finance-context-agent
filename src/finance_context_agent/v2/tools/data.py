@@ -755,15 +755,18 @@ def _calculate_batch(args, st, job, snap, question):
     if sum(len(step.refs) for step in args.calculations) > 64:
         raise Gap("Слишком много операндов в пакете")
     original = set(st["obs"])
-    steps, facts, gaps = [], [], []
+    steps, proofs, gaps = [], [], []
+    incomplete = set()
+
+    def step_number(token):
+        return int(token[1:]) if re.fullmatch(r"@[1-9][0-9]?", token) else None
 
     def resolve(token):
         if token in original:
             return token
-        if re.fullmatch(r"@[1-9][0-9]?", token):
-            i = int(token[1:]) - 1
-            if i < len(steps) and steps[i].get("ref"):
-                return steps[i]["ref"]
+        n = step_number(token)
+        if n and n <= len(steps) and steps[n - 1].get("ref"):
+            return steps[n - 1]["ref"]
         raise Gap("Операнд не выдан или предыдущий шаг не вернул число")
 
     for i, step in enumerate(args.calculations, 1):
@@ -775,9 +778,23 @@ def _calculate_batch(args, st, job, snap, question):
         except Gap as exc:
             result = reply(exc.status, missing=[exc.reason])
         steps.append({"index": i, "status": result["status"], **result["data"]})
-        # Step-level provenance does not claim that other requested steps succeeded.
-        facts.extend({**fact, "partial": result["status"] != "ok"} for fact in result["facts"])
+        proofs.append(result["facts"])
+        if step.operation == "sum" and result["status"] != "ok":
+            incomplete.add(i)
         gaps.extend(f"Шаг {i}: {g}" for g in result["missing"])
+    # The inputs of a rejected sum cannot establish that sum at finish.
+    # Follow only explicit backward dependencies, leaving independent facts intact.
+    for i in range(len(steps), 0, -1):
+        if i in incomplete:
+            for token in args.calculations[i - 1].refs:
+                n = step_number(token)
+                if n and n < i:
+                    incomplete.add(n)
+    facts = [
+        {**fact, "partial": i in incomplete or steps[i - 1]["status"] != "ok"}
+        for i, proof in enumerate(proofs, 1)
+        for fact in proof
+    ]
     return reply(
         ("partial" if facts else "invalid") if gaps else "ok",
         {"steps": steps},
