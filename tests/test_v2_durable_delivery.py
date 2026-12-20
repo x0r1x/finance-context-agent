@@ -350,3 +350,58 @@ async def test_original_request_tracks_its_report_across_turns_and_read_errors(e
         before = list(gets)
         assert (await http.send(store.request())).json() == original and gets == before
     assert len(posts) == len(set(posts)) == (2 if two_profiles else 1)
+
+
+@pytest.mark.parametrize("first_result", ["success", "rejected", "parked"])
+async def test_load_binds_waiting_profile_even_if_first_report_never_arrives(first_result):
+    store = Store()
+    posts = []
+    ready = False
+
+    def handler(request):
+        if request.method == "POST":
+            posts.append(json.loads(request.content))
+            if len(posts) == 1:
+                return httpx.Response(202, json={"id": "load", "kind": "book.load"})
+            assert posts[-1]["build_key"] == "abc" and posts[-1]["min_state_seq"] == 0
+            if len(posts) == 2:
+                if first_result == "rejected":
+                    return httpx.Response(422, json={"code": "invalid_request"})
+                if first_result == "parked":
+                    return httpx.Response(202, json={"id": "a", "kind": "analysis"})
+                return httpx.Response(200, json=saved("A"))
+            assert len(posts) == 3 and posts[-1]["scope"] == {"sheets": ["Юг"]}
+            return httpx.Response(200, json=saved("B"))
+        if request.url.path.endswith("/operations/load"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "load",
+                    "kind": "book.load",
+                    "status": "succeeded" if ready else "running",
+                    "result": {"build_key": "abc", "state_seq": 0, "derive_key": "123"}
+                    if ready
+                    else {},
+                },
+            )
+        if request.url.path.endswith("/operations/a"):
+            return httpx.Response(
+                200, json={"id": "a", "status": "succeeded", "result": {"analysis_id": "A"}}
+            )
+        assert request.url.path.endswith("/analyses/A")
+        return httpx.Response(503, json={"code": "not_available", "retryable": False})
+
+    profile = {"type": "audit", "scope": {"sheets": ["Юг"]}}
+    planner = Gateway(
+        [
+            fn("run_analysis", {"type": "audit"}, "a"),
+            fn("run_analysis", profile, "b"),
+            finish,
+        ]
+    )
+    async with store.app(handler, planner) as (_, http):
+        assert "v2:operation_pending" in (await http.send(store.request())).json()["gaps"]
+        ready = True
+        reply = (await http.send(store.request(key="b"))).json()
+        assert reply["satisfactory"] and len(posts) == 3
+        assert {(c["analysis_id"], c["snapshot"]) for c in reply["citations"]} == {("B", "abc")}

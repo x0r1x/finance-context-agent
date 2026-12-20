@@ -161,16 +161,28 @@ def after_load(a: Action, result: Any) -> tuple[str, None, str]:
         return reconcile(a, "book_load_loop")
     if not isinstance(result, dict) or not safe_id(result.get("build_key")):
         return "uncertain", None, "book_load_snapshot_unknown"
+    seq = result.get("state_seq")
+    if (seq is not None and (type(seq) is not int or seq < 0)) or (
+        result.get("derive_key") is not None and not safe_id(result["derive_key"])
+    ):
+        return "uncertain", None, "book_load_snapshot_unknown"
+    fields = ("build_key", "derive_key", "state_seq")
+    if any(
+        result.get(k) is not None
+        and k in a.accepted_snapshot
+        and result[k] != a.accepted_snapshot[k]
+        for k in fields
+    ):
+        return "uncertain", None, "book_load_snapshot_mismatch"
     a.loads.append(a.op)
     a.load_receipts.append(a.receipt())
     # A cold book gets its first pin from this load. Never replace a prior explicit pin.
-    if not a.accepted_snapshot.get("build_key"):
-        for field in ("build_key", "derive_key", "state_seq"):
-            if result.get(field) is not None:
-                a.accepted_snapshot.setdefault(field, result[field])
-        a.body["build_key"] = a.accepted_snapshot["build_key"]
-        if a.accepted_snapshot.get("state_seq") is not None:
-            a.body["min_state_seq"] = a.accepted_snapshot["state_seq"]
+    for field in fields:
+        if result.get(field) is not None:
+            a.accepted_snapshot.setdefault(field, result[field])
+    a.body["build_key"] = a.accepted_snapshot["build_key"]
+    if a.accepted_snapshot.get("state_seq") is not None:
+        a.body["min_state_seq"] = a.accepted_snapshot["state_seq"]
     a.key = FasClient.ratios_after_load_key(a.key, a.op)
     a.phase, a.op, a.op_kind, a.created = "submit", "", "", time.time()
     a.retried, a.fingerprint = False, a.body_digest()

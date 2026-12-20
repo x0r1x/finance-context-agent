@@ -189,6 +189,12 @@ def pending_profiles(m):
     return active
 
 
+def _pin_publication(m, snapshot):
+    m["pinned_request_snapshot"] = {
+        k: v for k, v in snapshot.items() if k in ("state_seq", "derive_key", "build_key")
+    }
+
+
 def advance(m):
     m.pop("pending", None)
     old = m.pop("origin_key", None)
@@ -735,6 +741,10 @@ async def resume_analysis(ctx: Any, *, invocation_id: str = "") -> dict | None:
         reading_result = a.phase == "result" and bool(safe_id(a.analysis))
         state, report, reason = await step(a, ctx.fas, invocation_id=invocation_id)
         m["pending"] = a.model_dump()
+        if state == "pending" and reason == "book_ready_not_analysis":
+            # A load binds the entire queue before ANY analysis is posted. A rejected
+            # or temporarily unreadable first report must not unpin the next profile.
+            _pin_publication(m, a.accepted_snapshot)
         if state in ("pending", "uncertain") and reading_result:
             return park_published_id(ctx, m, a, reason)
         if state == "pending":
@@ -765,11 +775,7 @@ async def resume_analysis(ctx: Any, *, invocation_id: str = "") -> dict | None:
                 return park_published_id(ctx, m, a, str(ex))
             raise
         m["last_report"] = info["ref"]
-        m["pinned_request_snapshot"] = {
-            k: v
-            for k, v in info["snapshot"].items()
-            if k in ("state_seq", "derive_key", "build_key")
-        }
+        _pin_publication(m, info["snapshot"])
         other = m.get("target") not in (None, m.get("origin_key"))
         advance(m)
         if other and m.get("pending"):
