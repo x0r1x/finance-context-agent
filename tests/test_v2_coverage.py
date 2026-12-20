@@ -256,11 +256,56 @@ async def test_proposal_alone_cannot_waive_a_missing_key(field):
     assert result["status"] == "partial" and "2032" in result["missing"][0]
 
 
-@pytest.mark.parametrize("axis", ["fy", "other"])
-async def test_recovered_key_needs_the_same_axis(axis):
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("omit", [None, "2032"])
+@pytest.mark.parametrize("exclude", [False, True])
+async def test_split_reads_supply_exact_inputs_for_transforms_and_exclusions(
+    reverse, omit, exclude
+):
+    q = "Minimum without the first year." if exclude else "Минимум модулей выручки."
+    ctx = context(book(omit), q)
+    years = YEARS[::-1] if reverse else YEARS
+    refs = []
+    for periods in (years[:2], years[2:]):
+        raw = await tool(
+            ctx,
+            "read_table",
+            rows=[ROW],
+            periods=periods,
+            task=[dict(quote=q, periods=YEARS, **ROW)],
+        )
+        points = [c["ref"] for c in cells(raw)]
+        if exclude:
+            refs.extend(points)
+        else:
+            # Compute one half before even reading the other half.
+            batch = await tool(
+                ctx,
+                "compute_batch",
+                calculations=[dict(operation="absolute", refs=[r]) for r in points],
+            )
+            refs.extend(step["ref"] for step in batch["data"]["steps"])
+    if exclude:
+        selection = await tool(
+            ctx, "compute", operation="exclude_periods", refs=refs, excluded_periods=YEARS[:1]
+        )
+        refs = [p["ref"] for p in selection["data"]["selected"]]
+    result = await tool(ctx, "compute", operation="minimum", refs=refs[::-1])
+    assert result["status"] == ("partial" if omit else "ok")
+    assert result["facts"][0]["missing_keys"] == ([omit] if omit else [])
+    assert {c["period_id"] for c in result["facts"][0]["citations"]} == set(
+        YEARS[int(exclude) :]
+    ) - {omit}
+
+
+@pytest.mark.parametrize("axis,scenario", [("fy", "base"), ("other", "base"), ("fy", "stress")])
+async def test_recovered_key_needs_the_same_axis_and_scenario(axis, scenario):
     parser = book()
     parser.rows[0]["axis_ids"].append("other")
     parser.obs[0]["timeline"]["axis_id"] = axis
+    for obs in parser.obs:
+        obs["scenario"] = "base"
+    parser.obs[0]["scenario"] = scenario
     q = "Покажи выручку."
     first = action(
         "native",
@@ -281,7 +326,7 @@ async def test_recovered_key_needs_the_same_axis(axis):
 
     app = application(parser, [first, last, done], "native")
     answer = (await chat(app, q, job="b1")).json()
-    assert answer["satisfactory"] == (axis == "fy")
+    assert answer["satisfactory"] == (axis == "fy" and scenario == "base")
     assert {c["cell"] for c in answer["citations"]} == {"Z38", "W38", "N38", "M38"}
 
 

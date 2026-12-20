@@ -616,6 +616,9 @@ async def _read(parser, job, snap, args, st, axes, question, task, summary, cata
     observed_axes = {o["timeline"].get("axis_id") for o in observations}
     if len(observed_axes) == 1 and None not in observed_axes:
         coverage["dimensions"]["axis_id"] = observed_axes.pop()
+    scenarios = {phase_and_scenario(o)[1] for o in observations}
+    if len(scenarios) == 1 and None not in scenarios:
+        coverage["dimensions"]["scenario"] = scenarios.pop()
     for entry in observations:
         st["obs"][entry["ref"]]["coverage"] = coverage
     for fact in facts:

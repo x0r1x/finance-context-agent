@@ -39,6 +39,24 @@ def missing_keys(scope, sources, excluded=()):
     return missing
 
 
+def _complete_bindings(scope, scopes):
+    """A split read can bind a key, but cannot supply it to a calculation."""
+    if not scope.get("unavailable"):
+        return scope
+    identity = ("part", "snapshot", "sheet", "row_key", "dimensions")
+    peers = [r for r in scopes if all(r.get(k) == scope.get(k) for k in identity)]
+    bound = dict(scope.get("bound", {}))
+    for key in scope["unavailable"]:
+        refs = {r["bound"][key] for r in peers if key in r.get("bound", {})}
+        if len(refs) == 1:
+            bound[key] = refs.pop()
+    return {
+        **scope,
+        "bound": bound,
+        "unavailable": [k for k in scope["unavailable"] if k not in bound],
+    }
+
+
 def obligations(task, parts, operands, sources):
     """A narrower retry cannot erase an earlier read of the same subject."""
     reads = [*task.get("prior_reads", []), *task.get("reads", [])]
@@ -74,7 +92,7 @@ def obligations(task, parts, operands, sources):
                     "expected": [p for p in goal["periods"] if p.upper() not in exempt],
                 }
             )
-    return scopes
+    return [_complete_bindings(scope, scopes) for scope in scopes]
 
 
 def assess(task, operands, sources, reduction, store):
@@ -92,8 +110,22 @@ def assess(task, operands, sources, reduction, store):
         ),
         [],
     )
-    missing = [key for operand in operands for key in operand.get("missing_keys", [])]
-    for scope in obligations(task, parts, operands, sources):
+    raw = [store["obs"].get(ref, {}) for ref in [*refs, *excluded]]
+    scopes = obligations(task, parts, [*operands, *raw], sources)
+    # Reassess pointwise intermediates against the current bindings. A prior
+    # reduction already used a fixed set of inputs and retains its own gaps.
+    missing = [
+        key
+        for operand in operands
+        for key in operand.get("missing_keys", [])
+        if operand.get("reduction", True)
+        or not any(
+            key in scope.get("bound", {})
+            and any(_same_series(scope, c) for c in operand.get("lineage", []))
+            for scope in scopes
+        )
+    ]
+    for scope in scopes:
         keys = missing_keys(scope, sources, excluded)
         # A single transformation or a pair can be a legitimate intermediate
         # on a longer series. A reduction needs the full series at this step.
