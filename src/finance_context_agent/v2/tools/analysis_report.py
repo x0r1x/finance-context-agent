@@ -151,6 +151,20 @@ def finding_page(
         missing.append("only_a_page_shown")
     if report.get("warnings") or report.get("needs_input"):
         missing.append("analysis_reports_limitations")
+    # Coverage belongs to the requested rules, including ones with zero findings.
+    # A pass for another period or another check cannot clear a recorded gap.
+    coverage = report["result_data"].get("rule_coverage")
+    rules = info.get("profile", {}).get("rules")
+    incomplete = isinstance(coverage, list) and any(
+        isinstance(point, dict)
+        and isinstance(point.get("code"), str)
+        and (rules is None or point["code"] in rules)
+        and (code is None or point["code"] == code)
+        and point.get("status") in ("not_checked", "insufficient_data")
+        for point in coverage
+    )
+    if incomplete:
+        missing.append("rule_coverage_incomplete")
     facts.append(
         {
             "analysis_id": aid,
@@ -158,6 +172,11 @@ def finding_page(
             "text": (
                 f"В сохранённом отчёте FAS найдено замечаний по указанному отбору: {len(lis)}. "
                 "Это не подтверждает прохождение остальных проверок."
+                + (
+                    " Часть сверок FAS не выполнена или для них недостаточно данных."
+                    if incomplete
+                    else ""
+                )
             ),
         }
     )

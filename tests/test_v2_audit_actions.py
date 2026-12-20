@@ -266,6 +266,57 @@ async def test_empty_audit_does_not_claim_passed_rules_and_requires_authorized_r
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["cash_rollforward_break", "cash_rollforward_unchecked"])
+@pytest.mark.parametrize("status", [None, "passed", "break", "not_checked", "insufficient_data"])
+async def test_rule_coverage_survives_reopening_without_warnings(code, status):
+    incomplete = status in ("not_checked", "insufficient_data")
+    finding = (
+        code.endswith("_break") and status == "break" or code.endswith("_unchecked") and incomplete
+    )
+    body = saved(fingers=("cash",) if finding else ())
+    result = body["result_data"]
+    if finding:
+        result["findings"][0]["code"] = code
+    if status:
+        common = dict(code=code, axis_id="Cash!r4", row_key="Cash|8", period_id="2025")
+        result["rule_coverage"] = [
+            dict(common, check="continuity", status="passed", reason=None),
+            dict(
+                common,
+                check="residual",
+                status=status,
+                reason={
+                    "break": "residual",
+                    "not_checked": "missing_inflow",
+                    "insufficient_data": "missing_basis",
+                }.get(status),
+            ),
+            dict(common, code="unrelated", check="residual", status="not_checked"),
+        ]
+
+    def handler(req):
+        if req.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"rules": [{"code": code, "title": "Движение денег"}]})
+        return httpx.Response(200, json=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        c = ctx(FasClient("http://fas", client=client))
+        first = await drive(c, {"type": "audit", "rules": [code]})
+        view = {"report_ref": first["data"]["report_ref"]}
+        for page in (first, await execute_analysis("query_audit", dict(view, code=code), c)):
+            assert page["data"]["checks_passed"] is None
+            assert page["data"]["found"] == int(finding)
+            assert page["status"] == ("partial" if incomplete else "ok")
+            assert page["missing"] == (["rule_coverage_incomplete"] if incomplete else [])
+            assert ("недостаточно данных" in page["facts"][0]["text"]) == incomplete
+            if finding:
+                assert page["data"]["items"][0]["fingerprint"] == "cash"
+                assert page["facts"][1]["citations"][0]["cell"] == "B1"
+        other = await execute_analysis("query_audit", dict(view, code="another_check"), c)
+        assert other["status"] == "ok" and not other["missing"]
+
+
+@pytest.mark.asyncio
 async def test_missing_old_report_never_falls_back_to_latest_findings():
     calls = []
 
