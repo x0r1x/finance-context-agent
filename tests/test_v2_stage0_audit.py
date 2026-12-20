@@ -11,8 +11,8 @@ from finance_context_agent.clients.fas import FasClient
 from finance_context_agent.clients.registry import MemoryBookRegistry
 from finance_context_agent.settings import Settings
 from finance_context_agent.v2.graph import build_v2_graph
-from finance_context_agent.v2.tools.analysis import execute_analysis, resume_analysis
-from tests.test_v2_audit_actions import JOB, ctx, restored, saved
+from finance_context_agent.v2.tools.analysis import execute_analysis
+from tests.test_v2_audit_actions import JOB, ctx, restored, resume_saved, saved
 from tests.test_v2_engine import Gateway, Legacy, Lock, fn
 
 QUESTION = "Сделай аудит и покажи список замечаний."
@@ -26,10 +26,6 @@ class DuplicateSubmission(AssertionError):
 
 class MissingReplay(AssertionError):
     """A repeated action issued one POST but lost its completed answer."""
-
-
-class LostIntent(AssertionError):
-    """A nonterminal response was interpreted as a final rejection."""
 
 
 def finish(messages):
@@ -166,13 +162,7 @@ async def test_identical_arguments_replay_saved_answer_without_replanning():
 @pytest.mark.parametrize(
     "status,code",
     [
-        pytest.param(
-            409,
-            "request_in_progress",
-            marks=pytest.mark.xfail(
-                strict=True, raises=LostIntent, reason="P1.5: request_in_progress loses intent"
-            ),
-        ),
+        (409, "request_in_progress"),
         (409, "builder_unstable"),
         (422, "invalid_request"),
         (504, "timeout"),
@@ -194,18 +184,16 @@ async def test_analysis_status_after_restore_distinguishes_rejection_and_pending
         assert prepared["status"] == "pending" and not posts
         intent = prepared["data"]["intent_ref"]
         key = prepared["state"]["fas_v2"]["pending"]["key"]
-        outcome = await resume_analysis(restored(ctx(fas), prepared))
+        outcome = await resume_saved(restored(ctx(fas), prepared))
         after = restored(ctx(fas), outcome)
         check = await execute_analysis("analysis_status", {"intent_ref": intent}, after)
     assert key and posts == [(key, BODY)]
     assert not outcome["facts"] and not check["facts"]
     pending = after.state["fas_v2"].get("pending")
-    if code in {"builder_unstable", "invalid_request"} or (status == 409 and not pending):
+    if code in {"builder_unstable", "invalid_request"}:
         assert not pending and outcome["status"] == "unavailable"
         assert outcome["missing"] == [f"submission_rejected_{status}"]
         assert check["status"] == "missing" and check["missing"] == ["unknown_pending_intent"]
-        if code == "request_in_progress":
-            raise LostIntent("request_in_progress became submission_rejected_409, intent lost")
         return
     assert pending["key"] == key and pending["body"] == BODY
     assert outcome["status"] == "pending" and "submission_rejected_409" not in outcome["missing"]

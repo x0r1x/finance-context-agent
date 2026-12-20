@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from typing import Annotated, Any, Literal
 
@@ -9,7 +10,16 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from finance_context_agent.clients.fas import FasError
 from finance_context_agent.clients.registry import owner_key
-from finance_context_agent.v2.pending import Action, FasAdapter, ref, scoped_memory, snapshot, step
+from finance_context_agent.v2.pending import (
+    Action,
+    FasAdapter,
+    reconcile,
+    ref,
+    scoped_memory,
+    snapshot,
+    step,
+)
+from finance_context_agent.v2.runtime import canonical
 from finance_context_agent.v2.tools.analysis_report import (
     MAX_REPORTS,
     EvidenceError,
@@ -57,7 +67,7 @@ class MetricSelection(Args):
 class Run(Args):
     type: Literal["ratios", "audit", "full"]
     metrics: Names | None = None
-    rules: Names | None = None
+    rules: list[Name] | None = Field(default=None, max_length=64)
 
     scope: AuditScope | None = None
     selection: MetricSelection | None = None
@@ -108,7 +118,8 @@ def analysis_specs():
         "run_analysis": (
             Run,
             "Запросить audit, ratios или full в FAS. Для ratios укажи metrics. У full без metrics "
-            "профиль содержит все доступные метрики. Не обещай, что все проверки выполнены.",
+            "профиль содержит все доступные метрики. rules=[] отключает правила. "
+            "Не обещай, что все проверки выполнены.",
         ),
         "query_audit": (
             AuditPage,
@@ -182,8 +193,6 @@ def advance(m):
     old = m.pop("origin_key", None)
     if m.get("queue"):
         entry = m["queue"].pop(0)
-        # Never dispatched: its safe retry window starts on promotion, not on queuing.
-        entry["action"]["created"] = time.time()
         a = entry["action"]
         # A second profile accepted while the book was cold shares the initial published book,
         # but not the first profile or its report. Pin before its first ever POST.
@@ -193,63 +202,67 @@ def advance(m):
             a["body"]["build_key"] = pinned["build_key"]
         if pinned.get("state_seq") is not None:
             a["body"]["min_state_seq"] = pinned["state_seq"]
+        a["fingerprint"] = Action.model_validate(a).body_digest()
         m["origin_key"], m["pending"] = entry["key"], a
     if m.get("target") == old:
         m["target"] = m.get("origin_key")
 
 
-async def prepare(ctx, args: Run, m):
-    import hashlib
-    import json
+def normalized_profile(args: Run) -> dict:
+    profile = args.model_dump(exclude_none=True)
+    for field in ("metrics", "rules"):
+        if field in profile:
+            profile[field] = list(dict.fromkeys(profile[field]))
+    for field in ("scope", "selection"):
+        if profile.get(field) == {}:
+            del profile[field]
+    return profile
 
+
+def suspended(ctx) -> bool:
+    return getattr(getattr(ctx, "settings", None), "v2_suspended", False)
+
+
+async def prepare(ctx, args: Run, m):
     owner = owner_key(ctx.client, ctx.user_id)
     issuer = getattr(ctx, "action_key", None)
     if not issuer:
         return answer("invalid", "missing_server_action_key")
-    body = args.model_dump(exclude_none=True, exclude={"selection"})
-    if args.type in ("ratios", "full"):
-        available = await ctx.fas.metric_ids(owner)
-        metrics = list(dict.fromkeys(args.metrics if args.metrics is not None else available))
-        if not metrics or set(metrics) - set(available):
-            return answer("invalid", "unsupported_metric")
-        body["metrics"] = metrics
-    if args.rules is not None:
-        available_rules = await ctx.fas.rule_titles(owner)
-        if set(args.rules) - set(available_rules):
-            return answer("invalid", "unsupported_rule")
-        body["rules"] = list(dict.fromkeys(args.rules))
-    key = hashlib.sha256(
-        json.dumps(
-            [
-                ctx.client,
-                ctx.user_id,
-                ctx.thread_id,
-                ctx.job_id,
-                issuer,
-                body,
-                args.selection.model_dump(exclude_none=True) if args.selection else {},
-            ],
-            ensure_ascii=False,
-            sort_keys=True,
-        ).encode()
-    ).hexdigest()
-    # On re-delivery never start the same completed user action again, even if the
-    # result has already been evicted locally. The transport receives this same key.
+    # Identify the requested profile BEFORE resolving defaults against a live catalog.
+    # Preserve the expanded body and snapshot chosen on first delivery.
+    body = normalized_profile(args)
+    key = hashlib.sha256(canonical([m["scope"], issuer, body]).encode()).hexdigest()
     if key in m.get("parked", {}):
         return await read_parked(ctx, m, key)
     if key in m["actions"]:
-        return answer("ok", "", report_ref=m["actions"][key], replay=True)
+        report_ref = m["actions"][key]
+        if report_ref not in m["reports"]:
+            return answer("unavailable", "saved_report_evicted", replay=True)
+        return answer("ok", "", report_ref=report_ref, replay=True)
+    if key in m.get("failures", {}):
+        return answer("unavailable", m["failures"][key]["reason"], replay=True)
     if (key == m.get("origin_key") and m.get("pending")) or any(
         e["key"] == key for e in m.get("queue", [])
     ):
         m["target"] = key
         return answer("pending", "analysis_already_prepared", intent_ref=ref("i_", key))
+    if suspended(ctx):
+        return answer("unavailable", "new_operations_suspended")
     if (
         len(m.get("queue", [])) >= 4
         or len(m.get("parked", {})) + len(m.get("queue", [])) + bool(m.get("pending"))
         >= MAX_REPORTS
     ):
         return answer("unavailable", "too_many_pending_analyses")
+    selection = body.pop("selection", {})
+    if args.type in ("ratios", "full"):
+        available = await ctx.fas.metric_ids(owner)
+        metrics = body.get("metrics", list(dict.fromkeys(available)))
+        if not metrics or set(metrics) - set(available):
+            return answer("invalid", "unsupported_metric")
+        body["metrics"] = metrics
+    if args.rules and set(args.rules) - set(await ctx.fas.rule_titles(owner)):
+        return answer("invalid", "unsupported_rule")
     expected = dict(m.get("pinned_request_snapshot") or {})
     if ctx.state.get("fcb_etag"):
         expected["summary_etag"] = ctx.state["fcb_etag"]
@@ -259,6 +272,7 @@ async def prepare(ctx, args: Run, m):
         body["min_state_seq"] = expected["state_seq"]
     body["async"] = True
     action = Action(
+        action_id=key,
         key=key,
         owner=owner,
         thread=ctx.thread_id,
@@ -266,13 +280,14 @@ async def prepare(ctx, args: Run, m):
         body=body,
         created=time.time(),
         accepted_snapshot=expected,
-        selection=args.selection.model_dump(exclude_none=True) if args.selection else {},
-    ).model_dump()
+        selection=selection,
+    )
+    action.fingerprint = action.body_digest()
     m["target"] = key
     if m.get("pending"):
-        m.setdefault("queue", []).append({"key": key, "action": action})
+        m.setdefault("queue", []).append({"key": key, "action": action.model_dump()})
     else:
-        m["pending"], m["origin_key"] = action, key
+        m["pending"], m["origin_key"] = action.model_dump(), key
     return answer("pending", "analysis_prepared", phase="submit", intent_ref=ref("i_", key))
 
 
@@ -433,6 +448,10 @@ async def execute_analysis(name: str, args: dict, ctx: Any) -> dict:
         if not await authorized(ctx):
             return answer("unavailable", "book_or_fas_unavailable")
         if isinstance(a, Status):
+            if a.intent_ref:
+                for key, failure in m.get("failures", {}).items():
+                    if failure["op"] and ref("i_", key) == a.intent_ref:
+                        return answer("unavailable", failure["reason"], intent_ref=a.intent_ref)
             choices = pending_profiles(m)
             if a.intent_ref is None and len(choices) > 1:
                 return answer("ambiguous", "choose_analysis", items=choices)
@@ -582,6 +601,9 @@ def record_report(m, origin, a, report):
         "ref": key,
         "profile": {k: a.body[k] for k in ("type", "metrics", "rules", "scope") if k in a.body},
         "selection": a.selection,
+        "action_id": origin,
+        "receipt": a.receipt(),
+        "load_receipts": a.load_receipts,
     }
     retain(m["reports"], key, info, MAX_REPORTS)
     retain(m["actions"], origin, key, 64)
@@ -638,7 +660,7 @@ def park_published_id(ctx, m, a, reason):
         m,
         answer(
             "unavailable",
-            "analysis_report_unavailable",
+            reason if reason == "requested_snapshot_mismatch" else "analysis_report_unavailable",
             intent_ref=ref("i_", key),
             analysis_id=a.analysis,
             phase="report_unavailable",
@@ -646,7 +668,29 @@ def park_published_id(ctx, m, a, reason):
     )
 
 
-async def resume_analysis(ctx: Any) -> dict | None:
+def arm_submission(ctx: Any, invocation_id: str) -> dict:
+    """Persist this memory synchronously before dispatch, in a separate graph node.
+
+    A later invocation cannot tell if the process died before or after the POST.
+    It must reconcile the intent instead of reusing the dispatch permission.
+    """
+    m = scoped_memory(ctx)
+    if not invocation_id or suspended(ctx) or (m.get("pending") or {}).get("phase") != "submit":
+        return ctx.state
+    try:
+        a = Action.model_validate(m["pending"])
+    except ValidationError:
+        m["pending"].update(phase="reconcile", blocked_reason="invalid_pending_state")
+        return {**ctx.state, "fas_v2": m}
+    if not a.action_id or a.action_id != m.get("origin_key"):
+        reconcile(a, "submission_outcome_unknown")
+    else:
+        a.phase, a.send_token = "sending", invocation_id
+    m["pending"] = a.model_dump()
+    return {**ctx.state, "fas_v2": m}
+
+
+async def resume_analysis(ctx: Any, *, invocation_id: str = "") -> dict | None:
     m = scoped_memory(ctx)
     if not m.get("pending"):
         return None
@@ -659,8 +703,13 @@ async def resume_analysis(ctx: Any) -> dict | None:
             or not await authorized(ctx)
         ):
             return answer("unavailable", "pending_scope_unavailable")
+        if a.phase in ("submit", "sending") and suspended(ctx):
+            return output(ctx, m, answer("unavailable", "new_operations_suspended"))
+        if a.phase == "operation" and not a.action_id:
+            # Legacy 202 receipt is safe to read, even for an unfinished book.load.
+            a.action_id = m["origin_key"]
         reading_result = a.phase == "result" and bool(a.analysis)
-        state, report, reason = await step(a, ctx.fas)
+        state, report, reason = await step(a, ctx.fas, invocation_id=invocation_id)
         m["pending"] = a.model_dump()
         if state in ("pending", "uncertain") and reading_result:
             return park_published_id(ctx, m, a, reason)
@@ -669,13 +718,21 @@ async def resume_analysis(ctx: Any) -> dict | None:
         if state != "ready":
             # Unknown outcome cannot be silently re-submitted with a fresh key.
             if state == "failed":
+                retain(
+                    m.setdefault("failures", {}),
+                    m["origin_key"],
+                    {
+                        "reason": reason,
+                        "op": a.op,
+                        "key": a.key,
+                        "fingerprint": a.fingerprint,
+                    },
+                    64,
+                )
                 other = m.get("target") not in (None, m.get("origin_key"))
                 advance(m)
                 if other and m.get("pending"):
                     return output(ctx, m, answer("pending", "next_analysis_prepared"))
-            elif state == "uncertain" and a.phase == "submit":
-                m["pending"]["phase"] = "reconcile"
-                m["pending"]["blocked_reason"] = reason
             return output(ctx, m, answer("unavailable", reason))
         try:
             info = record_report(m, m["origin_key"], a, report)

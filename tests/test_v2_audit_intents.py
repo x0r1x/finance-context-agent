@@ -9,9 +9,8 @@ from finance_context_agent.clients.fas import FasClient
 from finance_context_agent.v2.tools.analysis import (
     execute_analysis,
     pending_profiles,
-    resume_analysis,
 )
-from tests.test_v2_audit_actions import ctx, restored, saved
+from tests.test_v2_audit_actions import ctx, restored, resume_saved, saved
 
 
 @pytest.mark.parametrize("cold", [True, False])
@@ -54,7 +53,7 @@ async def test_two_audit_intents_get_their_own_profile_result_and_submit_key(col
             return o
 
         async def step():
-            o = await resume_analysis(c)
+            o = await resume_saved(c)
             restored(c, o)
             return o
 
@@ -250,7 +249,7 @@ async def test_missing_saved_report_is_retryable_by_id_and_does_not_starve_other
 
         # Each step recreates the context from serialized JSON, just like a process restart.
         async def advance(out):
-            return await resume_analysis(restored(ctx(fas), out))
+            return await resume_saved(restored(ctx(fas), out))
 
         async def op(out, name, args, key):
             c = restored(ctx(fas), out)
@@ -314,14 +313,14 @@ async def test_unconfirmed_post_or_missing_load_is_not_a_parked_result(kind):
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as wire:
         c = ctx(FasClient("http://fas", client=wire))
         a = await execute_analysis("run_analysis", {"type": "audit"}, c)
-        a = await resume_analysis(restored(c, a))
+        a = await resume_saved(restored(c, a))
         c = restored(c, a)
         c.action_key = "B"
         b = await execute_analysis(
             "run_analysis", {"type": "audit", "scope": {"sheets": ["Other"]}}, c
         )
         for _ in range(3):
-            b = await resume_analysis(restored(c, b))
+            b = await resume_saved(restored(c, b))
         mem = b["state"]["fas_v2"]
         assert len(posts) == 1 and not mem.get("parked") and not mem["reports"]
         assert len(mem["queue"]) == 1 and not b["facts"]

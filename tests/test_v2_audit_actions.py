@@ -2,6 +2,7 @@
 
 import json
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -9,6 +10,7 @@ import pytest
 from finance_context_agent.clients.fas import FasClient
 from finance_context_agent.clients.registry import MemoryBookRegistry
 from finance_context_agent.v2.tools.analysis import (
+    arm_submission,
     execute_analysis,
     pin_rendered_findings,
     resume_analysis,
@@ -34,6 +36,13 @@ def ctx(fas):
 def restored(context, outcome):
     context.state = json.loads(json.dumps(outcome["state"]))
     return context
+
+
+async def resume_saved(context):
+    """Simulate the graph's write barrier and a single subsequent network step."""
+    invocation_id = uuid4().hex
+    context.state = json.loads(json.dumps(arm_submission(context, invocation_id)))
+    return await resume_analysis(context, invocation_id=invocation_id)
 
 
 def saved(aid="A", fingers=("cash", "net")):
@@ -91,7 +100,7 @@ async def test_restart_polls_same_operation_and_reopens_second_shown_finding():
         assert out["status"] == "pending" and not paths
         for _ in range(3):
             context = restored(ctx(fas), out)
-            out = await resume_analysis(context)
+            out = await resume_saved(context)
         assert out["status"] == "ok", out
         assert len([p for p in paths if p[0] == "POST"]) == 1
         view = out["data"]["view_ref"]
@@ -108,7 +117,7 @@ async def drive(ctx0, args, steps=8):
     for _ in range(steps):
         if out["status"] != "pending":
             break
-        out = await resume_analysis(restored(ctx0, out))
+        out = await resume_saved(restored(ctx0, out))
     if "state" in out:
         restored(ctx0, out)
     return out
@@ -155,25 +164,25 @@ async def test_old_list_survives_new_report_same_build_and_filtered_order():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["timeout", 429, 503, 504])
-async def test_retry_after_uncertain_transport_reuses_identical_action(failure):
+@pytest.mark.parametrize("failure", ["connect", "rate_limited", "too_many_inflight"])
+async def test_retry_after_admission_refusal_reuses_identical_action(failure):
     keys = []
 
     def handler(req):
         assert req.method == "POST"
         keys.append(req.headers["idempotency-key"])
         if len(keys) == 1:
-            if failure == "timeout":
-                raise httpx.ReadTimeout("did not receive reply", request=req)
-            return httpx.Response(failure, json={"code": "dependency_unavailable"})
+            if failure == "connect":
+                raise httpx.ConnectError("no connection", request=req)
+            return httpx.Response(429, json={"code": failure})
         return httpx.Response(200, json=saved())
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         c = ctx(FasClient("http://fas", client=client))
         o = await execute_analysis("run_analysis", {"type": "audit"}, c)
-        o = await resume_analysis(restored(c, o))
+        o = await resume_saved(restored(c, o))
         assert o["status"] == "pending" and not o["facts"]
-        o = await resume_analysis(restored(c, o))
+        o = await resume_saved(restored(c, o))
         assert o["status"] == "ok" and len(keys) == 2 and len(set(keys)) == 1
         again = await execute_analysis("run_analysis", {"type": "audit"}, restored(c, o))
         assert again["data"]["replay"] and len(keys) == 2
@@ -198,7 +207,7 @@ async def test_load_uses_distinct_followup_key_only_after_explicit_kind_and_succ
                 "kind": "book.load",
                 "id": "L",
                 "status": "succeeded",
-                "result": {"build_key": "b"},
+                "result": {"build_key": "abc"},
             },
         )
 
@@ -297,7 +306,6 @@ async def test_full_expands_metric_ids_and_rejects_empty_or_unsupported_profile(
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         c = ctx(FasClient("http://fas", client=client))
         for opts in (
-            {"rules": []},
             {"metrics": []},
             {"metrics": ["nonexistent"]},
             {"rules": ["unknown"]},
@@ -489,13 +497,13 @@ async def test_reconciliation_blocks_new_write_on_uncertain_response():
         z = await drive(c, {"type": "audit"})
         assert z["status"] == "unavailable"
         for _ in range(2):
-            z = await resume_analysis(restored(c, z))
+            z = await resume_saved(restored(c, z))
         assert posts == ["POST"]
         assert z["state"]["fas_v2"]["pending"]["phase"] == "reconcile"
 
 
 @pytest.mark.asyncio
-async def test_time_bound_on_replay_does_not_generate_fresh_id_or_new_post():
+async def test_expired_dispatch_permission_does_not_generate_fresh_id_or_new_post():
     calls = []
 
     def handler(req):
@@ -506,6 +514,7 @@ async def test_time_bound_on_replay_does_not_generate_fresh_id_or_new_post():
         c = ctx(FasClient("http://fas", client=client))
         o = await execute_analysis("run_analysis", {"type": "audit"}, c)
         c = restored(c, o)
+        c.state = arm_submission(c, "before-restart")
         c.state["fas_v2"]["pending"]["created"] -= 400
-        result = await resume_analysis(c)
+        result = await resume_saved(c)
         assert result["status"] == "unavailable" and calls == []

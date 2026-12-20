@@ -35,7 +35,11 @@ from finance_context_agent.v2.protocol import (
 )
 from finance_context_agent.v2.runtime import Finish, ToolContext, canonical, configured_tools, token
 from finance_context_agent.v2.state import State
-from finance_context_agent.v2.tools.analysis import pending_profiles
+from finance_context_agent.v2.tools.analysis import (
+    arm_submission,
+    pending_profiles,
+    resume_analysis,
+)
 from finance_context_agent.v2.verify import assert_explicit_period, check_meaning
 
 _UPSTREAM = (ModelError, FasError, ParserError, TimeoutError)
@@ -130,7 +134,9 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             s["turn_id"],
             s.get("job_id", ""),
             action.get("name"),
-            action.get("args"),
+            # FAS binds the validated profile and selected snapshot in prepare().
+            # Raw model arguments can spell optional fields as absent or null.
+            None if action.get("name") == "run_analysis" else action.get("args"),
         )
         question = s["question"]
         if s.get("clarification"):
@@ -158,7 +164,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         if build.get("kind") == "book_build":
             waiting_job = build.get("job_id")
             if waiting_job not in await allowed(ctx):
-                return {**_end("book_not_available"), "memory": {}, "facts": {}}
+                return {**_end("book_not_available"), "facts": {}, "transcript": []}
             status = s.get("pending_view", {}).get("status")
             if status not in BOOK_READY:
                 terminal = status in {"failed", "cancelled", "expired", "not_found"}
@@ -177,8 +183,10 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 }
             ctx.job_id = waiting_job
         if ctx.job_id and ctx.job_id not in await allowed(ctx):
-            return {**_end("book_not_available"), "memory": {}, "facts": {}, "transcript": []}
+            return {**_end("book_not_available"), "facts": {}, "transcript": []}
         if ctx.job_id and mem.get("active_job") != ctx.job_id:
+            if (mem.get("fas_v2") or {}).get("pending"):
+                return _end("finish_pending_analysis_before_switch")
             mem = {"active_job": ctx.job_id}
         focus = {
             "open_book": bool(ctx.job_id),
@@ -509,6 +517,9 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 or out.get("state", {}).get("fcb_etag") != ctx.state.get("fcb_etag")
             )
         )
+        if swapped and (ctx.state.get("fas_v2") or {}).get("pending"):
+            # A different publication discards book-local state. Retain the receipt.
+            return invalid("finish_pending_analysis_before_switch")
         base = {**s, "facts": {}} if swapped else s
         facts, public = result_fields(base, out, key, action=name)
         mem = dict(out.get("state", ctx.state))
@@ -541,8 +552,23 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         if not ctx.job_id or ctx.job_id not in await allowed(ctx):
             return _end("book_not_available")
         pending_before = (ctx.state.get("fas_v2") or {}).get("pending") or {}
-        if settings.v2_suspended and pending_before.get("phase") == "submit":
-            return _end("new_operations_suspended")
+        phase = pending_before.get("phase")
+        if settings.v2_suspended and phase in {"submit", "sending"}:
+            return {
+                **_end("new_operations_suspended"),
+                "gaps": ["v2:new_operations_suspended", "v2:operation_pending"],
+                "draft": "Новые отправки приостановлены. Запрос сохранён для сверки.",
+            }
+        invocation = config["configurable"].get("v2_dispatch_id", "")
+        if phase == "submit" and tools.resume is resume_analysis:
+            if not invocation:
+                return _end("dispatch_identity_required")
+            # Both HTTP paths run with synchronous persistence. A restarted invocation
+            # cannot post using a previously armed checkpoint, even after cancellation.
+            armed = arm_submission(ctx, invocation)
+            if armed == ctx.state:
+                return _end("operation_not_available")
+            return {"memory": armed, "outcome": "poll"}
         until = asyncio.get_running_loop().time() + min(float(settings.op_wait_sec), 10.0)
         deadline = config["configurable"].get("v2_deadline")
         if deadline is not None:
@@ -550,7 +576,10 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         out = None
         try:
             async with asyncio.timeout_at(deadline):
-                out = await tools.resume(ctx) if tools.resume else None
+                if tools.resume is resume_analysis:
+                    out = await resume_analysis(ctx, invocation_id=invocation)
+                else:
+                    out = await tools.resume(ctx) if tools.resume else None
                 delay = 0.25
                 # Only a GET of the same confirmed operation may repeat in this node.
                 # Every phase transition / POST is separated by a persisted checkpoint.
@@ -578,6 +607,17 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         pending = mem.get("fas_v2", {}).get("pending") or {}
         n = s.get("steps", []).count("operation_status")
         result = {"memory": mem, "facts": facts, "steps": [*s["steps"], "operation_status"]}
+        if pending.get("phase") == "reconcile":
+            return {
+                **result,
+                "draft": (
+                    "Не удалось подтвердить, принят ли анализ. Запрос сохранён для сверки. "
+                    "До сверки новые анализы в этой очереди приостановлены."
+                ),
+                "gaps": ["v2:operation_pending", "v2:submission_outcome_unknown"],
+                "satisfactory": False,
+                "outcome": "check",
+            }
         if out["status"] == "pending":
             if (
                 n < 16
