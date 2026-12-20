@@ -25,6 +25,7 @@ from finance_context_agent.v2.clarification import (
     recovery_result_matches,
 )
 from finance_context_agent.v2.focus import previous_focus, remember
+from finance_context_agent.v2.pending import has_unfinished_analysis
 from finance_context_agent.v2.prompts import SYSTEM
 from finance_context_agent.v2.protocol import (
     complete,
@@ -107,6 +108,12 @@ def _end(code):
     return out
 
 
+def _report_output(out: dict) -> dict:
+    return finish_output(
+        out.get("facts", []), [] if out["status"] == "ok" else ["v2:operation_incomplete"]
+    )
+
+
 def _prior_ids(s: State) -> list[str]:
     # A checkpoint created before the ID ledger may resume in the middle of a turn.
     if "call_ids" in s:
@@ -187,7 +194,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         if ctx.job_id and ctx.job_id not in await allowed(ctx):
             return {**_end("book_not_available"), "facts": {}, "transcript": []}
         if ctx.job_id and mem.get("active_job") != ctx.job_id:
-            if (mem.get("fas_v2") or {}).get("pending"):
+            if has_unfinished_analysis(mem):
                 return _end("finish_pending_analysis_before_switch")
             mem = {"active_job": ctx.job_id}
         focus = {
@@ -523,7 +530,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 or out.get("state", {}).get("fcb_etag") != ctx.state.get("fcb_etag")
             )
         )
-        if swapped and (ctx.state.get("fas_v2") or {}).get("pending"):
+        if swapped and has_unfinished_analysis(ctx.state):
             # A different publication discards book-local state. Retain the receipt.
             return invalid("finish_pending_analysis_before_switch")
         base = {**s, "facts": {}} if swapped else s
@@ -547,6 +554,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         }
         if name == "open_book" and out.get("selected_job"):
             update["job_id"] = out["selected_job"]
+        if name in {"analysis_status", "run_analysis"} and out.get("settled_id"):
+            # An explicit status question can finish the original client's deferred GET.
+            update["replay"] = replay.settle(
+                s.get("replay") or {}, out["settled_id"], _report_output(out)
+            )
         if out["status"] == "invalid":
             return {**update, **retry(s, "invalid", update["transcript"])}
         if out["status"] == "pending":
@@ -625,11 +637,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             # The selected profile may be B. Answer only A's waiting receipts with A's facts.
             settled = out.get("settled", out)
             if settled.get("status") in {"ok", "partial"}:
-                final = finish_output(
-                    settled.get("facts", []),
-                    [] if settled["status"] == "ok" else ["v2:operation_incomplete"],
-                )
-                result["replay"] = replay.settle(receipts, origin, final)
+                result["replay"] = replay.settle(receipts, origin, _report_output(settled))
         if origin and origin in updated.get("failures", {}):
             reason = updated["failures"][origin]["reason"]
             failure = {

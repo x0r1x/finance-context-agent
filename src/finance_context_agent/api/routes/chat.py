@@ -68,6 +68,7 @@ from finance_context_agent.session import (
 )
 from finance_context_agent.turn import run_config
 from finance_context_agent.v2 import replay
+from finance_context_agent.v2.pending import has_unfinished_analysis
 from finance_context_agent.v2.session import build_input as v2_input
 from finance_context_agent.v2.session import select as select_engine
 
@@ -520,7 +521,7 @@ async def _run_locked(
         has_pending_analysis = is_v2 and (
             (values.get("memory") or {}).get("fas_v2", {}).get("pending")
         )
-        if has_pending_analysis and attachments:
+        if is_v2 and attachments and has_unfinished_analysis(values.get("memory") or {}):
             return error(409, "finish_pending_analysis_before_upload")
         if not attachments and not existing_op and not has_pending_analysis:
             return error(400, "user_message_required")

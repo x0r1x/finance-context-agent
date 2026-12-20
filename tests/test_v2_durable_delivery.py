@@ -251,7 +251,16 @@ async def test_suspended_can_read_existing_operation_but_never_submit_after_load
 
 @pytest.mark.parametrize(
     "event",
-    ["empty", "other_profile", "operation_404", "report_503", "queue_404", "queue_wrong_id"],
+    [
+        "empty",
+        "other_profile",
+        "operation_404",
+        "report_503",
+        "status",
+        "upload",
+        "queue_404",
+        "queue_wrong_id",
+    ],
 )
 async def test_original_request_tracks_its_report_across_turns_and_read_errors(event):
     store = Store()
@@ -279,7 +288,7 @@ async def test_original_request_tracks_its_report_across_turns_and_read_errors(e
                 len(gets) == 2 and event == "queue_404"
             ):
                 return httpx.Response(404, json={"code": "not_found"})
-            if not ready and event != "report_503":
+            if not ready and event not in {"report_503", "status", "upload"}:
                 return httpx.Response(200, json={"id": "op-a", "status": "running"})
             return httpx.Response(
                 200,
@@ -303,6 +312,21 @@ async def test_original_request_tracks_its_report_across_turns_and_read_errors(e
         if event == "empty":
             done = (await http.send(store.request(key=None, question=""))).json()
             assert done["satisfactory"]
+        if event == "upload":
+            upload = [
+                {
+                    "type": "file",
+                    "file": {"filename": "Вторая.xlsx", "file_data": "data:;base64,YQ=="},
+                }
+            ]
+            rejected = await http.send(store.request(key="upload", question=upload))
+            assert rejected.status_code == 409
+            assert rejected.json()["error"] == "finish_pending_analysis_before_upload"
+        if event == "status":
+            model.replies.extend([fn("analysis_status", {}, "status"), finish])
+            checked = (await http.send(store.request(key="status"))).json()
+            assert checked["satisfactory"]
+            assert {c["analysis_id"] for c in checked["citations"]} == {"A"}
         if two_profiles:
             args = {"type": "audit", "scope": {"sheets": ["Юг"]}}
             model.replies.extend([fn("run_analysis", args, "run-b"), finish])

@@ -660,6 +660,7 @@ async def read_parked(ctx, m, key):
             phase="report_unavailable",
         )
     del m["parked"][key]
+    out["settled_id"] = key
     out["data"]["profile"] = info["profile"]
     return out
 

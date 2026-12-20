@@ -242,6 +242,12 @@ async def step(
         return "uncertain", None, exc.code or "unconfirmed_fas_response"
 
 
+def has_unfinished_analysis(memory: dict) -> bool:
+    """Switching publications would discard both operation and deferred report IDs."""
+    analysis = memory.get("fas_v2") or {}
+    return bool(analysis.get("pending") or analysis.get("parked") or analysis.get("queue"))
+
+
 def scoped_memory(ctx: Any) -> dict:
     """Never reuse pending or evidence issued for another chat/owner/book."""
     scope = [ctx.client, ctx.user_id, ctx.thread_id, ctx.job_id]

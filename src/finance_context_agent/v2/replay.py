@@ -125,8 +125,9 @@ class Replay:
 
     def required_jobs(self, snapshot: Any) -> set[str]:
         jobs = set(self.record["jobs"]) if self.repeated else set()
-        # Unkeyed retries can also resume after list_books, before finish.
-        if not self.answer and next_nodes(snapshot) and not interrupts_of(snapshot):
+        # A derived chat may repeat an interrupt verbatim, even without a client key.
+        # The proposed clarification itself can contain registry-only book titles.
+        if not self.answer and (next_nodes(snapshot) or interrupts_of(snapshot)):
             jobs.update(_books(snapshot.values or {}))
         return jobs
 

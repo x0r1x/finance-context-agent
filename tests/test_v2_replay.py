@@ -37,6 +37,20 @@ async def ask(app, key="k", content=QUESTION, *, thread="chat", headers=None, **
         )
 
 
+@pytest.mark.parametrize("original_key", [[], "k"])
+async def test_unkeyed_repeat_of_a_clarification_rechecks_listed_books(original_key):
+    prompt = "Открыть Финмодель.xlsx?"
+    app, _, model = app_for(
+        [fn("list_books", {}, "list"), fn("clarify", {"question": prompt}, "ask")]
+    )
+    first = await ask(app, original_key, "Открой бюджет", thread=None)
+    assert first.json()["awaiting_user"] and prompt in first.text
+    app.state.registry.jobs = AsyncMock(return_value=[])
+    repeated = await ask(app, [], "Открой бюджет", thread=None)
+    assert repeated.status_code == 403 and prompt not in repeated.text
+    assert len(model.history) == 2
+
+
 async def test_replay_after_restart_and_rollback_including_stream_and_acl():
     store = MemorySaver()
     app, _, _ = app_for(LIST, saver=store)
