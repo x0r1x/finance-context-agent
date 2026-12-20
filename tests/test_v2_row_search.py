@@ -193,3 +193,53 @@ async def test_cache_is_scoped_to_authorization_turn_and_snapshot():
         with catalog_turn():
             assert (await lookup())["status"] == "ok"
         assert pages.calls["catalog"] == 8
+
+
+@pytest.mark.parametrize("named", [False, True])
+async def test_graph_does_not_guess_one_of_two_sources_even_via_table(named):
+    pages = Pages()
+    question = RU + (" на листе «Я»" if named else "")
+    async with session(pages, question) as ctx:
+        ctx.task = {"question": question, "turn": "t"}
+        result = await tool(ctx, "find_rows", query=RU, sheet="Я")
+        assert result["data"]["rows"][0]["selectable"] is named
+        result = await tool(ctx, "read_table", rows=[dict(label=RU, sheet="Я")], periods=["2025"])
+        assert bool(result["facts"]) is named
+        assert pages.calls["observations"] == int(named)
+
+
+async def test_alternative_cannot_remove_explicit_exclusion():
+    pages = Pages()
+    pages.rows = [row("last", "Cash flow", "A")]
+    async with session(pages, "Cash flow excluding taxes") as ctx:
+        found = await tool(ctx, "find_rows", query=ctx.question, alternatives=["Cash flow"])
+        assert found["status"] == "ambiguous"
+        assert not found["data"]["rows"][0]["selectable"]
+
+
+async def test_perimeter_probe_cannot_read_a_forbidden_period():
+    pages = Pages()
+    async with session(pages, RU + " по группе, не используй 2025") as ctx:
+        found = await tool(ctx, "find_rows", query=RU)
+        assert found["status"] == "ambiguous" and not pages.calls["observations"]
+
+
+async def test_show_both_sections_without_silently_picking_one():
+    pages = Pages()
+    sections = ["Текущие обязательства", "Долгосрочные обязательства"]
+    pages.rows = [
+        row(key, "Займы", "Отчёт", label_path=[section])
+        for section, key in zip(sections, ["first", "last"], strict=True)
+    ]
+    requests = [dict(sheet="Отчёт", label="Займы", section=s) for s in sections]
+    async with session(pages, "Покажи займы за 2025") as ctx:
+        ctx.task = {"question": ctx.question, "turn": "t"}
+        single = await tool(ctx, "read_table", rows=requests[:1], periods=["2025"])
+        assert single["status"] == "ambiguous" and not single["facts"]
+        both = await tool(ctx, "read_table", rows=requests, periods=["2025"])
+        assert both["status"] == "ok"
+        assert [f["citations"][0]["label_path"] for f in both["facts"]] == [[s] for s in sections]
+        ctx.question = "Покажи займы в разделе «Текущие обязательства»"
+        ctx.task = {"question": ctx.question, "turn": "next"}
+        one = await tool(ctx, "read_table", rows=requests[:1], periods=["2025"])
+        assert [f["citations"][0]["cell"] for f in one["facts"]] == ["H43"]

@@ -53,6 +53,8 @@ def qualifier_conflict(text, label):
     """Do not let an alternative or a weak match reverse an explicit qualifier."""
     label = norm(label)
     text = norm(text)
+    if label and re.search(r"""\b(?:не|not)\s+[«“"']?""" + re.escape(label) + r"(?!\w)", text):
+        return True
     marker = _EXCLUSION.search(label) or _INCLUSION.search(label)
     if not marker:
         return False
@@ -85,6 +87,9 @@ def rank_candidate(row, queries):
             continue
         subject = norm(_PERIMETER.sub(" ", query)).strip(" ,-")
         if folded in {query, subject}:
+            if _EXCLUSION.search(norm(queries[0])) and not _EXCLUSION.search(folded):
+                best = max(best, 1)
+                continue
             return 3
         terms = set(re.findall(r"\w+", subject))
         if terms and terms <= tokens:

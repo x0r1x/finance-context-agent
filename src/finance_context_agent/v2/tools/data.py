@@ -357,18 +357,48 @@ def _sheet_chosen(question, sheet, task):
     )
 
 
+def _chosen_section(catalog, row, question, task, section, requests=()):
+    """A named section can distinguish duplicates. A table can show all of them."""
+    if not section:
+        return False
+    siblings = [
+        r
+        for r in _rows(catalog, None)
+        if r.get("kind") != "abstract" and norm(row["label"]) == norm(r["label"])
+    ]
+    named_sheet = _sheet_chosen(question, row["sheet"], task)
+    if not named_sheet and any(norm(r["sheet"]) != norm(row["sheet"]) for r in siblings):
+        return False
+    prefix = r"""\b(?:разделе?|section)\s+[«“"']?"""
+    if re.search(prefix + re.escape(norm(section)) + r"(?!\w)", norm(question)):
+        return True
+    sections = {
+        norm(q.section)
+        for q in requests
+        if q.section and norm(q.sheet) == norm(row["sheet"]) and norm(q.label) == norm(row["label"])
+    }
+    by_section = {
+        s: [
+            r["row_key"]
+            for r in siblings
+            if norm(row["sheet"]) == norm(r["sheet"]) and s in map(norm, _path(r))
+        ]
+        for s in sections
+    }
+    covered = {keys[0] for keys in by_section.values() if len(keys) == 1}
+    return len(covered) > 1 and all(
+        r["row_key"] in covered for r in siblings if norm(r["sheet"]) == norm(row["sheet"])
+    )
+
+
 async def _find(parser, job, snap, args, st, axes, question, task, catalog):
     ranked = []
     text = without_titles(question or args.query)
     wanted = requested_perimeters(text)
-    # Probe all competitors, even when a planner guessed one sheet or section.
-    narrow = (
-        not question or not wanted or (args.sheet and _sheet_chosen(question, args.sheet, task))
-    )
     queries = [args.query, *args.alternatives]
-    for row in _rows(catalog, args.sheet if narrow else None):
+    for row in _rows(catalog, args.sheet):
         if row.get("kind") == "abstract" or (
-            narrow and args.section and norm(args.section) not in [norm(s) for s in _path(row)]
+            args.section and norm(args.section) not in [norm(s) for s in _path(row)]
         ):
             continue
         rank = rank_candidate(row, queries)
@@ -416,8 +446,10 @@ async def _find(parser, job, snap, args, st, axes, question, task, catalog):
     uniqueness = _row_uniqueness(catalog, selected) if selected else {}
     if selected and task.get("question") and not uniqueness["book"]:
         # Tool hints cannot stand in for the analyst's choice of a duplicate.
-        if not wanted and not (
-            uniqueness["sheet"] and _sheet_chosen(question, selected["sheet"], task)
+        if (not wanted or args.sheet or args.section) and not (
+            uniqueness["sheet"]
+            and _sheet_chosen(question, selected["sheet"], task)
+            or _chosen_section(catalog, selected, question, task, args.section)
         ):
             selected = None
     ambiguous = selected is None
@@ -834,7 +866,16 @@ async def _table(
             "forbidden_inputs": goal.get("forbidden_inputs", []),
             "excluded_outputs": goal.get("excluded_outputs", []),
         }
-        if len(matches) != 1:
+        uniqueness = _row_uniqueness(catalog, matches[0]) if len(matches) == 1 else {}
+        # A planner can also ask for an exact table row without calling find_rows.
+        # In a graph turn its sheet argument alone cannot resolve a duplicate.
+        unproven = (
+            task.get("question")
+            and uniqueness.get("book") is False
+            and not (uniqueness["sheet"] and _sheet_chosen(question, query.sheet, task))
+            and not _chosen_section(catalog, matches[0], question, task, query.section, args.rows)
+        )
+        if len(matches) != 1 or unproven:
             status = "ambiguous" if matches else "missing"
             reason = "несколько строк" if matches else "строка не найдена в указанной области"
             groups.append({**scope, "status": status, "reason": reason, "coverage": unresolved})
@@ -847,7 +888,7 @@ async def _table(
             st["rows"],
             _MAX_ROWS_STORED,
             ref,
-            {**record, "selectable": True, "uniqueness": _row_uniqueness(catalog, row)},
+            {**record, "selectable": True, "uniqueness": uniqueness},
         )
         try:
             res = await _read(
