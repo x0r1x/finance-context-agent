@@ -132,7 +132,6 @@ async def repeat_audit(rebuild, *, second_key="one", explicit_null=False, pendin
 
 @pytest.mark.parametrize("rebuild", [False, True])
 @pytest.mark.parametrize("pending", [False, True])
-@pytest.mark.xfail(strict=True, raises=DuplicateSubmission, reason="P1.4: null changes issuer")
 async def test_client_key_owns_one_audit_even_if_planner_adds_null_scope(rebuild, pending):
     first, replay, starts, count = await repeat_audit(rebuild, explicit_null=True, pending=pending)
     if count == 2:
@@ -153,7 +152,6 @@ async def test_identical_arguments_only_submit_again_for_a_new_client_key(
     assert submitted == count
 
 
-@pytest.mark.xfail(strict=True, raises=MissingReplay, reason="P1.4: no saved answer replay")
 async def test_identical_arguments_replay_saved_answer_without_replanning():
     first, replay, starts, count = await repeat_audit(rebuild=True)
     assert count == 1

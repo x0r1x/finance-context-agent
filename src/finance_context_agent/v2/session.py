@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
@@ -39,17 +38,18 @@ async def select(app: Any, config: dict) -> tuple[str, Any, dict]:
 
 
 def build_input(
-    snapshot: Any, text: str, job_id: str | None, replay_token: str | None = None
+    snapshot: Any, text: str, job_id: str | None, replay: dict
 ) -> dict | Command | None:
     ensure_same_job(snapshot, job_id)
-    turn_id = sha256(replay_token.encode()).hexdigest() if replay_token else uuid4().hex
+    turn_id = replay.get("active") or uuid4().hex
     if interrupts_of(snapshot) or "ask_user" in next_nodes(snapshot):
-        return Command(resume={"text": text, "turn_id": turn_id})
+        return Command(resume={"text": text, "turn_id": turn_id, "replay": replay})
     if next_nodes(snapshot):
         return None
     result = {
         "question": text,
         "turn_id": turn_id,
+        "replay": replay,
         "clarification": "",
         "preceding_prompt": {},
         "warnings": [],

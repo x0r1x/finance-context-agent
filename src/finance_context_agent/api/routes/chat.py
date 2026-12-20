@@ -9,8 +9,10 @@ import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from typing import Annotated, Any
+from uuid import uuid4
 
 import httpx
 from anyio import CancelScope
@@ -65,6 +67,7 @@ from finance_context_agent.session import (
     render_completion,
 )
 from finance_context_agent.turn import run_config
+from finance_context_agent.v2 import replay
 from finance_context_agent.v2.session import build_input as v2_input
 from finance_context_agent.v2.session import select as select_engine
 
@@ -467,12 +470,49 @@ async def _run_locked(
     )
     engine, graph, config = await select_engine(request.app.state, config)
     is_v2 = engine == "v2"
+    receipt = replay.Replay({})
     if is_v2:
         config["configurable"]["v2_deadline"] = deadline - min(1.0, settings.lock_ttl_sec / 20)
+        config["configurable"]["v2_dispatch_id"] = uuid4().hex
+        keys = request.headers.getlist("idempotency-key")
+        snapshot = await graph.aget_state(config)
+        try:
+            receipt = replay.begin(
+                snapshot, chat_id, keys,
+                replay.fingerprint((await request.json())["messages"], job_id) if keys else "",
+                job_id,
+            )
+        except replay.ReplayError as exc:
+            return error(exc.status, exc.code)
+        if receipt.repeated:
+            owner = owner_key(identity.client, identity.user_id)
+            jobs = await request.app.state.registry.jobs(owner)
+            if not set(receipt.record["jobs"]).issubset(jobs):
+                return error(403, "book_not_available")
+        if receipt.key and attachments:
+            attachments = list(attachments)
+            hashes = []
+            for i, item in enumerate(attachments):
+                if item.file_id:
+                    data, _ = await _bytes_of(request, item, owner=identity)
+                    if data is None:
+                        return error(403, "book_not_available")
+                    hashes.append(sha256(data).hexdigest())
+                    attachments[i] = replace(item, data=data)
+            if hashes != receipt.record.setdefault("files", hashes):
+                return error(409, "idempotency_conflict")
+        if receipt.answer:
+            return _respond(receipt.answer, stream)
+        if receipt.poll or receipt.continuing:
+            # The accepted turn has already consumed its attachments. Continue
+            # at the saved node, or poll only the bound analysis without planning.
+            attachments = []
+            job_id = None
+            text = "" if receipt.poll else (snapshot.values.get("question") or "")
     completion: dict[str, Any] | None = None
     existing_op: dict[str, Any] = {}
     taken: _Taken | None = None
-    if attachments or text.strip() == "":
+    if attachments or (text.strip() == "" and not receipt.continuing):
         peeked = await graph.aget_state(config)
         existing_op = dict((getattr(peeked, "values", None) or {}).get("pending_op") or {})
         values = getattr(peeked, "values", None) or {}
@@ -484,6 +524,17 @@ async def _run_locked(
         if not attachments and not existing_op and not has_pending_analysis:
             return error(400, "user_message_required")
     if attachments:
+        async def save_uploads(accepted: list, problems: list) -> None:
+            # The parser has returned stable job IDs. Keep these across an SSE
+            # disconnect, even if it arrives before we can finish polling.
+            receipt.state.pop("active", None)
+            receipt.record["jobs"] = [job for _, job, _ in accepted]
+            receipt.record["uploads"] = [accepted, problems]
+            # The same book may be attached to a clarification. A check-node
+            # write at this point would consume that interrupt before resume.
+            if not interrupts_of(peeked):
+                await graph.aupdate_state(config, {"replay": receipt.state}, as_node="check")
+
         async def remember_builds(builds: dict[str, Any]) -> None:
             nonlocal existing_op
             existing_op = merge_pending(builds, existing_op)
@@ -493,10 +544,16 @@ async def _run_locked(
             request, identity, attachments, existing_op,
             remember=remember_builds if stream else None, question=text,
             require_owner=is_v2,
+            restore=receipt.uploads,
+            save=save_uploads if receipt.key else None,
         )
         if taken.ready and taken.job_id:
             await _bind_book(graph, config, taken.job_id, taken.book_name)
             job_id = taken.job_id
+            if receipt.key:
+                receipt.record["jobs"] = [job_id]
+                receipt.record.pop("uploads", None)
+                receipt.state["active"] = receipt.key
         if taken.reply is None and not text.strip():
             # Вопроса нет: граф не запускаем, спрашиваем, что узнать о книге.
             note = ""
@@ -529,6 +586,10 @@ async def _run_locked(
             )
             if taken.warnings:
                 completion["warnings"] = list(taken.warnings)
+            if receipt.key and not taken.pending_op:
+                receipt.intake_response(completion)
+            if receipt.state:
+                await graph.aupdate_state(config, {"replay": receipt.state}, as_node="check")
             return _respond(completion, stream)
     if job_id and is_v2:
         owner = owner_key(identity.client, identity.user_id)
@@ -543,6 +604,7 @@ async def _run_locked(
     stored_question = str((getattr(snapshot, "values", None) or {}).get("question") or "")
     repeat_pause = (
         derived
+        and not receipt.key
         and not follow_up
         and bool(interrupts_of(snapshot))
         and text.strip() == stored_question.strip()
@@ -561,10 +623,12 @@ async def _run_locked(
                     config, {"ask": {}, "user_question": ""}, as_node="check"
                 )
                 logger.info("turn abandoned: new question replaces the unfinished one")
-            payload = (
-                v2_input(snapshot, text, job_id, request.headers.get("idempotency-key"))
-                if is_v2 else decide_input(snapshot, text, job_id, history)
-            )
+            if receipt.continuing:
+                payload = None
+            elif is_v2:
+                payload = v2_input(snapshot, text, job_id, receipt.state)
+            else:
+                payload = decide_input(snapshot, text, job_id, history)
             if taken is not None and taken.warnings and isinstance(payload, dict):
                 payload["warnings"] = [
                     *list(payload.get("warnings") or []),
@@ -587,10 +651,10 @@ async def _run_locked(
             snapshot = await graph.aget_state(config)
     except JobMismatchError:
         return error(409, "job_mismatch")
-    completion = render_completion(snapshot, thread_id=chat_id)
-    if is_v2:
-        # The legacy projection drops sheet, book, version, scale and scenario.
-        completion["citations"] = list((snapshot.values or {}).get("citations") or [])
+    completion = (
+        replay.completion(snapshot, chat_id)
+        if is_v2 else render_completion(snapshot, thread_id=chat_id)
+    )
     return _respond(completion, stream)
 
 
@@ -673,6 +737,8 @@ async def _take_files(
     remember: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     question: str = "",
     require_owner: bool = False,
+    restore: list | None = None,
+    save: Callable[[list, list], Awaitable[None]] | None = None,
 ) -> _Taken:
     """Загрузить файлы в парсер и записать в реестр владельца.
 
@@ -696,7 +762,10 @@ async def _take_files(
     problems: list[str] = []
     # Текст отказа у каждого свой, а в gaps причина без имени файла и без текста ошибки.
     gaps: list[str] = []
-    for item in attachments:
+    if restore:
+        accepted, problems = restore
+        gaps = [INTAKE_REFUSED] * len(problems)
+    for item in ([] if restore else attachments):
         if item.data is not None:
             logger.info(
                 "intake attachment name=%r source=inline size=%d", item.filename, len(item.data)
@@ -732,6 +801,8 @@ async def _take_files(
             continue
         await state.registry.add(owner, str(job["job_id"]))
         accepted.append((item.filename, str(job["job_id"]), job.get("status")))
+    if save and not restore:
+        await save(accepted, problems)
     saved = pending
     if remember is not None:
         # После первого кадра клиент может уйти: к этому моменту работа уже записана.

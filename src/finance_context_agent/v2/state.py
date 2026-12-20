@@ -13,6 +13,7 @@ class State(TypedDict, total=False):
     pending_view: dict
     memory: dict
     turn_id: str
+    replay: dict
     call_ids: list[str]
     transcript: list[dict[str, Any]]
     facts: dict

@@ -629,6 +629,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         return {
             "question": answer["text"],
             "turn_id": answer["turn_id"],
+            "replay": answer.get("replay", {}),
             "clarification": "",
             "preceding_prompt": {
                 "earlier_exchange": {
