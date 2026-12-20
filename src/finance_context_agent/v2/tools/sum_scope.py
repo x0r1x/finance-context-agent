@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import calendar
 import re
 from datetime import date
 
-from .data_contract import Gap, by_period, norm, source_label
-from .period_scope import source_interval
+from .data_contract import Gap, norm, source_label
+from .period_scope import (
+    YTD_PATTERN,
+    canonical_dates,
+    date_constraints,
+    source_interval,
+    verified_bases,
+)
 
 # observation-2 does not publish a stock/flow type. Only recognise whole
 # flow names. A currency, column span or word in a request is
@@ -25,19 +32,36 @@ _STOCK = re.compile(
     r"as of|outstanding|debt|loans?|bonds?|assets|liabilities|inventory|receivables|"
     r"payables|cash(?![ -]?flow))\b"
 )
-_OPEN = re.compile(r"\b(?:на начало|начальн\w*|opening|beginning|at (?:the )?start)\b")
-_CLOSE = re.compile(r"\b(?:на конец|конечн\w*|closing|ending|at (?:the )?end)\b")
+_OPEN = re.compile(
+    r"\b(?:на начало|начальн\w*|входящ\w*|opening|beginning|at (?:the )?start|brought forward)\b"
+)
+_CLOSE = re.compile(
+    r"\b(?:на конец|конечн\w*|исходящ\w*|closing|ending|at (?:the )?end|carried forward)\b"
+)
 _NONADDITIVE = re.compile(
     r"\b(?:маржа|доля|ставка|коэффициент|цена|средн\w*|margin|ratio|rate|price|average|per)\b|%"
 )
+_CUMULATIVE = rf"(?:{YTD_PATTERN}|нарастающ\w*|накопл\w*|накопительн\w*|cumulativ\w*)"
 _BASIS = {
-    "year_to_date": re.compile(
-        r"\b(?:накопительн\w*|нарастающим итогом|с начала года|ytd|year[ -]to[ -]date)\b"
+    "standalone_quarter": re.compile(
+        rf"\b(?:(?:не|not) {_CUMULATIVE}|за (?:квартал|кв)|квартальн\w*|quarterly)\b"
     ),
-    "standalone_quarter": re.compile(r"\b(?:за (?:квартал|кв)|квартальн\w*|quarterly)\b"),
+    "year_to_date": re.compile(rf"\b{_CUMULATIVE}\b"),
     "full_year": re.compile(r"\b(?:за год|годов\w*|annual|full[ -]year)\b"),
 }
 _TOTAL = re.compile(r"\b(?:итого|всего|total|subtotal)\b")
+_MONTHS = re.compile(
+    r"\b(?:(?:за|for) )?(?:(\d{1,3})[ -]?(?:[мm]|мес(?:яц\w*)?|months?)|"
+    r"(?:([а-яa-z]+)[ -])?(?:мес(?:яц\w*)?|months?))\b"
+)
+_COUNTS = {
+    word: n
+    for words in (
+        "один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать",
+        "one two three four five six seven eight nine ten eleven twelve",
+    )
+    for n, word in enumerate(words.split(), 1)
+}
 
 
 def _interval(citation):
@@ -50,17 +74,40 @@ def _interval(citation):
     return start, end
 
 
-def _role(c):
-    """A column interval can also be shared by opening and closing balances."""
-    label, path = norm(c["label"]), norm(source_label(c))
-    if _NONADDITIVE.search(path):
-        raise Gap("Не подтверждена аддитивность показателя")
+def _article(c, path, span):
+    """Remove only calendar qualifiers independently confirmed by the source."""
+    label = norm(c["label"])
     for basis, pattern in _BASIS.items():
         if pattern.search(path):
-            if not by_period(c["timeline"], basis):
+            if basis not in verified_bases(c):
                 raise Gap("Базис в подписи не согласуется с датами интервала")
-            label = norm(pattern.sub(" ", label)).strip(" .,-()")
-    opening, closing = _OPEN.search(path), _CLOSE.search(path)
+            label, path = pattern.sub(" ", label), pattern.sub(" ", path)
+    start, end = span
+    for digits, word in _MONTHS.findall(path):
+        count = int(digits) if digits else _COUNTS.get(word)
+        if (
+            start.day != 1
+            or end.day != calendar.monthrange(end.year, end.month)[1]
+            or count != 12 * (end.year - start.year) + end.month - start.month + 1
+        ):
+            raise Gap("Срок в подписи не подтверждён границами интервала", "missing")
+    return tuple(norm(_MONTHS.sub(" ", s)).strip(" .,-()/") for s in (label, canonical_dates(path)))
+
+
+def _role(c, label, path):
+    """A column interval can also be shared by opening and closing balances."""
+    if _NONADDITIVE.search(path):
+        raise Gap("Не подтверждена аддитивность показателя")
+    spans, dates = date_constraints(path)
+    start, end = source_interval(c)
+    if spans and spans != {(start, end)}:
+        raise Gap("Интервал в подписи расходится с датами источника")
+    if len(dates) > 1 or dates - {start, end}:
+        raise Gap("Дата в подписи не подтверждена границами периода")
+    if not dates and re.search(r"\b(?:as of|as at|на (?=\d))\b", path):
+        raise Gap("Не подтверждена дата остатка", "missing")
+    opening = _OPEN.search(path) or (start != end and start in dates)
+    closing = _CLOSE.search(path) or end in dates
     if opening and closing:
         raise Gap("Противоречивые даты остатка")
     if opening or closing:
@@ -89,12 +136,13 @@ def check_sum(operands, sources):
             if cell in cells:
                 raise Gap("Повторное включение исходной ячейки в сумму")
             cells.add(cell)
-            label = norm(source_label(c))
-            if (c["row_key"], span) in rows or (label, span) in labels:
+            path = norm(source_label(c))
+            label, article = _article(c, path, span)
+            if (c["row_key"], span) in rows or (article, span) in labels:
                 raise Gap("Нельзя складывать перекрывающиеся периоды одной статьи")
             rows.add((c["row_key"], span))
-            labels.add((label, span))
-            roles.add(_role(c))
+            labels.add((article, span))
+            roles.add(_role(c, label, path))
     if len(set(intervals)) == 1:
         if roles & {"opening", "closing", "stock"} and len(roles) > 1:
             raise Gap("Нельзя складывать остатки на разные даты или остаток и движение")

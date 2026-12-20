@@ -9,7 +9,10 @@ from datetime import date
 from .data_contract import by_period, norm
 
 _QUOTED = re.compile(r'«[^«»]+»|"[^"]+"|[„“][^“”]+[“”]')
-_YTD = r"(?:нарастающим итогом|с начала года|year[ -]to[ -]date|ytd)"
+YTD_PATTERN = (
+    r"(?:(?:нараст(?:ающ\w*|\.)?|накоп(?:ленн\w*|ительн\w*|\.)?) итог\w*|"
+    r"с начала года|year[ -]to[ -]date|ytd)"
+)
 _QUARTER = r"(?:(?:отдельно|только) за квартал|standalone[ -]quarter)"
 _YEAR = r"(?:за (?:весь|полный) год|full[ -]year)"
 _QUARTER_CONTEXT = re.compile(
@@ -22,15 +25,16 @@ def requested_basis(fragment: str) -> str | None:
     """Read one obligation. Unscoped modifiers in a compound cannot narrow a row."""
     plain = _QUOTED.sub("…", norm(fragment))
     plain = re.sub(r"^(?:и|and)\s+", "", plain)
+    plain = re.sub(r"\b(нараст|накоп)\.(?= итог)", r"\1", plain)
     # Excluding YTD alone does not say whether a month, quarter or other span is wanted.
-    text, negated = re.subn(rf"\b(?:не|not) {_YTD}\b", " ", plain)
+    text, negated = re.subn(rf"\b(?:не|not) {YTD_PATTERN}\b", " ", plain)
     if negated and not _QUARTER_CONTEXT.search(plain):
         return "unsupported"
     bases = {
         basis
         for basis, pattern in (
             ("standalone_quarter", _QUARTER),
-            ("year_to_date", _YTD),
+            ("year_to_date", YTD_PATTERN),
             ("full_year", _YEAR),
         )
         if re.search(rf"\b{pattern}\b", text)
@@ -42,7 +46,7 @@ def requested_basis(fragment: str) -> str | None:
     if len(bases) != 1 or re.search(
         r"\b(?:не|без|кроме|или|и|затем|также|сравн\w*|not|without|except|or|and|then|compare)\b"
         r"|[;!?](?=\s*\S)|\.(?=\s+\S)"
-        rf"|,\s*(?!(?:{_QUARTER}|{_YTD}|{_YEAR}|только)\b)[^\s.?!]",
+        rf"|,\s*(?!(?:{_QUARTER}|{YTD_PATTERN}|{_YEAR}|только)\b)[^\s.?!]",
         text,
     ):
         return "unsupported"
@@ -86,6 +90,11 @@ def explicit_dates(text: str) -> set[str]:
 
 _DATE = r"(?<!\d)(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})(?!\d)"
 _RANGE = re.compile(rf"\b(?:с|со|from)\s+({_DATE})\s+(?:по|до|to|through)\s+({_DATE})", re.I)
+
+
+def canonical_dates(text: str) -> str:
+    """Use one spelling for comparison, preserving the original citation."""
+    return re.sub(_DATE, lambda m: explicit_dates(m[0]).pop(), text)
 
 
 def date_constraints(text: str) -> tuple[set[tuple[str, str]], set[str]]:

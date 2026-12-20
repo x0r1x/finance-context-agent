@@ -246,6 +246,20 @@ async def test_distinct_components_once_even_inside_subtotal(ctx, label, other, 
         ("Quarterly Revenue", "Revenue YTD", ("", "")),
         ("Выручка", "Продажи", ("За квартал", "Нарастающим итогом")),
         ("Revenue", "Sales", ("Quarterly", "YTD")),
+        ("Выручка за квартал", "Выручка (нарастающий итог)", ("", "")),
+        ("Поступления", "Продажи", ("За квартал", "Накопленным итогом")),
+        ("Quarterly Revenue", "Cumulative revenue", ("", "")),
+        ("Входящее сальдо", "Исходящее сальдо", ("", "")),
+        ("Balance brought forward", "Balance carried forward", ("", "")),
+        ("Остаток на 01.04.2025", "Остаток на 30.06.2025", ("", "")),
+        ("Balance as of 2025-04-01", "Balance as of 2025-06-30", ("", "")),
+        ("Займы на 30.06.2025", "Займы на 2025-06-30", ("", "")),
+        ("Debt as of 2025-06-30", "Debt as of 30.06.2025", ("", "")),
+        ("Облигации на 31.06.2025", "Займы на 31.06.2025", ("", "")),
+        ("Поступления за квартал", "Поступления за 9 месяцев", ("", "")),
+        ("Quarterly receipts", "Receipts for nine months", ("", "")),
+        ("Выручка", "Поступления", ("За квартал", "9 мес.")),
+        ("Revenue", "Sales", ("Quarterly", "9M")),
     ],
 )
 async def test_shared_column_does_not_cancel_conflicting_roles(ctx, left, right, sections):
@@ -257,6 +271,61 @@ async def test_shared_column_does_not_cancel_conflicting_roles(ctx, left, right,
     for first, second in ((a, b), (b, a)):
         out = await tool(ctx, "compute", **step("sum", first, second))
         assert not out["facts"] and out["missing"]
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "Нарастающий итог",
+        "нараст. итог",
+        "Накопление",
+        "Cumulative",
+        "9 months",
+    ],
+)
+async def test_adjacent_dates_do_not_override_conflicting_section(ctx, section):
+    first, second = await refs(
+        ctx, flow() | {"sections": [section]}, next_quarter() | {"sections": [section]}
+    )
+    result = await tool(
+        ctx,
+        "compute_batch",
+        calculations=[
+            step("absolute", second),
+            step("sum", "@1", first),
+        ],
+    )
+    assert result["status"] == "partial" and "value" not in result["data"]["steps"][1]
+
+
+@pytest.mark.parametrize(
+    "left,right",
+    [
+        ("Остаток по кредитам на 30.06.2025", "Остаток по облигациям на 2025-06-30"),
+        ("Closing cash balance", "Securities balance as of 2025-06-30"),
+        ("Поставки за 3 мес.", "Охрана за три месяца"),
+        ("Freight for three months", "Insurance 3M"),
+    ],
+)
+async def test_independent_articles_on_the_same_confirmed_date_or_term(ctx, left, right):
+    a, b = await refs(ctx, flow(left), flow(right, "X12", row="other"))
+    out = await tool(ctx, "compute", **step("sum", b, a))
+    assert out["data"]["value"] == "280000"
+    assert [c["label"] for c in out["facts"][0]["citations"]] == [right, left]
+
+
+@pytest.mark.parametrize(
+    "label,alternate",
+    [
+        ("Выручка за квартал", "Выручка нарастающим итогом"),
+        ("Quarterly revenue", "Revenue YTD"),
+    ],
+)
+async def test_identical_quarter_and_ytd_are_not_independent_in_q1(ctx, label, alternate):
+    first = flow(label, "G41", "2025Q1", 110, "2025-01-01", "2025-03-31")
+    second = flow(alternate, "D18", "2025Q1", 110, "2025-01-01", "2025-03-31", row="other")
+    a, b = await refs(ctx, first, second)
+    assert not (await tool(ctx, "compute", **step("sum", a, b)))["facts"]
 
 
 @pytest.mark.parametrize(
