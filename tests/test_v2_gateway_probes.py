@@ -64,7 +64,13 @@ def gateway(wire, case):
             args = {"row_ref": ref, "periods": ["2025Q3"]}
             return response("read_series", args, wire, "corrected")
         assert result["status"] == "ok"
-        part = {"quote": user["question"], "refs": result["fact_refs"]}
+        if case == "lookup" and "observations" in result["data"]:
+            obs = result["data"]["observations"][0]["ref"]
+            return response("inspect_formula", {"observation_ref": obs}, wire, "formula")
+        refs = result["fact_refs"]
+        if case == "lookup":
+            refs = json.loads(history[-3]["content"])["fact_refs"] + refs
+        part = {"quote": user["question"], "refs": refs}
         return response("finish", {"parts": [part]}, wire, "finish")
 
     return handler
@@ -91,6 +97,7 @@ class Probe:
         self.original_id = None
         self.last_id = None
         self.ref = None
+        self.observation_ref = None
         self.choices = set()
 
     async def capture(self, reply):
@@ -135,6 +142,8 @@ class Probe:
         self.actions.append(call["name"])
         if call["name"] == "read_series":
             assert call["args"]["row_ref"] == self.ref
+        if call["name"] == "inspect_formula":
+            assert self.observation_ref and call["args"]["observation_ref"] == self.observation_ref
         if call["name"] == "clarify":
             assert call["args"]["slot"] == "sheet"
         return result
@@ -149,6 +158,8 @@ class Probe:
             assert all(not r["selectable"] and r["axes"] for r in rows)
         if result["status"] == "ok" and "rows" in result["data"]:
             self.ref = result["data"]["rows"][0]["ref"]
+        if result["status"] == "ok" and "observations" in result["data"]:
+            self.observation_ref = result["data"]["observations"][0]["ref"]
 
 
 async def exercise(model, wire, case):
@@ -167,6 +178,11 @@ async def exercise(model, wire, case):
     parser.rows[0]["sheet"] = "Финансирование"
     parser.rows[0]["axis_ids"] = ["debt"]
     parser.obs = [point()]
+    parser.obs[0]["formula"] = {
+        "text": "=J3+10",
+        "precedents_total": 1,
+        "precedents": [{"cell": "Баланс!J3", "depth": 1}],
+    }
     probe = Probe(model, wire, case)
 
     async def read(name, args, ctx):
@@ -175,7 +191,8 @@ async def exercise(model, wire, case):
         return result
 
     tools = ToolRegistry()
-    tools.register({k: data_specs()[k] for k in ("find_rows", "read_series")}, read)
+    names = ("find_rows", "read_series", "inspect_formula")
+    tools.register({k: data_specs()[k] for k in names}, read)
     settings = Settings(_env_file=None, agent_engine="v2", v2_tool_mode=wire, auth_disabled=True)
     registry = MemoryBookRegistry({"local:local": ["b1"]})
     graph = build_v2_graph(parser, probe, MemorySaver(), settings, registry=registry, tools=tools)
@@ -184,6 +201,8 @@ async def exercise(model, wire, case):
     question = "Покажи строку «Долг» за 2025Q3"
     if case != "clarify":
         question += " на листе «Баланс»"
+    if case == "lookup":
+        question += " и формулу этой ячейки"
     hooks = model._client.event_hooks["response"]
     hooks.append(probe.capture)
     try:
@@ -204,18 +223,22 @@ async def exercise(model, wire, case):
         assert probe.actions == (
             ["find_rows"]
             + ["read_series"] * (2 if case == "repair" else 1)
+            + (["inspect_formula"] if case == "lookup" else [])
             + ["finish", "verify_answer"]
         )
-        assert probe.ref and parser.lookups == 1
+        assert probe.ref and parser.lookups == (2 if case == "lookup" else 1)
         assert answer["satisfactory"] and not answer["gaps"]
-        (citation,) = answer["citations"]
-        assert (citation["sheet"], citation["cell"], citation["period_id"]) == (
-            "Баланс",
-            "J4",
-            "2025Q3",
-        )
-        assert citation["value"] == "120" and citation["scale_factor"] == 1000
+        assert answer["citations"]
+        for citation in answer["citations"]:
+            assert (citation["sheet"], citation["cell"], citation["period_id"]) == (
+                "Баланс",
+                "J4",
+                "2025Q3",
+            )
+            assert citation["value"] == "120" and citation["scale_factor"] == 1000
         assert "120" in answer["choices"][0]["message"]["content"]
+        if case == "lookup":
+            assert "=J3+10" in answer["choices"][0]["message"]["content"]
 
 
 @pytest.mark.parametrize("wire", WIRES)
