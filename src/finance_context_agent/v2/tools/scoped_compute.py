@@ -132,7 +132,9 @@ def calculate_scoped(
         if len(candidates) != 1:
             raise Gap("Нужно однозначно подтвердить часть поручения", "ambiguous")
         fragment = candidates[0]["quote"]
-    chosen, removed, params = select(parent, calendar, proposal["select"], fragment)
+    chosen, removed, params = select(
+        parent, calendar, proposal["select"], fragment, binary=op in _ROLES
+    )
     scope = parent
     scope_ref = model.scope
     if proposal["select"]:

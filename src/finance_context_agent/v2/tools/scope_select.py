@@ -23,6 +23,28 @@ _EXPLICIT = re.compile(
     rf"\s*(?:[–—-]|по|to|through)\s*){_PERIOD})*)"
 )
 _PHASE_ONLY = re.compile(rf"(?:{_ACTION})(?P<phase>{_PHASE})\b")
+_YEAR = r"\b(?:19|20)\d{2}\b(?!-\d{2}\b)"
+_RANGE = re.compile(rf"(?P<quote>({_YEAR})\s*(?:[–—-]|по|до|to|through)\s*({_YEAR}))")
+_NEGATED = re.compile(r"\b(?:не|not|don['’]t|never)(?:\s+\w+){0,3}\s+$")
+
+
+def check_selection_intent(question, *, binary=False):
+    """Don't reinterpret a negated instruction as a positive phase predicate."""
+    text = without_titles(question)
+    for match in _ORDINAL.finditer(text):
+        if _NEGATED.search(text[: match.start()]):
+            raise Gap("Уточните, какие периоды оставить при отрицании", "ambiguous")
+    if not binary:
+        for m in _RANGE.finditer(text):
+            if not 0 <= int(m[3]) - int(m[2]) < 32:
+                raise Gap("Нужен возрастающий диапазон до 32 лет", "ambiguous")
+
+
+def _same_rule(param, previous):
+    # The quote proves provenance. Rewording or changing the counting origin
+    # cannot authorize a second reduction of the previously selected set.
+    fields = ("unit", "action", "position", "value", "phase")
+    return any(all(param.get(k) == prior.get(k) for k in fields) for prior in previous)
 
 
 def _phase(word):
@@ -39,7 +61,7 @@ def parameters(question: str) -> dict:
         result[make_ref("p", "", "", param)] = param
 
     for match in _ORDINAL.finditer(text):
-        if re.search(r"\b(?:не|not)(?:\s+\w+)?\s+$", text[: match.start()]):
+        if _NEGATED.search(text[: match.start()]):
             continue
         count = match["count"] or "1"
         number = (
@@ -76,7 +98,8 @@ def parameters(question: str) -> dict:
                 "action": "exclude" if match["exclude"] else "keep",
             }
         )
-    for match in _EXPLICIT.finditer(text):
+    explicit = list(_EXPLICIT.finditer(text))
+    for match in explicit:
         keys = re.findall(_PERIOD, match["quote"])
         if re.search(r"[–—-]|по|to|through", match["quote"]) and all(k.isdigit() for k in keys):
             if len(keys) != 2 or not 0 <= int(keys[1]) - int(keys[0]) < 32:
@@ -89,6 +112,20 @@ def parameters(question: str) -> dict:
                     "value": keys,
                     "unit": "periods",
                     "action": "exclude" if match["exclude"] else "keep",
+                }
+            )
+    for match in _RANGE.finditer(text):
+        if any(m.start() <= match.start() < m.end() for m in explicit):
+            continue
+        start, end = int(match[2]), int(match[3])
+        if 0 <= end - start < 32:
+            add(
+                {
+                    "quote": match["quote"],
+                    "unit": "periods",
+                    "action": "keep",
+                    "implicit": True,
+                    "value": [str(year) for year in range(start, end + 1)],
                 }
             )
     return dict(sorted(result.items(), key=lambda pair: text.index(pair[1]["quote"])))
@@ -163,7 +200,8 @@ def _match(rule, action, keys, calendar, params, question):
     return [k for k, g in groups.items() if g in take], p
 
 
-def select(parent, calendar, steps, question):
+def select(parent, calendar, steps, question, *, binary=False):
+    check_selection_intent(question, binary=binary)
     params = parameters(question)
     keys = parent["selected"]
     removed = dict(parent["excluded"])
@@ -171,11 +209,21 @@ def select(parent, calendar, steps, question):
     inherited = parent.get("parameters", [])
     if len(inherited) + len(steps) > 32:
         raise Gap("Слишком длинная цепочка отбора")
-    required = [p for p in params.values() if p not in inherited]
+    supplied = {rule.get("periods") for step in steps for rule in step.values()}
+    required = []
+    for ref, p in params.items():
+        if p.get("implicit") and not binary and not set(p["value"]) <= {norm(k) for k in keys}:
+            raise Gap("В выборке нет всех запрошенных лет. Уточните исходную область", "ambiguous")
+        if _same_rule(p, inherited):
+            continue
+        if p.get("implicit") and ref not in supplied:
+            if binary or {norm(k) for k in keys} == set(p["value"]):
+                continue
+        required.append(p)
     for step in steps:
         [(action, rule)] = step.items()
         chosen, param = _match(rule, action, keys, calendar, params, question)
-        if param in reasons or param in inherited:
+        if _same_rule(param, reasons) or _same_rule(param, inherited):
             raise Gap("Условие отбора уже применено")
         reasons.append(param)
         for key in keys:

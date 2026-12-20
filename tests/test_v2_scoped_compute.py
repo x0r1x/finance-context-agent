@@ -338,3 +338,74 @@ def test_bound_resource_failure_keeps_previous_results():
     with pytest.raises(Gap, match="лимит"):
         run(st, root, "Минимум")
     assert st["results"] == {str(n): {} for n in range(64)}
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Где минимум за 2026–2027?",
+        "Минимум с 2026 по 2027",
+        "Minimum from 2026 to 2027",
+        "Minimum 2026-2027",
+        "Минимум в 2026—2027 гг.",
+    ],
+)
+def test_stated_window_must_match_or_be_selected(q):
+    st, root, *_ = snapshot(reverse=True)
+    with pytest.raises(Gap, match="Отбор"):
+        run(st, root, q)
+    [(ref, p)] = parameters(q).items()
+    assert p["value"] == YEARS[-2:]
+    data = run(st, root, q, [{"keep": {"periods": ref}}])["data"]
+    assert data["coverage"]["used"] == YEARS[-2:]
+    assert data["value"] == "90000000"
+    narrow, subset, *_ = snapshot(window=YEARS[-2:])
+    assert run(narrow, subset, q)["data"]["value"] == "90000000"
+    short, single, *_ = snapshot(window=YEARS[-1:])
+    with pytest.raises(Gap, match="запрошенных лет"):
+        run(short, single, q, [{"keep": {"periods": ref}}])
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Теперь без первых 2 прогнозных лет. Где минимум?",
+        "Exclude the first two forecast years. Minimum?",
+        "Убери первые два прогнозных года всей модели.",
+    ],
+)
+def test_ordinal_alias_does_not_drop_the_next_group(q):
+    st, root, *_ = snapshot()
+    child = run(st, root, steps=[edge()])["data"]["refs"]
+    with pytest.raises(Gap):
+        run(st, child, q, [edge(q, "selection")])
+    assert run(st, child, q)["data"]["value"] == "90000000"
+    assert len(st["scopes"]) == 2
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Не убирай первые два прогнозных года. Где минимум?",
+        "Не исключайте первые два года прогноза.",
+        "Do not remove the first two forecast years.",
+        "Don't exclude the first 2 years.",
+    ],
+)
+def test_negated_selector_cannot_turn_into_keep(q):
+    st, root, *_ = snapshot()
+    assert not parameters(q)
+    for steps in [[], [edge()]]:
+        with pytest.raises(Gap, match="отрицании") as err:
+            run(st, root, q, steps)
+        assert err.value.status == "ambiguous"
+
+
+@pytest.mark.parametrize("op", ["sub", "pct_change"])
+def test_implicit_range_is_an_ordered_pair_for_binary_operations(op):
+    st, root, bound, _ = snapshot()
+    q = "Change from 2026 to 2027"
+    pair = [bound["2027"], bound["2026"]]
+    assert run(st, root, q, expr={op: pair})["status"] == "ok"
+    with pytest.raises(Gap, match="Порядок"):
+        run(st, root, q, expr={op: pair[::-1]})
