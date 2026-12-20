@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from finance_context_agent.v2.tools.data_contract import TaskInput
 
 BoundedText = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2048)
@@ -28,9 +30,21 @@ class Open(Arguments):
     book_ref: Reference
 
 
-class Clarify(Arguments):
+class Clarify(TaskInput):
     question: BoundedText
-    slot: Literal["book", "sheet", "row", "period", "scenario", "method", "other"] = "other"
+    slot: Literal[
+        "book",
+        "sheet",
+        "row",
+        "period",
+        "scenario",
+        "method",
+        "other",
+        "phase",
+        "perimeter",
+        "report",
+        "basis",
+    ] = "other"
 
 
 class Part(Arguments):
@@ -58,6 +72,7 @@ class ToolContext:
     turn_id: str
     call_id: str
     action_key: str
+    task: dict = field(default_factory=dict)
 
 
 Executor = Callable[[str, dict, ToolContext], Awaitable[dict]]

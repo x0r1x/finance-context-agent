@@ -56,10 +56,19 @@ def _kind(c):
     raise Gap("Не доказана совместимость единиц входа")
 
 
-def _align(citations: list[dict]):
+def _align(citations: list[dict], operation: str):
     scopes = {x.get("scenario") for x in citations}
-    if len(scopes) > 1 or "conflicting" in scopes:
+    historical_series = (
+        operation in {"exclude_periods", "minimum", "maximum"}
+        and scopes == {"actual", "forecast"}
+        and all(c.get("phase") == c["scenario"] for c in citations)
+        and len({c["row_key"] for c in citations}) == 1
+    )
+    if (len(scopes) > 1 and not historical_series) or "conflicting" in scopes:
         raise Gap("Разные или противоречивые сценарии")
+    for key in ("report", "perimeter"):
+        if len({c.get(key) for c in citations}) > 1:
+            raise Gap("Разные отчёты или периметры")
     rows = {c["row_key"] for c in citations}
     periods = {portion(c["period_id"], c["timeline"]) for c in citations}
     if len(rows) > 1:
@@ -117,7 +126,7 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
             raise Gap("Периоды выборки должны быть уникальны")
         if len({c["row_key"] for c in citations}) != 1:
             raise Gap("Выборка по периодам должна относиться к одной строке")
-    _align(citations)
+    _align(citations, op)
     with localcontext() as context:
         context.prec = 96
         pairs = [

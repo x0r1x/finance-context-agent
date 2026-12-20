@@ -181,7 +181,14 @@ def basis_app(wire, prior, model_basis, *, sole=False, missing_left=False, negat
             facts = [r["fact_refs"] for r in results if r.get("fact_refs")]
             if facts:
                 refs = facts[-1]
-                if negated_compound:
+                if negated_compound and len(refs) == 1:
+                    # The disallowed cumulative value is now rejected at read time.
+                    # Keep the original two-fact adversarial path for regressions.
+                    parts = [
+                        {"quote": NEGATED_Q2, "missing": True},
+                        {"quote": "И Гарантии за 2038Q2.", "refs": refs},
+                    ]
+                elif negated_compound:
                     parts = [
                         {"quote": NEGATED_Q2, "refs": refs[:1]},
                         {"quote": "И Гарантии за 2038Q2.", "refs": refs[1:]},

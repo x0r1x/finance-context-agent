@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 
-from .data_contract import Gap, by_period, dec, norm, scene, show
+from .data_contract import Gap, dec, norm, phase_and_scenario, show
+from .period_scope import matches_period, requested_basis, verified_bases
 
 _QUARTER = re.compile(
     r"(?<!\w)(?:(20\d\d|19\d\d)\s*[-/]?\s*[qк]([1-4])|[qк]([1-4])\s*[-/]?\s*(20\d\d|19\d\d))(?!\w)",
@@ -16,45 +17,90 @@ def _quarters(text):
     return {(m[1] or m[4], m[2] or m[3]) for m in _QUARTER.finditer(text)}
 
 
-def guard_observation(question: str, citation: dict) -> bool:
-    """Never replace an explicit single quarter, basis or scenario with its neighbor.
+_SHEET = re.compile(
+    r"""(?:\b(?:листе|лист|вкладке|sheet|worksheet|tab)\s+"""
+    r"""(?:[«"“']([^»"”']+)[»"”']|([\w.-]+))"""
+    r"""|(?:\bon (?:the )?)(?:[«"“']([^»"”']+)[»"”']|([\w.-]+))\s+(?:sheet|tab)\b)"""
+)
+_SCENES = {
+    "actual": r"факт(?:ическ\w*)?|actual",
+    "forecast": r"прогноз\w*|forecast",
+    "plan": r"планов\w*|план|plan",
+    "budget": r"бюджет\w*|budget",
+    "stress": r"стресс(?:ов\w*)?|stress",
+    "base": r"базов\w* сценар\w*|в базе|base scenario",
+}
 
-    When a request asks for multiple or ancestral periods they are legitimate intermediate inputs.
-    Their final requested set must be validated by the dialogue-level verifier, not here.
-    """
+
+def scoped_text(question: str, row: dict) -> str | None:
+    """Check explicit sheet names and keep them out of dimension recognition."""
     text = norm(question)
+    sheet = norm(row.get("sheet"))
+    if sheet:
+        # Unquoted multiword names must match the complete published name.
+        escaped = re.escape(sheet)
+        text = re.sub(rf"\b(?:листе|лист|вкладке|sheet|worksheet|tab)\s+{escaped}(?!\w)", " ", text)
+        for hit in _SHEET.finditer(text):
+            if norm(next(g for g in hit.groups() if g)).rstrip(".,") != sheet:
+                return None
+        text = _SHEET.sub(" ", text)
+    return re.sub(r"\bфактическ\w*\s+(?:строк\w*|ячейк\w*|подпис\w*)\b", "", text)
+
+
+def guard_observation(question: str, citation: dict) -> bool:
+    """A fragment can constrain an observed dimension, never establish it."""
+    text = scoped_text(question, citation)
+    if text is None:
+        return False
     quarters = _quarters(text)
+    if re.search(r"\b(?:19|20)\d{2}\b", text) and not re.search(
+        r"(?:19|20)\d{2}", str(citation.get("period_id") or "")
+    ):
+        return False
     if len(quarters) == 1 and not re.search(
         r"предыдущ|прошл|сравн|измен|относительно|разниц|раздел|previous|compar|change|versus",
         text,
     ):
-        if _quarters(citation["period_id"]) != quarters:
+        year, quarter = next(iter(quarters))
+        if not matches_period(f"{year}Q{quarter}", citation):
             return False
-    scope_text = re.sub(r"\bфактическ\w*\s+(?:строк\w*|ячейк\w*|подпис\w*)\b", "", text)
-    required, forbidden = set(), set()
-    for name, words in (
-        ("actual", r"факт(?:ическ\w*)?|actual"),
-        ("forecast", r"прогноз\w*|forecast"),
-        ("plan", r"планов\w*|план|plan"),
-        ("budget", r"бюджет\w*|budget"),
-    ):
-        for m in re.finditer(r"\b(?:" + words + r")\b", scope_text):
-            pre = scope_text[: m.start()]
-            (
-                forbidden
-                if re.search(r"(?:\bбез|\bне|\bисключ\w*|кроме|not|except)\s+$", pre)
-                else required
-            ).add(name)
-    actual = scene(citation)
-    if required and actual not in required or forbidden and (not actual or actual in forbidden):
+    phase, scenario = phase_and_scenario(citation)
+    if "conflicting" in (phase, scenario):
         return False
-    if re.search(r"\b(?:нарастающим итогом|year.to.date|ytd)\b", text):
-        if not by_period(citation["timeline"], "year_to_date"):
+    # A qualifier inside an ordinal exclusion describes the excluded subset.
+    # It does not narrow the parent series being read.
+    text = re.sub(
+        r"\b(?:без|кроме|исключ\w*|except|excluding|without)\s+(?:the )?"
+        r"(?:перв\w*|последн\w*|first|last)\s+(?:\w+\s+)?"
+        r"(?:прогноз\w*|фактическ\w*|forecast|actual)\s+(?:лет|год\w*|квартал\w*|years?|quarters?)\b",
+        " ",
+        text,
+    )
+    for actual, choices in (
+        (phase, {"actual", "forecast"}),
+        (scenario, _SCENES.keys() - {"actual", "forecast"}),
+    ):
+        required, forbidden = set(), set()
+        for name in choices:
+            for m in re.finditer(r"\b(?:" + _SCENES[name] + r")\b", text):
+                pre = text[: m.start()]
+                negative = re.search(r"(?:\bбез|\bне|\bисключ\w*|кроме|not|except)\s+$", pre)
+                (forbidden if negative else required).add(name)
+        if required and actual not in required or forbidden and (not actual or actual in forbidden):
             return False
-    if re.search(r"\b(?:отдельно за квартал|только за квартал|standalone quarter)\b", text):
-        if not by_period(citation["timeline"], "standalone_quarter"):
+    # No heading, sheet name or label is evidence of report or legal perimeter.
+    if re.search(r"\b(?:мсфо|рсбу|ifrs|расшифровк\w* отчетности)\b", text):
+        report = norm(citation.get("report"))
+        if not report or report not in text:
             return False
-    return True
+    for pattern, variants in (
+        (r"\b(?:консолидированн\w*|consolidated|по группе)\b", {"group", "группа", "consolidated"}),
+        (r"\b(?:отдельн\w+ отчетност\w*|standalone accounts)\b", {"standalone", "отдельная"}),
+    ):
+        if re.search(pattern, text) and norm(citation.get("perimeter")) not in variants:
+            return False
+    basis = requested_basis(text)
+    return not basis or basis in verified_bases(citation)
 
 
 _NUMBER = re.compile(

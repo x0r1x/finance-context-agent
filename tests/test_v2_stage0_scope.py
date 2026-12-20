@@ -101,9 +101,6 @@ def cells(result):
     return [o for row in result["data"]["rows"] for o in row["observations"]]
 
 
-NEGATED = known(WrongBasis, "P1.1: direct read requires the forbidden YTD basis")
-
-
 @pytest.mark.parametrize("wire", ["native", "json"])
 @pytest.mark.parametrize(
     "label,period,quarter,ytd,negative,positive",
@@ -116,8 +113,8 @@ NEGATED = known(WrongBasis, "P1.1: direct read requires the forbidden YTD basis"
 @pytest.mark.parametrize(
     "negated,basis",
     [
-        pytest.param(True, YTD, marks=NEGATED),
-        pytest.param(True, QUARTER, marks=NEGATED),
+        (True, YTD),
+        (True, QUARTER),
         (False, QUARTER),
     ],
 )
@@ -150,7 +147,7 @@ async def test_direct_quarter(
 @pytest.mark.parametrize("wire", ["native", "json"])
 @pytest.mark.parametrize(
     "clarify,negated",
-    [pytest.param(False, True, marks=NEGATED), (True, True), (True, False), (False, False)],
+    [(False, True), (True, True), (True, False), (False, False)],
 )
 async def test_only_ytd_available(wire, clarify, negated):
     question = "Покажи «Выручка» за 2025Q3 " + ("не " if negated else "") + "нарастающим итогом."
@@ -252,7 +249,7 @@ def minimum(filtered):
 @pytest.mark.parametrize("first", [100, 75])
 @pytest.mark.parametrize(
     "mixed",
-    [pytest.param(True, marks=known(LostActual, "P1.3: forecast exclusion drops 2023")), False],
+    [True, False],
     ids=["actual-and-forecast", "forecast-only"],
 )
 async def test_minimum_checks_coverage_even_when_the_amount_matches(first, mixed):

@@ -34,11 +34,32 @@ class Args(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class Overview(Args):
+class Dimensions(Args):
+    phase: Literal["actual", "forecast"] | None = None
+    scenario: Text | None = None
+    report: Text | None = None
+    perimeter: Text | None = None
+    basis: Basis | None = None
+
+
+class Subject(Dimensions):
+    quote: str = Field(min_length=1, max_length=2048)
+    label: Text | None = None
+    sheet: Text | None = None
+    periods: list[Text] = Field(default_factory=list, max_length=32)
+    forbidden_inputs: list[Text] = Field(default_factory=list, max_length=32)
+    excluded_outputs: list[Text] = Field(default_factory=list, max_length=32)
+
+
+class TaskInput(Args):
+    task: list[Subject] | None = Field(default=None, min_length=1, max_length=8)
+
+
+class Overview(TaskInput):
     sheet: Text | None = None
 
 
-class Find(Args):
+class Find(TaskInput):
     query: Text
     alternatives: list[Text] = Field(default_factory=list, max_length=4)
     sheet: Text | None = None
@@ -46,26 +67,24 @@ class Find(Args):
     limit: int = Field(8, ge=1, le=12)
 
 
-class Read(Args):
-    row_ref: Text
-    periods: list[Text] = Field(min_length=1, max_length=32)
+class Selection(Dimensions):
+    part: int | None = Field(default=None, ge=1, le=8)
     axis_id: Text | None = None
-    scenario: Text | None = None
-    basis: Basis | None = None
     currency: Text | None = None
 
 
-class TableRow(Args):
+class Read(Selection, TaskInput):
+    row_ref: Text
+    periods: list[Text] = Field(min_length=1, max_length=32)
+
+
+class TableRow(Selection):
     sheet: Text
     label: Text
     section: Text | None = None
-    axis_id: Text | None = None
-    scenario: Text | None = None
-    basis: Basis | None = None
-    currency: Text | None = None
 
 
-class ReadTable(Args):
+class ReadTable(TaskInput):
     rows: list[TableRow] = Field(min_length=1, max_length=6)
     periods: list[Text] = Field(min_length=1, max_length=12)
 
@@ -166,7 +185,7 @@ def portion(period: str, timeline: dict) -> tuple:
     return (period, timeline.get("start_date"), timeline.get("end_date"))
 
 
-def scene(observation: dict) -> str | None:
+def phase_and_scenario(observation: dict) -> tuple[str | None, str | None]:
     aliases = {
         "факт": "actual",
         "fact": "actual",
@@ -174,13 +193,25 @@ def scene(observation: dict) -> str | None:
         "прогноз": "forecast",
         "план": "plan",
         "бюджет": "budget",
+        "стресс": "stress",
+        "база": "base",
     }
     flags = (observation.get("timeline") or {}).get("flags") or {}
     values = {aliases.get(norm(k), norm(k)) for k, v in flags.items() if v is True}
-    values &= {"actual", "forecast", "plan", "budget"}
-    explicit = norm(observation.get("scenario"))
-    if explicit:
-        values.add(aliases.get(explicit, explicit))
-    if len(values) > 1:
-        return "conflicting"
-    return next(iter(values), None)
+    values &= {"actual", "forecast", "plan", "budget", "base", "stress"}
+    for field in ("phase", "scenario"):
+        explicit = norm(observation.get(field))
+        if explicit:
+            values.add(aliases.get(explicit, explicit))
+    phases = values & {"actual", "forecast"}
+    scenarios = values - phases
+    return (
+        "conflicting" if len(phases) > 1 else next(iter(phases), None),
+        "conflicting" if len(scenarios) > 1 else next(iter(scenarios), None),
+    )
+
+
+def scene(observation: dict) -> str | None:
+    """Preserve the legacy scenario field when a publication only specifies phase."""
+    phase, scenario = phase_and_scenario(observation)
+    return "conflicting" if "conflicting" in (phase, scenario) else scenario or phase

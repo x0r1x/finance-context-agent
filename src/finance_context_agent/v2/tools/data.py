@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
+from finance_context_agent.v2.task import accept_task, restricted, subject_for
 
 from .compute import calculate
 from .data_contract import (
@@ -23,14 +24,16 @@ from .data_contract import (
     Overview,
     Read,
     ReadTable,
-    by_period,
     make_ref,
     norm,
+    phase_and_scenario,
     reply,
     scene,
     source_label,
 )
-from .question_scope import guard_observation, requested_money_display
+from .period_scope import matches_period
+from .question_scope import requested_money_display
+from .selection import check_subject, consistent, local_question
 from .trace import inspect_cell_kind, inspect_links
 
 _MAX_SECTIONS = 20
@@ -105,6 +108,8 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
         if name not in data_specs():
             raise Gap("Неизвестный инструмент")
         model = data_specs()[name][0].model_validate(args)
+        question = getattr(ctx, "question", "")
+        task = accept_task(getattr(ctx, "task", {}), getattr(model, "task", None), question)
         job = ctx.job_id
         if not job or job not in await ctx.registry.jobs(owner_key(ctx.client, ctx.user_id)):
             raise Gap("Нет доступной открытой книги", "unavailable")
@@ -122,13 +127,9 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
         elif isinstance(model, Find):
             result = await _find(ctx.parser, job, snap, model, st, axes)
         elif isinstance(model, Read):
-            result = await _read(
-                ctx.parser, job, snap, model, st, axes, getattr(ctx, "question", "")
-            )
+            result = await _read(ctx.parser, job, snap, model, st, axes, question, task)
         elif isinstance(model, ReadTable):
-            result = await _table(
-                ctx.parser, job, snap, model, st, axes, getattr(ctx, "question", "")
-            )
+            result = await _table(ctx.parser, job, snap, model, st, axes, question, task)
         elif isinstance(model, ComputeBatch):
             result = _calculate_batch(model, st, job, snap, getattr(ctx, "question", ""))
         elif isinstance(model, CellKind):
@@ -363,56 +364,71 @@ def _scope(obs, row, args):
         return False
     if args.axis_id and args.axis_id != axis:
         return False
-    scenario = scene(obs)
-    if (
-        scenario == "conflicting"
-        or args.scenario
-        and scenario != scene({"scenario": args.scenario})
-    ):
-        return False
-    if args.basis and not by_period(timeline, args.basis):
-        return False
     if args.currency and norm(args.currency) != norm((obs.get("unit") or {}).get("currency")):
         return False
     return True
 
 
-async def _read(parser, job, snap, args, st, axes, question):
+async def _read(parser, job, snap, args, st, axes, question, task, catalog=None):
     row = st["rows"].get(args.row_ref)
     if not row:
         raise Gap("Инструмент принимает только ранее выданную строку")
     if not row["selectable"]:
         raise Gap("Строка не была однозначно выбрана", "ambiguous")
+    index, part = subject_for(task, args, row, question)
+    if catalog is None and part["quote"]:
+        catalog = await parser.list_rows(job)
+    if not task.get("parts"):
+        part["quote"] = local_question(question, row, catalog or [])
+    check_subject(part, row, catalog)
     periods = list(dict.fromkeys(args.periods))
-    aliases = {}
-    for a in _axes(row, axes):
-        if args.axis_id and args.axis_id != a["id"]:
-            continue
-        for p in a.get("periods") or []:
-            k = p.get("period_key")
-            if k:
-                aliases.setdefault(norm(k), set()).add(k)
+    expected = part.get("periods") or periods
+    forbidden = part.get("forbidden_inputs", [])
+    outputs = part.get("excluded_outputs", [])
+    row_axes = _axes(row, axes)
     local = {}
-    for p in periods:
-        known = aliases.get(norm(p), set())
-        if len(known) > 1:
-            raise Gap("Ключ периода неоднозначен", "ambiguous")
-        local[p] = next(iter(known), p)
-    doc = await parser.get_observations(
-        job, row_key=row["row_key"], period_ids=list(local.values()), precedent_depth=0, limit=48
-    )
+    for text in periods:
+        # Request all evidenced aliases, including possible competitors. The
+        # actual observation must independently confirm its own key and dates.
+        if restricted(forbidden, {"period_id": text}):
+            continue
+        candidates = [
+            p
+            for a in row_axes
+            if not args.axis_id or args.axis_id == a["id"]
+            for p in a.get("periods", [])
+            if matches_period(text, p)
+        ]
+        keys = {p["period_key"] for p in candidates if not restricted(forbidden, p)}
+        if candidates and not keys:
+            continue
+        if not keys:
+            keys.add(text)
+        local[text] = keys
+    requested = sorted(set().union(*local.values()))
+    if len(requested) > 48:
+        raise Gap("Слишком много возможных ключей периода", "partial")
+    doc = {}
+    if requested:
+        doc = await parser.get_observations(
+            job, row_key=row["row_key"], period_ids=requested, precedent_depth=0, limit=48
+        )
     if doc.get("truncated"):
         raise Gap("FCB обрезал ряд: единственность и полнота не подтверждены", "partial")
     facts, observations, missing, states = [], [], [], []
+    covered = set()
     ambiguous = False
-    unqualified = args.model_copy(
-        update={"axis_id": None, "scenario": None, "basis": None, "currency": None}
-    )
-    for text, period in local.items():
+    unqualified = args.model_copy(update={"axis_id": None, "currency": None})
+    for text, keys in local.items():
         options = [
             o
             for o in doc.get("observations") or []
-            if o.get("period_id") == period and _scope(o, row, args)
+            if o.get("period_id") in keys
+            and _scope(o, row, args)
+            and matches_period(text, o)
+            and restricted(expected, o)
+            and not restricted(forbidden, o)
+            and consistent(o, row, args, part, row_axes)
         ]
         if len(options) != 1:
             ambiguous |= len(options) > 1
@@ -422,6 +438,7 @@ async def _read(parser, job, snap, args, st, axes, question):
             )
             continue
         o = options[0]
+        period = o["period_id"]
         src = o["source"]
         unit = o.get("unit") or {}
         timeline = o.get("timeline") or {}
@@ -447,18 +464,18 @@ async def _read(parser, job, snap, args, st, axes, question):
             "value_status": status,
             "timeline": timeline,
             "scenario": scene(o),
+            "phase": phase_and_scenario(o)[0],
+            **{k: o[k] for k in ("report", "perimeter") if o.get(k)},
         }
-        if not guard_observation(question, c):
-            missing.append(f"{text}: наблюдение противоречит явным условиям вопроса")
-            continue
-        display = requested_money_display(question, c)
+        display = requested_money_display(part["quote"], c)
         if display is False:
             missing.append(f"{text}: не подтверждены запрошенная валюта или масштаб")
             continue
         ref = make_ref("obs", job, snap, c)
+        covered.update(p for p in expected if matches_period(p, c))
         unique_period = (
             sum(
-                o.get("period_id") == period and _scope(o, row, unqualified)
+                o.get("period_id") in keys and _scope(o, row, unqualified)
                 for o in doc.get("observations") or []
             )
             == 1
@@ -478,18 +495,46 @@ async def _read(parser, job, snap, args, st, axes, question):
         scale = scale_words.get(unit.get("scale"), unit.get("scale") or "")
         u = " ".join(str(s) for s in [scale, unit.get("currency") or unit.get("kind")] if s)
         presented = display or f"{val} {u}"
+        if any(item["ref"] == ref for item in observations):
+            raise Gap("Повторное чтение одного периода под разными ключами", "ambiguous")
+        observations.append({"ref": ref, **c})
+        if restricted(outputs, c):
+            continue
         facts.append(
             {
                 "text": f"{source_label(c)}, {period}: {presented} ({src['sheet']}!{src['cell']}).",
+                "part": index,
                 "period_unique": unique_period,
                 "citations": [c],
             }
         )
-        observations.append({"ref": ref, **c})
+    coverage = {
+        "part": index,
+        "row_key": row["row_key"],
+        "sheet": row["sheet"],
+        "label": row["label"],
+        "snapshot": snap,
+        "expected": expected,
+        "unavailable": [p for p in expected if p not in covered and p not in forbidden],
+        "forbidden_inputs": forbidden,
+        "excluded_outputs": outputs,
+        "dimensions": {
+            key: part.get(key) or getattr(args, key)
+            for key in ("phase", "scenario", "perimeter", "report", "basis", "axis_id", "currency")
+            if part.get(key) or getattr(args, key)
+        },
+    }
+    for fact in facts:
+        fact["coverage"] = coverage
+    for p in coverage["unavailable"]:
+        if p not in local:
+            missing.append(f"{p}: точка поручения не прочитана")
+    if not local:
+        missing.append("Указанные периоды запрещены для чтения")
     status = ("partial" if facts else "ambiguous" if ambiguous else "missing") if missing else "ok"
     return reply(
         status,
-        {"observations": observations, "unavailable_observations": states},
+        {"observations": observations, "unavailable_observations": states, "coverage": coverage},
         facts=facts,
         missing=missing,
     )
@@ -545,7 +590,7 @@ async def _formula(parser, job, snap, args, st):
     )
 
 
-async def _table(parser, job, snap, args, st, axes, question):
+async def _table(parser, job, snap, args, st, axes, question, task):
     if len(args.rows) * len(args.periods) > 24:
         raise Gap("Слишком много пар строка × период")
     if len(set(map(norm, args.periods))) != len(args.periods):
@@ -589,6 +634,8 @@ async def _table(parser, job, snap, args, st, axes, question):
                 st,
                 axes,
                 question,
+                task,
+                catalog,
             )
         except Gap as exc:
             res = reply(exc.status, missing=[exc.reason])
@@ -601,6 +648,7 @@ async def _table(parser, job, snap, args, st, axes, question):
                 **scope,
                 "ref": ref,
                 "status": res["status"],
+                "coverage": res["data"].get("coverage"),
                 "observations": compact,
                 "unavailable": res["data"].get("unavailable_observations", []),
             }

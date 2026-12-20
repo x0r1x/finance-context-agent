@@ -13,6 +13,7 @@ from pydantic import Field
 from finance_context_agent.v2.focus import source_scope
 from finance_context_agent.v2.protocol import complete, decode, proposed_ids
 from finance_context_agent.v2.runtime import Arguments, Finish, canonical
+from finance_context_agent.v2.tools.period_scope import matches_period
 
 _QUARTER = re.compile(r"\b((?:19|20)\d{2})\s*[-/ ]?\s*[QКК]\s*([1-4])\b", re.I)
 _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
@@ -53,9 +54,18 @@ def assert_explicit_period(parts: Finish, facts: dict) -> None:
         requested = quarter_keys(part.quote)
         periods = [str(c.get("period_id") or "") for c in sources]
         actual = set().union(*(quarter_keys(p) for p in periods))
-        if requested and not requested.issubset(actual):
+        if any(
+            not any(matches_period(key, c) for c in sources)
+            for key in requested - actual
+        ):
             raise ValueError("explicit_quarter_not_supported")
         years = set(_YEAR.findall(part.quote))
+        # A year named only in an exclusion does not require a displayed value.
+        # Exempt it only if every selected direct fact carries the same restriction.
+        for field in ("forbidden_inputs", "excluded_outputs"):
+            years -= set.intersection(
+                *(set(f.get("coverage", {}).get(field, [])) for f in records)
+            )
         source_years = set().union(*(set(_YEAR.findall(p)) for p in periods))
         if years and not years.issubset(source_years):
             raise ValueError("explicit_year_not_supported")

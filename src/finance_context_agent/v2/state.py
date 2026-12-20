@@ -7,6 +7,7 @@ class State(TypedDict, total=False):
     schema_version: int
     engine: str
     question: str
+    task: dict
     job_id: str
     book_name: str
     pending_op: dict

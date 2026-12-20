@@ -38,6 +38,7 @@ from finance_context_agent.v2.protocol import (
 from finance_context_agent.v2.runtime import Finish, ToolContext, canonical, configured_tools, token
 from finance_context_agent.v2.session import preceding_prompt
 from finance_context_agent.v2.state import State
+from finance_context_agent.v2.task import accept_task, after_read, check_answer, initial_task
 from finance_context_agent.v2.tools.analysis import (
     arm_submission,
     pending_profiles,
@@ -119,12 +120,7 @@ def _prior_ids(s: State) -> list[str]:
     # A checkpoint created before the ID ledger may resume in the middle of a turn.
     if "call_ids" in s:
         return list(s["call_ids"])
-    ids = [
-        c["id"]
-        for m in s.get("transcript", [])
-        for c in m.get("tool_calls", ())
-        if c.get("id")
-    ]
+    ids = [c["id"] for m in s.get("transcript", []) for c in m.get("tool_calls", ()) if c.get("id")]
     if s.get("call", {}).get("id"):
         ids.append(s["call"]["id"])
     return ids
@@ -165,6 +161,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             s["turn_id"],
             action.get("id", ""),
             key,
+            s.get("task", {}),
         )
 
     async def prepare(s: State, config: RunnableConfig):
@@ -198,9 +195,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             if has_unfinished_analysis(mem):
                 return _end("finish_pending_analysis_before_switch")
             mem = {"active_job": ctx.job_id}
+        task = initial_task(s, ctx.job_id)
         focus = {
             "open_book": bool(ctx.job_id),
             "previous": previous_focus(mem, ctx.job_id),
+            "main_series": mem.get("main_series", []),
             "pending_analyses": pending_profiles(mem.get("fas_v2", {})),
             "saved_analyses": [
                 {"report_ref": k, "profile": v.get("profile")}
@@ -227,6 +226,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 "content": canonical(
                     {
                         "question": s["question"],
+                        "pending_subjects": task.get("parts", []),
                         "confirmed_focus": focus,
                         "preceding_clarification_exchange": s.get("preceding_prompt", {}),
                     }
@@ -244,6 +244,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         return {
             "engine": "v2",
             "schema_version": 2,
+            "task": task,
             "job_id": ctx.job_id,
             "pending_op": {} if build.get("kind") == "book_build" else build,
             "memory": mem,
@@ -398,11 +399,16 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             return resume_ask(deferred) if deferred else invalid("arguments_do_not_match_schema")
         if deferred and not recovery_query_matches(deferred, name, args):
             return resume_ask(deferred)
+        try:
+            ctx.task = accept_task(ctx.task, getattr(args, "task", None), ctx.question)
+        except ValueError as exc:
+            return invalid(str(exc))
         if name == "finish":
             parts = Finish.model_validate(call["args"])
             try:
                 render(parts, s["question"], s["facts"])
                 assert_explicit_period(parts, s["facts"])
+                check_answer(ctx.task, parts, s["facts"])
                 scope = s.get("recovered_scope") or {}
                 if scope:
                     parts = keep_independent_parts(scope, parts, s["facts"])
@@ -412,6 +418,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 return invalid(str(exc))
             return {"outcome": "verify", "call": {**call, "args": parts.model_dump()}}
         if name == "clarify":
+            paused = {**ctx.task, "awaiting": args.slot}
             limit = (
                 settings.v2_research_calls if ctx.state.get("fas_v2") else settings.v2_model_calls
             )
@@ -421,6 +428,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 return {
                     "user_question": "",
                     "checked_clarification": True,
+                    "task": paused,
                     "deferred_ask": {"question": args.question, "allow": allow, **hint},
                     "transcript": [
                         *s["transcript"],
@@ -428,7 +436,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                     ],
                     "outcome": "agent",
                 }
-            return {"user_question": args.question, "outcome": "ask_user"}
+            return {"user_question": args.question, "outcome": "ask_user", "task": paused}
         return await execute_tool(s, ctx, args, call, invalid, deferred)
 
     async def verify(s: State, config: RunnableConfig):
@@ -480,6 +488,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             **ctx.state,
             "focus": remember(ctx.state, ctx.job_id, s["question"], parts, s["facts"]),
         }
+        if final["satisfactory"]:
+            selected = [s["facts"][r] for p in parts.parts for r in p.refs]
+            series = [f["coverage"] for f in selected if f.get("coverage")]
+            if series:
+                memory["main_series"] = list({canonical(x): x for x in series}.values())[:8]
         if tools.pin_findings is not None:
             refs = dict.fromkeys(r for p in parts.parts for r in p.refs)
             memory = tools.pin_findings(memory, [s["facts"][r] for r in refs])
@@ -505,6 +518,9 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         except _UPSTREAM:
             out = {"status": "unavailable", "missing": ["upstream_unavailable"]}
         recovery = {}
+        recovered = s.get("recovered_scope")
+        if recovered and name in {"read_series", "read_table"} and not out.get("facts"):
+            return resume_ask(recovered)
         if deferred:
             if out["status"] == "unavailable":
                 return _end("gateway_unavailable")
@@ -544,6 +560,13 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             ]
         update = {
             **recovery,
+            "task": (
+                initial_task({**s, "preceding_prompt": {}}, out["selected_job"])
+                if swapped
+                else after_read(ctx.task, out)
+                if name in {"read_table", "read_series"}
+                else ctx.task
+            ),
             "memory": mem,
             "facts": facts,
             "steps": [*s["steps"], name],
@@ -648,8 +671,10 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             result["replay"] = replay.settle(receipts, origin, failure)
             if out["status"] != "pending":
                 return {**result, **failure}
-        if out["status"] == "unavailable" and origin and (
-            origin in updated.get("parked", {}) or phase == "operation"
+        if (
+            out["status"] == "unavailable"
+            and origin
+            and (origin in updated.get("parked", {}) or phase == "operation")
         ):
             # A receipt with an operation/analysis ID can still be read after a transient
             # error. Do not let an unrelated finish turn this into a completed response.
