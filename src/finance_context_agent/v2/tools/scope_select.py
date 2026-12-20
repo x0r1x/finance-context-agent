@@ -1,5 +1,6 @@
 """Bind ordered calendar operations to the user's actual words."""
 
+import calendar as civil
 import re
 from datetime import date
 
@@ -38,6 +39,8 @@ def parameters(question: str) -> dict:
         result[make_ref("p", "", "", param)] = param
 
     for match in _ORDINAL.finditer(text):
+        if re.search(r"\b(?:не|not)(?:\s+\w+)?\s+$", text[: match.start()]):
+            continue
         count = match["count"] or "1"
         number = (
             int(count)
@@ -91,13 +94,24 @@ def parameters(question: str) -> dict:
     return dict(sorted(result.items(), key=lambda pair: text.index(pair[1]["quote"])))
 
 
-def group(point, by):
+def interval(point):
     try:
         start, end = (date.fromisoformat(point[f]) for f in ("start_date", "end_date"))
     except (ValueError, KeyError, TypeError):
         raise Gap("Для отсчёта нужны подтверждённые даты календаря", "missing") from None
-    if start > end or start.year != end.year:
-        raise Gap("Неоднозначная граница календарного года")
+    if (
+        start.year != end.year
+        or start.day != 1
+        or end.day != civil.monthrange(end.year, end.month)[1]
+        or end.month - start.month not in {0, 2, 11}
+        or (end.month - start.month == 2 and end.month % 3)
+    ):
+        raise Gap("Не подтверждены границы года, квартала или месяца")
+    return start, end
+
+
+def group(point, by):
+    start, end = interval(point)
     if by == "year":
         return start.year
     if by == "quarter" and (start.month - 1) // 3 == (end.month - 1) // 3:
@@ -155,6 +169,8 @@ def select(parent, calendar, steps, question):
     removed = dict(parent["excluded"])
     reasons = []
     inherited = parent.get("parameters", [])
+    if len(inherited) + len(steps) > 32:
+        raise Gap("Слишком длинная цепочка отбора")
     required = [p for p in params.values() if p not in inherited]
     for step in steps:
         [(action, rule)] = step.items()

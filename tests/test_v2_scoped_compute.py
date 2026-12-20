@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from finance_context_agent.v2.tools.coverage import source_ref
 from finance_context_agent.v2.tools.data_contract import Gap, ScopedCompute
+from finance_context_agent.v2.tools.scope_select import select
 from finance_context_agent.v2.tools.scoped_compute import (
     calculate_scoped,
     parameters,
@@ -285,3 +286,55 @@ def test_phase_and_last():
     q = "Оставь последние два года"
     step = {"keep": {"last": next(iter(parameters(q))), "by": "year", "from": "selection"}}
     assert run(st, root, q, [step])["data"]["coverage"]["used"] == YEARS[-2:]
+
+
+@pytest.mark.parametrize(
+    ("question", "by", "keys"),
+    [
+        ("Оставь первый год", "year", ["a", "b"]),
+        ("Keep the first quarter", "quarter", ["a"]),
+        ("Keep the first month", "month", ["a"]),
+    ],
+)
+def test_grouping_uses_dates_not_positions(question, by, keys):
+    points = {
+        "a": {"start_date": "2031-09-01", "end_date": "2031-09-30"},
+        "b": {"start_date": "2031-10-01", "end_date": "2031-10-31"},
+        "c": {"start_date": "2032-01-01", "end_date": "2032-01-31"},
+    }
+    rule = {"keep": {"first": next(iter(parameters(question))), "by": by, "from": "calendar"}}
+    selected, _, _ = select(
+        {"selected": list(points), "excluded": {}},
+        dict(reversed(list(points.items()))),
+        [rule],
+        question,
+    )
+    assert selected == keys
+
+
+def test_unknown_phase_cannot_shift_ordinal():
+    st, root, *_ = snapshot(missing_key="2023")
+    st["series"][root["series_ref"]]["calendar"]["2023"]["phase"] = None
+    with pytest.raises(Gap, match="фаза"):
+        run(st, root, steps=[edge()])
+
+
+def test_two_points_cannot_close_a_wider_obligation_without_an_explicit_pair():
+    st, root, bound, coverage = snapshot()
+    out = run(
+        st,
+        root,
+        "Сравни годы",
+        expr={"sub": [bound["2027"], bound["2023"]]},
+        task={"reads": [coverage]},
+    )
+    assert out["status"] == "partial"
+    assert set(out["data"]["coverage"]["unknown"]) == set(YEARS[1:4])
+
+
+def test_bound_resource_failure_keeps_previous_results():
+    st, root, *_ = snapshot()
+    st["results"] = {str(n): {} for n in range(64)}
+    with pytest.raises(Gap, match="лимит"):
+        run(st, root, "Минимум")
+    assert st["results"] == {str(n): {} for n in range(64)}

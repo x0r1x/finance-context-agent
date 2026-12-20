@@ -1,7 +1,6 @@
 """Execute a bounded expression on a saved read. No lookup by label, value or address."""
 
 import re
-from datetime import date
 from decimal import Context, localcontext
 
 from ..task import check_inputs
@@ -12,7 +11,7 @@ from .data_contract import Gap, ScopedCompute, make_ref, norm, reply, show, sour
 from .question_scope import format_money, without_titles
 from .scope_calendar import save_scope as save_scope
 from .scope_calendar import store_record
-from .scope_select import parameters, select
+from .scope_select import interval, parameters, select
 
 _PRECISION = 320
 _LABEL = {"min": "Минимум", "max": "Максимум", "sub": "Разность", "pct_change": "Изменение"}
@@ -55,14 +54,10 @@ def _align(citations, calendar, keys):
     if len(set(phases)) > 1 and (None in phases or phases != sorted(phases)):
         raise Gap("Не подтверждена последовательность факта и прогноза")
     if len(keys) > 1:
-        try:
-            ends = [date.fromisoformat(calendar[k]["end_date"]) for k in keys]
-            starts = [date.fromisoformat(calendar[k]["start_date"]) for k in keys]
-        except (TypeError, ValueError):
-            raise Gap("Не подтверждены даты периода") from None
-        if any(a > b for a, b in zip(starts, ends, strict=True)) or any(
-            e >= s for e, s in zip(ends[:-1], starts[1:], strict=True)
-        ):
+        spans = [interval(calendar[k]) for k in keys]
+        if len({end.month - start.month for start, end in spans}) != 1:
+            raise Gap("У точек разные частоты")
+        if any(a[1] >= b[0] for a, b in zip(spans[:-1], spans[1:], strict=True)):
             raise Gap("Не доказаны непересекающиеся интервалы ряда")
 
 
@@ -77,8 +72,12 @@ def _check_roles(question, op, periods):
     expected = [[b or d, a or c] for a, b, c, d in transitions]
     if op == "sub":
         expected.extend([a, b] for a, b in re.findall(rf"{key}\s*(?:−|минус|minus)\s*{key}", text))
-    if expected and list(map(norm, periods)) not in expected:
+    named = set(re.findall(key, text))
+    if (expected and list(map(norm, periods)) not in expected) or (
+        len(named) == 2 and set(map(norm, periods)) != named
+    ):
         raise Gap("Порядок входов не соответствует указанным периодам")
+    return bool(expected) or len(named) == 2
 
 
 def _evaluate(op, values, dimension, question, citations):
@@ -156,7 +155,7 @@ def calculate_scoped(
         if len(set(arg)) != 2 or not set(arg) <= known.keys():
             raise Gap("Нужны две разные точки выбранного ряда")
         refs, roles = arg, _ROLES[op]
-        _check_roles(fragment, op, [known[r] for r in refs])
+        explicit_pair = _check_roles(fragment, op, [known[r] for r in refs])
     if not refs:
         raise Gap("Нет чисел среди выбранных периодов", "missing")
     check_inputs(task, question, refs, st, catalog, sheets, False)
@@ -169,7 +168,7 @@ def calculate_scoped(
     excluded = [calendar[k]["ref"] or unbound_exclusion(series["coverage"], k) for k in removed]
     unknown = {k: calendar[k]["reason"] for k in chosen if not calendar[k]["ref"]}
     unused = []
-    if op in _ROLES:
+    if op in _ROLES and explicit_pair:
         # A binary expression consumes exactly its two named cells. Other
         # members of the saved series are neither unknown nor operands.
         unused = [k for k in chosen if k not in {known[r] for r in refs}]
