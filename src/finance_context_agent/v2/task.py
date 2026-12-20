@@ -109,6 +109,20 @@ def _prohibited(task, question, source, field):
     return any(restricted(p.get(field, []), source) for p in parts)
 
 
+def _matches_input(source, part, catalog, sheets):
+    # Reuse the same longest-title and literal-label checks as a new read.
+    # A mismatch rules out this part only, not an independent second part.
+    try:
+        check_subject(part, source, catalog, sheets=sheets)
+    except Gap:
+        return False
+    return (
+        matches_dimensions(source, part)
+        and (not part.get("periods") or restricted(part["periods"], source))
+        and guard_observation(part["quote"], source)
+    )
+
+
 def check_inputs(task, question, refs, store, catalog, sheets, comparator):
     """Old refs and derived values retain their original sources across turns."""
     for ref in refs:
@@ -121,12 +135,8 @@ def check_inputs(task, question, refs, store, catalog, sheets, comparator):
                 # the exact left and right phrases, including the threshold address.
                 if comparator and not task.get("parts"):
                     continue
-                if catalog and not task.get("parts"):
-                    check_subject({"quote": question}, source, catalog, sheets=sheets)
                 if not any(
-                    matches_dimensions(source, part)
-                    and (not part.get("periods") or restricted(part["periods"], source))
-                    and guard_observation(part["quote"], source)
+                    _matches_input(source, part, catalog, sheets)
                     for part in _subjects(task, question, source)
                 ):
                     raise Gap("Источник вне текущего поручения")

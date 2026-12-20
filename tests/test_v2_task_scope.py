@@ -390,10 +390,23 @@ def test_separate_as_of_dates_and_literal_titles_are_not_a_range():
         assert_explicit_period(request, {"f": {"citations": sources[1:]}})
 
 
-@pytest.mark.parametrize("answer,ok", [("Свод", True), ("План", False)])
+@pytest.mark.parametrize(
+    "answer,ok",
+    [
+        ("Свод", True),
+        ("План", False),
+        ("На листе Свод 2.", False),
+        ("На листе Свод-Север.", False),
+        ("На листе Свод.", True),
+    ],
+)
 @pytest.mark.parametrize("derived", [False, True])
 async def test_old_witness_must_match_bare_reply_to_sheet_clarification(answer, ok, derived):
     ctx = context(parser_for([item("B9", 92)]), "Выручка за 2025Q3.")
+    ctx.parser.rows.append(dict(ctx.parser.rows[0], sheet="Свод-Север", row_key="s"))
+    ctx.parser.get_summary = AsyncMock(
+        return_value=({"sheets": ["Свод", "Свод 2", "Свод-Север"]}, "summary-A")
+    )
     ctx.task = {"turn": "one"}
     read = await tool(ctx, "read_table", rows=[ROW], periods=[Q])
     ref = read["data"]["rows"][0]["observations"][0]["ref"]
