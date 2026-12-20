@@ -37,6 +37,18 @@ async def select(app: Any, config: dict) -> tuple[str, Any, dict]:
     return (marker, v2, vc) if marker == "v2" else (marker, legacy, config)
 
 
+def preceding_prompt(values: dict) -> dict:
+    return {
+        "earlier_exchange": {
+            k: v
+            for k, v in values.get("preceding_prompt", {}).items()
+            if k in ("question", "clarifying_question")
+        },
+        "question": values["question"],
+        "clarifying_question": values["user_question"],
+    }
+
+
 def build_input(
     snapshot: Any, text: str, job_id: str | None, replay: dict
 ) -> dict | Command | None:
@@ -56,4 +68,10 @@ def build_input(
     }
     if job_id:
         result["job_id"] = job_id
+        # Saving a file receipt closes the graph interrupt before we can
+        # resume it. A later independent turn invalidates the old question.
+        record = replay.get("records", {}).get(turn_id, {})
+        reply_to = record.pop("reply_to", None)
+        if reply_to and reply_to == snapshot.values.get("turn_id"):
+            result["preceding_prompt"] = preceding_prompt(snapshot.values)
     return result

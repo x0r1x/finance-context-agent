@@ -190,19 +190,49 @@ async def test_upload_during_clarification_survives_first_poll_error(stream):
     assert parser.get_job.await_count == 2 and not model.history
 
 
-async def test_ready_book_reattached_to_reply_preserves_clarification():
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status", ["succeeded", "queued"])
+async def test_book_reattached_to_reply_preserves_clarification(status, stream):
     prompt = "Уточните, какой период взять?"
     app, _, model = app_for([fn("clarify", {"question": prompt}, "ask"), *LIST])
     assert (await ask(app, "start", "Покажи бюджет", job_id="a")).json()["awaiting_user"]
     app.state.parser = SimpleNamespace(
-        create_job=AsyncMock(return_value={"job_id": "a", "status": "succeeded"})
+        create_job=AsyncMock(return_value={"job_id": "a", "status": status}),
+        get_job=AsyncMock(return_value={"status": "succeeded"}),
     )
     reply = [*UPLOAD, {"type": "text", "text": "За 2026 год"}]
+    assert (await ask(app, content=reply, stream=stream)).status_code == 200
     result = (await ask(app, content=reply)).json()
     assert not result["awaiting_user"] and "За 2026 год" in str(model.history[1])
     assert prompt in str(model.history[1])
+    assert len(model.history) == 3
     assert (await ask(app, content=reply)).json() == result
     app.state.parser.create_job.assert_awaited_once()
+
+
+@pytest.mark.parametrize("job,interleaved", [("a", False), ("b", False), ("a", True)])
+async def test_queued_reply_after_restart_only_restores_its_original_prompt(job, interleaved):
+    store = MemorySaver()
+    prompt = "Уточните, какой период взять?"
+    app, _, _ = app_for([fn("clarify", {"question": prompt}, "ask")], saver=store)
+    assert (await ask(app, "start", "Покажи бюджет", job_id="a")).json()["awaiting_user"]
+    parser = SimpleNamespace(
+        create_job=AsyncMock(return_value={"job_id": job, "status": "queued"}),
+        get_job=AsyncMock(side_effect=[httpx.ReadError("disconnect"), {"status": "succeeded"}]),
+    )
+    app.state.parser = parser
+    reply = [*UPLOAD, {"type": "text", "text": "За 2026 год"}]
+    assert (await ask(app, content=reply)).status_code == 503
+    app, _, model = app_for(LIST * 2, saver=store)
+    app.state.parser = parser
+    await app.state.registry.add("local:local", job)
+    if interleaved:
+        assert (await ask(app, "another", "Покажи книги")).status_code == 200
+    assert (await ask(app, content=reply)).status_code == 200
+    context = json.loads(model.history[-2][1]["content"])
+    assert context["question"] == "За 2026 год"
+    assert (prompt in str(context)) == (job == "a" and not interleaved)
+    parser.create_job.assert_awaited_once()
 
 
 async def test_pending_upload_is_polled_after_restart_without_resubmission():

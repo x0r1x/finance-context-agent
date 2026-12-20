@@ -36,6 +36,7 @@ from finance_context_agent.v2.protocol import (
     render,
 )
 from finance_context_agent.v2.runtime import Finish, ToolContext, canonical, configured_tools, token
+from finance_context_agent.v2.session import preceding_prompt
 from finance_context_agent.v2.state import State
 from finance_context_agent.v2.tools.analysis import (
     arm_submission,
@@ -728,15 +729,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             "turn_id": answer["turn_id"],
             "replay": answer.get("replay", {}),
             "clarification": "",
-            "preceding_prompt": {
-                "earlier_exchange": {
-                    k: v
-                    for k, v in s.get("preceding_prompt", {}).items()
-                    if k in ("question", "clarifying_question")
-                },
-                "question": s["question"],
-                "clarifying_question": s["user_question"],
-            },
+            "preceding_prompt": preceding_prompt(s),
             "outcome": "prepare",
         }
 

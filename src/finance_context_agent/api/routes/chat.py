@@ -532,19 +532,18 @@ async def _run_locked(
             receipt.state.pop("active", None)
             receipt.record["jobs"] = [job for _, job, _ in accepted]
             receipt.record["uploads"] = [accepted, problems]
-            # A check-node write consumes the interrupt. Keep it only for an
-            # immediate reply on the bound book. Any job that needs polling
-            # must be durable before the first GET, even during clarification.
-            resume_reply = (
+            # A check-node write consumes the interrupt. Link the response
+            # to the exact turn before persisting the job, even for a rebuild.
+            if (
                 len(attachments) == 1
                 and len(accepted) == 1
                 and accepted[0][1] == values.get("job_id")
-                and accepted[0][2] in BOOK_READY
                 and text.strip()
                 and interrupts_of(peeked)
-            )
-            if not resume_reply:
-                await graph.aupdate_state(config, {"replay": receipt.state}, as_node="check")
+            ):
+                receipt.record["reply_to"] = values.get("turn_id")
+                receipt.record["jobs"] = sorted(receipt.required_jobs(peeked))
+            await graph.aupdate_state(config, {"replay": receipt.state}, as_node="check")
 
         async def remember_builds(builds: dict[str, Any]) -> None:
             nonlocal existing_op
@@ -562,7 +561,6 @@ async def _run_locked(
             await _bind_book(graph, config, taken.job_id, taken.book_name)
             job_id = taken.job_id
             if receipt.key:
-                receipt.record["jobs"] = [job_id]
                 receipt.record.pop("uploads", None)
                 receipt.state["active"] = receipt.key
         if taken.reply is None and not text.strip():
