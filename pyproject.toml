@@ -16,6 +16,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "import-linter>=2.17,<3",
     "pytest>=8.3",
     "pytest-asyncio>=0.25",
     "ruff>=0.8",
@@ -47,3 +48,67 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.importlinter]
+root_package = "finance_context_agent"
+include_external_packages = true
+
+# Shared checkpoint and completion helpers still live in session (which imports
+# turn and citations). The old planner and its answer paths are off limits.
+[[tool.importlinter.contracts]]
+name = "V2 stays independent of legacy routing and answers"
+type = "forbidden"
+source_modules = ["finance_context_agent.v2"]
+forbidden_modules = [
+    "finance_context_agent.graph",
+    "finance_context_agent.routing",
+    "finance_context_agent.parts",
+    "finance_context_agent.aggregates",
+    "finance_context_agent.anchors",
+    "finance_context_agent.annual_rows",
+    "finance_context_agent.calculate",
+    "finance_context_agent.coefficient_rows",
+    "finance_context_agent.compound_rows",
+    "finance_context_agent.coverage",
+    "finance_context_agent.operations",
+    "finance_context_agent.path_result",
+    "finance_context_agent.period_ask",
+    "finance_context_agent.periods",
+    "finance_context_agent.prior_context",
+    "finance_context_agent.prompts",
+    "finance_context_agent.rankings",
+    "finance_context_agent.reference_check",
+    "finance_context_agent.row_windows",
+    "finance_context_agent.scope",
+    "finance_context_agent.select",
+    "finance_context_agent.sheets",
+    "finance_context_agent.tools",
+    "finance_context_agent.trace_words",
+]
+
+[[tool.importlinter.contracts]]
+name = "Arithmetic receives its inputs from adapters"
+type = "forbidden"
+source_modules = ["finance_context_agent.v2.tools.arithmetic"]
+forbidden_modules = [
+    "finance_context_agent.api",
+    "finance_context_agent.app",
+    "finance_context_agent.clients",
+    "finance_context_agent.settings",
+    "finance_context_agent.pending_op",
+    "finance_context_agent.session",
+    "finance_context_agent.v2.graph",
+    "finance_context_agent.v2.pending",
+    "finance_context_agent.v2.protocol",
+    "finance_context_agent.v2.replay",
+    "finance_context_agent.v2.runtime",
+    "finance_context_agent.v2.session",
+    "finance_context_agent.v2.state",
+    "fastapi",
+    "httpx",
+    "langchain_core",
+    "langgraph",
+    "openai",
+    "pydantic_settings",
+    "redis",
+]
