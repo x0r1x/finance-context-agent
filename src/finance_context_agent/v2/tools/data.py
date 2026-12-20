@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
-from finance_context_agent.v2.task import accept_task, restricted, subject_for
+from finance_context_agent.v2.task import accept_task, check_inputs, restricted, subject_for
 
 from .compute import calculate
 from .data_contract import (
@@ -31,9 +31,9 @@ from .data_contract import (
     scene,
     source_label,
 )
-from .period_scope import matches_period
+from .period_scope import matches_period, quarter_keys, verified_bases
 from .question_scope import requested_money_display
-from .selection import check_subject, consistent, local_question
+from .selection import check_subject, consistent, local_question, read_basis, resolve_reply
 from .trace import inspect_cell_kind, inspect_links
 
 _MAX_SECTIONS = 20
@@ -122,6 +122,11 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
         if prior and prior.get("identity") != ident:
             raise Gap("Книга или версия предыдущего выбора изменилась", "unavailable")
         st = copy.deepcopy(prior) if prior else {"identity": ident, "rows": {}, "obs": {}}
+        if isinstance(model, (Compute, ComputeBatch)):
+            for step in model.calculations if isinstance(model, ComputeBatch) else [model]:
+                check_inputs(task, question, [*step.refs, step.threshold_ref], st)
+        elif isinstance(model, (CellKind, Formula)):
+            check_inputs(task, question, [model.observation_ref], st)
         if isinstance(model, Overview):
             result = await _overview(ctx.parser, job, snap, model, summary, axes)
         elif isinstance(model, Find):
@@ -375,14 +380,22 @@ async def _read(parser, job, snap, args, st, axes, question, task, catalog=None)
         raise Gap("Инструмент принимает только ранее выданную строку")
     if not row["selectable"]:
         raise Gap("Строка не была однозначно выбрана", "ambiguous")
-    index, part = subject_for(task, args, row, question)
-    if catalog is None and part["quote"]:
+    if catalog is None and question:
         catalog = await parser.list_rows(job)
+    task = resolve_reply(task, question, row, catalog or [])
+    index, part = subject_for(task, args, row, question)
     if not task.get("parts"):
         part["quote"] = local_question(question, row, catalog or [])
-    check_subject(part, row, catalog)
+    structured = bool(task.get("parts"))
+    check_subject(part, row, catalog, structured)
+    part["basis"] = read_basis(part, row, args, structured)
     periods = list(dict.fromkeys(args.periods))
-    expected = part.get("periods") or periods
+    declared = part.get("periods")
+    if not structured and norm(part["quote"]) != norm(question):
+        # A table has a shared list of periods. Each independently named clause
+        # can ask for a subset of those keys.
+        declared = sorted(quarter_keys(part["quote"]))
+    expected = declared or periods
     forbidden = part.get("forbidden_inputs", [])
     outputs = part.get("excluded_outputs", [])
     row_axes = _axes(row, axes)
@@ -399,6 +412,12 @@ async def _read(parser, job, snap, args, st, axes, question, task, catalog=None)
             for p in a.get("periods", [])
             if matches_period(text, p)
         ]
+        if (
+            declared
+            and not restricted(declared, {"period_id": text})
+            and not any(restricted(declared, p) for p in candidates)
+        ):
+            continue
         keys = {p["period_key"] for p in candidates if not restricted(forbidden, p)}
         if candidates and not keys:
             continue
@@ -438,6 +457,9 @@ async def _read(parser, job, snap, args, st, axes, question, task, catalog=None)
             )
             continue
         o = options[0]
+        if not part["basis"] and args.basis and args.basis not in verified_bases(o):
+            missing.append(f"{text}: не подтверждён базис периода")
+            continue
         period = o["period_id"]
         src = o["source"]
         unit = o.get("unit") or {}
@@ -508,6 +530,7 @@ async def _read(parser, job, snap, args, st, axes, question, task, catalog=None)
                 "citations": [c],
             }
         )
+    proposed = args.model_dump()
     coverage = {
         "part": index,
         "row_key": row["row_key"],
@@ -515,13 +538,24 @@ async def _read(parser, job, snap, args, st, axes, question, task, catalog=None)
         "label": row["label"],
         "snapshot": snap,
         "expected": expected,
-        "unavailable": [p for p in expected if p not in covered and p not in forbidden],
+        "unavailable": [
+            p for p in expected if p not in covered and not restricted(forbidden, {"period_id": p})
+        ],
         "forbidden_inputs": forbidden,
         "excluded_outputs": outputs,
         "dimensions": {
-            key: part.get(key) or getattr(args, key)
-            for key in ("phase", "scenario", "perimeter", "report", "basis", "axis_id", "currency")
-            if part.get(key) or getattr(args, key)
+            key: part.get(key, proposed[key])
+            for key in (
+                "phase",
+                "scenario",
+                "perimeter",
+                "report",
+                "basis",
+                "interval",
+                "axis_id",
+                "currency",
+            )
+            if part.get(key, getattr(args, key))
         },
     }
     for fact in facts:
@@ -530,7 +564,7 @@ async def _read(parser, job, snap, args, st, axes, question, task, catalog=None)
         if p not in local:
             missing.append(f"{p}: точка поручения не прочитана")
     if not local:
-        missing.append("Указанные периоды запрещены для чтения")
+        missing.append("В запросе нет разрешённых периодов этой части поручения")
     status = ("partial" if facts else "ambiguous" if ambiguous else "missing") if missing else "ok"
     return reply(
         status,
@@ -606,10 +640,23 @@ async def _table(parser, job, snap, args, st, axes, question, task):
             and (not query.section or norm(query.section) in map(norm, _path(r)))
         ]
         scope = {"sheet": query.sheet, "label": query.label, "section": query.section}
+        number = query.part or 1
+        goals = task.get("parts") or []
+        goal = goals[number - 1] if number <= len(goals) else {}
+        keys = goal.get("periods") or args.periods
+        unresolved = {
+            **scope,
+            "snapshot": snap,
+            "part": number,
+            "expected": keys,
+            "unavailable": [p for p in keys if p not in goal.get("forbidden_inputs", [])],
+            "forbidden_inputs": goal.get("forbidden_inputs", []),
+            "excluded_outputs": goal.get("excluded_outputs", []),
+        }
         if len(matches) != 1:
             status = "ambiguous" if matches else "missing"
             reason = "несколько строк" if matches else "строка не найдена в указанной области"
-            groups.append({**scope, "status": status, "reason": reason})
+            groups.append({**scope, "status": status, "reason": reason, "coverage": unresolved})
             gaps.append(f"{query.sheet} / {query.label}: {reason}")
             continue
         row = matches[0]
@@ -648,14 +695,16 @@ async def _table(parser, job, snap, args, st, axes, question, task):
                 **scope,
                 "ref": ref,
                 "status": res["status"],
-                "coverage": res["data"].get("coverage"),
+                "coverage": res["data"].get("coverage", unresolved),
                 "observations": compact,
                 "unavailable": res["data"].get("unavailable_observations", []),
             }
         )
         # A returned _read fact is exactly one certified observation; other
         # absent cells are reported below, not a weakening of that observation.
-        facts.extend({**fact, "partial": False} for fact in res["facts"])
+        facts.extend(
+            {**fact, "partial": bool(fact["coverage"]["unavailable"])} for fact in res["facts"]
+        )
         gaps.extend(f"{query.sheet} / {query.label}: {g}" for g in res["missing"])
     status = (
         (

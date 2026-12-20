@@ -11,15 +11,8 @@ from .tools.period_scope import matches_period
 def initial_task(state, job: str) -> dict:
     prior = state.get("task") or {}
     previous = state.get("preceding_prompt") or {}
-    # An independently phrased request can start a new subject during a pause.
-    # A bare period, sheet or other slot answer must retain the old obligations.
-    new_request = re.match(
-        r"^(?:покажи|найди|рассчитай|проверь|show|find|calculate|check)\s+",
-        norm(state["question"]),
-    )
     if (
         previous
-        and not new_request
         and prior.get("job") == job
         and prior.get("question") == previous.get("question")
         and prior.get("awaiting")
@@ -29,6 +22,7 @@ def initial_task(state, job: str) -> dict:
             "job": job,
             "question": state["question"],
             "parent": prior["turn"],
+            "slot": prior["awaiting"],
             "turn": state["turn_id"],
             "parts": prior.get("parts") or [{"quote": prior["question"]}],
             "reads": [],
@@ -70,7 +64,8 @@ def subject_for(task, args, row, question) -> tuple[int, dict]:
         if part.get(key) and norm(part[key]) != norm(row.get(key)):
             raise Gap("Источник не соответствует предмету поручения")
     if task.get("parent") and task.get("parts"):
-        part["quote"] = part["quote"].rstrip(".!? ") + " " + question
+        answer = f"на листе «{task['sheet_answer']}»" if task.get("sheet_answer") else question
+        part["quote"] = part["quote"].rstrip(".!? ") + " " + answer
     # Explicitly scoped period bans still apply if a planner omits those fields.
     return index, with_restrictions(part)
 
@@ -83,7 +78,7 @@ def with_restrictions(part: dict) -> dict:
     ):
         extra = re.findall(pattern + r"(\d{4}(?:[qк][1-4]|-\d\d-\d\d)?)\b", norm(part["quote"]))
         if extra:
-            part[field] = list(dict.fromkeys([*part.get(field, []), *extra]))
+            part[field] = list(dict.fromkeys([*part.get(field, []), *(p.upper() for p in extra)]))
     return part
 
 
@@ -91,22 +86,49 @@ def restricted(periods: list, source: dict) -> bool:
     return any(matches_period(p, source) for p in periods)
 
 
+def _prohibited(task, question, source, field):
+    for part in task.get("parts") or [{"quote": question}]:
+        if any(part.get(k) and norm(part[k]) != norm(source.get(k)) for k in ("sheet", "label")):
+            continue
+        if restricted(with_restrictions(part).get(field, []), source):
+            return True
+    return False
+
+
+def check_inputs(task, question, refs, store):
+    """Old refs and derived values retain their original sources across turns."""
+    for ref in refs:
+        item = store["obs"].get(ref)
+        if item:
+            for source in item.get("lineage") or [item["citation"]]:
+                if _prohibited(task, question, source, "forbidden_inputs"):
+                    raise Gap("Источник запрещён для текущего расчёта")
+
+
 def check_answer(task, parts, facts) -> None:
     """A direct result cannot be reassigned to a different question fragment."""
     goals = task.get("parts") or []
-    if not goals:
-        return
     for item in parts.parts:
         for ref in item.refs:
             fact = facts[ref]
             if not fact.get("direct_read"):
+                for source in fact.get("citations", []):
+                    if _prohibited(task, task.get("question", ""), source, "excluded_outputs"):
+                        raise ValueError("excluded_output")
+                continue
+            if not goals:
                 continue
             n = fact.get("part")
             if not n or n > len(goals):
                 raise ValueError("unscoped_read")
             goal = goals[n - 1]
-            if len(goals) > 1 and norm(item.quote) != norm(goal["quote"]):
-                raise ValueError("wrong_task_part")
+            if len(goals) > 1:
+                if task.get("parent") and norm(item.quote) == norm(task["question"]):
+                    seen = {facts[r].get("part") for r in item.refs}
+                    if not item.missing and not all(i in seen for i in range(1, len(goals) + 1)):
+                        raise ValueError("missing_resumed_part")
+                elif norm(item.quote) != norm(goal["quote"]):
+                    raise ValueError("wrong_task_part")
             if any(restricted(goal.get("excluded_outputs", []), c) for c in fact["citations"]):
                 raise ValueError("excluded_output")
 

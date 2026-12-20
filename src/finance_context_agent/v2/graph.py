@@ -24,7 +24,7 @@ from finance_context_agent.v2.clarification import (
     recovery_query_matches,
     recovery_result_matches,
 )
-from finance_context_agent.v2.focus import previous_focus, remember
+from finance_context_agent.v2.focus import main_series, previous_focus, remember
 from finance_context_agent.v2.pending import has_unfinished_analysis
 from finance_context_agent.v2.prompts import SYSTEM
 from finance_context_agent.v2.protocol import (
@@ -490,9 +490,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         }
         if final["satisfactory"]:
             selected = [s["facts"][r] for p in parts.parts for r in p.refs]
-            series = [f["coverage"] for f in selected if f.get("coverage")]
-            if series:
-                memory["main_series"] = list({canonical(x): x for x in series}.values())[:8]
+            memory["main_series"] = main_series(memory, selected)
         if tools.pin_findings is not None:
             refs = dict.fromkeys(r for p in parts.parts for r in p.refs)
             memory = tools.pin_findings(memory, [s["facts"][r] for r in refs])

@@ -37,6 +37,28 @@ def previous_focus(memory, job):
     ]
 
 
+def main_series(memory, selected):
+    """A one-cell detail or a formula lookup leaves the confirmed series intact."""
+    previous = memory.get("main_series", [])
+    current = {
+        canonical(f["coverage"]): f["coverage"] for f in selected if f.get("coverage")
+    }
+    scopes = list(current.values())
+    if not scopes:
+        return previous
+    if len(scopes) == 1 and len(scopes[0]["expected"]) == 1:
+        point = scopes[0]
+        if any(
+            old["row_key"] == point["row_key"]
+            and old["snapshot"] == point["snapshot"]
+            and old["dimensions"] == point["dimensions"]
+            and point["expected"][0] in old["expected"]
+            for old in previous
+        ):
+            return previous
+    return scopes[:8]
+
+
 def remember(memory, job, question, parts, facts):
     prior = previous_focus(memory, job)
     if not any(p.refs for p in parts.parts):

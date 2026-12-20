@@ -5,16 +5,16 @@ from __future__ import annotations
 import re
 
 from .data_contract import Gap, dec, norm, phase_and_scenario, show
-from .period_scope import matches_period, requested_basis, verified_bases
-
-_QUARTER = re.compile(
-    r"(?<!\w)(?:(20\d\d|19\d\d)\s*[-/]?\s*[qк]([1-4])|[qк]([1-4])\s*[-/]?\s*(20\d\d|19\d\d))(?!\w)",
-    re.I,
+from .period_scope import (
+    explicit_dates,
+    matches_date,
+    matches_period,
+    quarter_keys,
+    requested_basis,
+    verified_bases,
 )
 
-
-def _quarters(text):
-    return {(m[1] or m[4], m[2] or m[3]) for m in _QUARTER.finditer(text)}
+# Literal workbook references are separate from scenario predicates.
 
 
 _SHEET = re.compile(
@@ -32,11 +32,21 @@ _SCENES = {
 }
 
 
-def scoped_text(question: str, row: dict) -> str | None:
+def scoped_text(question: str, row: dict, catalog=()) -> str | None:
     """Check explicit sheet names and keep them out of dimension recognition."""
     text = norm(question)
     sheet = norm(row.get("sheet"))
     if sheet:
+        titles = {norm(r.get("sheet")) for r in catalog or []}
+        for marker in re.finditer(r"\b(?:листе|лист|вкладке|sheet|worksheet|tab)\s+", text):
+            tail = text[marker.end() :]
+            matches = [
+                name
+                for name in titles
+                if name and tail.startswith(name) and re.match(r"(?!\w)", tail[len(name) :])
+            ]
+            if matches and max(matches, key=len) != sheet:
+                return None
         # Unquoted multiword names must match the complete published name.
         escaped = re.escape(sheet)
         text = re.sub(rf"\b(?:листе|лист|вкладке|sheet|worksheet|tab)\s+{escaped}(?!\w)", " ", text)
@@ -44,6 +54,9 @@ def scoped_text(question: str, row: dict) -> str | None:
             if norm(next(g for g in hit.groups() if g)).rstrip(".,") != sheet:
                 return None
         text = _SHEET.sub(" ", text)
+    label = norm(row.get("label"))
+    if label:
+        text = re.sub(r'[«"“„]' + re.escape(label) + r'[»"”“]', " ", text)
     return re.sub(r"\bфактическ\w*\s+(?:строк\w*|ячейк\w*|подпис\w*)\b", "", text)
 
 
@@ -52,17 +65,22 @@ def guard_observation(question: str, citation: dict) -> bool:
     text = scoped_text(question, citation)
     if text is None:
         return False
-    quarters = _quarters(text)
+    quarters = quarter_keys(text)
+    dates = explicit_dates(text)
     if re.search(r"\b(?:19|20)\d{2}\b", text) and not re.search(
         r"(?:19|20)\d{2}", str(citation.get("period_id") or "")
     ):
         return False
-    if len(quarters) == 1 and not re.search(
+    if not re.search(
         r"предыдущ|прошл|сравн|измен|относительно|разниц|раздел|previous|compar|change|versus",
         text,
     ):
-        year, quarter = next(iter(quarters))
-        if not matches_period(f"{year}Q{quarter}", citation):
+        years = set(re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", text))
+        if len(years) == 1 and next(iter(years)) not in str(citation.get("period_id")):
+            return False
+        if len(quarters) == 1 and not matches_period(next(iter(quarters)), citation):
+            return False
+        if len(dates) == 1 and not matches_date(next(iter(dates)), citation):
             return False
     phase, scenario = phase_and_scenario(citation)
     if "conflicting" in (phase, scenario):
@@ -95,6 +113,7 @@ def guard_observation(question: str, citation: dict) -> bool:
             return False
     for pattern, variants in (
         (r"\b(?:консолидированн\w*|consolidated|по группе)\b", {"group", "группа", "consolidated"}),
+        (r"\b(?:по заводу|for the plant)\b", {"завод", "plant"}),
         (r"\b(?:отдельн\w+ отчетност\w*|standalone accounts)\b", {"standalone", "отдельная"}),
     ):
         if re.search(pattern, text) and norm(citation.get("perimeter")) not in variants:

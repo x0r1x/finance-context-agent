@@ -21,6 +21,7 @@ _QUARTER_CONTEXT = re.compile(
 def requested_basis(fragment: str) -> str | None:
     """Read one obligation. Unscoped modifiers in a compound cannot narrow a row."""
     plain = _QUOTED.sub("…", norm(fragment))
+    plain = re.sub(r"^(?:и|and)\s+", "", plain)
     # Excluding YTD alone does not say whether a month, quarter or other span is wanted.
     text, negated = re.subn(rf"\b(?:не|not) {_YTD}\b", " ", plain)
     if negated and not _QUARTER_CONTEXT.search(plain):
@@ -51,6 +52,29 @@ def requested_basis(fragment: str) -> str | None:
 _YEAR_KEY = re.compile(r"(?:19|20)\d{2}")
 _QUARTER_KEY = re.compile(r"((?:19|20)\d{2})\s*[-/]?\s*[qк]\s*([1-4])", re.I)
 _ISO_KEY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def explicit_dates(text: str) -> set[str]:
+    dates = set(re.findall(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)", text))
+    for day, month, year in re.findall(r"(?<!\d)(\d{1,2})\.(\d{1,2})\.(\d{4})(?!\d)", text):
+        dates.add(f"{year}-{month.zfill(2)}-{day.zfill(2)}")
+    return dates
+
+
+def quarter_keys(text: str) -> set[str]:
+    keys = {
+        f"{y}Q{q}"
+        for y, q in re.findall(r"\b((?:19|20)\d{2})\s*[-/]?\s*[qк]\s*([1-4])\b", text, re.I)
+    }
+    keys.update(
+        f"{y}Q{q}"
+        for q, y in re.findall(r"\b[qк]\s*([1-4])\s*[-/]?\s*((?:19|20)\d{2})\b", text, re.I)
+    )
+    ordinal = r"\b([1-4]|I{1,3}|IV)(?:-(?:й|го|м))?\s+(?:квартал\w*|кв\.?)\s+((?:19|20)\d{2})"
+    for q, year in re.findall(ordinal, text, re.I):
+        number = {"I": 1, "II": 2, "III": 3, "IV": 4}.get(q.upper(), q)
+        keys.add(f"{year}Q{number}")
+    return keys
 
 
 def _end(key: str) -> date | None:
@@ -104,6 +128,14 @@ def verified_bases(source: dict) -> list[str]:
     if not _QUARTER_KEY.fullmatch(key) and by_period(timeline, "full_year"):
         bases.append("full_year")
     return bases
+
+
+def matches_date(requested: str, source: dict) -> bool:
+    """An as-of date can be established by the end alone. No interval is inferred."""
+    timeline = source.get("timeline") or source
+    return matches_period(requested, source) or (
+        _consistent(_key(source), timeline) and timeline.get("end_date") == requested
+    )
 
 
 def matches_period(requested: str, source: dict) -> bool:

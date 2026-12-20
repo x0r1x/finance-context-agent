@@ -13,20 +13,15 @@ from pydantic import Field
 from finance_context_agent.v2.focus import source_scope
 from finance_context_agent.v2.protocol import complete, decode, proposed_ids
 from finance_context_agent.v2.runtime import Arguments, Finish, canonical
-from finance_context_agent.v2.tools.period_scope import matches_period
-
-_QUARTER = re.compile(r"\b((?:19|20)\d{2})\s*[-/ ]?\s*[QКК]\s*([1-4])\b", re.I)
-_YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
-_ORDINAL = re.compile(
-    r"\b(?:([1-4])(?:-(?:й|го|м))?|(?:(I{1,3}|IV)))\s+(?:квартал\w*|кв\.?)\s+((?:19|20)\d{2})", re.I
+from finance_context_agent.v2.task import with_restrictions
+from finance_context_agent.v2.tools.period_scope import (
+    explicit_dates,
+    matches_date,
+    matches_period,
+    quarter_keys,
 )
 
-
-def quarter_keys(s):
-    return {f"{year}Q{quarter}" for year, quarter in _QUARTER.findall(s)} | {
-        f"{year}Q{n or {'I': 1, 'II': 2, 'III': 3, 'IV': 4}[roman.upper()]}"
-        for n, roman, year in _ORDINAL.findall(s)
-    }
+_YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
 
 
 class Verdict(Arguments):
@@ -51,21 +46,24 @@ def assert_explicit_period(parts: Finish, facts: dict) -> None:
         # Literal period vetos are for numerical answers, not for an inventory/summary of periods.
         if not sources or not any(c.get("value") is not None for c in sources):
             continue
-        requested = quarter_keys(part.quote)
+        stated = with_restrictions({"quote": part.quote})
+        exclusions = set()
+        for field in ("forbidden_inputs", "excluded_outputs"):
+            exclusions.update(
+                set(stated.get(field, []))
+                & set.intersection(*(set(f.get("coverage", {}).get(field, [])) for f in records))
+            )
+        requested = quarter_keys(part.quote) - exclusions
         periods = [str(c.get("period_id") or "") for c in sources]
         actual = set().union(*(quarter_keys(p) for p in periods))
-        if any(
-            not any(matches_period(key, c) for c in sources)
-            for key in requested - actual
-        ):
+        if any(not any(matches_period(key, c) for c in sources) for key in requested - actual):
             raise ValueError("explicit_quarter_not_supported")
-        years = set(_YEAR.findall(part.quote))
-        # A year named only in an exclusion does not require a displayed value.
-        # Exempt it only if every selected direct fact carries the same restriction.
-        for field in ("forbidden_inputs", "excluded_outputs"):
-            years -= set.intersection(
-                *(set(f.get("coverage", {}).get(field, [])) for f in records)
-            )
+        years = set(_YEAR.findall(part.quote)) - exclusions
+        if any(
+            not any(matches_date(key, c) for c in sources)
+            for key in explicit_dates(part.quote) - exclusions
+        ):
+            raise ValueError("explicit_date_not_supported")
         source_years = set().union(*(set(_YEAR.findall(p)) for p in periods))
         if years and not years.issubset(source_years):
             raise ValueError("explicit_year_not_supported")

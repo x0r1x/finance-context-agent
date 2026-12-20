@@ -25,13 +25,16 @@ class Parser:
         return self.rows
 
     async def get_axes(self, job):
+        # Individual fixtures use this parser for different years. Publish the
+        # keys of the configured series instead of an unrelated fixed calendar.
+        keys = sorted({o["period_id"] for o in self.obs}) or ["2025Q3", "2025Q4"]
         return (
             {
                 "axes": [
                     {
                         "id": "fy",
                         "sheet": "Баланс",
-                        "periods": [{"period_key": "2025Q3"}, {"period_key": "2025Q4"}],
+                        "periods": [{"period_key": k} for k in keys],
                     }
                 ]
             },

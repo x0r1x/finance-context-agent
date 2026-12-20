@@ -10,7 +10,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180)]
 Basis = Literal["standalone_quarter", "year_to_date", "full_year"]
@@ -34,12 +34,24 @@ class Args(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+class Interval(Args):
+    start_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    end_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if date.fromisoformat(self.start_date) > date.fromisoformat(self.end_date):
+            raise ValueError("invalid_interval")
+        return self
+
+
 class Dimensions(Args):
     phase: Literal["actual", "forecast"] | None = None
     scenario: Text | None = None
     report: Text | None = None
     perimeter: Text | None = None
     basis: Basis | None = None
+    interval: Interval | None = None
 
 
 class Subject(Dimensions):

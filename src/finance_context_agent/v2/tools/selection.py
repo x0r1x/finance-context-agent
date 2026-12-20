@@ -24,21 +24,51 @@ def local_question(question, row, catalog):
     return question
 
 
-def check_subject(part, row, catalog):
-    text = scoped_text(part["quote"], row)
+def _mentioned(text, title):
+    return bool(
+        title and title in text and re.search(r"(?<!\w)" + re.escape(title) + r"(?!\w)", text)
+    )
+
+
+def resolve_reply(task, question, row, catalog):
+    """Resolve an answer against known titles. An imperative alone cannot reset scope."""
+    if not task.get("parent"):
+        return task
+    answer = norm(question).strip(' .!?«»"“”')
+    if task.get("slot") == "sheet" and answer in {norm(r.get("sheet")) for r in catalog}:
+        if answer != norm(row["sheet"]):
+            raise Gap("Указан другой лист", "missing")
+        # A bare title such as "План" must not also become a scenario.
+        return {**task, "sheet_answer": row["sheet"]}
+    label = norm(row["label"])
+    current = scoped_text(question, {"sheet": row["sheet"]}) or ""
+    if _mentioned(current, label) and all(
+        p.get("label") and norm(p["label"]) != label for p in task["parts"]
+    ):
+        return {}
+    return task
+
+
+def check_subject(part, row, catalog, structured=False):
+    text = scoped_text(part["quote"], {"sheet": row["sheet"]}, catalog)
     if text is None:
         raise Gap("Выбран другой лист", "missing")
+    if (
+        structured
+        and row.get("uniqueness", {}).get("book") is False
+        and not _mentioned(norm(part["quote"]), norm(row["sheet"]))
+    ):
+        raise Gap("Для одноимённых строк нужен подтверждённый источник", "ambiguous")
     # Only a unique literal catalog match can establish an unstructured subject.
     # Do not force FCB labels onto synonyms or comparisons of several subjects.
-    if catalog and norm(row["label"]) not in text:
-        named = {
-            norm(r["label"])
-            for r in catalog
-            if r.get("label")
-            and norm(r["label"]) in text
-            and re.search(r"(?<!\w)" + re.escape(norm(r["label"])) + r"(?!\w)", text)
-        }
-        if len(named) == 1 and not re.search(r"сравн|отношени|разниц|compare|ratio|versus", text):
+    if catalog:
+        named = {norm(r["label"]) for r in catalog if _mentioned(text, norm(r.get("label")))}
+        named = {x for x in named if not any(x != y and _mentioned(y, x) for y in named)}
+        if (
+            len(named) == 1
+            and norm(row["label"]) not in named
+            and not re.search(r"сравн|отношени|разниц|compare|ratio|versus", text)
+        ):
             raise Gap("Выбрана другая строка", "missing")
 
 
@@ -51,6 +81,10 @@ def axis_matches(obs, axes):
         for p in a.get("periods", [])
         if p.get("period_key") == obs.get("period_id")
     ]
+    if not records and any(
+        a.get("id") == timeline.get("axis_id") and a.get("periods") for a in axes
+    ):
+        return False
     for p in records:
         for name in ("start_date", "end_date"):
             if p.get(name) and timeline.get(name) and p[name] != timeline[name]:
@@ -73,6 +107,11 @@ def consistent(obs, row, args, part, axes):
     if "conflicting" in actual:
         return False
     for request in (part, args.model_dump()):
+        if any(
+            (obs.get("timeline") or {}).get(k) != value
+            for k, value in (request.get("interval") or {}).items()
+        ):
+            return False
         for observed, wanted in zip(actual, phase_and_scenario(request), strict=True):
             if wanted and observed != wanted:
                 return False
@@ -80,10 +119,14 @@ def consistent(obs, row, args, part, axes):
             if request.get(key) and norm(request[key]) != norm(obs.get(key)):
                 return False
     source = {**obs, "sheet": row["sheet"]}
-    # A direct user constraint is authoritative over a conflicting model proposal.
-    basis = (
-        requested_basis(scoped_text(part["quote"], row) or "") or part.get("basis") or args.basis
-    )
+    basis = part.get("basis")
     if basis and basis not in verified_bases(obs):
         return False
     return guard_observation(part["quote"], source)
+
+
+def read_basis(part, row, args, structured):
+    # A direct user constraint is authoritative over a conflicting model proposal.
+    # In a structured request the action cannot silently resolve an unspecified basis.
+    explicit = requested_basis(scoped_text(part["quote"], row) or "")
+    return explicit or part.get("basis") or (None if structured else args.basis)

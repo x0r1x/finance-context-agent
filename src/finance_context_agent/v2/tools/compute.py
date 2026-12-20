@@ -63,8 +63,14 @@ def _align(citations: list[dict], operation: str):
         and scopes == {"actual", "forecast"}
         and all(c.get("phase") == c["scenario"] for c in citations)
         and len({c["row_key"] for c in citations}) == 1
+        and all(
+            c["timeline"].get("start_date") and c["timeline"].get("end_date") for c in citations
+        )
+        and max(c["timeline"]["end_date"] for c in citations if c["phase"] == "actual")
+        < min(c["timeline"]["start_date"] for c in citations if c["phase"] == "forecast")
     )
-    if (len(scopes) > 1 and not historical_series) or "conflicting" in scopes:
+    phases = {c.get("phase") for c in citations}
+    if "conflicting" in scopes or (not historical_series and (len(scopes) > 1 or len(phases) > 1)):
         raise Gap("Разные или противоречивые сценарии")
     for key in ("report", "perimeter"):
         if len({c.get(key) for c in citations}) > 1:
@@ -164,8 +170,9 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
                     threshold_c = limit_operand["citation"]
                     validate_ref_comparator(question, args.comparison, limit_operand, operands)
                     tdim, threshold = _kind(threshold_c)
-                    if tdim != dimension or threshold_c.get("scenario") != citations[0].get(
-                        "scenario"
+                    if tdim != dimension or any(
+                        threshold_c.get(k) != citations[0].get(k)
+                        for k in ("scenario", "phase", "perimeter", "report")
                     ):
                         raise Gap("Порог задан в другой единице или другом сценарии")
                 else:
@@ -270,6 +277,7 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
         "period_id": period,
         "timeline": timeline,
         "scenario": citations[0]["scenario"],
+        **{k: citations[0][k] for k in ("phase", "perimeter", "report") if citations[0].get(k)},
     }
     if data["ref"] not in store["obs"] and len(store["obs"]) >= 256:
         del store["obs"][next(iter(store["obs"]))]
