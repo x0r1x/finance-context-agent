@@ -2,6 +2,7 @@
 
 import json
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
@@ -25,7 +26,7 @@ SECOND = "Покажи доход. И сопоставь с планом."
 
 
 def envelope(name, args):
-    return fn(name, args, "action")
+    return fn(name, args, uuid4().hex)
 
 
 def create(gateway, n=6):

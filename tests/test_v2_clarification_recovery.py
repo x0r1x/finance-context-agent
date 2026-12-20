@@ -1,6 +1,7 @@
 """Synthetic public chat controls: a cautious planner asks first, with real FCA data tools."""
 
 import json
+from uuid import uuid4
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
@@ -83,7 +84,7 @@ class Cautious:
         self.actions.append(name)
         if self.wire == "json":
             return {"content": json.dumps({"name": name, "arguments": args})}
-        return fn(name, args, "choice")
+        return fn(name, args, uuid4().hex)
 
 
 def make_app(wire="native", *, duplicate=False, insist=False, budget=8):

@@ -1,6 +1,7 @@
 """Source and basis obligations survive model proposal errors and a willing verifier."""
 
 import json
+from uuid import uuid4
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
@@ -88,7 +89,7 @@ def make_app(wire, mode):
         def call(self, name, args):
             actions.append(name)
             if wire == "native":
-                return fn(name, args, "call")
+                return fn(name, args, uuid4().hex)
             return {"content": json.dumps({"name": name, "arguments": args})}
 
     settings = Settings(agent_engine="v2", v2_tool_mode=wire, auth_disabled=True)
@@ -213,7 +214,7 @@ def basis_app(wire, prior, model_basis, *, sole=False, missing_left=False, negat
 
         def call(self, name, args):
             if wire == "native":
-                return fn(name, args, "call")
+                return fn(name, args, uuid4().hex)
             return {"content": json.dumps({"name": name, "arguments": args})}
 
     settings = Settings(agent_engine="v2", v2_tool_mode=wire, auth_disabled=True)
