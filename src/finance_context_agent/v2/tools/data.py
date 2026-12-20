@@ -118,7 +118,7 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
             raise Gap("Книга или версия предыдущего выбора изменилась", "unavailable")
         st = copy.deepcopy(prior) if prior else {"identity": ident, "rows": {}, "obs": {}}
         if isinstance(model, Overview):
-            result = await _overview(ctx.parser, job, snap, model, summary)
+            result = await _overview(ctx.parser, job, snap, model, summary, axes)
         elif isinstance(model, Find):
             result = await _find(ctx.parser, job, snap, model, st, axes)
         elif isinstance(model, Read):
@@ -187,65 +187,63 @@ def _path(row):
     return [str(s) for s in row.get("label_path") or [] if isinstance(s, str) and s.strip()]
 
 
-async def _overview(parser, job, snap, args, summary):
+async def _overview(parser, job, snap, args, summary, axes):
+    from .overview import describe
+
     rows = await parser.list_rows(job)
     sections = {}
+    probes = {}
+    linked = {}
     for row in _rows(rows, args.sheet):
         if row.get("kind") == "abstract":
             continue
-        # A path is published per row, NEVER carry a previous row's heading across sheets.
-        path = tuple(_path(row))
-        key = row["sheet"], path
+        sheet, path = row["sheet"], tuple(_path(row))
+        probes.setdefault(sheet, row)
+        for axis_id in row.get("axis_ids") or []:
+            linked.setdefault((sheet, axis_id), row["label"])
         section = sections.setdefault(
-            key, {"sheet": row["sheet"], "path": list(path), "examples": [], "count": 0}
+            (sheet, path),
+            {"sheet": sheet, "path": list(path), "examples": [], "count": 0, "hints": {}},
         )
         section["count"] += 1
         if len(section["examples"]) < 3:
             section["examples"].append(row["label"])
-    if not sections:
-        return reply("missing", missing=["Нет доступных размеченных строк в выбранной области"])
-    sheet_names = list(dict.fromkeys(k[0] for k in sections))
-    # Round robin so the first sheet with many sections cannot hide all the others.
-    groups = [[s for s in sections.values() if s["sheet"] == sh] for sh in sheet_names]
-    sample = []
-    for index in range(max(map(len, groups))):
-        for group in groups:
-            if index < len(group) and len(sample) < _MAX_SECTIONS:
-                sample.append(group[index])
-        if len(sample) >= _MAX_SECTIONS:
-            break
-    facts = []
-    for item in sample:
-        names = ", ".join(item["examples"])
-        sect = " / ".join(item["path"]) or "без указанного раздела"
-        facts.append(
-            {
-                "text": (
-                    f"Лист «{item['sheet']}», {sect}: {item['count']} подписанных строк; "
-                    f"например {names}."
-                ),
-                "citations": [
+        hints = row.get("hints") or {}
+        unit = tuple(hints.get(k) for k in ("unit", "currency", "scale"))
+        if any(unit):
+            section["hints"].setdefault(unit, row["label"])
+
+    # One witness per sampled sheet. Never give a discovery probe a usable value/ref.
+    witnesses = []
+    for sheet, row in islice(probes.items(), 6):
+        page = await parser.get_observations(job, row_key=row["row_key"], limit=1)
+        for obs in (page.get("observations") or [])[:1]:
+            src = obs.get("source") or {}
+            axis_id = (obs.get("timeline") or {}).get("axis_id")
+            if (
+                src.get("sheet") == sheet
+                and _CELL.fullmatch(str(src.get("cell", "")))
+                and obs.get("row_key") == row["row_key"]
+                and obs.get("label") == row["label"]
+                and obs.get("period_id")
+                and (not row.get("axis_ids") or axis_id in row["axis_ids"])
+            ):
+                witnesses.append(
                     {
-                        "job_id": job,
-                        "snapshot": snap,
-                        "source_type": "FCB/catalog",
-                        "sheet": item["sheet"],
-                        "label_path": item["path"],
+                        "sheet": sheet,
+                        "cell": src["cell"],
+                        "label": row["label"],
+                        "row_key": row["row_key"],
+                        "axis_id": axis_id,
+                        "period_id": obs["period_id"],
+                        "scenario": obs.get("scenario"),
+                        "value_status": obs.get("value_status"),
+                        "truncated": page.get("truncated"),
                     }
-                ],
-            }
-        )
-    truncated = len(sample) < len(sections)
-    return reply(
-        "partial" if truncated else "ok",
-        {
-            "sections": sample,
-            "total_sections": len(sections),
-            "sheets": sheet_names[:40],
-            "scope": "Структура по каталогу FCB; это не оценка финансового положения.",
-        },
-        facts=facts,
-        missing=["Показана часть разделов"] if truncated else [],
+                )
+
+    return describe(
+        job, snap, args.sheet, summary, axes, linked, sections, witnesses, _MAX_SECTIONS
     )
 
 
