@@ -53,8 +53,10 @@ def _align(citations, calendar, keys):
         raise Gap("Несовместимые сценарии")
     if len(set(phases)) > 1 and (None in phases or phases != sorted(phases)):
         raise Gap("Не подтверждена последовательность факта и прогноза")
+    if all(calendar[k].get("ordinal_year") is not None for k in keys):
+        return
+    spans = [interval(calendar[k]) for k in keys]
     if len(keys) > 1:
-        spans = [interval(calendar[k]) for k in keys]
         if len({end.month - start.month for start, end in spans}) != 1:
             raise Gap("У точек разные частоты")
         if any(a[1] >= b[0] for a, b in zip(spans[:-1], spans[1:], strict=True)):

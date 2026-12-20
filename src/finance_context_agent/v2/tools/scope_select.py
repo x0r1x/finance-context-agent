@@ -5,6 +5,7 @@ import re
 from datetime import date
 
 from .data_contract import Gap, make_ref, norm
+from .period_scope import verified_bases
 from .question_scope import _EXCLUDE, _PERIOD, without_titles
 
 _KEEP = r"(?<!не )(?<!not )\b(?:остав\w*|возьми\w*|только|keep|only|take)\s+(?:the )?"
@@ -24,7 +25,11 @@ _EXPLICIT = re.compile(
 )
 _PHASE_ONLY = re.compile(rf"(?:{_ACTION})(?P<phase>{_PHASE})\b")
 _YEAR = r"\b(?:19|20)\d{2}\b(?!-\d{2}\b)"
-_RANGE = re.compile(rf"(?P<quote>({_YEAR})\s*(?:[–—-]|по|до|to|through)\s*({_YEAR}))")
+_RANGE = re.compile(
+    rf"(?P<quote>({_YEAR})(?:\s+год[ауе]?)?\s*(?:[–—-]|по|до|to|through)\s*({_YEAR}))"
+)
+_Q = r"(?:\d{4}\s*[-/]?\s*)?[qк][1-4](?:\s+\d{4})?"
+_QUARTER_RANGE = re.compile(rf"\b{_Q}\s*(?:[–—-]|по|до|to|through)\s*{_Q}\b")
 _NEGATED = re.compile(r"\b(?:не|not|don['’]t|never)(?:\s+\w+){0,3}\s+$")
 _WINDOW = re.compile(r"\s+(?:внутри окна|в выборке|within the (?:window|selection))\b\s*")
 
@@ -37,6 +42,8 @@ def _invalid_count(match):
 def check_selection_intent(question, *, binary=False):
     """Don't reinterpret a negated instruction as a positive phase predicate."""
     text = without_titles(question)
+    if _QUARTER_RANGE.search(text):
+        raise Gap("Диапазон кварталов требует явного списка всех ключей", "ambiguous")
     for match in _ORDINAL.finditer(text):
         if _invalid_count(match):
             raise Gap("Допустимо от 1 до 32 групп", "invalid")
@@ -110,6 +117,8 @@ def parameters(question: str) -> dict:
         )
     explicit = list(_EXPLICIT.finditer(text))
     for match in explicit:
+        if _QUARTER_RANGE.search(match["quote"]):
+            continue
         keys = re.findall(_PERIOD, match["quote"])
         if re.search(r"[–—-]|по|to|through", match["quote"]) and all(k.isdigit() for k in keys):
             if len(keys) != 2 or not 0 <= int(keys[1]) - int(keys[0]) < 32:
@@ -149,6 +158,20 @@ def parameters(question: str) -> dict:
     return dict(ordered)
 
 
+def annual_key(key, point):
+    if re.fullmatch(r"\d{4}", key):
+        return key
+    if "full_year" in verified_bases({"period_id": key, "timeline": point}):
+        return point["end_date"][:4]
+    return None
+
+
+def _period_keys(calendar, keys, periods):
+    if all(re.fullmatch(r"\d{4}", k) for k in periods):
+        return {k: annual_key(k, calendar[k]) for k in keys}
+    return {k: norm(k) for k in keys}
+
+
 def interval(point):
     try:
         start, end = (date.fromisoformat(point[f]) for f in ("start_date", "end_date"))
@@ -166,6 +189,8 @@ def interval(point):
 
 
 def group(point, by):
+    if by == "year" and point.get("ordinal_year") is not None:
+        return point["ordinal_year"]
     start, end = interval(point)
     if by == "year":
         return start.year
@@ -194,8 +219,9 @@ def _match(rule, action, keys, calendar, params):
     if field == "periods":
         if p["unit"] != "periods":
             raise Gap("Нужен параметр со списком периодов")
-        chosen = [k for k in calendar if norm(k) in p["value"]]
-        if len(chosen) != len(p["value"]):
+        mapped = _period_keys(calendar, calendar, p["value"])
+        chosen = [k for k in calendar if mapped[k] in p["value"]]
+        if len(chosen) != len(p["value"]) or {mapped[k] for k in chosen} != set(p["value"]):
             raise Gap("Период не найден в календаре")
         return chosen, p
     phase = (rule.get("where") or {}).get("phase")
@@ -206,7 +232,9 @@ def _match(rule, action, keys, calendar, params):
     pool = list(calendar) if rule["from"] == "calendar" else keys
     pool = _filtered(pool, calendar, phase)
     if p.get("annual_only") and any(
-        interval(calendar[k])[0].month != 1 or interval(calendar[k])[1].month != 12 for k in pool
+        calendar[k].get("ordinal_year") is None
+        and (interval(calendar[k])[0].month != 1 or interval(calendar[k])[1].month != 12)
+        for k in pool
     ):
         raise Gap("Уточните единицу отсчёта прогноза", "ambiguous")
     groups = {k: group(calendar[k], rule["by"]) for k in pool}
@@ -229,12 +257,15 @@ def select(parent, calendar, steps, question, *, binary=False):
     supplied = {rule.get("periods") for step in steps for rule in step.values()}
     required = []
     for ref, p in params.items():
-        if p.get("implicit") and not binary and not set(p["value"]) <= {norm(k) for k in keys}:
-            raise Gap("В выборке нет всех запрошенных лет. Уточните исходную область", "ambiguous")
         if _same_rule(p, inherited):
             continue
-        if p.get("implicit") and ref not in supplied:
-            if binary or {norm(k) for k in keys} == set(p["value"]):
+        if p.get("implicit"):
+            available = set(_period_keys(calendar, keys, p["value"]).values())
+            if not binary and not set(p["value"]) <= available:
+                raise Gap(
+                    "В выборке нет всех запрошенных лет. Уточните исходную область", "ambiguous"
+                )
+            if ref not in supplied and (binary or available == set(p["value"])):
                 continue
         required.append(p)
     # Phase predicates have no parameter ref, but they still participate in
@@ -280,7 +311,7 @@ def select(parent, calendar, steps, question, *, binary=False):
         if "quote" not in p:
             matches = all(calendar[k]["phase"] == p["phase"] for k in keys)
         elif p["unit"] == "periods":
-            matches = {norm(k) for k in keys} == set(p["value"])
+            matches = set(_period_keys(calendar, keys, p["value"]).values()) == set(p["value"])
         else:
             keys_in_phase = _filtered(list(calendar), calendar, p["phase"])
             groups = {k: group(calendar[k], p["unit"]) for k in keys_in_phase}

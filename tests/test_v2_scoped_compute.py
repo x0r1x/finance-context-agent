@@ -26,6 +26,11 @@ def snapshot(
     window=YEARS,
     scenario=None,
     missing_key=None,
+    undated=False,
+    grain=None,
+    missing_phase=False,
+    iso=False,
+    missing_header=None,
     quote="Ряд EBITDA за годы модели",
 ):
     st = {"identity": ["tenant", "analyst", "thread", "book", "version", "catalog"], "obs": {}}
@@ -39,7 +44,14 @@ def snapshot(
             "end_date": key + "-12-31",
             "flags": {phase: True},
         }
-        headers.append({**timeline, "period_key": key})
+        if undated is True or undated == key:
+            timeline = {"flags": {"прогноз": index != 0, "факт": index == 0}}
+        if missing_phase:
+            timeline["flags"] = {}
+            phase = None
+        actual = key + "-12-31" if iso else key
+        if missing_header != key:
+            headers.append({**timeline, "period_key": actual})
         if key not in window or key == missing_key:
             continue
         value = values[index]
@@ -50,7 +62,7 @@ def snapshot(
             "cell": cells[index],
             "label": "EBITDA без субсидий",
             "row_key": "ebitda",
-            "period_id": key,
+            "period_id": actual,
             "phase": phase,
             "scenario": "stress" if scenario == key else "base",
             "timeline": {**timeline, "axis_id": "fy"},
@@ -59,11 +71,14 @@ def snapshot(
             "value": value,
             "value_status": "empty" if value is None else "cached",
         }
+        key = actual
         observed[key] = {**c, "source": {"cell": c["cell"]}}
         if value is not None:
             bound[key] = source_ref(c)
             st["obs"][bound[key]] = {"citation": c, "usable": True, "turn": "read"}
     keys = window[::-1] if reverse else window
+    if iso:
+        keys = [k + "-12-31" for k in keys]
     coverage = {
         "part": 1,
         "sheet": sheet,
@@ -77,7 +92,7 @@ def snapshot(
     }
     for item in st["obs"].values():
         item["coverage"] = coverage
-    row_axes = [{"id": "fy", "periods": headers[::-1] if reverse else headers}]
+    row_axes = [{"id": "fy", "grain": grain, "periods": headers[::-1] if reverse else headers}]
     data = save_scope(
         st,
         "book",
@@ -499,3 +514,102 @@ def test_phase_cannot_move_after_ordinal(q):
     for wrong in [[first, phase], [first], [phase]]:
         with pytest.raises(Gap):
             run(st, root, q, wrong)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_confirmed_ordinal_year_axis_never_fabricates_dates(reverse):
+    st, root, *_ = snapshot(undated=True, grain="year", reverse=reverse)
+    out = run(st, root, steps=[edge()])
+    assert out["status"] == "ok"
+    assert out["data"]["periods"] == ["2026"]
+    assert out["data"]["coverage"]["used"] == ["2023", "2026", "2027"]
+    assert all(
+        "start_date" not in c["timeline"] and "end_date" not in c["timeline"]
+        for c in out["facts"][0]["citations"]
+    )
+    child = out["data"]["refs"]
+    assert (
+        run(st, child, "Максимум", expr={"max": root["series_ref"]})["data"]["value"] == "110000000"
+    )
+    assert run(st, root, "Минимум")["data"]["value"] == "65000000"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"grain": None},
+        {"grain": "quarter"},
+        {"missing_phase": True},
+        {"undated": "2025"},
+        {"missing_header": "2025"},
+        {"iso": True},
+    ],
+)
+def test_undated_period_needs_unique_annual_axis_and_known_phase(options):
+    st, root, *_ = snapshot(**({"undated": True, "grain": "year"} | options))
+    with pytest.raises(Gap):
+        run(st, root, "Минимум")
+
+
+@pytest.mark.parametrize("iso", [False, True])
+@pytest.mark.parametrize("header", [None, "2025"])
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Где минимум с 2023 года по 2027 год?",
+        "Где минимум за 2023–2027?",
+        "Оставь 2023–2027. Где минимум?",
+    ],
+)
+def test_unread_year_gap_in_annual_window(iso, header, q):
+    st, root, *_ = snapshot(window=YEARS[:2] + YEARS[3:], iso=iso, missing_header=header, quote=q)
+    [param] = parameters(q)
+    out = run(st, root, q, [{"keep": {"periods": param}}])
+    assert out["status"] == "partial"
+    assert out["facts"][0]["missing_keys"] == ["2025-12-31" if iso and not header else "2025"]
+
+
+def test_verified_annual_alias_preserves_the_original_key():
+    q = "Оставь 2023–2027. Где минимум?"
+    st, root, *_ = snapshot(iso=True, quote=q)
+    data = run(st, root, q, [{"keep": {"periods": next(iter(parameters(q)))}}])["data"]
+    assert data["periods"] == ["2025-12-31"]
+    assert data["value"] == "65000000"
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Минимум за 2025Q1–2025Q4",
+        "Оставь 2025Q1–2025Q4",
+        "Minimum from Q1 to Q4",
+    ],
+)
+def test_unsupported_quarter_range_is_not_a_list(q):
+    with pytest.raises(Gap, match="кварталов"):
+        select({"selected": ["2025Q1", "2025Q4"], "excluded": {}}, {}, [], q)
+    listed = "Оставь 2025Q1 и 2025Q4"
+    chosen, _, _ = select(
+        {"selected": ["2025Q1", "2025Q4"], "excluded": {}},
+        {"2025Q1": {}, "2025Q4": {}},
+        [{"keep": {"periods": next(iter(parameters(listed)))}}],
+        listed,
+    )
+    assert chosen == ["2025Q1", "2025Q4"]
+
+
+def test_last_calendar_year_does_not_lose_unread_quarter():
+    q = "Оставь последний год. Где минимум?"
+    quarters = {
+        f"2025Q{i + 1}": {"start_date": f"2025-{3 * i + 1:02}-01", "end_date": f"2025-{end}"}
+        for i, end in enumerate(("03-31", "06-30", "09-30", "12-31"))
+    }
+    rule = {"last": next(iter(parameters(q))), "by": "year", "from": "calendar"}
+    with pytest.raises(Gap, match="2025Q3") as err:
+        select(
+            {"selected": ["2025Q1", "2025Q2", "2025Q4"], "excluded": {}},
+            quarters,
+            [{"keep": rule}],
+            q,
+        )
+    assert err.value.status == "partial"

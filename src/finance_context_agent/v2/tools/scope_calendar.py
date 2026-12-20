@@ -5,7 +5,7 @@ from copy import deepcopy
 
 from .data_contract import Gap, make_ref, phase_and_scenario
 from .period_scope import matches_period
-from .scope_select import parameters
+from .scope_select import annual_key, parameters
 
 
 def store_record(st, bucket, ref, record):
@@ -30,21 +30,30 @@ def _point(metadata, obs, key, reasons):
     }
 
 
-def _window(expected, question, entries):
+def _window(expected, question, entries, observed):
     """A narrower request must not lose years in a stated annual interval."""
-    if not all(re.fullmatch(r"\d{4}", key) for key in expected):
+    annual = {}
+    for key in [*entries, *expected]:
+        meta = {**entries.get(key, {}), **(observed.get(key, {}).get("timeline") or {})}
+        year = annual_key(key, meta)
+        if year:
+            annual[year] = key
+        elif key in expected:
+            return expected
+    if not annual:
         return expected
     required = set(expected)
-    for lo, hi in re.findall(r"\b(\d{4})\s*(?:[–—-]|по|to|through)\s*(\d{4})\b", question):
-        if 0 <= int(hi) - int(lo) < 32 and any(lo <= k <= hi for k in expected):
-            required.update(str(i) for i in range(int(lo), int(hi) + 1))
     for p in parameters(question).values():
-        if p["action"] == "keep" and p["unit"] == "year" and not p["phase"]:
-            annual = [k for k in entries if re.fullmatch(r"\d{4}", k)] or expected
+        if p["action"] != "keep":
+            continue
+        if p["unit"] == "periods" and all(re.fullmatch(r"\d{4}", k) for k in p["value"]):
+            required.update(annual.get(year, year) for year in p["value"])
+        if p["unit"] == "year" and not p["phase"]:
             start = (
                 int(max(annual)) - p["value"] + 1 if p["position"] == "last" else int(min(annual))
             )
-            required.update(str(start + i) for i in range(p["value"]))
+            for year in range(start, start + p["value"]):
+                required.add(annual.get(str(year), str(year)))
     return sorted(required)
 
 
@@ -53,7 +62,8 @@ def save_scope(st, job, snap, coverage, row_axes, observed, question, task, miss
     if len(axes) != 1 or None in axes:
         return {}
     axis = axes.pop()
-    entries = [p for a in row_axes if a["id"] == axis for p in a.get("periods", ())]
+    matching = [a for a in row_axes if a["id"] == axis]
+    entries = [p for a in matching for p in a.get("periods", ())]
     if len(entries) > 256:
         raise Gap("Календарь длиннее 256 ключей", "partial")
     headers = {p["period_key"]: p for p in entries}
@@ -64,7 +74,21 @@ def save_scope(st, job, snap, coverage, row_axes, observed, question, task, miss
         fragment = task["parts"][coverage["part"] - 1]["quote"]
     else:
         fragment = question
-    window = _window(expected, fragment, headers)
+    window = _window(expected, fragment, headers, observed)
+    # FCB may publish a strictly annual axis without dates. This is a
+    # chronological order, never evidence for a particular start or end date.
+    ordinal = (
+        len(matching) == 1
+        and matching[0].get("grain") == "year"
+        and bool(headers)
+        and all(re.fullmatch(r"[0-9]{4}", k) for k in headers)
+        and set(expected) <= headers.keys()
+        and all(o.get("period_id") in headers for o in observed.values())
+        and all(
+            not t.get("start_date") and not t.get("end_date")
+            for t in [*entries, *[o.get("timeline") or {} for o in observed.values()]]
+        )
+    )
     if len(window) > 32:
         raise Gap("Область ответа длиннее 32 ключей", "partial")
     calendar = {}
@@ -74,6 +98,12 @@ def save_scope(st, job, snap, coverage, row_axes, observed, question, task, miss
             return {}
         obs = options[0] if options else {}
         actual = obs.get("period_id", key)
+        if not obs and actual not in headers:
+            candidates = [k for k, h in headers.items() if matches_period(key, h)]
+            if len(candidates) > 1:
+                return {}
+            if candidates:
+                actual = candidates[0]
         header = headers.pop(actual, {})
         point = _point(header, obs, key, missing)
         point["ref"] = coverage["bound"].get(key)
@@ -85,6 +115,11 @@ def save_scope(st, job, snap, coverage, row_axes, observed, question, task, miss
         if key in calendar:
             return {}
         calendar[key] = _point(entry, {}, key, ())
+    if ordinal:
+        for entry in entries:
+            key = entry["period_key"]
+            if calendar[key]["phase"] in {"actual", "forecast"}:
+                calendar[key]["ordinal_year"] = int(key)
     window.sort(key=lambda k: calendar[k]["end_date"] or k)
     record = {
         "coverage": coverage,
