@@ -9,6 +9,7 @@ from finance_context_agent.v2.tools.coverage import source_ref
 from finance_context_agent.v2.tools.data_contract import Gap, ScopedCompute
 from finance_context_agent.v2.tools.scope_select import select
 from finance_context_agent.v2.tools.scoped_compute import (
+    _align,
     calculate_scoped,
     parameters,
     save_scope,
@@ -409,3 +410,92 @@ def test_implicit_range_is_an_ordered_pair_for_binary_operations(op):
     assert run(st, root, q, expr={op: pair})["status"] == "ok"
     with pytest.raises(Gap, match="Порядок"):
         run(st, root, q, expr={op: pair[::-1]})
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Без первых двух прогнозов внутри окна 2025–2027. Где минимум?",
+        "Без первых двух прогнозных лет внутри окна 2025–2027. Где минимум?",
+        "Exclude the first two forecasts within the window 2025–2027.",
+    ],
+)
+@pytest.mark.parametrize("window", [YEARS, YEARS[2:]])
+def test_window_precedes_the_ordinal_it_qualifies(q, window):
+    st, root, *_ = snapshot(window=window)
+    [(ref, p), _] = parameters(q).items()
+    assert p["value"] == YEARS[2:]
+    keep = {"keep": {"periods": ref}}
+    out = run(st, root, q, [keep, edge(q, "selection")])
+    assert out["data"]["value"] == "110000000"
+    assert out["data"]["coverage"]["used"] == ["2027"]
+    with pytest.raises(Gap):
+        run(st, root, q, [keep, edge(q, "calendar")])
+    if window == YEARS:
+        with pytest.raises(Gap):
+            run(st, root, q, [edge(q, "selection")])
+
+
+def test_unread_calendar_member_cannot_be_dropped_by_keep():
+    q = "Оставь последние три прогнозных года. Где минимум?"
+    st, root, *_ = snapshot(window=YEARS[1:-1], quote=q)
+    rule = {"last": next(iter(parameters(q))), "by": "year", "where": {"phase": "forecast"}}
+    with pytest.raises(Gap, match="2027") as err:
+        run(st, root, q, [{"keep": {**rule, "from": "calendar"}}])
+    assert err.value.status == "partial"
+    assert run(st, root, q, [{"keep": {**rule, "from": "selection"}}])["status"] == "ok"
+    full, all_years, *_ = snapshot(values=(100, 120, 65, 90, 30), window=YEARS[1:], quote=q)
+    out = run(full, all_years, q, [{"keep": {**rule, "from": "calendar"}}])
+    assert out["data"]["periods"] == ["2027"]
+
+
+@pytest.mark.parametrize("op", ["sub", "pct_change"])
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Изменение с 2023 года по 2027 год",
+        "На сколько изменилась EBITDA в 2027 году к 2023 году?",
+        "Change in 2027 compared with 2023",
+    ],
+)
+def test_direction_survives_period_nouns(q, op):
+    st, root, bound, _ = snapshot()
+    pair = [bound["2027"], bound["2023"]]
+    data = run(st, root, q, expr={op: pair})["data"]
+    assert data["value"] == ("10000000" if op == "sub" else "0.1")
+    with pytest.raises(Gap, match="Порядок"):
+        run(st, root, q, expr={op: pair[::-1]})
+
+
+def test_quarter_and_year_on_one_axis_are_not_comparable():
+    st, root, bound, _ = snapshot()
+    calendar = st["series"][root["series_ref"]]["calendar"]
+    calendar["2025Q1"] = {**calendar.pop("2025"), "end_date": "2025-03-31"}
+    citations = [st["obs"][bound[k]]["citation"] for k in YEARS]
+    with pytest.raises(Gap, match="частоты"):
+        _align(citations, calendar, sorted(calendar))
+
+
+@pytest.mark.parametrize("number", [0, 33, 100])
+def test_bad_count_does_not_silently_remove_the_filter(number):
+    st, root, *_ = snapshot()
+    with pytest.raises(Gap):
+        run(st, root, f"Оставь последние {number} лет")
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Оставь прогноз и убери первый год. Где минимум?",
+        "Keep forecast and exclude the first year. Minimum?",
+    ],
+)
+def test_phase_cannot_move_after_ordinal(q):
+    st, root, *_ = snapshot(values=(100, 20, 65, 90, 110))
+    phase = {"keep": {"phase": "forecast"}}
+    first = {"exclude": {"first": next(iter(parameters(q))), "by": "year", "from": "selection"}}
+    result = run(st, root, q, [phase, first])["data"]
+    assert result["value"] == "65000000"
+    for wrong in [[first, phase], [first], [phase]]:
+        with pytest.raises(Gap):
+            run(st, root, q, wrong)

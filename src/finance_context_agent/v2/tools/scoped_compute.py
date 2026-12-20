@@ -64,12 +64,18 @@ def _align(citations, calendar, keys):
 def _check_roles(question, op, periods):
     """When the user states the order, equal amounts cannot excuse a swap."""
     text = without_titles(question)
-    key = r"\b(\d{4}(?:q[1-4]|-\d\d-\d\d)?)\b"
-    transitions = re.findall(
-        rf"(?:\b(?:с|от|from)\s+{key}\s+(?:по|к|до|to|through)\s+{key}|{key}\s*→\s*{key})",
-        text,
+    key = r"\b(\d{4}(?:q[1-4]|-\d\d-\d\d)?)\b(?:\s+(?:год[ауе]?|г\.|year)\b)?"
+    forward = rf"\b(?:с|от|from)\s+{key}\s+(?:по|к|до|to|through)\s+{key}"
+    expected = [[b, a] for a, b in re.findall(forward, text)]
+    # 'From A to B' and 'B relative to A' give the same ordered pair.
+    remaining = re.sub(forward, " ", text)
+    expected.extend([b, a] for a, b in re.findall(rf"{key}\s*→\s*{key}", remaining))
+    expected.extend(
+        [a, b]
+        for a, b in re.findall(
+            rf"{key}\s+(?:к|относительно|relative to|compared (?:to|with))\s+{key}", remaining
+        )
     )
-    expected = [[b or d, a or c] for a, b, c, d in transitions]
     if op == "sub":
         expected.extend([a, b] for a, b in re.findall(rf"{key}\s*(?:−|минус|minus)\s*{key}", text))
     named = set(re.findall(key, text))

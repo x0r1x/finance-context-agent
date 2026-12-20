@@ -12,10 +12,10 @@ _ACTION = rf"(?P<exclude>{_EXCLUDE})|(?P<keep>{_KEEP})"
 _PHASE = r"прогноз\w*|факт(?:ическ\w*)?|forecast|actual"
 _ORDINAL = re.compile(
     rf"(?:(?:{_ACTION}))?(?P<quote>\b(?P<edge>перв\w*|последн\w*|first|last)\s+"
-    r"(?:(?P<count>\d{1,2}|один|одного|дв[ае]|двух|три|трех|четыре|четырех|пят[ьи]|"
+    r"(?:(?P<count>\d+|один|одного|дв[ае]|двух|три|трех|четыре|четырех|пят[ьи]|"
     r"one|two|three|four|five)\s+)?"
     rf"(?:(?P<phase>{_PHASE})\s+)?"
-    r"(?P<unit>лет|год\w*|квартал\w*|месяц\w*|years?|quarters?|months?)"
+    r"(?P<unit>лет|год\w*|квартал\w*|месяц\w*|years?|quarters?|months?|прогноз(?:а|ов)?|forecasts?)"
     r"(?:\s+(?P<trailing>прогноза|факта))?\b)"
 )
 _EXPLICIT = re.compile(
@@ -26,12 +26,20 @@ _PHASE_ONLY = re.compile(rf"(?:{_ACTION})(?P<phase>{_PHASE})\b")
 _YEAR = r"\b(?:19|20)\d{2}\b(?!-\d{2}\b)"
 _RANGE = re.compile(rf"(?P<quote>({_YEAR})\s*(?:[–—-]|по|до|to|through)\s*({_YEAR}))")
 _NEGATED = re.compile(r"\b(?:не|not|don['’]t|never)(?:\s+\w+){0,3}\s+$")
+_WINDOW = re.compile(r"\s+(?:внутри окна|в выборке|within the (?:window|selection))\b\s*")
+
+
+def _invalid_count(match):
+    token = match["count"] or "1"
+    return token.isdecimal() and (len(token) > 2 or not 1 <= int(token) <= 32)
 
 
 def check_selection_intent(question, *, binary=False):
     """Don't reinterpret a negated instruction as a positive phase predicate."""
     text = without_titles(question)
     for match in _ORDINAL.finditer(text):
+        if _invalid_count(match):
+            raise Gap("Допустимо от 1 до 32 групп", "invalid")
         if _NEGATED.search(text[: match.start()]):
             raise Gap("Уточните, какие периоды оставить при отрицании", "ambiguous")
     if not binary:
@@ -61,7 +69,7 @@ def parameters(question: str) -> dict:
         result[make_ref("p", "", "", param)] = param
 
     for match in _ORDINAL.finditer(text):
-        if _NEGATED.search(text[: match.start()]):
+        if _NEGATED.search(text[: match.start()]) or _invalid_count(match):
             continue
         count = match["count"] or "1"
         number = (
@@ -85,16 +93,18 @@ def parameters(question: str) -> dict:
         tail = text[match.end() :]
         if re.match(r"\s+(?:всей модели|(?:of|in) the (?:whole |entire )?model)\b", tail):
             anchor = {"origin": "calendar"}
-        elif re.match(r"\s+(?:внутри окна|в выборке|within the (?:window|selection))\b", tail):
+        elif _WINDOW.match(tail):
             anchor = {"origin": "selection"}
+        shorthand = unit.startswith(("прогноз", "forecast"))
         add(
             {
                 **anchor,
+                **({"annual_only": True} if shorthand else {}),
                 "quote": match["quote"],
                 "value": number,
                 "unit": by,
                 "position": "first" if match["edge"].startswith(("перв", "first")) else "last",
-                "phase": _phase(match["phase"] or match["trailing"]),
+                "phase": "forecast" if shorthand else _phase(match["phase"] or match["trailing"]),
                 "action": "exclude" if match["exclude"] else "keep",
             }
         )
@@ -128,7 +138,15 @@ def parameters(question: str) -> dict:
                     "value": [str(year) for year in range(start, end + 1)],
                 }
             )
-    return dict(sorted(result.items(), key=lambda pair: text.index(pair[1]["quote"])))
+    ordered = sorted(result.items(), key=lambda pair: text.index(pair[1]["quote"]))
+    # The window is an input to the ordinal, even when named after it.
+    for i in range(1, len(ordered)):
+        before, after = ordered[i - 1][1], ordered[i][1]
+        if before.get("origin") == "selection" and after.get("implicit"):
+            start = text.index(before["quote"]) + len(before["quote"])
+            if _WINDOW.fullmatch(text[start : text.index(after["quote"])]):
+                ordered[i - 1], ordered[i] = ordered[i], ordered[i - 1]
+    return dict(ordered)
 
 
 def interval(point):
@@ -166,14 +184,9 @@ def _filtered(keys, calendar, phase):
     return [k for k in keys if calendar[k]["phase"] == phase]
 
 
-def _match(rule, action, keys, calendar, params, question):
+def _match(rule, action, keys, calendar, params):
     if "phase" in rule:
-        if not any(
-            _phase(m["phase"]) == rule["phase"] and bool(m["exclude"]) == (action == "exclude")
-            for m in _PHASE_ONLY.finditer(without_titles(question))
-        ):
-            raise Gap("Отбор по фазе не подтверждён вопросом")
-        return _filtered(keys, calendar, rule["phase"]), rule
+        return _filtered(keys, calendar, rule["phase"]), {"action": action, **rule}
     field = next(k for k in ("periods", "first", "last") if k in rule)
     p = params.get(rule[field])
     if not p or p["action"] != action:
@@ -192,6 +205,10 @@ def _match(rule, action, keys, calendar, params, question):
         raise Gap("Не подтверждены начало отсчёта или размер группы")
     pool = list(calendar) if rule["from"] == "calendar" else keys
     pool = _filtered(pool, calendar, phase)
+    if p.get("annual_only") and any(
+        interval(calendar[k])[0].month != 1 or interval(calendar[k])[1].month != 12 for k in pool
+    ):
+        raise Gap("Уточните единицу отсчёта прогноза", "ambiguous")
     groups = {k: group(calendar[k], rule["by"]) for k in pool}
     ordered = sorted(set(groups.values()), reverse=field == "last")
     if len(ordered) < p["value"]:
@@ -220,9 +237,34 @@ def select(parent, calendar, steps, question, *, binary=False):
             if binary or {norm(k) for k in keys} == set(p["value"]):
                 continue
         required.append(p)
+    # Phase predicates have no parameter ref, but they still participate in
+    # the same ordered plan as the ordinal and period predicates.
+    text = without_titles(question)
+    for m in _PHASE_ONLY.finditer(text):
+        predicate = {"action": "exclude" if m["exclude"] else "keep", "phase": _phase(m["phase"])}
+        if not _same_rule(predicate, inherited):
+            i = next(
+                (
+                    i
+                    for i, p in enumerate(required)
+                    if "quote" in p and text.index(p["quote"]) > m.start()
+                ),
+                len(required),
+            )
+            required.insert(i, predicate)
     for step in steps:
         [(action, rule)] = step.items()
-        chosen, param = _match(rule, action, keys, calendar, params, question)
+        chosen, param = _match(rule, action, keys, calendar, params)
+        if (
+            rule.get("from") == "calendar"
+            and not param.get("origin")
+            and any("quote" not in p for p in reasons)
+        ):
+            raise Gap("Нужно подтвердить отсчёт до отбора по фазе", "ambiguous")
+        if action == "keep":
+            unread = sorted(set(chosen) - set(keys) - set(removed))
+            if unread:
+                raise Gap("Не прочитаны периоды отбора: " + ", ".join(unread), "partial")
         if _same_rule(param, reasons) or _same_rule(param, inherited):
             raise Gap("Условие отбора уже применено")
         reasons.append(param)
@@ -230,13 +272,14 @@ def select(parent, calendar, steps, question, *, binary=False):
             if (key in chosen) == (action == "exclude"):
                 removed[key] = {"action": action, "rule": rule}
         keys = [k for k in keys if k not in removed]
-    applied = [p for p in reasons if "quote" in p]
-    if applied != required:
+    if reasons != required:
         # A read may itself already be exactly the requested time window.
-        if len(required) != 1 or applied or required[0]["action"] != "keep":
+        if len(required) != 1 or reasons or required[0]["action"] != "keep":
             raise Gap("Не выполнены условия отбора в порядке вопроса")
         p = required[0]
-        if p["unit"] == "periods":
+        if "quote" not in p:
+            matches = all(calendar[k]["phase"] == p["phase"] for k in keys)
+        elif p["unit"] == "periods":
             matches = {norm(k) for k in keys} == set(p["value"])
         else:
             keys_in_phase = _filtered(list(calendar), calendar, p["phase"])
