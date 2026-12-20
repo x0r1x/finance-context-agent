@@ -15,6 +15,7 @@ from finance_context_agent.v2.pending import (
     FasAdapter,
     reconcile,
     ref,
+    safe_id,
     scoped_memory,
     snapshot,
     step,
@@ -605,17 +606,41 @@ def record_report(m, origin, a, report):
         "receipt": a.receipt(),
         "load_receipts": a.load_receipts,
     }
+    if a.body["type"] in ("audit", "full"):
+        # Build the view separately. Conflicting evidence can still invalidate the page.
+        views = dict(m["views"])
+        out = finding_page(body, info, {"views": views}, a.job)
+        if a.body["type"] == "full":
+            out["data"]["metrics"] = info["profile"]["metrics"]
+            out["facts"].append(
+                {
+                    "analysis_id": a.analysis,
+                    "citations": [],
+                    "text": "Запрошенные метрики FAS: "
+                    + ", ".join(info["profile"]["metrics"])
+                    + ". Их расчёт и наличие входов нужно проверить по результатам.",
+                }
+            )
+        m["views"] = views
+    else:
+        out = metric_page(body, info, a.job)
     retain(m["reports"], key, info, MAX_REPORTS)
     retain(m["actions"], origin, key, 64)
-    return info
+    return info, out
 
 
 async def read_parked(ctx, m, key):
-    row = m["parked"][key]
-    a = Action.model_validate(row["action"])
+    row = m.get("parked", {}).get(key)
+    if not isinstance(row, dict):
+        return answer("unavailable", "parked_scope_unavailable")
+    try:
+        a = Action.model_validate(row.get("action"))
+    except ValidationError:
+        return answer("unavailable", "invalid_pending_state")
     if (
         a.phase != "result"
-        or not a.analysis
+        or not safe_id(a.analysis)
+        or (a.action_id and a.action_id != key)
         or a.owner != owner_key(ctx.client, ctx.user_id)
         or a.job != ctx.job_id
         or a.thread != ctx.thread_id
@@ -625,7 +650,7 @@ async def read_parked(ctx, m, key):
     # The operation already gave an analysis ID. Its publication can only be retried by GET.
     try:
         body = await ctx.fas.get_analysis(a.owner, a.job, a.analysis)
-        info = record_report(m, key, a, body)
+        info, out = record_report(m, key, a, body)
     except (FasError, EvidenceError):
         return answer(
             "unavailable",
@@ -635,16 +660,14 @@ async def read_parked(ctx, m, key):
             phase="report_unavailable",
         )
     del m["parked"][key]
-    return {
-        **answer("ok", report_ref=info["ref"], analysis_id=a.analysis, profile=info["profile"]),
-        "facts": [
-            {
-                "text": "Результат FAS сохранён, анализ завершён.",
-                "analysis_id": a.analysis,
-                "citations": [],
-            }
-        ],
-    }
+    out["data"]["profile"] = info["profile"]
+    return out
+
+
+async def resume_parked(ctx: Any, key: str) -> dict:
+    """Read only the report previously identified by this exact action in the authorized scope."""
+    m = scoped_memory(ctx)
+    return output(ctx, m, await read_parked(ctx, m, key))
 
 
 def park_published_id(ctx, m, a, reason):
@@ -708,7 +731,7 @@ async def resume_analysis(ctx: Any, *, invocation_id: str = "") -> dict | None:
         if a.phase == "operation" and not a.action_id:
             # Legacy 202 receipt is safe to read, even for an unfinished book.load.
             a.action_id = m["origin_key"]
-        reading_result = a.phase == "result" and bool(a.analysis)
+        reading_result = a.phase == "result" and bool(safe_id(a.analysis))
         state, report, reason = await step(a, ctx.fas, invocation_id=invocation_id)
         m["pending"] = a.model_dump()
         if state in ("pending", "uncertain") and reading_result:
@@ -735,35 +758,21 @@ async def resume_analysis(ctx: Any, *, invocation_id: str = "") -> dict | None:
                     return output(ctx, m, answer("pending", "next_analysis_prepared"))
             return output(ctx, m, answer("unavailable", reason))
         try:
-            info = record_report(m, m["origin_key"], a, report)
+            info, out = record_report(m, m["origin_key"], a, report)
         except EvidenceError as ex:
             if a.phase == "result" and a.analysis:
                 return park_published_id(ctx, m, a, str(ex))
             raise
-        key, snap, body = info["ref"], info["snapshot"], report
-        m["last_report"] = key
+        m["last_report"] = info["ref"]
         m["pinned_request_snapshot"] = {
-            k: v for k, v in snap.items() if k in ("state_seq", "derive_key", "build_key")
+            k: v
+            for k, v in info["snapshot"].items()
+            if k in ("state_seq", "derive_key", "build_key")
         }
         other = m.get("target") not in (None, m.get("origin_key"))
         advance(m)
         if other and m.get("pending"):
-            return output(ctx, m, answer("pending", "next_analysis_prepared"))
-        if a.body["type"] in ("audit", "full"):
-            out = finding_page(body, info, m, ctx.job_id)
-            if a.body["type"] == "full":
-                out["data"]["metrics"] = info["profile"]["metrics"]
-                out["facts"].append(
-                    {
-                        "analysis_id": a.analysis,
-                        "citations": [],
-                        "text": "Запрошенные метрики FAS: "
-                        + ", ".join(info["profile"]["metrics"])
-                        + ". Их расчёт и наличие входов нужно проверить по результатам.",
-                    }
-                )
-        else:
-            out = metric_page(body, info, ctx.job_id)
+            return {**output(ctx, m, answer("pending", "next_analysis_prepared")), "settled": out}
         return output(ctx, m, out)
     except (ValidationError, EvidenceError) as e:
         if m.get("pending") and m["pending"].get("phase") == "submit":

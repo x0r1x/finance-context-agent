@@ -54,7 +54,7 @@ class Action(BaseModel):
 
 
 def safe_id(value: Any) -> str:
-    if not isinstance(value, str) or not value or len(value) > 256 or value in (".", ".."):
+    if not isinstance(value, str) or not value.strip() or len(value) > 256 or value in (".", ".."):
         return ""
     if any(c in value for c in "/?#\\") or any(ord(c) < 32 for c in value):
         return ""
@@ -84,7 +84,7 @@ class FasAdapter:
         )
         if response.status_code != 202:
             return "", self.fas._json(response)
-        body = self.fas._json(response) if response.content else {}
+        body = self.fas._json(response) if response.content.strip() else {}
         op = body.get("id") if isinstance(body, dict) else None
         header = response.headers.get("operation-location") or response.headers.get("location", "")
         op_header = header.rstrip("/").rsplit("/", 1)[-1]
@@ -203,6 +203,8 @@ async def step(
             a.phase, a.analysis = "result", body["analysis_id"]
             return "ready", body, ""
         if a.phase == "operation":
+            if not safe_id(a.op):
+                return reconcile(a, "accepted_without_operation_id")
             op = await fas.get_operation(a.owner, a.op)
             operation_info(a, op)
             status = op.get("status")
@@ -222,6 +224,8 @@ async def step(
                 return "uncertain", None, "operation_without_analysis_id"
             a.phase, a.analysis = "result", aid
             return "pending", None, "analysis_result_ready"
+        if not safe_id(a.analysis):
+            return reconcile(a, "unconfirmed_analysis")
         body = await fas.get_analysis(a.owner, a.job, a.analysis)
         if not isinstance(body, dict) or body.get("analysis_id") != a.analysis:
             return "uncertain", None, "analysis_identity_mismatch"

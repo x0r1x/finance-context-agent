@@ -13,6 +13,7 @@ from finance_context_agent.clients.fas import FasError
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.pending_op import BOOK_READY, remove_book_build
+from finance_context_agent.v2 import replay
 from finance_context_agent.v2.books import allowed, books
 from finance_context_agent.v2.clarification import (
     inspect_before_asking,
@@ -39,6 +40,7 @@ from finance_context_agent.v2.tools.analysis import (
     arm_submission,
     pending_profiles,
     resume_analysis,
+    resume_parked,
 )
 from finance_context_agent.v2.verify import assert_explicit_period, check_meaning
 
@@ -223,7 +225,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 ),
             },
         ]
-        pending = bool((mem.get("fas_v2") or {}).get("pending"))
+        target = (s.get("replay") or {}).get("poll_target")
+        analysis = mem.get("fas_v2") or {}
+        if target and target not in analysis.get("parked", {}):
+            mem = {**mem, "fas_v2": {**analysis, "target": target}}
+        pending = bool(target or analysis.get("pending"))
         dest = "poll" if pending and tools.resume and not s["question"].strip() else "agent"
         if settings.v2_suspended and dest != "poll":
             return {**_end("engine_suspended"), "facts": {}, "transcript": [], "memory": mem}
@@ -551,7 +557,12 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         ctx = context(s, config)
         if not ctx.job_id or ctx.job_id not in await allowed(ctx):
             return _end("book_not_available")
-        pending_before = (ctx.state.get("fas_v2") or {}).get("pending") or {}
+        analysis = ctx.state.get("fas_v2") or {}
+        receipts = s.get("replay") or {}
+        target = receipts.get("poll_target")
+        parked = bool(target and target in analysis.get("parked", {}))
+        origin = target if parked else analysis.get("origin_key")
+        pending_before = {} if parked else analysis.get("pending") or {}
         phase = pending_before.get("phase")
         if settings.v2_suspended and phase in {"submit", "sending"}:
             return {
@@ -576,7 +587,9 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         out = None
         try:
             async with asyncio.timeout_at(deadline):
-                if tools.resume is resume_analysis:
+                if parked:
+                    out = await resume_parked(ctx, target)
+                elif tools.resume is resume_analysis:
                     out = await resume_analysis(ctx, invocation_id=invocation)
                 else:
                     out = await tools.resume(ctx) if tools.resume else None
@@ -604,9 +617,42 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         facts, public = result_fields(s, out, token("poll_", identity, pending_before.get("key")))
         mem = out.get("state", ctx.state)
         # One reconciliation step per node, durably persisted before repeating.
-        pending = mem.get("fas_v2", {}).get("pending") or {}
+        updated = mem.get("fas_v2") or {}
+        pending = {} if parked else updated.get("pending") or {}
         n = s.get("steps", []).count("operation_status")
         result = {"memory": mem, "facts": facts, "steps": [*s["steps"], "operation_status"]}
+        if origin and origin in updated.get("actions", {}):
+            # The selected profile may be B. Answer only A's waiting receipts with A's facts.
+            settled = out.get("settled", out)
+            if settled.get("status") in {"ok", "partial"}:
+                final = finish_output(
+                    settled.get("facts", []),
+                    [] if settled["status"] == "ok" else ["v2:operation_incomplete"],
+                )
+                result["replay"] = replay.settle(receipts, origin, final)
+        if origin and origin in updated.get("failures", {}):
+            reason = updated["failures"][origin]["reason"]
+            failure = {
+                **_end("analysis_failed"),
+                "draft": f"FAS не выполнил анализ. Код отказа — {reason}.",
+            }
+            result["replay"] = replay.settle(receipts, origin, failure)
+            if out["status"] != "pending":
+                return {**result, **failure}
+        if out["status"] == "unavailable" and origin and (
+            origin in updated.get("parked", {}) or phase == "operation"
+        ):
+            # A receipt with an operation/analysis ID can still be read after a transient
+            # error. Do not let an unrelated finish turn this into a completed response.
+            if receipts.get("active"):
+                result["replay"] = {**receipts, "poll_target": origin}
+            return {
+                **result,
+                "draft": "FAS принял запрос. Результат пока не удалось подтвердить.",
+                "gaps": ["v2:operation_pending", "v2:operation_unavailable"],
+                "satisfactory": False,
+                "outcome": "check",
+            }
         if pending.get("phase") == "reconcile":
             return {
                 **result,

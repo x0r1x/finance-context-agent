@@ -513,7 +513,7 @@ async def _run_locked(
     completion: dict[str, Any] | None = None
     existing_op: dict[str, Any] = {}
     taken: _Taken | None = None
-    if attachments or (text.strip() == "" and not receipt.continuing):
+    if attachments or (text.strip() == "" and not (receipt.continuing or receipt.poll)):
         peeked = await graph.aget_state(config)
         existing_op = dict((getattr(peeked, "values", None) or {}).get("pending_op") or {})
         values = getattr(peeked, "values", None) or {}

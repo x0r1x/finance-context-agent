@@ -15,7 +15,12 @@ from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
-from finance_context_agent.session import interrupts_of, next_nodes, render_completion
+from finance_context_agent.session import (
+    interrupts_of,
+    message_completion,
+    next_nodes,
+    render_completion,
+)
 
 # Per dialogue, within the lifetime of its checkpoints. Never treat an evicted
 # key as fresh. Once even the digest budget is full, require a new dialogue.
@@ -63,10 +68,31 @@ def _archive(snapshot: Any, chat_id: str, state: dict, analysis: dict) -> None:
     record["jobs"] = sorted(set(record["jobs"]).union(_books(values)))
     result = completion(snapshot, chat_id)
     retryable = {"v2:operation_pending", "v2:operation_unavailable"}
-    if retryable.intersection(result["gaps"]) and analysis.get("pending"):
-        record["target"] = analysis.get("target") or analysis.get("origin_key")
+    target = state.pop("poll_target", None) or analysis.get("target") or analysis.get("origin_key")
+    if retryable.intersection(result["gaps"]) and target:
+        record.update(target=target, thread_id=chat_id)
     else:
         record["answer"] = result
+
+
+def settle(state: dict, origin: str, final: dict) -> dict:
+    """An unrelated turn can finish a previously accepted analysis while draining the queue."""
+    records = dict(state.get("records", {}))
+    for key, record in records.items():
+        if key == state.get("active") or record.get("target") != origin:
+            continue
+        answer = message_completion(
+            final["draft"], thread_id=record["thread_id"], gaps=final["gaps"]
+        )
+        answer.update(
+            id=record["id"],
+            created=record["created"],
+            citations=final["citations"],
+            satisfactory=final["satisfactory"],
+        )
+        records[key] = {**record, "answer": answer}
+        del records[key]["target"]
+    return {**state, "records": records}
 
 
 def _reserve(state: dict) -> None:
@@ -153,21 +179,18 @@ def begin(
                 raise ReplayError("pending_request_unavailable")
             replay.uploads = record["uploads"]
             return replay
-        if "target" in record:
-            target = record["target"]
-            if (
-                next_nodes(snapshot)
-                or not target
-                or not analysis.get("pending")
-                or target != (analysis.get("target") or analysis.get("origin_key"))
-            ):
-                raise ReplayError("pending_request_unavailable")
-            replay.poll = True
-            del record["target"]
-            state["active"] = key
-            return replay
         if running and active == key:
             replay.continuing = True
+            return replay
+        if "target" in record:
+            target = record["target"]
+            live = {analysis.get("origin_key"), *analysis.get("parked", {})}
+            live.update(entry["key"] for entry in analysis.get("queue", []))
+            if next_nodes(snapshot) or not target or target not in live:
+                raise ReplayError("pending_request_unavailable")
+            replay.poll = True
+            state["poll_target"] = record.pop("target")
+            state["active"] = key
             return replay
         raise ReplayError("unfinished_request")
     if running:

@@ -42,18 +42,18 @@ class Store:
                 await saver.asetup()
                 yield saver, RedisThreadLock(redis), RedisBookRegistry(redis)
 
-    def request(self, client="a", *, stream=False):
+    def request(self, client="a", *, stream=False, key="same-key", question=QUESTION):
         return httpx.Request(
             "POST",
             "http://test" + PATH,
             headers={
                 "Authorization": f"Bearer {client}",
                 "X-User-Id": self.thread,
-                "Idempotency-Key": "same-key",
+                **({"Idempotency-Key": key} if key else {}),
             },
             json={
                 "thread_id": self.thread,
-                "messages": [{"role": "user", "content": QUESTION}],
+                "messages": [{"role": "user", "content": question}],
                 "job_id": JOB,
                 "stream": stream,
             },
@@ -246,3 +246,60 @@ async def test_suspended_can_read_existing_operation_but_never_submit_after_load
             assert not body["satisfactory"] and "v2:new_operations_suspended" in body["gaps"]
         else:
             assert body["satisfactory"] and body["citations"]
+
+
+@pytest.mark.parametrize("event", ["empty", "other_profile", "operation_404", "report_503"])
+async def test_original_request_tracks_its_report_across_turns_and_read_errors(event):
+    store = Store()
+    posts, gets = [], []
+    ready = False
+
+    def handler(request):
+        if request.method == "POST":
+            posts.append(request.headers["Idempotency-Key"])
+            if len(posts) == 1:
+                return httpx.Response(202, json={"id": "op-a", "kind": "analysis"})
+            assert event == "other_profile" and len(posts) == 2
+            return httpx.Response(200, json=saved("B"))
+        gets.append(request.url.path)
+        if gets[-1].endswith("/operations/op-a"):
+            if not ready and event == "operation_404":
+                return httpx.Response(404, json={"code": "not_found"})
+            if not ready and event != "report_503":
+                return httpx.Response(200, json={"id": "op-a", "status": "running"})
+            return httpx.Response(
+                200,
+                json={
+                    "id": "op-a",
+                    "status": "succeeded",
+                    "kind": "analysis",
+                    "result": {"analysis_id": "A"},
+                },
+            )
+        assert gets[-1].endswith("/analyses/A")
+        if not ready:
+            return httpx.Response(503, json={"code": "not_available", "retryable": False})
+        return httpx.Response(200, json=saved("A"))
+
+    model = Gateway([fn("run_analysis", {"type": "audit"}, "run")])
+    async with store.app(handler, model) as (_, http):
+        first = (await http.send(store.request())).json()
+        assert not first["satisfactory"] and len(posts) == 1
+        ready = True
+        if event == "empty":
+            done = (await http.send(store.request(key=None, question=""))).json()
+            assert done["satisfactory"]
+        if event == "other_profile":
+            args = {"type": "audit", "scope": {"sheets": ["Юг"]}}
+            model.replies.extend([fn("run_analysis", args, "run-b"), finish])
+            done = (await http.send(store.request(key="other"))).json()
+            assert done["satisfactory"] and {c["analysis_id"] for c in done["citations"]} == {"B"}
+    async with store.app(handler, Gateway([])) as (_, http):
+        response = await http.send(store.request())
+        assert response.status_code == 200
+        original = response.json()
+        assert original["satisfactory"] and original["id"] == first["id"]
+        assert {c["analysis_id"] for c in original["citations"]} == {"A"}
+        before = list(gets)
+        assert (await http.send(store.request())).json() == original and gets == before
+    assert len(posts) == len(set(posts)) == (2 if event == "other_profile" else 1)

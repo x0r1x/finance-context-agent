@@ -14,10 +14,137 @@ from finance_context_agent.v2.tools.analysis import (
     arm_submission,
     execute_analysis,
     resume_analysis,
+    resume_parked,
 )
 from tests.test_v2_audit_actions import JOB, ctx, restored, resume_saved, saved
 
 AUDIT = {"type": "audit"}
+
+
+@pytest.mark.parametrize("identifier", ["", " ", "\t", "\u00a0", "\u2002"])
+async def test_blank_operation_identifier_does_not_authorize_polling(identifier):
+    calls = []
+
+    def handle(req):
+        calls.append(req.method)
+        return httpx.Response(202, json={"kind": "analysis", "id": identifier})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as wire:
+        fas = FasClient("http://fas", client=wire)
+        first = await execute_analysis("run_analysis", AUDIT, ctx(fas))
+        out = await resume_saved(restored(ctx(fas), first))
+        again = await resume_saved(restored(ctx(fas), out))
+        assert again["state"]["fas_v2"]["pending"]["phase"] == "reconcile"
+        assert calls == ["POST"]
+
+
+@pytest.mark.parametrize("kind", ["audit", "full", "ratios"])
+async def test_finishing_another_profile_keeps_its_page_separate_from_active_answer(kind):
+    report = saved("A")
+    report["summary"]["code"] = f"{kind}_completed"
+    report["result_data"]["ratios"] = [
+        {
+            "metric": "icr",
+            "period_id": "2025",
+            "value": "3.6",
+            "status": "computed",
+            "cell_ids": ["S!B1"],
+        }
+    ]
+
+    def handle(req):
+        if req.url.path.endswith("/capabilities"):
+            return httpx.Response(200, json={"metrics": ["icr"]})
+        assert req.method == "POST"
+        return httpx.Response(
+            200, json=saved("B") if "scope" in json.loads(req.content) else report
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as wire:
+        fas = FasClient("http://fas", client=wire)
+        args = {"type": kind}
+        if kind == "ratios":
+            args["metrics"] = ["icr"]
+        a = await execute_analysis("run_analysis", args, ctx(fas))
+        b = await execute_analysis(
+            "run_analysis", {**AUDIT, "scope": {"sheets": ["Юг"]}}, restored(ctx(fas), a)
+        )
+        next_action = await resume_saved(restored(ctx(fas), b))
+        assert next_action["status"] == "pending" and not next_action["facts"]
+        assert "settled" not in next_action["data"]
+        settled = next_action["settled"]
+        assert set(settled) == {"facts", "data", "status", "missing"}
+        assert settled["status"] == "ok" and settled["data"]["analysis_id"] == "A"
+        assert {f["analysis_id"] for f in settled["facts"]} == {"A"}
+        assert any(c["cell"] == "B1" for f in settled["facts"] for c in f["citations"])
+        if kind == "full":
+            assert settled["data"]["metrics"] == ["icr"]
+        done = await resume_saved(restored(ctx(fas), next_action))
+        assert {f["analysis_id"] for f in done["facts"]} == {"B"}
+
+
+@pytest.mark.parametrize("initial_failure", ["not_published", "conflicting_citations"])
+async def test_resume_parked_retries_exact_get_without_modifying_other_intent(initial_failure):
+    posts, gets = [], []
+
+    def handle(req):
+        if req.method == "POST":
+            posts.append(req.method)
+            if len(posts) == 1:
+                return httpx.Response(
+                    202, content=b" ", headers={"Operation-Location": "/v1/operations/op-A"}
+                )
+            return httpx.Response(200, json=saved("B"))
+        if req.url.path == "/v1/operations/op-A":
+            return httpx.Response(
+                200,
+                json={
+                    "kind": "analysis",
+                    "id": "op-A",
+                    "status": "succeeded",
+                    "result": {"analysis_id": "A"},
+                },
+            )
+        assert req.url.path == f"/v1/books/{JOB}/analyses/A"
+        gets.append(req.method)
+        report = saved("A")
+        if len(gets) == 1 and initial_failure == "conflicting_citations":
+            report["citations"].append({**report["citations"][0], "value": "different"})
+        elif len(gets) < 3:
+            return httpx.Response(503, json={"code": "not_published"})
+        return httpx.Response(200, json=report)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as wire:
+        fas = FasClient("http://fas", client=wire)
+        a = await execute_analysis("run_analysis", AUDIT, ctx(fas))
+        key = a["state"]["fas_v2"]["origin_key"]
+        for _ in range(2):
+            a = await resume_saved(restored(ctx(fas), a))
+        b = await execute_analysis(
+            "run_analysis", {**AUDIT, "scope": {"sheets": ["План"]}}, restored(ctx(fas), a)
+        )
+        pending = await resume_saved(restored(ctx(fas), b))
+        assert pending["status"] == "pending" and "settled" not in pending
+        m = pending["state"]["fas_v2"]
+        assert key in m["parked"] and m["pending"]["phase"] == "submit"
+        assert not m["views"] and not m["reports"]
+        done = await resume_saved(restored(ctx(fas), pending))
+        assert done["data"]["analysis_id"] == "B"
+        other = restored(ctx(fas), done)
+        other.thread_id = "elsewhere"
+        assert (await resume_parked(other, key))["status"] == "unavailable"
+        assert (await resume_parked(restored(ctx(fas), done), "other"))["status"] == "unavailable"
+        assert len(gets) == 1
+        retry = await resume_parked(restored(ctx(fas), done), key)
+        assert retry["status"] == "unavailable" and key in retry["state"]["fas_v2"]["parked"]
+        c = restored(ctx(fas), retry)
+        c.settings = SimpleNamespace(v2_suspended=True)
+        ready = await resume_parked(c, key)
+        assert ready["status"] == "ok" and ready["data"]["analysis_id"] == "A"
+        assert ready["facts"][1]["citations"][0]["cell_id"] == "S!B1"
+        memory = ready["state"]["fas_v2"]
+        assert not memory["parked"] and memory["last_report"] == done["data"]["report_ref"]
+        assert gets == ["GET"] * 3 and posts == ["POST"] * 2
 
 
 @pytest.mark.parametrize(
