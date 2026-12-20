@@ -29,10 +29,6 @@ class LostActual(AssertionError):
     """The actual year disappeared before applying the forecast exclusion."""
 
 
-def known(error, reason):
-    return pytest.mark.xfail(strict=True, raises=error, reason=reason)
-
-
 def observation(label, cell, period, value, start, end, scenario="actual"):
     return point(cell=cell, period=period, value=str(value)) | {
         "label": label,
@@ -183,12 +179,7 @@ def sum_inputs(table):
 @pytest.mark.parametrize(
     "periods,bases,expected",
     [
-        pytest.param(
-            [END],
-            [QUARTER, YTD],
-            "overlap",
-            marks=known(DoubleCount, "P1.2: same end key bypasses overlap check"),
-        ),
+        ([END], [QUARTER, YTD], "overlap"),
         (["2025-06-30", END], [QUARTER], "adjacent"),
         (["2025-06-30", END], [], "overlap"),
     ],

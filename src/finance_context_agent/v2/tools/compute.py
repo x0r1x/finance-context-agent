@@ -7,12 +7,14 @@ from operator import eq, ge, gt, le, lt
 from statistics import median
 
 from .data_contract import Compute, Gap, dec, make_ref, norm, portion, reply, show, source_label
+from .period_scope import source_interval
 from .question_scope import (
     format_money,
     threshold_from_text,
     validate_comparator,
     validate_ref_comparator,
 )
+from .sum_scope import check_sum
 
 _SCALES = {"unit": 1, "k": 1000, "m": 1000000, "bn": 1000000000}
 _BINARY = {"difference", "ratio", "change_pct", "percentage_points", "share_pct"}
@@ -56,6 +58,13 @@ def _kind(c):
     raise Gap("Не доказана совместимость единиц входа")
 
 
+def _periods(citations, operation):
+    return {
+        source_interval(c) if operation == "sum" else portion(c["period_id"], c["timeline"])
+        for c in citations
+    }
+
+
 def _align(citations: list[dict], operation: str):
     scopes = {x.get("scenario") for x in citations}
     historical_series = (
@@ -76,7 +85,7 @@ def _align(citations: list[dict], operation: str):
         if len({c.get(key) for c in citations}) > 1:
             raise Gap("Разные отчёты или периметры")
     rows = {c["row_key"] for c in citations}
-    periods = {portion(c["period_id"], c["timeline"]) for c in citations}
+    periods = _periods(citations, operation)
     if len(rows) > 1:
         if len(periods) != 1:
             raise Gap("Периоды разных строк не совпадают")
@@ -119,10 +128,13 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
     citations = [o["citation"] for o in operands]
     sources = []
     seen = set()
+    reused = any(o.get("reused_source") for o in operands)
     for operand in operands:
         for c in operand.get("lineage") or [operand["citation"]]:
             key = (c["job_id"], c["snapshot"], c["sheet"], c["cell"], c["period_id"])
-            if key not in seen:
+            if key in seen:
+                reused = True
+            else:
                 sources.append(c)
                 seen.add(key)
     if len(sources) > 64:
@@ -132,7 +144,10 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
             raise Gap("Периоды выборки должны быть уникальны")
         if len({c["row_key"] for c in citations}) != 1:
             raise Gap("Выборка по периодам должна относиться к одной строке")
-    _align(citations, op)
+    if op == "sum":
+        check_sum(operands, sources)
+    # Calculated row keys describe expressions, not the underlying series.
+    _align(sources if op == "sum" else citations, op)
     with localcontext() as context:
         context.prec = 96
         pairs = [
@@ -198,18 +213,8 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
         if op == "median":
             result = median(values)
         elif op == "sum":
-            intervals = []
-            if len({c["period_id"] for c in citations}) > 1:
-                for c in citations:
-                    timeline = c["timeline"]
-                    if not timeline.get("start_date") or not timeline.get("end_date"):
-                        raise Gap("Нет дат, подтверждающих неперекрывающиеся периоды")
-                    intervals.append((timeline["start_date"], timeline["end_date"]))
-                ordered = sorted(intervals)
-                if any(
-                    right[0] <= left[1] for left, right in zip(ordered, ordered[1:], strict=False)
-                ):
-                    raise Gap("Нельзя складывать перекрывающиеся периоды или накопления")
+            if dimension[0] not in {"money", "count", "quantity", "units"}:
+                raise Gap("Единица измерения не допускает суммирования")
             result = sum(values, Decimal(0))
         elif op == "absolute":
             result = abs(values[0])
@@ -235,11 +240,7 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
         "change_pct": ("percent", "%"),
         "percentage_points": ("pp", "п.п."),
     }.get(op, dimension)
-    shared = all(
-        portion(c["period_id"], c["timeline"])
-        == portion(citations[0]["period_id"], citations[0]["timeline"])
-        for c in citations
-    )
+    shared = len(_periods(citations, op)) == 1
     same_series = len({(c["row_key"], c["timeline"].get("axis_id")) for c in citations}) == 1
     pair = (
         same_series
@@ -285,6 +286,7 @@ def calculate(args: Compute, store: dict, book: str, snap: str, question: str = 
         "citation": witness,
         "usable": True,
         "lineage": sources,
+        **({"reused_source": True} if reused else {}),
         "dimension": output_kind,
         "amount": amount,
     }
