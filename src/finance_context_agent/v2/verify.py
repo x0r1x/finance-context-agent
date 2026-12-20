@@ -64,6 +64,10 @@ def assert_explicit_period(parts: Finish, facts: dict) -> None:
         # A reported gap is not an assertion of a value for that key. Leave
         # all other period vetoes intact, including for independent answers.
         gaps = {key.upper() for f in records for key in f.get("missing_keys", [])}
+        if len(records) == 1 and records[0].get("refs", {}).get("result_ref"):
+            # A named window may be narrowed by a verified ordinal exclusion.
+            # Never transfer that waiver to an independent claim.
+            exclusions |= {k.upper() for k in records[0].get("selection_exclusions", [])}
         text = without_excluded_keys(text, exclusions | gaps)
         requested = quarter_keys(text)
         periods = [str(c.get("period_id") or "") for c in sources]

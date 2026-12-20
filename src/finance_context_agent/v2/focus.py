@@ -1,6 +1,9 @@
 """Dialogue context from the selected, verified output, not the retrieval candidate set."""
 
+import re
+
 from finance_context_agent.v2.runtime import canonical
+from finance_context_agent.v2.tools.data_contract import Gap
 
 
 def source_scope(c):
@@ -71,26 +74,72 @@ def main_series(memory, selected):
     return scopes[:8]
 
 
+def pin_scopes(memory, selected):
+    """Keep confirmed handles separately from the short display history."""
+    data = memory.get("data_v2", {})
+    scopes = data.get("scopes", {})
+    previous = memory.get("scope_focus", [])
+    current = {}
+    for fact in selected:
+        refs = fact.get("refs") or {}
+        key = refs.get("scope_ref")
+        if key not in scopes or fact.get("partial"):
+            continue
+        if not refs.get("result_ref") and len(scopes[key]["selected"]) == 1 and previous:
+            # A one-cell drill-down must not change the subject of the next reduction.
+            continue
+        current.setdefault(key, refs)
+    return list(current.values())[:8] or previous
+
+
 def saved_scopes(memory):
     """Only scopes selected for display survive as continuations, newest first."""
     data = memory.get("data_v2", {})
     available = data.get("scopes", {})
-    result = {}
-    for turn in reversed(previous_focus(memory, memory.get("active_job"))):
-        for item in turn["ordered"]:
-            refs = item.get("refs") or {}
-            key = refs.get("scope_ref")
-            if item["partial"] or key not in available or key in result:
-                continue
-            series = data["series"][refs["series_ref"]]
-            coverage = series["coverage"]
-            result[key] = {
+    result = []
+    for refs in memory.get("scope_focus", []):
+        key = refs["scope_ref"]
+        if key not in available:
+            continue
+        coverage = data["series"][refs["series_ref"]]["coverage"]
+        result.append(
+            {
                 **refs,
                 "sheet": coverage["sheet"],
                 "label": coverage["label"],
                 "selected": available[key]["selected"],
             }
-    return list(result.values())[:8]
+        )
+    return result
+
+
+_RESTORE = re.compile(
+    r"\b(?:отмен\w*|сним\w*|убер\w*)\s+(?:последн\w*\s+)?(?:отбор\w*|фильтр\w*|исключени\w*)"
+    r"|\b(?:верн\w*|восстанов\w*)\s+(?:все\s+|исходн\w*\s+|прежн\w*\s+)?"
+    r"(?:год\w*|период\w*|выборк\w*|как было)"
+    r"|\b(?:undo|restore|remove the (?:filter|exclusion))\b"
+)
+
+
+def check_continuation(memory, proposed, question):
+    """A parent is a reversible edit, never a second default for the same series."""
+    active = saved_scopes(memory)
+    if not active:
+        return
+    scopes = memory["data_v2"]["scopes"]
+    requested = scopes.get(proposed)
+    if not requested:
+        return  # The resolver will reject it.
+    text = " ".join(question.casefold().replace("ё", "е").split())
+    restore = _RESTORE.search(text)
+    if restore and re.search(r"\b(?:не|not|don't)\s+$", text[: restore.start()]):
+        raise Gap("Уточните, нужно ли отменить отбор", "ambiguous")
+    matching = [r for r in active if r["series_ref"] == requested["series_ref"]]
+    if restore:
+        if not any(r.get("parent_ref") == proposed for r in matching):
+            raise Gap("Для отмены нужен родитель подтверждённой выборки", "ambiguous")
+    elif matching and not any(r["scope_ref"] == proposed for r in matching):
+        raise Gap("Подтвердите смену сохранённой выборки", "ambiguous")
 
 
 def remember(memory, job, question, parts, facts):

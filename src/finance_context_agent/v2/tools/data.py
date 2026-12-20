@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
+from finance_context_agent.v2.focus import check_continuation
 from finance_context_agent.v2.task import accept_task, check_inputs, restricted, subject_for
 
 from .catalog_cache import turn_rows
@@ -41,6 +42,7 @@ from .question_scope import (
     without_titles,
 )
 from .row_search import probe_perimeter, qualifier_conflict, rank_candidate, requested_perimeters
+from .scope_select import check_selection_intent
 from .scoped_compute import ScopedCompute, calculate_scoped, save_scope
 from .selection import (
     check_subject,
@@ -213,6 +215,7 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
                 scoped=scoped,
             )
         elif isinstance(model, ScopedCompute):
+            check_continuation(state, model.scope, question)
             result = calculate_scoped(
                 model,
                 st,
@@ -546,6 +549,8 @@ async def _read(
         raise Gap("Строка не была однозначно выбрана", "ambiguous")
     task = resolve_reply(task, question, row, catalog or [])
     index, part = subject_for(task, args, row, question, catalog or [])
+    if scoped:
+        check_selection_intent(part["quote"], binary=True)
     structured = bool(task.get("parts"))
     check_subject(part, row, catalog, structured, summary.get("sheets") or ())
     part["basis"] = read_basis(part, row, args, structured)
@@ -626,12 +631,12 @@ async def _read(
             o
             for o in doc.get("observations") or []
             if o.get("period_id") in keys
-            and _scope(o, row, unqualified if structured else legacy)
+            and _scope(o, row, unqualified if structured or scoped else legacy)
             and matches_period(text, o)
             and restricted(expected, o)
             and not restricted(forbidden, o)
             and consistent(o, row, part, row_axes)
-            and (structured or matches_dimensions(o, {**filters, "interval": None}))
+            and (scoped or structured or matches_dimensions(o, {**filters, "interval": None}))
         ]
         if len(options) != 1:
             ambiguous |= len(options) > 1

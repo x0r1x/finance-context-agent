@@ -258,6 +258,9 @@ def calculate_scoped(
         "reduction": True,
         "input_count": len(inputs),
         "excluded": excluded,
+        # Only period exclusions checked against the user's selection can waive
+        # an endpoint of a named window. Unused binary operands never qualify.
+        "selection_exclusions": list(removed) if op in {"min", "max"} and params else [],
         "missing_keys": list(unknown),
         "inputs": inputs,
     }

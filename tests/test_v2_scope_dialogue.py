@@ -207,3 +207,124 @@ async def test_gap_visible_even_when_gateway_approves(wire):
     assert results[0]["status"] == "partial"
     assert "2023" in results[0]["data"]["coverage"]["unknown"]
     assert "2023" in result["choices"][0]["message"]["content"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "question,parent",
+    [(HIGH, True), ("Сними исключение и верни минимум.", False), ("Undo the filter", False)],
+)
+async def test_wrong_generation_does_not_change_focus(wire, question, parent):
+    results = []
+    done = finish(wire, results)
+    model = Gateway(
+        [
+            *read(wire),
+            done,
+            reduce(wire, "min", exclude=True),
+            done,
+            reduce(wire, "max", parent=parent),
+            done,
+            reduce(wire, "max"),
+            done,
+        ]
+    )
+    app = application(Annual(), model, MemorySaver(), wire)
+    await send(app, OPEN, "open")
+    await send(app, LOW, "low")
+    rejected = await send(app, question, "wrong")
+    assert not rejected["satisfactory"] and not rejected["citations"]
+    assert results[-1]["status"] == "ambiguous"
+    assert (await send(app, HIGH, "retry"))["satisfactory"]
+    assert results[-1]["data"]["value"] == "110000000"
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("change", ["book", "thread", "publication"])
+async def test_saved_scope_requires_the_same_identity(wire, change):
+    results, parser = [], Annual()
+    done = finish(wire, results)
+    gateway = Gateway([*read(wire), done])
+    app = application(parser, gateway, MemorySaver(), wire)
+    await send(app, OPEN, "open")
+    refs = results[0]["data"]["refs"]
+    stale = {"scope": refs["scope_ref"], "expr": {"max": refs["series_ref"]}}
+    gateway.replies.extend([action(wire, "compute", stale, "reuse"), done])
+    if change == "publication":
+        parser.etag = "new-publication"
+    other = await send(
+        app,
+        HIGH,
+        "reuse",
+        thread="other" if change == "thread" else "series",
+        job="b2" if change == "book" else "b1",
+    )
+    assert not other["satisfactory"] and not other["citations"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_verified_exclusion_can_remove_an_endpoint_of_a_window(wire):
+    results = []
+    done = finish(wire, results)
+
+    def select(messages):
+        current = focus(messages)
+        [window, two] = sorted(
+            current["parameters"], key=lambda k: current["parameters"][k]["unit"]
+        )
+        [ref] = current["scopes"]
+        args = {
+            "scope": ref["scope_ref"],
+            "select": [
+                {"keep": {"periods": window}},
+                {
+                    "exclude": {
+                        "first": two,
+                        "by": "year",
+                        "from": "selection",
+                        "where": {"phase": "forecast"},
+                    }
+                },
+            ],
+            "expr": {"min": ref["series_ref"]},
+        }
+        return action(wire, "compute", args, "window")
+
+    app = application(Annual(), Gateway([*read(wire), done, select, done]), MemorySaver(), wire)
+    await send(app, OPEN, "open")
+    q = "Без первых двух прогнозных лет внутри окна 2025–2027. Где минимум?"
+    answer = await send(app, q, "window")
+    assert answer["satisfactory"], (results[-1], answer)
+    assert [c["cell"] for c in answer["citations"]] == ["H12"]
+    assert results[-1]["data"]["value"] == "110000000"
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_saved_scope_redis_restart_when_opted_in(wire):
+    import os
+    from uuid import uuid4
+
+    from langgraph.checkpoint.redis.aio import AsyncRedisSaver
+
+    url = os.getenv("FCA_V2_TEST_REDIS")
+    if not url:
+        pytest.skip("set FCA_V2_TEST_REDIS to disposable Redis with Search + JSON")
+    thread, parser, results = uuid4().hex, Annual(reverse=True), []
+    done = finish(wire, results)
+    async with AsyncRedisSaver.from_conn_string(url) as saver:
+        await saver.asetup()
+        model = Gateway([*read(wire), done, reduce(wire, "min", exclude=True), done])
+        app = application(parser, model, saver, wire)
+        await send(app, OPEN, "open", thread=thread)
+        low = await send(app, LOW, "min", thread=thread)
+        assert low["satisfactory"]
+    async with AsyncRedisSaver.from_conn_string(url) as saver:
+        await saver.asetup()
+        model = Gateway([reduce(wire, "max"), done, reduce(wire, "min", parent=True), done])
+        app = application(parser, model, saver, wire, "refs")
+        replay = await send(app, LOW, "min", thread=thread)
+        assert replay["citations"] == low["citations"] and not model.history
+        for q, key, value in [(HIGH, "max", "110000000"), (UNDO, "restore", "65000000")]:
+            assert (await send(app, q, key, thread=thread))["satisfactory"]
+            assert results[-1]["data"]["value"] == value
+    assert parser.lookups == 1
