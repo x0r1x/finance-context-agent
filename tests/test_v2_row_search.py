@@ -196,16 +196,56 @@ async def test_cache_is_scoped_to_authorization_turn_and_snapshot():
 
 
 @pytest.mark.parametrize("named", [False, True])
-async def test_graph_does_not_guess_one_of_two_sources_even_via_table(named):
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("structured", [False, True])
+async def test_graph_does_not_guess_one_of_two_sources_even_via_table(named, reverse, structured):
     pages = Pages()
+    if reverse:
+        pages.rows.reverse()
     question = RU + (" на листе «Я»" if named else "")
     async with session(pages, question) as ctx:
         ctx.task = {"question": question, "turn": "t"}
-        result = await tool(ctx, "find_rows", query=RU, sheet="Я")
+        options = {"task": [dict(quote=question, label=RU)]} if structured else {}
+        result = await tool(ctx, "find_rows", query=RU, sheet="Я", **options)
         assert result["data"]["rows"][0]["selectable"] is named
-        result = await tool(ctx, "read_table", rows=[dict(label=RU, sheet="Я")], periods=["2025"])
+        result = await tool(
+            ctx, "read_table", rows=[dict(label=RU, sheet="Я")], periods=["2025"], **options
+        )
         assert bool(result["facts"]) is named
         assert pages.calls["observations"] == int(named)
+
+
+@pytest.mark.parametrize(
+    "question,label,valid",
+    [
+        ("Покажи динамику EBITDA с 2024 по 2025 год", RU, True),
+        ("Покажи EBITDA без первых двух лет", "EBITDA с субсидиями", True),
+        ("Show margin without the first forecast year", "Margin including tax", True),
+        ("Денежный поток без учёта НДС за 2025", "Денежный поток без учета НДС", True),
+        ("Покажи EBITDA без субсидий", "EBITDA без амортизации", False),
+        ("Покажи EBITDA без субсидий", "EBITDA", False),
+        ("Покажи EBITDA с субсидиями", "EBITDA", False),
+        ("Show EBITDA excluding subsidies", "EBITDA excluding rent", False),
+        ("Show margin including operating tax", "Margin including operating leases", False),
+        ("Денежный поток без учёта НДС", "Денежный поток без учёта налога на прибыль", False),
+    ],
+)
+async def test_calendar_and_signed_component_are_distinct(question, label, valid):
+    pages = Pages()
+    pages.rows = [row("last", label, "Данные")]
+    async with session(pages, question) as ctx:
+        ctx.task = {"question": question, "turn": "t"}
+        found = await tool(ctx, "find_rows", query=label)
+        assert found["data"]["rows"][0]["selectable"] is valid
+        table = await tool(
+            ctx, "read_table", rows=[dict(label=label, sheet="Данные")], periods=["2025"]
+        )
+        assert bool(table["facts"]) is valid
+        if valid:
+            (source,) = table["facts"][0]["citations"]
+            assert (source["cell"], source["label"]) == ("M93", label)
+        else:
+            assert not pages.calls["observations"]
 
 
 async def test_alternative_cannot_remove_explicit_exclusion():

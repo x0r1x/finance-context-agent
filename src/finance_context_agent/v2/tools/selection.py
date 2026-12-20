@@ -6,8 +6,8 @@ import re
 
 from .data_contract import Gap, norm, phase_and_scenario
 from .period_scope import requested_basis, verified_bases
-from .question_scope import guard_observation, names_sheet, scoped_text
-from .row_search import qualifier_conflict, requested_perimeters
+from .question_scope import guard_observation, names_sheet, qualifier_conflict, scoped_text
+from .row_search import requested_perimeters
 
 
 def local_question(question, row, catalog):

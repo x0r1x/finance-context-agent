@@ -50,6 +50,44 @@ _ORDINAL = r"(?:перв\w*|втор\w*|трет\w*|четверт\w*|пят\w*|
 _LIST = re.compile(_EXCLUDE + rf"({_ORDINAL}(?:\s+(?:и|and)\s+{_ORDINAL})*)\s+(?:год\w*|years?)\b")
 
 
+_MODIFIER = re.compile(
+    r"\b(?:(?P<exclude>без|исключая|кроме|without|excluding|except)|с|со|включая|with|including)\s+"
+)
+
+
+def qualifier_conflict(text, label):
+    """A named component and its sign must agree. Calendar clauses constrain dates."""
+    label, text = norm(label), norm(text)
+    if label and re.search(r"""\b(?:не|not)\s+[«“"']?""" + re.escape(label) + r"(?!\w)", text):
+        return True
+    marker = _MODIFIER.search(label)
+    base = (label[: marker.start()] if marker else label).strip(" (-,")
+    if not base or base not in text:
+        return False
+    for hit in re.finditer(r"(?<!\w)" + re.escape(base) + r"(?!\w)", text):
+        suffix = text[hit.end() :].lstrip(' "(«»,-')
+        clause = re.sub(r"^(?:не|not)\s+", "", suffix)
+        requested = _MODIFIER.match(clause)
+        if not requested or any(p.match(clause) for p in (_EXPLICIT, _POSITION, _LIST)):
+            continue
+        component = clause[requested.end() :]
+        if re.match(
+            rf"(?:{_PERIOD}|\d{{1,2}}\.\d{{1,2}}\.\d{{4}}\b|[qк][1-4]\b|"
+            r"начала\s+(?:года|квартала|месяца)\b)",
+            component,
+        ):
+            continue
+        # An instruction about how to count inputs need not name a line item.
+        if not marker and re.fullmatch(r"(?:\w+ )?(?:учета|counting)\W*", component):
+            continue
+        if not marker or clause != suffix or marker.lastgroup != requested.lastgroup:
+            return True
+        published = label[marker.end() :].rstrip(") ")
+        if not re.match(re.escape(published) + r"(?![\w-])", component):
+            return True
+    return False
+
+
 def waived_keys(fragment):
     text = without_titles(fragment)
     _, limits = split_restrictions(text)

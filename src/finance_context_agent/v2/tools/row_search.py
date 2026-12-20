@@ -45,36 +45,6 @@ def requested_perimeters(text):
     return result
 
 
-_EXCLUSION = re.compile(r"\b(?:без|исключая|кроме|without|excluding|except)\b")
-_INCLUSION = re.compile(r"\b(?:с|со|включая|with|including)\b")
-
-
-def qualifier_conflict(text, label):
-    """Do not let an alternative or a weak match reverse an explicit qualifier."""
-    label = norm(label)
-    text = norm(text)
-    if label and re.search(r"""\b(?:не|not)\s+[«“"']?""" + re.escape(label) + r"(?!\w)", text):
-        return True
-    marker = _EXCLUSION.search(label) or _INCLUSION.search(label)
-    if not marker:
-        return False
-    base = label[: marker.start()].strip(" (-,")
-    if not base:
-        return False
-    for hit in re.finditer(r"(?<!\w)" + re.escape(base) + r"(?!\w)", text):
-        suffix = text[hit.end() :].lstrip(' "(«»,-')
-        if re.match(r"(?:не|not)\s+", suffix) and (
-            _EXCLUSION.search(suffix) or _INCLUSION.search(suffix)
-        ):
-            return True
-        if _EXCLUSION.match(suffix) or _INCLUSION.match(suffix):
-            if _EXCLUSION.match(suffix) and not _EXCLUSION.match(marker[0]):
-                return True
-            if _INCLUSION.match(suffix) and not _INCLUSION.match(marker[0]):
-                return True
-    return False
-
-
 def rank_candidate(row, queries):
     """Only exact full labels are eligible. Token, code and path hits aid refinement."""
     folded = norm(row["label"])
@@ -87,9 +57,6 @@ def rank_candidate(row, queries):
             continue
         subject = norm(_PERIMETER.sub(" ", query)).strip(" ,-")
         if folded in {query, subject}:
-            if _EXCLUSION.search(norm(queries[0])) and not _EXCLUSION.search(folded):
-                best = max(best, 1)
-                continue
             return 3
         terms = set(re.findall(r"\w+", subject))
         if terms and terms <= tokens:

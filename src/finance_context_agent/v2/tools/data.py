@@ -36,12 +36,13 @@ from .data_contract import (
 from .period_scope import matches_period, quarter_keys, split_restrictions, verified_bases
 from .question_scope import (
     names_sheet,
+    qualifier_conflict,
     requested_money_display,
     scoped_text,
     waived_keys,
     without_titles,
 )
-from .row_search import probe_perimeter, qualifier_conflict, rank_candidate, requested_perimeters
+from .row_search import probe_perimeter, rank_candidate, requested_perimeters
 from .scope_select import check_selection_intent
 from .scoped_compute import ScopedCompute, calculate_scoped, save_scope
 from .selection import (
