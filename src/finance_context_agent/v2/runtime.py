@@ -6,6 +6,7 @@ import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -130,7 +131,7 @@ class ToolRegistry:
         ]
 
 
-def configured_tools() -> ToolRegistry:
+def configured_tools(*, scoped: bool = False) -> ToolRegistry:
     from finance_context_agent.v2.tools.analysis import (
         analysis_specs,
         execute_analysis,
@@ -140,7 +141,7 @@ def configured_tools() -> ToolRegistry:
     from finance_context_agent.v2.tools.data import data_specs, execute_data
 
     result = ToolRegistry()
-    result.register(data_specs(), execute_data)
+    result.register(data_specs(scoped=scoped), partial(execute_data, scoped=scoped))
     result.register(analysis_specs(), execute_analysis)
     result.pin_findings = pin_rendered_findings
     result.resume = resume_analysis

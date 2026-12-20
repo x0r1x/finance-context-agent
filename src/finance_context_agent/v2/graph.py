@@ -24,9 +24,9 @@ from finance_context_agent.v2.clarification import (
     recovery_query_matches,
     recovery_result_matches,
 )
-from finance_context_agent.v2.focus import main_series, previous_focus, remember
+from finance_context_agent.v2.focus import main_series, previous_focus, remember, saved_scopes
 from finance_context_agent.v2.pending import has_unfinished_analysis
-from finance_context_agent.v2.prompts import SYSTEM
+from finance_context_agent.v2.prompts import SCOPED, SYSTEM
 from finance_context_agent.v2.protocol import (
     complete,
     decode,
@@ -45,6 +45,7 @@ from finance_context_agent.v2.tools.analysis import (
     resume_analysis,
     resume_parked,
 )
+from finance_context_agent.v2.tools.scoped_compute import parameters
 from finance_context_agent.v2.verify import assert_explicit_period, check_meaning
 
 _UPSTREAM = (ModelError, FasError, ParserError, TimeoutError)
@@ -127,9 +128,17 @@ def _prior_ids(s: State) -> list[str]:
 
 
 def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None, tools=None):
-    tools = configured_tools() if tools is None else tools
+    # Existing checkpoints without the additive mode field predate saved selections.
+    # Both formats share the same graph, rights, recovery and verification.
+    registries = {
+        "refs": tools if tools is not None else configured_tools(),
+        "scope": tools if tools is not None else configured_tools(scoped=True),
+    }
+    schemas = {mode: registry.schemas() for mode, registry in registries.items()}
     wire = settings.v2_tool_mode
-    specs = tools.schemas()
+
+    def mode(s):
+        return s.get("compute_mode", "refs" if s.get("engine") else settings.v2_compute_mode)
 
     def context(s, cfg):
         identity = cfg["configurable"]
@@ -165,6 +174,9 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         )
 
     async def prepare(s: State, config: RunnableConfig):
+        profile = mode(s)
+        tools = registries[profile]
+        specs = schemas[profile]
         ctx = context(s, config)
         mem = ctx.state
         build = s.get("pending_op", {})
@@ -210,15 +222,16 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         }
         if not ctx.job_id:
             focus["instructions"] = "Use list_books if the user refers to a workbook."
-        system = (
-            SYSTEM
-            if wire == "native"
-            else SYSTEM
-            + (
+        system = SYSTEM
+        if profile == "scope":
+            focus["scopes"] = saved_scopes(mem)
+            focus["parameters"] = parameters(s["question"])
+            system += SCOPED
+        if wire != "native":
+            system += (
                 '\nОтвет: JSON {"name":"tool","arguments":{…}} без разметки. Действия: '
                 + canonical(specs)
             )
-        )
         messages = [
             {"role": "system", "content": system},
             {
@@ -244,6 +257,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         return {
             "engine": "v2",
             "schema_version": 2,
+            "compute_mode": profile,
             "task": task,
             "job_id": ctx.job_id,
             "pending_op": {} if build.get("kind") == "book_build" else build,
@@ -295,6 +309,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             return _end("model_budget")
         seq = s["budget"] + 1
         terminal = seq >= limit - 1
+        specs = schemas[mode(s)]
         messages, visible = s["transcript"], specs
         if terminal:
             visible = [spec for spec in specs if spec["function"]["name"] == "finish"]
@@ -373,6 +388,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         return facts, data
 
     async def execute(s: State, config: RunnableConfig):
+        tools = registries[mode(s)]
         call = s["call"]
         name = call["name"]
 
@@ -444,6 +460,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         return await execute_tool(s, ctx, args, call, invalid, deferred)
 
     async def verify(s: State, config: RunnableConfig):
+        tools = registries[mode(s)]
         ctx = context(s, config)
         if ctx.job_id and ctx.job_id not in await allowed(ctx):
             return _end("book_not_available")
@@ -504,6 +521,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         return {"user_question": deferred["question"], "deferred_ask": {}, "outcome": "ask_user"}
 
     async def execute_tool(s, ctx, args, call, invalid, deferred):
+        tools = registries[mode(s)]
         name = call["name"]
         key = token("step_", ctx.job_id, ctx.state.get("fcb_etag"), name, args.model_dump())
         if key in s["seen"]:
@@ -516,7 +534,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             elif not ctx.job_id:
                 out = {"status": "missing", "missing": ["open_a_book_first"]}
             else:
-                out = await tools.handlers[name](name, args.model_dump(), ctx)
+                out = await tools.handlers[name](name, args.model_dump(by_alias=True), ctx)
         except _UPSTREAM:
             out = {"status": "unavailable", "missing": ["upstream_unavailable"]}
         recovery = {}
@@ -592,6 +610,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         return update
 
     async def poll(s: State, config: RunnableConfig):
+        tools = registries[mode(s)]
         ctx = context(s, config)
         if not ctx.job_id or ctx.job_id not in await allowed(ctx):
             return _end("book_not_available")

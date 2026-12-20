@@ -71,6 +71,28 @@ def main_series(memory, selected):
     return scopes[:8]
 
 
+def saved_scopes(memory):
+    """Only scopes selected for display survive as continuations, newest first."""
+    data = memory.get("data_v2", {})
+    available = data.get("scopes", {})
+    result = {}
+    for turn in reversed(previous_focus(memory, memory.get("active_job"))):
+        for item in turn["ordered"]:
+            refs = item.get("refs") or {}
+            key = refs.get("scope_ref")
+            if item["partial"] or key not in available or key in result:
+                continue
+            series = data["series"][refs["series_ref"]]
+            coverage = series["coverage"]
+            result[key] = {
+                **refs,
+                "sheet": coverage["sheet"],
+                "label": coverage["label"],
+                "selected": available[key]["selected"],
+            }
+    return list(result.values())[:8]
+
+
 def remember(memory, job, question, parts, facts):
     prior = previous_focus(memory, job)
     if not any(p.refs for p in parts.parts):
@@ -85,6 +107,7 @@ def remember(memory, job, question, parts, facts):
             order.append(
                 {
                     "quote": part.quote,
+                    **({"refs": fact["refs"]} if fact.get("refs") else {}),
                     "text": fact["text"][:640],
                     "analysis_id": fact.get("analysis_id"),
                     "direct_read": bool(fact.get("direct_read")),

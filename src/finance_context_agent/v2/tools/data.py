@@ -13,6 +13,7 @@ from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
 from finance_context_agent.v2.task import accept_task, check_inputs, restricted, subject_for
 
+from .catalog_cache import turn_rows
 from .compute import calculate
 from .data_contract import (
     CellKind,
@@ -33,6 +34,7 @@ from .data_contract import (
 )
 from .period_scope import matches_period, quarter_keys, verified_bases
 from .question_scope import requested_money_display, scoped_text, waived_keys
+from .scoped_compute import ScopedCompute, calculate_scoped, save_scope
 from .selection import (
     check_subject,
     consistent,
@@ -48,8 +50,8 @@ _MAX_OBS_STORED = 256
 _CELL = re.compile(r"\$?[A-Z]{1,3}\$?[1-9]\d{0,6}", re.ASCII)
 
 
-def data_specs():
-    return {
+def data_specs(*, scoped=False):
+    specs = {
         "find_rows": (
             Find,
             "Найти по подписи и вариантам на листе/в разделе; возвращает ссылки и периоды, "
@@ -93,6 +95,16 @@ def data_specs():
         ),
     }
 
+    if scoped:
+        del specs["compute_batch"]
+        specs["compute"] = (
+            ScopedCompute,
+            "Вычислить по сохранённой выборке. scope — scope_ref, select — изменения "
+            "отбора по порядку, expr — min/max по series_ref или sub/pct_change "
+            "по двум наблюдениям. Не перечисляй периоды для экстремума.",
+        )
+    return specs
+
 
 def _store(bucket, limit, key, data):
     if key not in bucket and len(bucket) >= limit:
@@ -108,12 +120,13 @@ async def _snapshot(parser, job):
     return summary, str(snap), axes.get("axes") or [], str(cat)
 
 
-async def execute_data(name: str, args: dict, ctx: Any) -> dict:
+async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict:
     """Serialize allowed evidence only; commit cloned state after a publication fence."""
     try:
-        if name not in data_specs():
+        specs = data_specs(scoped=scoped)
+        if name not in specs:
             raise Gap("Неизвестный инструмент")
-        model = data_specs()[name][0].model_validate(args)
+        model = specs[name][0].model_validate(args)
         question = getattr(ctx, "question", "")
         task = accept_task(getattr(ctx, "task", {}), getattr(model, "task", None), question)
         job = ctx.job_id
@@ -161,9 +174,18 @@ async def execute_data(name: str, args: dict, ctx: Any) -> dict:
         elif isinstance(model, Find):
             result = await _find(ctx.parser, job, snap, model, st, axes)
         elif isinstance(model, Read):
-            result = await _read(ctx.parser, job, snap, model, st, axes, question, task, summary)
+            result = await _read(
+                ctx.parser, job, snap, model, st, axes, question, task, summary, scoped=scoped
+            )
         elif isinstance(model, ReadTable):
-            result = await _table(ctx.parser, job, snap, model, st, axes, question, task, summary)
+            result = await _table(
+                ctx.parser, job, snap, model, st, axes, question, task, summary, scoped=scoped
+            )
+        elif isinstance(model, ScopedCompute):
+            result = calculate_scoped(
+                model, st, job, snap, question, task, await turn_rows(ctx, ident),
+                summary.get("sheets") or (),
+            )
         elif isinstance(model, ComputeBatch):
             result = _calculate_batch(model, st, job, snap, question, task, catalog)
         elif isinstance(model, CellKind):
@@ -403,7 +425,9 @@ def _scope(obs, row, args):
     return True
 
 
-async def _read(parser, job, snap, args, st, axes, question, task, summary, catalog=None):
+async def _read(
+    parser, job, snap, args, st, axes, question, task, summary, catalog=None, *, scoped=False
+):
     row = st["rows"].get(args.row_ref)
     if not row:
         raise Gap("Инструмент принимает только ранее выданную строку")
@@ -470,6 +494,7 @@ async def _read(parser, job, snap, args, st, axes, question, task, summary, cata
         raise Gap("FCB обрезал ряд: единственность и полнота не подтверждены", "partial")
     facts, observations, missing, states = [], [], [], []
     covered = {}
+    observed = {}
     exempt = waived_keys(scoped_text(part["quote"], row) or "")
     optional = {p for p in expected if p.upper() in exempt}
     for p in expected:
@@ -513,6 +538,7 @@ async def _read(parser, job, snap, args, st, axes, question, task, summary, cata
         if not part["basis"] and args.basis and args.basis not in verified_bases(o):
             missing.append(f"{text}: не подтверждён базис периода")
             continue
+        observed[text] = o
         period = o["period_id"]
         src = o["source"]
         unit = o.get("unit") or {}
@@ -630,9 +656,22 @@ async def _read(parser, job, snap, args, st, axes, question, task, summary, cata
     if not local:
         missing.append("В запросе нет разрешённых периодов этой части поручения")
     status = ("partial" if facts else "ambiguous" if ambiguous else "missing") if missing else "ok"
+    saved = {}
+    if scoped:
+        saved = save_scope(
+            st, job, snap, coverage, row_axes, observed, question, task, missing=missing
+        )
+        if saved.get("refs"):
+            for fact in facts:
+                fact["refs"] = saved["refs"]
     return reply(
         status,
-        {"observations": observations, "unavailable_observations": states, "coverage": coverage},
+        {
+            "observations": observations,
+            "unavailable_observations": states,
+            "coverage": coverage,
+            **saved,
+        },
         facts=facts,
         missing=missing,
     )
@@ -688,7 +727,7 @@ async def _formula(parser, job, snap, args, st):
     )
 
 
-async def _table(parser, job, snap, args, st, axes, question, task, summary):
+async def _table(parser, job, snap, args, st, axes, question, task, summary, *, scoped=False):
     if len(args.rows) * len(args.periods) > 24:
         raise Gap("Слишком много пар строка × период")
     if len(set(map(norm, args.periods))) != len(args.periods):
@@ -748,6 +787,7 @@ async def _table(parser, job, snap, args, st, axes, question, task, summary):
                 task,
                 summary,
                 catalog,
+                scoped=scoped,
             )
         except Gap as exc:
             res = reply(exc.status, missing=[exc.reason])
@@ -761,6 +801,7 @@ async def _table(parser, job, snap, args, st, axes, question, task, summary):
                 "ref": ref,
                 "status": res["status"],
                 "coverage": res["data"].get("coverage", unresolved),
+                **({"refs": res["data"]["refs"]} if "refs" in res["data"] else {}),
                 "observations": compact,
                 "unavailable": res["data"].get("unavailable_observations", []),
             }

@@ -8,7 +8,7 @@ import logging
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import aclosing, suppress
+from contextlib import aclosing, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from typing import Annotated, Any
@@ -71,6 +71,7 @@ from finance_context_agent.v2 import replay
 from finance_context_agent.v2.pending import has_unfinished_analysis
 from finance_context_agent.v2.session import build_input as v2_input
 from finance_context_agent.v2.session import select as select_engine
+from finance_context_agent.v2.tools.catalog_cache import catalog_turn
 
 router = APIRouter()
 logger = logging.getLogger("finance_context_agent.api")
@@ -648,7 +649,7 @@ async def _run_locked(
             if op and isinstance(payload, dict):
                 payload["pending_view"] = await _pending_view(request, identity, op)
             logger.info("turn input kind=%s", input_kind(payload))
-            try:
+            with catalog_turn() if is_v2 else nullcontext(), suppress(GraphInterrupt):
                 if stream and progress_queue() is not None:
                     async for _chunk in graph.astream(
                         payload, config, stream_mode="custom", durability="sync"
@@ -656,8 +657,6 @@ async def _run_locked(
                         pass
                 else:
                     await graph.ainvoke(payload, config, durability="sync")
-            except GraphInterrupt:
-                pass
             snapshot = await graph.aget_state(config)
     except JobMismatchError:
         return error(409, "job_mismatch")

@@ -239,6 +239,7 @@ class Settings(BaseSettings):
     # на новой контрольной части (docs/roadmap.md, фаза 6, проверка).
     agent_engine: Literal["legacy", "v2"] = "legacy"
     v2_tool_mode: Literal["native", "json"] = "native"
+    v2_compute_mode: Literal["refs", "scope"] = "refs"
     v2_model_calls: int = Field(default=8, ge=1, le=16)
     v2_research_calls: int = Field(default=16, ge=1, le=32)
     v2_suspended: bool = False

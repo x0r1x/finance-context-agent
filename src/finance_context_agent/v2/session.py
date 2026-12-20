@@ -33,7 +33,12 @@ async def select(app: Any, config: dict) -> tuple[str, Any, dict]:
     if marker is None:
         pre = await legacy.aget_state(config)
         marker = "legacy" if pre.values or next_nodes(pre) else app.settings.agent_engine
-        await v2.aupdate_state(vc, {"engine": marker, "schema_version": 2}, as_node="check")
+        pinned = {"engine": marker, "schema_version": 2}
+        if marker == "v2":
+            pinned["compute_mode"] = app.settings.v2_compute_mode
+        await v2.aupdate_state(vc, pinned, as_node="check")
+    elif marker == "v2" and (old.values or {}).get("compute_mode", "refs") not in ("refs", "scope"):
+        raise RuntimeError("unsupported v2 compute checkpoint")
     return (marker, v2, vc) if marker == "v2" else (marker, legacy, config)
 
 

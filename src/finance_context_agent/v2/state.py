@@ -5,6 +5,7 @@ from typing import Any, TypedDict
 
 class State(TypedDict, total=False):
     schema_version: int
+    compute_mode: str
     engine: str
     question: str
     task: dict
