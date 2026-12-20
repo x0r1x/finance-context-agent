@@ -252,12 +252,18 @@ async def test_saved_scope_requires_the_same_identity(wire, change):
     gateway.replies.extend([action(wire, "compute", stale, "reuse"), done])
     if change == "publication":
         parser.etag = "new-publication"
+    if change == "book":
+        with pytest.raises(httpx.HTTPStatusError) as error:
+            await send(app, HIGH, "reuse", job="b2")
+        assert error.value.response.status_code == 409
+        assert "job_mismatch" in error.value.response.text
+        assert len(gateway.replies) == 2
+        return
     other = await send(
         app,
         HIGH,
         "reuse",
         thread="other" if change == "thread" else "series",
-        job="b2" if change == "book" else "b1",
     )
     assert not other["satisfactory"] and not other["citations"]
 
@@ -297,6 +303,43 @@ async def test_verified_exclusion_can_remove_an_endpoint_of_a_window(wire):
     assert answer["satisfactory"], (results[-1], answer)
     assert [c["cell"] for c in answer["citations"]] == ["H12"]
     assert results[-1]["data"]["value"] == "110000000"
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("selected", [False, True])
+@pytest.mark.parametrize("with_task", [False, True])
+async def test_scenario_must_come_from_the_question(wire, selected, with_task):
+    class Competing(Annual):
+        async def get_axes(self, job):
+            result, version = await super().get_axes(job)
+            result["axes"][0]["periods"] = [
+                {"period_key": key, **obs["timeline"], "flags": {obs["phase"]: True}}
+                for key, obs in zip(YEARS, self.obs[:5], strict=True)
+            ]
+            return result, version
+
+    parser = Competing()
+    for obs in parser.obs:
+        obs["phase"], obs["scenario"] = obs["scenario"], "base"
+    parser.obs.append(
+        {
+            **parser.obs[2],
+            "scenario": "stress",
+            "value": "20",
+            "source": {"sheet": "Баланс", "cell": "J40"},
+        }
+    )
+    query = f"Покажи {LABEL} за 2023–2027" + (" в базовом сценарии" if selected else "")
+    row = {"sheet": "Баланс", "label": LABEL, "scenario": "base"}
+    payload = {"rows": [row], "periods": YEARS}
+    if with_task:
+        payload["task"] = [{**row, "periods": YEARS, "quote": query}]
+    results = []
+    model = Gateway([action(wire, "read_table", payload, "table"), finish(wire, results)])
+    answer = await send(application(parser, model, MemorySaver(), wire), query, "test")
+    assert answer["satisfactory"] is selected
+    assert results[0]["status"] == ("ok" if selected else "partial")
+    assert ("F12" in {c["cell"] for c in answer["citations"]}) is selected
 
 
 @pytest.mark.parametrize("wire", ["native", "json"])

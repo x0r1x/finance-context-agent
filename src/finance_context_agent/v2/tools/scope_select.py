@@ -25,6 +25,7 @@ _EXPLICIT = re.compile(
 )
 _PHASE_ONLY = re.compile(rf"(?:{_ACTION})(?P<phase>{_PHASE})\b")
 _YEAR = r"\b(?:19|20)\d{2}\b(?!-\d{2}\b)"
+_LIST = re.compile(rf"(?P<quote>{_PERIOD}(?:(?:\s*,\s*|\s+(?:и|and)\s+){_PERIOD})+)")
 _RANGE = re.compile(
     rf"(?P<quote>({_YEAR})(?:\s+год[ауе]?)?\s*(?:[–—-]|по|до|to|through)\s*({_YEAR}))"
 )
@@ -44,6 +45,8 @@ def check_selection_intent(question, *, binary=False):
     text = without_titles(question)
     if _QUARTER_RANGE.search(text):
         raise Gap("Диапазон кварталов требует явного списка всех ключей", "ambiguous")
+    if any(_NEGATED.search(text[: m.start()]) for m in re.finditer(_PERIOD, text)):
+        raise Gap("Уточните выбор периодов при отрицании", "ambiguous")
     for match in _ORDINAL.finditer(text):
         if _invalid_count(match):
             raise Gap("Допустимо от 1 до 32 групп", "invalid")
@@ -59,7 +62,12 @@ def _same_rule(param, previous):
     # The quote proves provenance. Rewording or changing the counting origin
     # cannot authorize a second reduction of the previously selected set.
     fields = ("unit", "action", "position", "value", "phase")
-    return any(all(param.get(k) == prior.get(k) for k in fields) for prior in previous)
+    for prior in previous:
+        if all(param.get(k) == prior.get(k) for k in fields):
+            if param.get("origin") and param["origin"] != prior.get("origin"):
+                raise Gap("Изменено начало отсчёта. Уточните исходную выборку", "ambiguous")
+            return True
+    return False
 
 
 def _phase(word):
@@ -73,6 +81,8 @@ def parameters(question: str) -> dict:
     result = {}
 
     def add(param):
+        if _NEGATED.search(text[: text.index(param["quote"])]):
+            return
         result[make_ref("p", "", "", param)] = param
 
     for match in _ORDINAL.finditer(text):
@@ -133,6 +143,18 @@ def parameters(question: str) -> dict:
                     "action": "exclude" if match["exclude"] else "keep",
                 }
             )
+    for match in _LIST.finditer(text):
+        if any(m.start() <= match.start() < m.end() for m in explicit):
+            continue
+        add(
+            {
+                "quote": match["quote"],
+                "unit": "periods",
+                "action": "keep",
+                "implicit": True,
+                "value": re.findall(_PERIOD, match["quote"]),
+            }
+        )
     for match in _RANGE.finditer(text):
         if any(m.start() <= match.start() < m.end() for m in explicit):
             continue
@@ -323,4 +345,9 @@ def select(parent, calendar, steps, question, *, binary=False):
             raise Gap("Отбор по вопросу не выполнен")
     if not keys:
         raise Gap("В выборке не осталось периодов", "missing")
-    return keys, removed, [*inherited, *reasons]
+    applied = []
+    for reason, step in zip(reasons, steps, strict=True):
+        [rule] = step.values()
+        # Preserve the actual counting origin even if it was implicit in the first turn.
+        applied.append({**reason, "origin": rule["from"]} if "from" in rule else reason)
+    return keys, removed, [*inherited, *applied]

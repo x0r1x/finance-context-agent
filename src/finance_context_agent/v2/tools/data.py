@@ -627,6 +627,9 @@ async def _read(
     proposed = args.model_dump()
     # Action hints can reject a mismatch, never settle a tie left by the accepted task.
     filters = {**proposed, "basis": None}
+    # Both a structured task and the read action come from the planner. In
+    # scoped mode neither can make a second published scenario disappear.
+    constraints = {"quote": part["quote"]} if scoped else part
     for text, keys in local.items():
         options = [
             o
@@ -636,7 +639,7 @@ async def _read(
             and matches_period(text, o)
             and restricted(expected, o)
             and not restricted(forbidden, o)
-            and consistent(o, row, part, row_axes)
+            and consistent(o, row, constraints, row_axes)
             and (scoped or structured or matches_dimensions(o, {**filters, "interval": None}))
         ]
         if len(options) != 1:
@@ -647,7 +650,11 @@ async def _read(
             )
             continue
         o = options[0]
-        if not _scope(o, row, args) or not matches_dimensions(o, filters):
+        if (
+            not _scope(o, row, args)
+            or not matches_dimensions(o, filters)
+            or (scoped and not matches_dimensions(o, part))
+        ):
             missing.append(f"{text}: выбор действия расходится с подтверждённой областью")
             continue
         if not part["basis"] and args.basis and args.basis not in verified_bases(o):

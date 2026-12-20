@@ -178,6 +178,50 @@ def test_omitted_read_year_still_required_even_after_narrower_retry():
     assert out["facts"][0]["missing_keys"] == ["2023"]
 
 
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Где минимум за 2026 и 2027 годы?",
+        "Where is the minimum for 2026 and 2027?",
+        "Минимум за 2023, 2026 и 2027?",
+    ],
+)
+def test_listed_periods_are_a_required_set(q):
+    st, root, *_ = snapshot()
+    with pytest.raises(Gap):
+        run(st, root, q)
+    [key] = parameters(q)
+    result = run(st, root, q, [{"keep": {"periods": key}}])
+    assert result["data"]["value"] == "90000000"
+    assert result["data"]["coverage"]["used"] == parameters(q)[key]["value"]
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Не ограничивайся 2026–2027. Где минимум?",
+        "Не оставляй только 2026–2027.",
+        "Do not keep 2026 and 2027 only.",
+    ],
+)
+def test_negation_does_not_issue_a_positive_selection(q):
+    st, root, *_ = snapshot()
+    assert not parameters(q)
+    with pytest.raises(Gap, match="отрицании"):
+        run(st, root, q)
+
+
+def test_switch_of_counting_origin_requires_original_scope():
+    st, root, *_ = snapshot(window=YEARS[2:])
+    q1 = "Убери первые два прогнозных года всей модели."
+    q2 = "Теперь убери первые два прогнозных года внутри окна."
+    child = run(st, root, q1, [edge(q1)])["data"]["refs"]
+    for proposal in ([], [edge(q2, "selection")]):
+        with pytest.raises(Gap, match="отсчёта"):
+            run(st, child, q2, proposal)
+    assert run(st, root, q2, [edge(q2, "selection")])["data"]["value"] == "110000000"
+
+
 def test_scenario_and_stale_or_cross_scope_refs():
     st, root, bound, _ = snapshot(scenario="2026")
     with pytest.raises(Gap, match="сценари"):
