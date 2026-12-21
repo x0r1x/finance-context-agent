@@ -251,7 +251,9 @@ def _complete_measure(text, label, *, replacing=False, bound_input=False):
     )
     # Bind a compound cash label before splitting independent subjects on "and".
     if _CASH_NOUN.search(label):
-        text = _canonical(text)
+        # A turn marker at the start of a new clause does not qualify the
+        # balance. Keep every word inside the measure itself.
+        text = re.sub(r"(^|\bи\s+)(?:уже|теперь|сейчас)\s+", r"\1", _canonical(text))
     matched = False
     for phrase in re.split(r"[|,.;!?]|\b(?:и|and)\b", text):
         remainder, count = span.subn(" ", _canonical(norm(phrase)))

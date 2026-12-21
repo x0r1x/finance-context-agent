@@ -142,7 +142,8 @@ def horizon_description(key):
 
 
 _VALUE_QUESTION = re.compile(
-    r"\b(?:каков[аоы]?|какие|сколько(?: состав\w*)?|what(?: is| was| are| were)?|how much)\b"
+    r"\b(?:каков[аоы]?|как(?:ая|ое|ой|ие)|сколько(?: состав\w*)?|"
+    r"what(?: is| was| are| were)?|how much)\b"
 )
 _DISPLAY = re.compile(
     r"\b(?:покажи\w*|выведи\w*|перечисли\w*|дай\w*|нуж[ен]\w*|представь\w*|show|display|list|give|return)\b"

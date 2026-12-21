@@ -140,3 +140,26 @@ def test_a_point_request_has_to_account_for_the_whole_instruction(text, label, e
     from finance_context_agent.v2.tools.scope_request import independent_point
 
     assert independent_point(text.casefold(), label, "2025") is expected
+
+
+@pytest.mark.parametrize(
+    "text,valid",
+    [
+        ("Какой остаток денежных средств за 2031 год?", True),
+        ("И уже остаток денежных средств?", True),
+        ("Теперь остаток денежных средств?", True),
+        ("И уже ограниченный остаток денежных средств?", False),
+        ("Какой остаток денежных средств по договору за 2031 год?", False),
+    ],
+)
+def test_cash_balance_preserves_qualifiers_but_not_question_words(text, valid):
+    from finance_context_agent.v2.tools.data_contract import Gap
+    from finance_context_agent.v2.tools.selection import check_subject
+
+    target = dict(label="Остаток денежных средств", sheet="Прогноз")
+    try:
+        check_subject({"quote": text}, target, [target], scoped=True)
+    except Gap:
+        assert not valid
+    else:
+        assert valid

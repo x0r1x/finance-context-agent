@@ -12,7 +12,7 @@ from .tools.selection import _QUESTION, _VALUE_QUESTION, SOURCE_SLOTS, source_ch
 
 BOUND_SLOTS = SOURCE_SLOTS | {"sheet", "row", "period"}
 _DISPLAY_COMMAND = re.compile(
-    rf"{_DISPLAY.pattern}|{_VALUE_QUESTION.pattern}|\b(?:как(?:ая|ое|ой|ие)|найди(?:те)?|find)\b"
+    rf"{_DISPLAY.pattern}|{_VALUE_QUESTION.pattern}|\b(?:найди(?:те)?|find)\b"
 )
 
 
