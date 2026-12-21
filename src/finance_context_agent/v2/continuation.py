@@ -739,7 +739,9 @@ def check_display(memory, question, parts, facts, turn, *, task=None):
             key = fact.get("refs", {}).get("scope_ref")
             if not key:
                 if fact.get("coverage") and (
-                    memory.get("pending_selection") or _SAME.search(without_titles(question))
+                    memory.get("pending_selection")
+                    or _SAME.search(without_titles(question))
+                    or (_fact_requirement(task, fact) or {}).get("window_change")
                 ):
                     raise Gap("Не удалось подтвердить календарь отбора", "ambiguous")
                 continue

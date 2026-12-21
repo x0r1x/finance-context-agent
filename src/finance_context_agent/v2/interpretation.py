@@ -297,6 +297,10 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False, 
     )
     if not measure:
         required.update(("open", *m.span()) for m in unknown)
+    # signed_operations has already separated a rejected proposal from
+    # a positive replacement. An unresolved negation cannot inherit one.
+    if prior and not ops and request.NEGATION.search(visible):
+        raise Gap("Уточните, какие условия сохранить", "ambiguous")
     if prior and not (ops or unresolved or unknown or request._DISPLAY.search(visible)):
         previous = prior.get("operation")
         if previous in {"min", "max"}:
@@ -381,8 +385,6 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False, 
         if proposal:
             raise
         unresolved.append("selection")
-    if prior and request.NEGATION.search(visible):
-        raise Gap("Уточните, какие условия сохранить", "ambiguous")
     repeated_rule = prior and _REPEAT.search(visible) and any(c.get("position") for c in conditions)
     if repeated_rule and request.SAME_WINDOW.search(visible):
         raise Gap("Уточните, повторить правило на новом ряду или взять прежние годы", "ambiguous")

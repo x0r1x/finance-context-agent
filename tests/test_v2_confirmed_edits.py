@@ -6,6 +6,8 @@ import pytest
 
 from finance_context_agent.clients.registry import MemoryBookRegistry
 from finance_context_agent.v2 import task
+from finance_context_agent.v2.continuation import check_display
+from finance_context_agent.v2.runtime import Finish
 from finance_context_agent.v2.tools.coverage import source_ref
 from finance_context_agent.v2.tools.data import execute_data
 from tests.test_v2_admission import state
@@ -328,6 +330,46 @@ async def test_unknown_new_measure_cannot_be_silently_replaced_by_the_old_row(wi
     steps = [compute(wire, "min", saved=True), finish(wire, [])]
     answer = await send(application(parser, Gateway(steps), saver, wire), question, "other")
     assert not answer["satisfactory"] and not answer["citations"]
+
+
+@pytest.mark.parametrize(
+    "wire,question",
+    [
+        ("native", "Максимум не нужен, найди минимум за те же годы."),
+        ("json", "Maximum is not needed, find the minimum for the same years."),
+    ],
+)
+async def test_rejecting_an_operation_does_not_negate_the_confirmed_window(wire, question):
+    parser, saver = await narrowed(wire, question.isascii())
+    results = []
+    steps = [compute(wire, "min", saved=True), finish(wire, results)]
+    answer = await send(application(parser, Gateway(steps), saver, wire), question, "minimum")
+    assert answer["satisfactory"], (answer, results)
+    assert {c["period_id"] for c in answer["citations"]} == set(KEPT)
+    assert results[-1]["data"]["value"] == "6000"
+
+
+@pytest.mark.parametrize(
+    "wire,question",
+    [
+        ("native", "Не ищи минимум за те же годы."),
+        ("json", "Do not find the minimum for the same years."),
+    ],
+)
+async def test_negated_operation_cannot_inherit_previous_minimum(wire, question):
+    parser, saver = await narrowed(wire, question.isascii())
+    steps = [compute(wire, "min", saved=True), finish(wire, [])]
+    answer = await send(application(parser, Gateway(steps), saver, wire), question, "negated")
+    assert not answer["satisfactory"] and not answer["citations"]
+
+
+def test_new_subject_requires_proof_of_the_inherited_calendar():
+    question = "А теперь по EBITDA."
+    parts = Finish(parts=[dict(quote=question, refs=["read"])])
+    facts = {"read": {"part": 1, "coverage": {"required": KEPT}}}
+    assignment = {"requirements": [{"part": 1, "window_change": "points"}]}
+    with pytest.raises(ValueError, match="календарь"):
+        check_display({}, question, parts, facts, "new", task=assignment)
 
 
 @pytest.mark.parametrize(
