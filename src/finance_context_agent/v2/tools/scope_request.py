@@ -337,6 +337,11 @@ _CLAUSE_BREAK = re.compile(r"[,!?;]|\.(?!\w)|\b(?:а|but)\b")
 _JOIN = re.compile(r"\b(?:и|and)\b")
 _SERIES_BREAK = re.compile(rf",|{_JOIN.pattern}")
 _WHOLE_SET = re.compile(r"\b(?:всего|всех)\b")
+_PERIOD_CHOICE = re.compile(
+    r"\b(?:когда|где|(?:в|за) как(?:ой|ом|ие) (?:год[уы]?|период\w*|квартал\w*|месяц\w*)|"
+    r"(?:год|период|квартал|месяц),?\s+в котором|"
+    r"when|(?:in )?which (?:year|period|quarter|month)s?(?!\s+to\b))\b"
+)
 _LEFT = re.compile(r"\b(?:уменьшаем\w*|minuend)\b")
 _RIGHT = re.compile(r"\b(?:вычитаем\w*|subtrahend)\b")
 _LEVEL = re.compile(
@@ -357,16 +362,18 @@ class Mention(NamedTuple):
     subject_start: int | None = None
 
 
-def _comparative_extrema(text):
+def _comparative_extrema(text, left, right, quantifiers):
     """A strict comparison to the whole set orders levels, not changes or thresholds."""
-    for quantifier in _WHOLE_SET.finditer(text):
-        span = _operator_span(text[: quantifier.start()])
+    for quantifier in quantifiers:
+        if not left <= quantifier.start() < right:
+            continue
+        span = _operator_span(text[left : quantifier.start()])
         if not span or span[1] not in {"lt", "gt"}:
             continue
         start, direction = span
         # Only a state or a bare subject can order the published values.
         # An intervening predicate may instead order changes or deviations.
-        head = text[:start].rstrip()
+        head = text[left : left + start].rstrip()
         if (
             head
             and not _LEVEL.search(head)
@@ -375,64 +382,72 @@ def _comparative_extrema(text):
             continue
         # A following noun or amount is an operand ("ниже всех затрат").
         # Only the end of the phrase or a calendar can close the comparison.
-        tail = text[quantifier.end() :].lstrip()
+        tail = text[quantifier.end() : right].lstrip()
         if tail and tail[0] not in ".,;!?" and not _JOIN.match(tail):
             window = re.sub(r"^(?:за|с|в|по|среди|из)\s+", "", tail)
-            if not (re.match(_PERIOD, window) or _ALL.match(window) or SAME_WINDOW.match(window)):
+            if not (
+                re.match(_PERIOD, window)
+                or _ALL.match(window)
+                or SAME_WINDOW.match(window)
+                or _PERIOD_CHOICE.fullmatch(tail.strip(" ,.?!"))
+            ):
                 continue
-        if _CHANGE_VERB.search(text) or re.search(r"\bна\s+[+-]?(?!\d{4}\b)\d|\d\s*%", text):
-            continue
         yield Mention(
-            "min" if direction == "lt" else "max", start, quantifier.end(), subject_start=0
+            "min" if direction == "lt" else "max",
+            left + start,
+            quantifier.end(),
+            subject_start=left,
         )
 
 
-def _statement_spans(text):
-    mentions = [Mention(op, *m.span()) for op, p in _OP.items() for m in p.finditer(text)]
-    if not any(m.operation == "pct_change" for m in mentions):
-        mentions.extend(Mention("sub", *m.span()) for m in _DIFFERENCE.finditer(text))
-    mentions.extend(_comparative_extrema(text))
-    for m in re.finditer(r"\b(?:экстремум(?:ы|ов|ам|ами|ах)|extrema)\b", text):
-        mentions.extend(Mention(op, *m.span()) for op in ("min", "max"))
-    if not mentions:
-        # Auxiliary "did" is never a request for a monetary change.
-        if money_request(text, scoped=True) and len(re.findall(_PERIOD, text)) == 2:
-            mentions.extend(
-                Mention("sub", *m.span())
-                for m in _CHANGE_VERB.finditer(text)
-                if m[0] not in {"did", "how did"}
-            )
-        left, right = _LEFT.search(text), _RIGHT.search(text)
-        if left and right:
-            mentions.append(
-                Mention("sub", min(left.start(), right.start()), max(left.end(), right.end()))
-            )
-    return mentions
-
-
 def operation_spans(text):
-    """A different sentence cannot supply a monetary unit or suppress an implied goal."""
+    """Resolve implied actions within their own clause, before any planner split."""
     masked = _MONEY_OUTPUT.sub(lambda m: m[0].replace(".", " "), text)
     result = []
     for sentence in re.finditer(r"[^.!?;]+", masked):
-        # A comma or conjunction can also separate two dated calculations,
-        # but must not split the two operands of a single comparison.
         start, end = sentence.span()
-        dates = [m.start() for m in re.compile(_PERIOD).finditer(text, start, end)]
-        cuts = []
-        for link in _SERIES_BREAK.finditer(text, start, end):
-            if len(dates) >= 4 and dates[1] < link.start() < dates[-2]:
-                cuts.append(link.end())
-                dates = [d for d in dates if d > link.start()]
+        explicit = [
+            Mention(op, *m.span()) for op, p in _OP.items() for m in p.finditer(text, start, end)
+        ]
+        for m in re.compile(r"\b(?:экстремум(?:ы|ов|ам|ами|ах)|extrema)\b").finditer(
+            text, start, end
+        ):
+            explicit.extend(Mention(op, *m.span()) for op in ("min", "max"))
+        changes = list(_CHANGE_VERB.finditer(text, start, end))
+        differences = list(_DIFFERENCE.finditer(text, start, end))
+        quantifiers = list(_WHOLE_SET.finditer(text, start, end))
+        # Split only between action markers. A link between dates can join
+        # the operands of a single percentage difference.
+        anchors = sorted(
+            [(m.start, m.end) for m in explicit]
+            + [m.span() for m in changes + differences + quantifiers]
+            + [m.span() for m in _DISPLAY.finditer(text, start, end)]
+        )
+        cuts = [
+            link.end()
+            for (_, a), (b, _) in pairwise(anchors)
+            for link in _SERIES_BREAK.finditer(text, a, b)
+            if not re.match(rf"\s*{_PERIOD}", text[link.end() : b])
+        ]
         for left, right in pairwise([start, *cuts, end]):
-            result.extend(
-                m._replace(
-                    start=left + m.start,
-                    end=left + m.end,
-                    subject_start=left if m.subject_start is not None else None,
+            local = [m for m in explicit if left <= m.start < right]
+            if not any(m.operation == "pct_change" for m in local):
+                local.extend(
+                    Mention("sub", *m.span()) for m in differences if left <= m.start() < right
                 )
-                for m in _statement_spans(text[left:right])
-            )
+            verbs = [m for m in changes if left <= m.start() < right]
+            clause = text[left:right]
+            if not verbs and not re.search(r"\bна\s+[+-]?(?!\d{4}\b)\d|\d\s*%", clause):
+                local.extend(_comparative_extrema(text, left, right, quantifiers))
+            if not local:
+                if money_request(clause, scoped=True) and len(re.findall(_PERIOD, clause)) == 2:
+                    local.extend(
+                        Mention("sub", *m.span()) for m in verbs if m[0] not in {"did", "how did"}
+                    )
+                a, b = _LEFT.search(text, left, right), _RIGHT.search(text, left, right)
+                if a and b:
+                    local.append(Mention("sub", min(a.start(), b.start()), max(a.end(), b.end())))
+            result.extend(local)
     return result
 
 

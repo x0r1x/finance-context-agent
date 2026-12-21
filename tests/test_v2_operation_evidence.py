@@ -71,6 +71,7 @@ def test_unknown_threshold_is_neither_a_calculation_nor_an_unconditional_display
     "question,goals",
     [
         ("Выручка за 2023–2027 была самой низкой в каком году?", ["min"]),
+        ("Revenue за 2023–2027 годы была меньше всего в каком году?", ["min"]),
         ("Максимум выручки в каком году был?", ["max"]),
         ("За 2023–2027 годы найди минимум показателя. В каком году он достигнут?", ["min"]),
         (
@@ -106,6 +107,8 @@ def test_a_place_in_the_book_does_not_imply_a_period_selection():
         "Назови год, в котором выручка была на нижней отметке за 2023–2027.",
         "В каком году Revenue была самой низкой и на верхней отметке за 2023–2027?",
         "В каком году выручка была самой низкой, а на верхней отметке за 2023–2027?",
+        "Найди минимум выручки за 2023–2027. А в каком году она была на верхней отметке?",
+        "Найди минимум выручки за 2023–2027. В каком году она была на верхней отметке?",
     ],
 )
 def test_single_point_cannot_discharge_an_independent_question(question):
@@ -152,6 +155,19 @@ def test_a_part_cannot_detach_the_modifier_of_the_compared_measure():
 
 
 @pytest.mark.parametrize(
+    "name,base",
+    [("Снижение выручки", "Выручка"), ("Отклонение Revenue от плана", "Revenue")],
+)
+def test_a_pronoun_does_not_discard_the_named_subject(name, base):
+    q = f"{name} за {WINDOW}. В каком году оно было больше всего?"
+    req = interpret(q, None)
+    assert req["operations"] == ["max"]
+    with pytest.raises(Gap, match="полную подпись"):
+        check_evidence(req, [{"label": base}])
+    check_evidence(req, [{"label": name}])
+
+
+@pytest.mark.parametrize(
     "question,rule",
     [
         (
@@ -188,6 +204,61 @@ def test_two_reductions_can_share_a_range_and_an_exclusion(q):
     req = interpret(q, None)
     assert req["operations"] == ["max", "min"] and not req["unresolved"]
     assert [c["action"] for c in req["conditions"]] == ["keep", "exclude"]
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "За 2023–2027 найди минимум выручки. Для максимума исключи 2025.",
+        "Найди минимум выручки. Для максимума исключи 2025.",
+        "За 2023–2027 найди минимум выручки и максимум выручки без 2025.",
+        "За 2023–2027 найди максимум выручки. Минимум рассчитай без 2025.",
+    ],
+)
+def test_an_exclusion_local_to_one_reduction_cannot_be_inherited_by_another(q):
+    req = interpret(q, None)
+    assert "selection" in req["unresolved"]
+
+
+@pytest.mark.parametrize(
+    "q,goals",
+    [
+        ("Процентное изменение выручки с 2024 по 2025, разница прибыли.", ["pct_change", "sub"]),
+        ("Процентное изменение выручки и разница прибыли с 2024 по 2025.", ["pct_change", "sub"]),
+        (
+            "На сколько рублей выросла выручка с 2024 по 2025 и минимум прибыли за все годы?",
+            ["min", "sub"],
+        ),
+        ("Разница выручки за 2024 и 2025 в процентах.", ["pct_change"]),
+        (
+            "Как изменилась прибыль в рублях с 2024 по 2025 и покажи выручку за 2024 и 2025.",
+            ["sub"],
+        ),
+        ("Percentage difference in Revenue from 2024 to 2025.", ["pct_change"]),
+    ],
+)
+def test_an_action_boundary_is_independent_of_repeated_dates(q, goals):
+    assert interpret(q, None)["operations"] == goals
+
+
+@pytest.mark.parametrize(
+    "second,expected",
+    [
+        ("как изменилась прибыль в рублях с 2024 по 2025", ["sub"]),
+        ("покажи прибыль за 2024 и 2025", []),
+    ],
+)
+def test_a_horizon_reduction_does_not_change_a_second_parts_action(second, expected):
+    first = "Найди минимум выручки за все годы"
+    for a, b in [(first, second), (second, first)]:
+        quotes = [a, "и " + b]
+        ctx = context(Annual(), " ".join(quotes))
+        reqs = admit(ctx, ScopedFind(query="выручка", task=[dict(quote=q) for q in quotes]))[
+            "requirements"
+        ]
+        assert [r["operations"] for r in reqs] == (
+            [["min"], expected] if a == first else [expected, ["min"]]
+        )
 
 
 @pytest.mark.parametrize(
@@ -425,9 +496,12 @@ async def test_no_approval_for_the_opposite_or_a_whole_series(wire, proposed):
 @pytest.mark.parametrize(
     "goals,missing", [(["min", "max"], False), (["max"], False), (["min"], True)]
 )
-async def test_both_extrema_are_required_even_if_the_proposal_only_starts_one(wire, goals, missing):
-    phrase = "самой низкой, а в каком больше всего"
-    grounds = ("самой низкой", "больше всего") if len(goals) == 2 else (phrase,)
+@pytest.mark.parametrize("low,link", [("самой низкой", ", а в каком"), ("меньше всего", " и")])
+async def test_both_extrema_are_required_even_if_the_proposal_only_starts_one(
+    wire, goals, missing, low, link
+):
+    phrase = f"{low}{link} больше всего"
+    grounds = (low, "больше всего") if len(goals) == 2 else (phrase,)
     reply, task, parser = await exercise(
         wire, phrase, goals[0], goals, grounds=grounds, missing=missing
     )
