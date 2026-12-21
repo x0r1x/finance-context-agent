@@ -504,7 +504,7 @@ _UNBOUND_EXCLUSION = re.compile(
 )
 
 
-def selection_evidence(text):
+def selection_evidence(text, *, hints=False):
     """Attach the whole action to each mention, retaining the existing execution order."""
     spans, missed = [], False
     for start, p in _ordered_conditions(text, include_points=True):
@@ -529,7 +529,9 @@ def selection_evidence(text):
             start = prefix.start()
         if suffix:
             end = after + suffix.end()
-        if not p["action"]:
+        # A hint may describe an unresolved ordinal so that the agent can
+        # ask what to do with it. Admission still requires an action.
+        if not p["action"] and not hints:
             raise Gap("Уточните направление отбора", "ambiguous")
         if p["unit"] == "periods":
             if p.get("implicit") and _UNBOUND_EXCLUSION.search(head):
@@ -567,7 +569,7 @@ def parameters(question: str) -> dict:
     """Hints only. An ambiguous request must never break graph preparation."""
     try:
         visible, _ = split_restrictions(_ROW_TITLE.sub(" ", without_titles(question)))
-        spans, _ = selection_evidence(visible)
+        spans, _ = selection_evidence(visible, hints=True)
         # Expose the same handles admission will check, including later edits.
         # A bare date may be an operand, not an instruction to narrow the series.
         return condition_parameters(

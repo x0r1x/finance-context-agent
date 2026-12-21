@@ -168,7 +168,10 @@ async def test_lost_condition_is_unsafe_even_if_the_llm_understands_it(wire):
 
     def compute(messages):
         [saved] = focus(messages)["scopes"]
-        [window] = focus(messages)["parameters"]
+        params = focus(messages)["parameters"]
+        assert sorted(p["action"] for p in params.values()) == ["exclude", "keep"]
+        # The planner has both handles but deliberately omits the exclusion.
+        [window] = [k for k, p in params.items() if p["action"] == "keep"]
         args = {
             "scope": saved["scope_ref"],
             "expr": {"min": saved["series_ref"]},
