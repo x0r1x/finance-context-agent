@@ -173,16 +173,28 @@ def requests_series(question, *, duration=False):
 # A known concept can veto a different measure even when no matching row was
 # published. It cannot establish which of several sources is the right one.
 _CONCEPTS = (
-    r"выручк(?:а|и|у|е|ой|ою)|revenues?|sales|продаж[аи]?",
-    r"ebitda|ебитда",
-    r"прибыл(?:ь|и|ью)|profits?",
-    r"долг(?:а|у|ом|е)?|debt",
-    r"расход(?:ы|ов|ам|ами|ах)|expenses?",
-    r"капвложени[яй]|капзатрат[ыа]?|capex",
+    (r"выручк(?:а|и|у|е|ой|ою)", r"revenues?", r"sales", r"продаж[аи]?"),
+    (r"ebitda", r"ебитда"),
+    (r"прибыл(?:ь|и|ью)", r"profits?"),
+    (r"долг(?:а|у|ом|е)?", r"debt"),
+    (r"расход(?:ы|ов|ам|ами|ах)", r"expenses?"),
+    (r"капвложени[яй]", r"капзатрат[ыа]?", r"capex"),
 )
 _CONCEPT = re.compile(
-    r"\b(?:" + "|".join(f"(?P<c{i}>{pat})" for i, pat in enumerate(_CONCEPTS)) + r")\b"
+    r"\b(?:"
+    + "|".join(f"(?P<c{i}>{'|'.join(words)})" for i, words in enumerate(_CONCEPTS))
+    + r")\b"
 )
+
+
+def uses_synonym(text, noun):
+    """Distinguish a name substitution from an inflection of the same word."""
+    words = _CONCEPTS[noun.lastindex - 1]
+    form = next(p for p in words if re.fullmatch(p, noun[0]))
+    return any(
+        m.lastgroup == noun.lastgroup and not re.fullmatch(form, m[0])
+        for m in _CONCEPT.finditer(text)
+    )
 
 
 def _concepts(text):

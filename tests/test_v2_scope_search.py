@@ -253,6 +253,87 @@ async def test_alias_keeps_refs_strict():
     assert not answer["satisfactory"] and not answer["citations"]
 
 
+@pytest.mark.parametrize("mode", ["alias", "published", "omitted", "correction"])
+@pytest.mark.parametrize(
+    "query,allowed",
+    [
+        ("Покажи продажи за 2043 год", True),
+        ("Покажи розничные продажи за 2043 год", False),
+        ("Покажи продажи в розницу за 2043 год", False),
+        ("Покажи продажи за 2043 год в розницу", False),
+        ("Покажи продажи за 2043 год без субсидий", False),
+        ("Покажи продажи на экспорт за 2043 год", False),
+        ("Покажи рентабельность продаж за 2043 год", False),
+        ("Найди минимум себестоимости продаж за все годы", False),
+        ("Show sales in 2043", True),
+        ("Show retail sales in 2043", False),
+        ("Show sales in 2043 excluding taxes", False),
+        ("Minimum cost of sales for all years", False),
+        ("Show return on sales in 2043", False),
+    ],
+)
+async def test_alias_requires_the_whole_analyst_measure(mode, query, allowed):
+    english = query.isascii()
+    wire = "json" if english else "native"
+    q = query + (' from sheet "Запад".' if english else " на листе «Запад».")
+    alias = "Sales" if english else "Продажи"
+    parser = Regions()
+    parser.rows[1]["label_path"] = ["Опт"]
+    if english:
+        parser.rows.reverse()
+        parser.obs.reverse()
+    minimum = query.startswith(("Найди", "Minimum"))
+    lookup = dict(query=alias)
+    args = dict(rows=[WEST], periods=YEARS if minimum else ["2043"])
+    if mode == "correction":
+        lookup.update(query="Тарифы", task=[dict(quote=q, label="Тарифы")])
+        args["task"] = [dict(quote=q, label="Выручка")]
+    elif mode != "omitted":
+        lookup["task"] = [dict(quote=q, label=alias if mode == "alias" else "Выручка")]
+    done = finish(wire, [])
+
+    def calculate(messages):
+        read = previous(messages)
+        if not minimum or not read.get("fact_refs"):
+            return done(messages)
+        refs = read["data"]["rows"][0]["refs"]
+        calc = dict(scope=refs["scope_ref"], expr={"min": refs["series_ref"]})
+        return action(wire, "compute", calc, "min")
+
+    plan = [
+        action(wire, "find_rows", lookup, "find"),
+        action(wire, "read_table", args, "read"),
+        calculate,
+        done,
+        done,
+    ]
+    answer = await send(application(parser, Gateway(plan), MemorySaver(), wire), q, "measure")
+    assert answer["satisfactory"] == allowed, answer
+    if allowed:
+        [c] = answer["citations"]
+        assert (c["label"], c["cell"], c["value"]) == ("Выручка", "K18", "15")
+    else:
+        assert not answer["citations"] and not parser.lookups
+
+
+@pytest.mark.parametrize("measure", ["выручку нетто", "выручку от экспорта"])
+async def test_correction_cannot_reduce_full_title_to_a_shared_word(measure):
+    q = f"Покажи {measure} за 2043 год на листе «Запад»."
+    lookup = dict(query="Тарифы", task=[dict(quote=q, label="Тарифы")])
+    args = dict(rows=[WEST], periods=["2043"], task=[dict(quote=q, label="Выручка")])
+    results = []
+    plan = [
+        action("native", "find_rows", lookup, "find"),
+        action("native", "read_table", args, "read"),
+        finish("native", results),
+    ]
+    answer = await send(
+        application(Regions(), Gateway(plan), MemorySaver(), "native"), q, "correct"
+    )
+    assert not answer["satisfactory"] and not answer["citations"]
+    assert results[0]["code"] == "task_changed_during_turn"
+
+
 @pytest.mark.parametrize("wire", ["native", "json"])
 @pytest.mark.parametrize("bans", [False, True])
 async def test_new_lookup_after_unconfirmed_read_preserves_bans_and_section(wire, bans):
