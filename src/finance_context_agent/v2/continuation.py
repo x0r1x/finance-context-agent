@@ -198,7 +198,10 @@ def _points(data, scope):
         begin, end = entry["start_date"], entry["end_date"]
         # Without dates only a verified annual calendar can bridge different axes.
         comparable = begin and end or entry.get("ordinal_year") is not None
-        period = (source["period_id"], begin, end, None if comparable else series["axis_id"])
+        # The same published year may use a year or its ISO closing date.
+        # Retain both boundaries so a quarter ending in December cannot match.
+        period_id = annual_key(source["period_id"], entry) or source["period_id"]
+        period = (period_id, begin, end, None if comparable else series["axis_id"])
         points[ref] = (
             period,
             entry["phase"],
@@ -211,16 +214,82 @@ def _points(data, scope):
     return points
 
 
+def inherited_window_source(memory, question):
+    """Only one confirmed, still valid scope can supply a continuation's source."""
+    active = memory.get("scope_focus", [])
+    if len(active) != 1 or memory.get("pending_selection") or memory.get("requested_window"):
+        return None
+    ref = active[0]["scope_ref"]
+    text = without_titles(question)
+    try:
+        if _restore(text):
+            if not all_years(question):
+                return None
+        elif not SAME_WINDOW.search(text) or _DATE.search(text):
+            return None
+        row = _basis(memory, ref)
+        data = memory["data_v2"]
+        return row if _points(data, data["scopes"][ref]) else None
+    except Gap:
+        return None
+
+
 def _full_series(series, proposed):
     if set(proposed["selected"]) != set(series.get("published", [])):
         raise Gap("Уточните период или прочитайте весь ряд нового показателя", "ambiguous")
     return proposed
 
 
+_RESULT_HEAD = re.compile(
+    r"\b(?:год(?:а|ы|ах|ов)?|лет|период\w*|пик(?:и|ов)?|years?|periods?|peaks?)\s+$"
+)
+_EXTREME_VALUE = re.compile(
+    r"(?:(?:одинаков|равн)\w* )?(?:максимальн|минимальн|наибольш|наименьш)\w* "
+    r"(?:суммой|значением|результатом)|"
+    r"(?:the )?(?:(?:same|equal|tied) )?(?:maximum|minimum|highest|lowest) (?:value|amount|result)"
+)
+
+
+def _modifier_body(marker):
+    clause = marker.string[marker.end() :].strip(" .?!")
+    if tail := _SAME.search(clause):
+        clause = re.sub(
+            r"\s+(?:за|на|для|по|for|on|in|over)(?: the)?$", "", clause[: tail.start()].strip()
+        )
+    return clause
+
+
+def _result_modifier(marker, label):
+    """A preposition can govern a calculation or describe its winning periods."""
+    before = marker.string[: marker.start()]
+    after = marker.string[marker.end() :].strip(" .?!")
+    if tail := SAME_WINDOW.search(after):
+        if tail.end() != len(after):
+            return False
+        after = _modifier_body(marker)
+    if marker[0].strip() == "со" and after in {"знаком", "знаком плюс"}:
+        return True
+    if marker[0].strip() == "с" and re.search(r"\bчто\s+$", before):
+        # Only skip the preposition governing the operation itself. A later
+        # qualifier still applies to the row, e.g. «с минимумом цены без НДС».
+        op = re.fullmatch(r"(?:минимумом|максимумом)(?: (.+))?", after)
+        if not op:
+            return False
+        subject = op[1]
+        return not subject or named_subject(subject, label) and named_subject(label, subject)
+    return bool(
+        marker[0].strip() in {"с", "со", "with"}
+        and _RESULT_HEAD.search(before)
+        and _EXTREME_VALUE.fullmatch(after)
+    )
+
+
 def _variant(text, previous, label, *, from_question=False):
     """Bind an elliptical inclusion/exclusion to the base of the earlier measure."""
     clauses = [
-        m for m in _MODIFIER.finditer(selection_subject(text)) if not _DATE.match(m.string, m.end())
+        m
+        for m in _MODIFIER.finditer(selection_subject(text))
+        if not _DATE.match(m.string, m.end()) and not _result_modifier(m, label)
     ]
     if not clauses:
         return False
@@ -233,12 +302,7 @@ def _variant(text, previous, label, *, from_question=False):
         raise Gap("Уточните, какой вариант показателя нужен", "ambiguous")
     base = current[: marker.start()].strip()
     component = current[marker.end() :].strip()
-    clause = request.string[request.end() :].strip(" .?!")
-    tail = _SAME.search(clause)
-    if tail:
-        clause = re.sub(
-            r"\s+(?:за|на|для|по|for|on|in|over)(?: the)?$", "", clause[: tail.start()].strip()
-        )
+    clause = _modifier_body(request)
 
     # The request may be in English while the workbook labels are in Russian.
     def term(value):
@@ -328,8 +392,25 @@ def _target(memory, proposed, question, *, final, turn=None):
     base = active[0]["scope_ref"]
     original = _basis(memory, base, restore=restore)
     switched = (row["row_key"], row["sheet"]) != (original["row_key"], original["sheet"])
-    sheet_change = names_sheet(question, row["sheet"]) and row["label"] == original["label"]
-    variant = same and _variant(text, original["label"], row["label"])
+    explicit_sheet = names_sheet(question, row["sheet"])
+    if (
+        row["sheet"] != original["sheet"]
+        and not explicit_sheet
+        and inherited_window_source(memory, question)
+    ):
+        raise Gap("Подтвердите смену листа для нового показателя", "ambiguous")
+    sheet_change = explicit_sheet and row["label"] == original["label"]
+    # Even an elliptical «А максимум?» can carry a component qualifier.
+    # Dates and filters have their own handling in the selection contract.
+    implicit = (
+        not switched
+        and not restore
+        and not _DATE.search(text)
+        and _MODIFIER.search(text)
+        and not parameters(text)
+        and operations(text) & {"min", "max"}
+    )
+    variant = (same or implicit) and _variant(text, original["label"], row["label"])
     if switched and not (named or sheet_change or variant):
         raise Gap("Подтвердите смену показателя или листа", "ambiguous")
     if (
@@ -387,10 +468,45 @@ def _target(memory, proposed, question, *, final, turn=None):
     return proposed if switched else target
 
 
-def check_continuation(memory, proposed, question):
+def check_continuation(memory, proposed, question, *, turn=None):
     scope = memory.get("data_v2", {}).get("scopes", {}).get(proposed)
     if scope:
-        _target(memory, scope, question, final=False)
+        _target(memory, scope, question, final=False, turn=turn)
+
+
+def _transferred_points(memory, question, task):
+    """Locate one fresh read of the new row over exactly the confirmed periods."""
+    source = inherited_window_source(memory, question)
+    if not source:
+        return set(), set()
+    data, reads = memory["data_v2"], task["reads"]
+    matches = set()
+    for ref, series in data["series"].items():
+        read = series["coverage"]
+        if (
+            read not in reads
+            or read.get("unavailable")
+            or (read["row_key"], read["sheet"]) == (source["row_key"], source["sheet"])
+            or not named_subject(question, read["label"])
+        ):
+            continue
+        proposed = {"series_ref": ref, "selected": series["window"]}
+        try:
+            if _target(memory, proposed, question, final=True, turn=task["turn"]):
+                matches.add(frozenset(_points(data, proposed)))
+        except Gap:
+            continue
+    if len(matches) != 1:
+        return set(), set()
+    selected = matches.pop()
+    # A wider page counts as exploration only if it includes every exact
+    # observation. Unknown periods and other sources remain obligations.
+    excluded = set()
+    for read in reads:
+        page = set(read.get("bound", {}).values())
+        if selected < page:
+            excluded.update(page - selected)
+    return selected, excluded
 
 
 def reconcile_reads(memory, question, task):
@@ -417,18 +533,18 @@ def reconcile_reads(memory, question, task):
         return task
     calendar = data["series"][scope["series_ref"]]["calendar"]
     selected = {calendar[k]["ref"] for k in scope["selected"]}
-    if (
-        not selected
-        or None in selected
-        or not any(
-            not read.get("unavailable") and set(read.get("bound", {}).values()) == selected
-            for read in reads
-        )
-    ):
-        return task
     # Only waive an obligation with the same bound observation, never an
     # unread key, another subject or a period supplied by the user's task.
     excluded = {calendar[k]["ref"] for k in scope["excluded"]} - {None}
+    if not selected or None in selected:
+        return task
+    if not any(
+        not read.get("unavailable") and set(read.get("bound", {}).values()) == selected
+        for read in reads
+    ):
+        selected, excluded = _transferred_points(memory, question, task)
+        if not selected or not excluded:
+            return task
     updated, operands = [], {}
     for read in reads:
         required = [
