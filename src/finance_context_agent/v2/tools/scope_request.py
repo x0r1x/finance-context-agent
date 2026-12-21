@@ -2,10 +2,11 @@
 
 import re
 from itertools import pairwise
+from typing import NamedTuple
 
 from .data_contract import Gap, norm
 from .period_scope import matches_period, split_restrictions
-from .question_scope import _MODIFIER, _PERIOD, without_titles
+from .question_scope import _MODIFIER, _PERIOD, _operator_span, without_titles
 
 _PHASE = r"прогноз\w*|факт(?:ическ\w*|а)?|forecast|actual"
 _FULL_HORIZON = r"(?:(?:весь|полный) горизонт|горизонт (?:целиком|полностью))"
@@ -164,21 +165,29 @@ def requests_matches(clause):
     return bool(re.search(r"совпадения|совпавшие|matching|matches|tied|ties", text))
 
 
-def requests_series(question, *, duration=False):
+def requests_series(question, *, duration=False, mentions=None):
     """An explicit display is a second deliverable. 'Across the series' is a scope."""
-    text = without_titles(question)
-    for sentence in re.split(r"[.!?;]", text):
-        if requests_matches(sentence):
+    text = question
+    if mentions is None:
+        text, _ = split_restrictions(without_titles(question))
+        mentions = signed_mentions(text, operation_spans(text))
+    for sentence in re.finditer(r"[^.!?;]+", text):
+        if requests_matches(sentence[0]):
             continue
-        for clause in re.split(r",|\b(?:и|and)\b", sentence):
+        cuts = [
+            sentence.start(),
+            *(m.end() for m in _SERIES_BREAK.finditer(text, *sentence.span())),
+            sentence.end(),
+        ]
+        for start, end in pairwise(cuts):
             if (
-                _DISPLAY.search(clause)
+                _DISPLAY.search(text, start, end)
                 and (
                     duration
-                    or requests_horizon(clause)
-                    or len(set(re.findall(_PERIOD, sentence))) > 1
+                    or requests_horizon(text[start:end])
+                    or len(set(re.findall(_PERIOD, sentence[0]))) > 1
                 )
-                and not operations(clause)
+                and not any(start <= m.start < end for m in mentions)
             ):
                 return True
     for hit in _SERIES.finditer(text):
@@ -319,44 +328,103 @@ _BASE = re.compile(
 NEGATION = re.compile(r"\b(?:не|not|don['’]t|never)\b(?!\s+(?:округл\w*|round\w*)\b)")
 _CLAUSE_BREAK = re.compile(r"[,!?;]|\.(?!\w)|\b(?:а|but)\b")
 _JOIN = re.compile(r"\b(?:и|and)\b")
+_SERIES_BREAK = re.compile(rf",|{_JOIN.pattern}")
+_WHOLE_SET = re.compile(r"\b(?:всего|всех)\b")
+_LEVEL = re.compile(
+    r"\b(?:был[аои]?|будет|будут|когда|где|в каком(?: году)?|значение|показатель|она?|оно)\s*$"
+)
+_CHANGE_VERB = re.compile(
+    r"\b(?:изменени[еяю]|измени(?:л[аои]?|т)(?:ся|сь)|вырос(?:л[аои])?|"
+    r"снизил[аои]?сь|снизился|упал[аои]?|(?:how )?did|changed?|grow|grew|fall|fell|"
+    r"increased?|decreased?)\b"
+)
 
 
-def signed_operations(text, mentions, *, distinct=False):
-    """Assign polarity to a whole clause before checking its actions for repeats."""
+class Mention(NamedTuple):
+    operation: str
+    start: int
+    end: int
+    negation: tuple[int, int] | None = None
+
+
+def _comparative_extrema(text):
+    """A strict comparison to the whole set orders levels, not changes or thresholds."""
+    for quantifier in _WHOLE_SET.finditer(text):
+        span = _operator_span(text[: quantifier.start()])
+        if not span or span[1] not in {"lt", "gt"}:
+            continue
+        start, direction = span
+        # Only a state or a bare subject can order the published values.
+        # An intervening predicate may instead order changes or deviations.
+        head = text[:start].rstrip()
+        if (
+            head
+            and not _LEVEL.search(head)
+            and not any(m.end() == len(head) for m in _CONCEPT.finditer(head))
+        ):
+            continue
+        # A following noun or amount is an operand ("ниже всех затрат").
+        # Only the end of the phrase or a calendar can close the comparison.
+        tail = text[quantifier.end() :].lstrip()
+        if tail and tail[0] not in ".,;!?" and not _JOIN.match(tail):
+            window = re.sub(r"^(?:за|с|в|по|среди|из)\s+", "", tail)
+            if not (re.match(_PERIOD, window) or _ALL.match(window) or SAME_WINDOW.match(window)):
+                continue
+        if _CHANGE_VERB.search(text) or re.search(r"\bна\s+[+-]?(?!\d{4}\b)\d|\d\s*%", text):
+            continue
+        yield Mention("min" if direction == "lt" else "max", start, quantifier.end())
+
+
+def operation_spans(text):
+    """Offsets are relative to the same normalized, masked text as the calendar."""
+    mentions = [Mention(op, *m.span()) for op, p in _OP.items() for m in p.finditer(text)]
+    if not any(m.operation == "pct_change" for m in mentions):
+        mentions.extend(Mention("sub", *m.span()) for m in _DIFFERENCE.finditer(text))
+    mentions.extend(_comparative_extrema(text))
+    return mentions
+
+
+def signed_mentions(text, mentions):
+    """Bind polarity before looking at a quote, which may omit the negation."""
     if not mentions:
-        return set()
-    found, negative = set(), set()
-    last = {}
+        return []
+    result = []
     boundaries = [0, *(m.end() for m in _CLAUSE_BREAK.finditer(text)), len(text)]
     for start, stop in pairwise(boundaries):
-        local = [(op, m) for op, m in mentions if start <= m.start() < stop]
+        local = [m for m in mentions if start <= m.start < stop]
         negated = NEGATION.search(text, start, stop)
         if negated and not local:
             raise Gap("Уточните действие при отрицании", "ambiguous")
-        for op, match in local:
-            if negated or re.search(r"\b(?:вместо|rather than)\s+$", text[start : match.start()]):
-                negative.add(op)
-                continue
-            if (
-                distinct
-                and op in last
-                and (last[op] < start or _JOIN.search(text, last[op], match.start()))
-            ):
-                raise Gap("Укажите отдельную часть ответа для каждого расчёта", "ambiguous")
-            last[op] = match.end()
-            found.add(op)
+        for m in local:
+            sign = negated or re.search(r"\b(?:вместо|rather than)\s+$", text[: m.start])
+            result.append(m._replace(negation=sign.span() if sign else None))
+    found = {m.operation for m in result if not m.negation}
+    negative = {m.operation for m in result if m.negation}
     if negative and (not found or negative & found):
         raise Gap("Уточните требуемую операцию", "ambiguous")
-    return found
+    return sorted(result, key=lambda m: m.start)
+
+
+def distinct_requests(text, mentions):
+    last = {}
+    for m in mentions:
+        if m.negation:
+            continue
+        if m.operation in last and any(
+            p.search(text, last[m.operation], m.start) for p in (_CLAUSE_BREAK, _JOIN)
+        ):
+            return False
+        last[m.operation] = m.end
+    return True
 
 
 def operations(question, *, distinct=False):
     """Only explicit operations are binding. 'Change' alone leaves its unit open."""
     text, _ = split_restrictions(without_titles(question))
-    mentions = [(op, m) for op, pattern in _OP.items() for m in pattern.finditer(text)]
-    if not any(op == "pct_change" for op, _ in mentions):
-        mentions.extend(("sub", m) for m in _DIFFERENCE.finditer(text))
-    return signed_operations(text, mentions, distinct=distinct)
+    mentions = signed_mentions(text, operation_spans(text))
+    if distinct and not distinct_requests(text, mentions):
+        raise Gap("Укажите отдельную часть ответа для каждого расчёта", "ambiguous")
+    return {m.operation for m in mentions if not m.negation}
 
 
 def check_distinct_requests(question):
@@ -364,12 +432,12 @@ def check_distinct_requests(question):
     operations(question, distinct=True)
 
 
-def operand_periods(question, op):
+def operand_periods(question, op, *, explicit=False):
     """Resolve the two lexical roles before looking at any retrieved cells."""
     text = without_titles(question)
     periods = list(re.finditer(_PERIOD, text))
     if not periods:
-        if op in operations(question):
+        if explicit or op in operations(question):
             raise Gap("Уточните периоды и порядок входов", "ambiguous")
         return []
     if len(periods) != 2:

@@ -72,9 +72,26 @@ def paused_task(ctx, slot, state):
 
 def scoped_question(ctx, slot, state):
     """Only the slot comes from clarify. A lookup supplies names, never facts or counts."""
+    requirements = ctx.task.get("requirements", [])
+    if slot in {"method", "other"}:
+        for req in requirements:
+            if req.get("open_criteria"):
+                target = f" в части {req['part']}" if len(requirements) > 1 else ""
+                if req["operations"]:
+                    return f"По какому ещё условию выбрать период{target}?", []
+                return (
+                    f"По какому условию выбрать период{target} — "
+                    "нужен минимум, максимум или другой критерий?",
+                    [],
+                )
     if slot == "method":
         try:
-            if operations(ctx.question) == {"pct_change"}:
+            requested = (
+                {op for r in requirements for op in r["operations"]}
+                if requirements
+                else operations(ctx.question)
+            )
+            if requested == {"pct_change"}:
                 return "Какую базу использовать для расчёта процентного изменения?", []
         except Gap:
             pass  # Ambiguous operation. Ask about the method without assuming one.

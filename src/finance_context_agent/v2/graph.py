@@ -537,6 +537,16 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             return invalid(str(exc))
         if name == "finish":
             parts = Finish.model_validate(call["args"])
+            if (
+                mode(s) == "scope"
+                and any(r.get("open_criteria") for r in ctx.task.get("requirements", []))
+                and (
+                    not any(p.missing for p in parts.parts) or not any(p.refs for p in parts.parts)
+                )
+            ):
+                # Neither a whole series nor an approved guess can select a period.
+                # An independently proven part with an explicit gap may still be useful.
+                return resume_ask({"slot": "method"}, ctx)
             try:
                 render(parts, s["question"], s["facts"])
                 checked = check_answer(
