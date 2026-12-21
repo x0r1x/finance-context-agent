@@ -6,7 +6,14 @@ from typing import NamedTuple
 
 from .data_contract import Gap, norm
 from .period_scope import matches_period, split_restrictions
-from .question_scope import _MODIFIER, _PERIOD, _operator_span, without_titles
+from .question_scope import (
+    _MODIFIER,
+    _MONEY_OUTPUT,
+    _PERIOD,
+    _operator_span,
+    money_request,
+    without_titles,
+)
 
 _PHASE = r"прогноз\w*|факт(?:ическ\w*|а)?|forecast|actual"
 _FULL_HORIZON = r"(?:(?:весь|полный) горизонт|горизонт (?:целиком|полностью))"
@@ -330,6 +337,8 @@ _CLAUSE_BREAK = re.compile(r"[,!?;]|\.(?!\w)|\b(?:а|but)\b")
 _JOIN = re.compile(r"\b(?:и|and)\b")
 _SERIES_BREAK = re.compile(rf",|{_JOIN.pattern}")
 _WHOLE_SET = re.compile(r"\b(?:всего|всех)\b")
+_LEFT = re.compile(r"\b(?:уменьшаем\w*|minuend)\b")
+_RIGHT = re.compile(r"\b(?:вычитаем\w*|subtrahend)\b")
 _LEVEL = re.compile(
     r"\b(?:был[аои]?|будет|будут|когда|где|в каком(?: году)?|значение|показатель|она?|оно)\s*$"
 )
@@ -375,13 +384,37 @@ def _comparative_extrema(text):
         yield Mention("min" if direction == "lt" else "max", start, quantifier.end())
 
 
-def operation_spans(text):
-    """Offsets are relative to the same normalized, masked text as the calendar."""
+def _statement_spans(text):
     mentions = [Mention(op, *m.span()) for op, p in _OP.items() for m in p.finditer(text)]
     if not any(m.operation == "pct_change" for m in mentions):
         mentions.extend(Mention("sub", *m.span()) for m in _DIFFERENCE.finditer(text))
     mentions.extend(_comparative_extrema(text))
+    for m in re.finditer(r"\b(?:экстремум(?:ы|ов|ам|ами|ах)|extrema)\b", text):
+        mentions.extend(Mention(op, *m.span()) for op in ("min", "max"))
+    if not mentions:
+        # Auxiliary "did" is never a request for a monetary change.
+        if money_request(text, scoped=True) and len(re.findall(_PERIOD, text)) == 2:
+            mentions.extend(
+                Mention("sub", *m.span())
+                for m in _CHANGE_VERB.finditer(text)
+                if m[0] not in {"did", "how did"}
+            )
+        left, right = _LEFT.search(text), _RIGHT.search(text)
+        if left and right:
+            mentions.append(
+                Mention("sub", min(left.start(), right.start()), max(left.end(), right.end()))
+            )
     return mentions
+
+
+def operation_spans(text):
+    """A different sentence cannot supply a monetary unit or suppress an implied goal."""
+    masked = _MONEY_OUTPUT.sub(lambda m: m[0].replace(".", " "), text)
+    return [
+        Mention(m.operation, sentence.start() + m.start, sentence.start() + m.end)
+        for sentence in re.finditer(r"[^.!?;]+", masked)
+        for m in _statement_spans(text[sentence.start() : sentence.end()])
+    ]
 
 
 def signed_mentions(text, mentions):

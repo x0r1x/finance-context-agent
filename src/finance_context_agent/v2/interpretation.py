@@ -10,7 +10,7 @@ from .tools import question_scope as question
 from .tools import scope_request as request
 from .tools import scope_select as selection
 from .tools.data_contract import Args, Gap, ScopeRef, norm
-from .tools.scope_request import Mention
+from .tools.scope_request import _LEFT, _RIGHT, Mention
 from .tools.selection import _QUESTION, SOURCE_SLOTS
 
 
@@ -34,12 +34,10 @@ _OPEN = re.compile(
 )
 _BINARY = {"sub", "pct_change"}
 _PERIOD_CHOICE = re.compile(
-    r"\b(?:когда|где|в (?:каком|какие) (?:году|годы|период\w*|квартал\w*|месяц\w*)|"
+    r"\b(?:когда|где|(?:в|за) как(?:ой|ом|ие) (?:год[уы]?|период\w*|квартал\w*|месяц\w*)|"
     r"when|(?:in )?which (?:year|period|quarter|month)s?(?!\s+to\b))\b"
 )
 _ELLIPSIS = re.compile(r"\b(?:а|и) (?:в каком|где)\b")
-_LEFT = re.compile(r"\b(?:уменьшаем\w*|minuend)\b")
-_RIGHT = re.compile(r"\b(?:вычитаем\w*|subtrahend)\b")
 _INPUTS = re.compile(r"\b(?:операнд(?:ы|ов|ами)|вход(?:ы|ов|ами)|operands|inputs)\b")
 _EXCHANGE = re.compile(
     r"\b(?:swap|exchange|interchange|reverse|switch|переставь(?:те)?|разверни(?:те)?|"
@@ -119,28 +117,7 @@ def _exchanges_inputs(text):
 
 def _operation_mentions(visible):
     """Collect explicit and implied actions before assigning scope and polarity."""
-    mentions = request.operation_spans(visible)
-    for m in re.finditer(r"\b(?:экстремум(?:ы|ов|ам|ами|ах)|extrema)\b", visible):
-        mentions.extend(Mention(op, *m.span()) for op in ("min", "max"))
-    if not mentions:
-        # The subject parser also consumes the auxiliary "did". It is not a
-        # request for a difference, even next to a named currency and two dates.
-        if (
-            question.money_request(visible, scoped=True)
-            and len(re.findall(question._PERIOD, visible)) == 2
-        ):
-            mentions.extend(
-                Mention("sub", *m.span())
-                for m in request._CHANGE_VERB.finditer(visible)
-                if m[0] not in {"did", "how did"}
-            )
-        left = _LEFT.search(visible)
-        right = _RIGHT.search(visible)
-        if left and right:
-            mentions.append(
-                Mention("sub", min(left.start(), right.start()), max(left.end(), right.end()))
-            )
-    signed = request.signed_mentions(visible, mentions)
+    signed = request.signed_mentions(visible, request.operation_spans(visible))
     if any(m.operation in _BINARY and not m.negation for m in signed) and any(
         re.search(rf"(?<!\w)(?:{pattern})(?!\w)", visible) for pattern in question._OP.values()
     ):
@@ -167,6 +144,8 @@ def _open_criteria(visible, mentions):
         return []
     if (
         len(choices) == 1
+        and choices[0][0] in {"когда", "when"}
+        and visible[: choices[0].start()].rstrip().endswith(",")
         and len(re.findall(question._PERIOD, visible)) == 1
         and re.search(question._PERIOD, visible[: choices[0].start()])
         and (_QUESTION.search(visible) or request._DISPLAY.search(visible))

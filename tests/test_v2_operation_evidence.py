@@ -92,6 +92,56 @@ def test_a_place_in_the_book_does_not_imply_a_period_selection():
 
 
 @pytest.mark.parametrize(
+    "question",
+    [
+        "Какова выручка за 2024 и в каком году была на нижней отметке?",
+        "Покажи выручку за 2024. Когда она была на нижней отметке?",
+        "Show revenue for 2024. When did it bottom out?",
+        "За какой год выручка была на нижней отметке?",
+    ],
+)
+def test_single_point_cannot_discharge_an_independent_question(question):
+    req = interpret(question, None)
+    assert req["open_criteria"] and "operation" in req["unresolved"]
+
+
+@pytest.mark.parametrize(
+    "first,second,goal",
+    [
+        (
+            "На сколько тысяч рублей выросла выручка с 2023 по 2027?",
+            "Где минимум прибыли за 2023–2027 годы?",
+            "min",
+        ),
+        (
+            "На сколько тыс. рублей выросла выручка с 2023 по 2027?",
+            "Где максимум прибыли за 2023–2027 годы?",
+            "max",
+        ),
+        (
+            "Разница выручки с 2023 по 2027.",
+            "Темп роста долга в процентах с 2020 по 2023.",
+            "pct_change",
+        ),
+        (
+            "By how many dollars did revenue grow from 2023 to 2027?",
+            "Find the highest profit over all years.",
+            "max",
+        ),
+    ],
+)
+def test_explicit_goal_cannot_suppress_a_difference_in_another_part(first, second, goal):
+    for parts in ([first, second], [second, first]):
+        ctx = context(Annual(), " ".join(parts))
+        query = ScopedFind(query="Revenue", task=[dict(quote=q) for q in parts])
+        reqs = admit(ctx, query)["requirements"]
+        a, b = (reqs[parts.index(q)] for q in (first, second))
+        assert a["operations"] == ["sub"] and a["operands"] == ["2027", "2023"]
+        assert b["operations"] == [goal]
+        assert not a["unresolved"] and not b["unresolved"]
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "Покажи годовой ряд выручки за все годы.",
