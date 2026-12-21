@@ -2,6 +2,7 @@
 
 from .continuation import check_continuation
 from .interpretation import Interpretation, check_partition, interpret, names_published_measure
+from .part_revision import PeriodEdit, revise_period
 from .task import accept_task
 from .tools.data_contract import Args, Gap, Read, ReadTable, ScopedCompute, make_ref, norm
 from .tools.period_scope import matches_period
@@ -9,6 +10,7 @@ from .tools.period_scope import matches_period
 
 class Interpreted(Args):
     interpretation: Interpretation | None = None
+    edit: PeriodEdit | None = None
 
 
 def _check_base(ctx, ref):
@@ -61,6 +63,9 @@ def _share_point(requirements):
 def admit(ctx, action):
     """An action may propose a part. Only the server can issue its requirements."""
     question = getattr(ctx, "question", "")
+    edit = getattr(action, "edit", None)
+    if isinstance(edit, PeriodEdit):
+        return revise_period(ctx, action, edit)
     task = accept_task(
         getattr(ctx, "task", {}), getattr(action, "task", None), question, scoped=True
     )
@@ -213,7 +218,7 @@ def check_completion(task, parts, facts):
                 )
             ):
                 raise Gap("unproven_measure")
-            if req.get("proposal") and not proofs:
+            if (req.get("proposal") or task.get("parent")) and not proofs:
                 raise Gap("unverified_part")
             if set(req["operations"]) - supplied:
                 raise Gap("unverified_operation")

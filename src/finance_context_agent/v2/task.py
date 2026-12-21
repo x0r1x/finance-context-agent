@@ -437,6 +437,14 @@ def _check_sources(task, parts, facts):
                 if len(indices) != 1 or indices[0] not in range(1, len(accepted) + 1):
                     raise ValueError("unscoped_evidence")
                 req = accepted[indices[0] - 1]
+                correction = task.get("period_edit")
+                if correction and req["part"] == correction["part"]:
+                    if not all(
+                        same_source(correction["anchor"], c)
+                        and guard_observation(task["question"], c, requirement=req)
+                        for c in fact["citations"]
+                    ):
+                        raise ValueError("different_source_after_correction")
                 if fact.get("direct_read"):
                     _check_read(req, fact)
                 else:
@@ -634,7 +642,11 @@ def check_answer(task, parts, facts) -> dict:
             goal = goals[n - 1]
             if len(goals) > 1:
                 if task.get("parent") and norm(item.quote) == norm(task["question"]):
-                    seen = {facts[r].get("part") for r in item.refs}
+                    seen = {
+                        n
+                        for r in item.refs
+                        for n in facts[r].get("parts") or [facts[r].get("part")]
+                    }
                     if not item.missing and not all(i in seen for i in range(1, len(goals) + 1)):
                         raise ValueError("missing_resumed_part")
                 elif norm(item.quote) != norm(goal["quote"]) and not (

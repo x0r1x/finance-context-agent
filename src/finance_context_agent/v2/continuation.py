@@ -624,6 +624,10 @@ def check_display(memory, question, parts, facts, turn, *, task=None):
         direct = {}
         for ref in part.refs:
             fact = facts[ref]
+            # A proof reissued for an unchanged sibling already has a bound
+            # window. The latest correction addresses a different series.
+            if task and fact.get("retained_from") and fact["retained_from"] == task.get("parent"):
+                continue
             if fact.get("supporting_result") in part.refs:
                 continue
             key = fact.get("refs", {}).get("scope_ref")
@@ -650,6 +654,8 @@ def check_display(memory, question, parts, facts, turn, *, task=None):
 
 def confirmed_refs(memory, refs, question, *, task=None, fact=None):
     """An equivalent read must not erase the reversible parent of an earlier filter."""
+    if task and fact and fact.get("retained_from") and fact["retained_from"] == task.get("parent"):
+        return refs
     scope = memory["data_v2"]["scopes"][refs["scope_ref"]]
     req = _fact_requirement(task, fact)
     target = _target(memory, scope, question, final=True, requirement=req)

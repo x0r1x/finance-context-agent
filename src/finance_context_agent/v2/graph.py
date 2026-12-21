@@ -36,6 +36,12 @@ from finance_context_agent.v2.focus import (
     remember,
     saved_scopes,
 )
+from finance_context_agent.v2.part_revision import (
+    available_parts,
+    fact_hints,
+    remember_parts,
+    retained_facts,
+)
 from finance_context_agent.v2.pending import has_unfinished_analysis
 from finance_context_agent.v2.prompts import SCOPED, SELECTED_BOOK_SYSTEM, SYSTEM
 from finance_context_agent.v2.protocol import (
@@ -245,6 +251,14 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             "displayed_audits": mem.get("fas_v2", {}).get("displayed_views", []),
             "issued_references": mem.get("handles", []),
         }
+        carried = {}
+        if profile == "scope" and ctx.job_id and mem is ctx.state:
+            if task.get("reply"):
+                carried = retained_facts(task, mem, (s.get("facts") or {}).values())
+                if carried:
+                    focus["retained_facts"] = fact_hints(carried)
+            elif not task.get("parent") and (available := available_parts(ctx)):
+                focus["answered_parts"] = available
         if not ctx.job_id:
             focus["instructions"] = "Use list_books if the user refers to a workbook."
         system = SYSTEM
@@ -300,7 +314,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             "recovered_scope": {},
             "last_direct_cell": last_direct_cell(s, mem, ctx.job_id),
             "repairs": 0,
-            "facts": {},
+            "facts": carried,
             "seen": [],
             "call_ids": [],
             "transcript": messages,
@@ -595,6 +609,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             selected = [s["facts"][r] for p in parts.parts for r in p.refs]
             memory["main_series"] = main_series(memory, selected)
             if mode(s) == "scope":
+                remember_parts(memory, ctx.task, selected)
                 if pinned := pin_scopes(memory, selected, s["question"], task=ctx.task):
                     memory["scope_focus"] = pinned
                     memory.pop("pending_selection", None)
@@ -622,7 +637,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             ctx.job_id,
             ctx.state.get("fcb_etag"),
             name,
-            args.model_dump(exclude={"interpretation"}),
+            args.model_dump(exclude={"interpretation", "edit"}),
+            *([args.edit.model_dump()] if getattr(args, "edit", None) else []),
         )
         if key in s["seen"]:
             if deferred:
@@ -684,6 +700,22 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         base = {**s, "facts": {}} if swapped else s
         facts, public = result_fields(base, out, key, action=name)
         mem = dict(out.get("state", ctx.state))
+        if (
+            ctx.task.get("period_edit")
+            and out.get("state")
+            and out["status"] in {"ok", "partial"}
+            and not ctx.task.get("reissued")
+        ):
+            prior = mem.get("answered_parts", {}).get("record", {})
+            if prior.get("turn") == ctx.task["parent"]:
+                carried = retained_facts(ctx.task, mem, prior["proofs"])
+                if carried:
+                    # Only offer fresh handles after the adapter checked the publication.
+                    enriched = {**public, "retained_facts": fact_hints(carried)}
+                    if len(canonical(enriched)) <= 20000:
+                        public = enriched
+                        facts.update(carried)
+                        ctx.task = {**ctx.task, "reissued": True}
         if out["status"] in {"ok", "partial", "ambiguous"}:
             mem["handles"] = [
                 *mem.get("handles", [])[-5:],
