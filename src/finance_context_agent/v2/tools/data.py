@@ -43,7 +43,12 @@ from .question_scope import (
     without_titles,
 )
 from .row_search import probe_perimeter, rank_candidate, requested_perimeters
-from .scope_calendar import confirmed_window, display_selection, published_window
+from .scope_calendar import (
+    check_horizon_axis,
+    confirmed_window,
+    display_selection,
+    published_window,
+)
 from .scope_request import all_years, annual_values, check_measure
 from .scope_select import check_selection_intent, selection_source, selection_subject
 from .scoped_compute import ScopedCompute, calculate_scoped, save_scope
@@ -236,6 +241,7 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
                 await turn_rows(ctx, ident),
                 summary.get("sheets") or (),
                 initial=not confirmed_window(state, model.scope),
+                axes=axes,
             )
         elif isinstance(model, ComputeBatch):
             result = _calculate_batch(model, st, job, snap, question, task, catalog)
@@ -804,6 +810,9 @@ async def _read(
         published = published_window(expected, row_axes, observed, part["quote"])
         if not published:
             raise Gap("Не подтверждён полный календарь выбранного ряда", "ambiguous")
+        # published_window established one axis among the observed points.
+        axis_id = next(iter(observed.values()))["timeline"]["axis_id"]
+        check_horizon_axis(row, row_axes, axis_id, part["quote"])
         expected = published
     coverage = {
         "part": index,

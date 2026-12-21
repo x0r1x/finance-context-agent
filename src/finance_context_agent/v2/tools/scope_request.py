@@ -18,10 +18,32 @@ _ALL = re.compile(
 )
 
 
+_ANNUAL_SERIES = re.compile(r"\b(?:годов(?:ой|ого|ом) ряд[ае]?|(?:annual|yearly) series)\b")
+
+
+def annual_series(text):
+    return bool(_ANNUAL_SERIES.search(text))
+
+
 def all_years(question):
+    text = without_titles(question)
+    # A bare annual series has no page boundary. A dated or positional
+    # series still uses its own window, including when described as full.
+    if annual_series(text) and not re.search(
+        rf"{_PERIOD}|\b(?:лет|год[ауые]?|годах|years?|перв\w*|последн\w*|first|last)\b", text
+    ):
+        return True
     return any(
         _ALL.search(sentence) and not requests_matches(sentence)
-        for sentence in re.split(r"[.!?;]", without_titles(question))
+        for sentence in re.split(r"[.!?;]", text)
+    )
+
+
+def year_horizon(question):
+    """'Every year' requires annual points. 'Every period' need not be annual."""
+    return annual_values(question) or any(
+        re.search(r"\b(?:год\w*|лет|years?)\b", match[0])
+        for match in _ALL.finditer(without_titles(question))
     )
 
 
@@ -43,6 +65,18 @@ def annual_values(question):
 
 
 _SERIES = re.compile(r"\b(?:ряд|таблиц[ау]|по годам|series|table|year by year)\b")
+
+
+def horizon_description(key):
+    """Recognise an entire descriptor. A qualifier may itself name a restriction."""
+    text = norm(key)
+    return bool(
+        _ALL.fullmatch(text)
+        or _ANNUAL_SERIES.fullmatch(text)
+        or text in {"год", "годы", "годовой", "по годам", "year", "years", "annual", "yearly"}
+    )
+
+
 _DISPLAY = re.compile(
     r"\b(?:покажи\w*|выведи\w*|перечисли\w*|дай\w*|нуж[ен]\w*|представь\w*|show|display|list|give|return)\b"
 )

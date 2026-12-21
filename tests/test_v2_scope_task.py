@@ -175,3 +175,139 @@ async def test_old_lookup_hint_does_not_override_input_and_output_bans():
     result = await execute_data("read_table", args, ctx, scoped=True)
     assert result["status"] == "ambiguous"
     assert not result["facts"] and not ctx.parser.lookups
+
+
+@pytest.mark.parametrize("descriptor", ["год", "year", "annual", "по годам"])
+def test_only_unbound_descriptor_reads_are_obsolete(descriptor):
+    q = "Дай весь годовой ряд выручки с листа «Запад»."
+    goal = dict(quote=q, periods=[descriptor], **WEST)
+    read = dict(
+        part=1, expected=[descriptor], required=[descriptor], unavailable=[descriptor], bound={}
+    )
+    keep = [
+        dict(read, part=2),
+        dict(read, required=YEARS),
+        dict(read, bound={descriptor: "obs"}),
+        dict(read, expected=YEARS, required=YEARS, unavailable=YEARS),
+    ]
+    saved = dict(parts=[goal], reads=[read, *keep], parent=None)
+    restored = accept_task(saved, None, q, scoped=True)
+    assert restored["reads"] == keep
+    assert "periods" not in restored["parts"][0]
+    assert (
+        accept_task(restored, [Subject(quote=q, periods=YEARS, **WEST)], q, scoped=True) == restored
+    )
+    assert saved["reads"] == [read, *keep]
+
+
+@pytest.mark.parametrize(
+    "keys", [YEARS[:2], ["годовой ряд", "2041"], ["каждый год после запуска"], ["March"]]
+)
+def test_existing_keys_are_never_page_hints(keys):
+    q = "Покажи весь годовой ряд выручки."
+    part = Subject(quote=q, periods=keys)
+    old = dict(parts=[dict(quote=q, periods=keys)])
+    assert accept_task(old, None, q, scoped=True) == old
+    assert accept_task({}, [part], q, scoped=True)["parts"] == old["parts"]
+    with pytest.raises(Gap, match="task_changed_during_turn"):
+        accept_task(old, [Subject(quote=q, periods=YEARS)], q, scoped=True)
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Покажи полный годовой ряд выручки с листа «Запад».",
+        'Show the complete annual series of revenue on sheet "Запад".',
+    ],
+)
+async def test_open_series_requires_the_axis_but_a_dated_series_uses_its_own_window(q):
+    for years in [YEARS[:2], YEARS]:
+        args = dict(rows=[WEST], periods=years)
+        out = await execute_data("read_table", args, context(Regions(), q), scoped=True)
+        assert (out["status"] == "ok") == (years == YEARS)
+    q = q.rstrip(".") + " 2042–2043."
+    args = dict(rows=[WEST], periods=YEARS[1:3])
+    out = await execute_data("read_table", args, context(Regions(), q), scoped=True)
+    assert out["status"] == "ok"
+    assert [f["citations"][0]["cell"] for f in out["facts"]] == ["L18", "K18"]
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Покажи весь годовой ряд выручки с листа «Запад» за 5 лет.",
+        'Show the complete annual series of revenue for five years on sheet "Запад".',
+        "Выручка с листа «Запад» за все годы с 01.01.42 по 31.12.44.",
+        'Show revenue for all years from FY42 to FY44 on sheet "Запад".',
+        "Покажи выручку с листа «Запад» на 30.06 каждого года.",
+        'Show March revenue for every year on sheet "Запад".',
+    ],
+)
+async def test_annual_axis_cannot_prove_an_unresolved_window(q):
+    args = dict(rows=[WEST], periods=YEARS)
+    out = await execute_data("read_table", args, context(Regions(), q), scoped=True)
+    assert not out["facts"]
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Покажи декларацию по НДС 20% и выручку с листа «Запад» за все годы.",
+        'May I see the annual series of revenue on sheet "Запад"?',
+    ],
+)
+async def test_non_calendar_words_and_percentage_labels_do_not_block_reads(q):
+    args = dict(rows=[WEST], periods=YEARS)
+    out = await execute_data("read_table", args, context(Regions(), q), scoped=True)
+    assert out["status"] == "ok"
+
+
+@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Найди минимум выручки с листа «Запад» за II квартал каждого года.",
+        'Find the minimum Q2 revenue for every year on sheet "Запад".',
+    ],
+)
+async def test_repeated_quarter_cannot_be_replaced_by_all_points_in_each_year(q, declared):
+    parser = Regions(grain="quarter")
+    keys = ["2041Q1", "2041Q2", "2042Q1", "2042Q2"]
+    for obs in parser.obs:
+        key = keys[YEARS.index(obs["period_id"])]
+        start, end = ("01-01", "03-31") if key.endswith("1") else ("04-01", "06-30")
+        obs["period_id"] = key
+        obs["timeline"].update(start_date=key[:4] + "-" + start, end_date=key[:4] + "-" + end)
+    ctx = context(parser, q)
+    subject = Subject(quote=q, periods=keys[1::2] if declared else [], **WEST)
+    ctx.task = accept_task({}, [subject], q, scoped=True)
+    if declared:
+        assert ctx.task["parts"][0]["periods"] == keys[1::2]
+    args = dict(rows=[dict(WEST, part=1)], periods=keys)
+    result = await execute_data("read_table", args, ctx, scoped=True)
+    assert not result["facts"] and not result["data"]["rows"][0].get("refs")
+
+
+async def test_an_unread_axis_can_extend_an_annual_horizon_even_for_a_saved_series():
+    parser = Regions()
+    axes, tag = await parser.get_axes("b1")
+    [west] = [axis for axis in axes["axes"] if axis["sheet"] == WEST["sheet"]]
+    forecasts = dict(west, id="other", periods=west["periods"][:-1])
+    west["periods"] = west["periods"][-1:]
+    axes["axes"].insert(0, forecasts)
+    parser.rows[1]["axis_ids"].append("other")
+    parser.get_axes = AsyncMock(return_value=(axes, tag))
+    args = dict(rows=[WEST], periods=YEARS[:1])
+    ctx = context(parser, "Дай выручку за все годы на листе «Запад».")
+    out = await execute_data("read_table", args, ctx, scoped=True)
+    assert not out["facts"]
+    ctx.question = "Дай выручку за все фактические годы на листе «Запад»."
+    out = await execute_data("read_table", args, ctx, scoped=True)
+    [row] = out["data"]["rows"]
+    assert out["status"] == "ok" and row["coverage"]["required"] == YEARS[:1]
+    ctx.state = out["state"]
+    ctx.question = "Минимум выручки за все годы на листе «Запад»?"
+    refs = row["refs"]
+    calc = dict(scope=refs["scope_ref"], expr={"min": refs["series_ref"]})
+    result = await execute_data("compute", calc, ctx, scoped=True)
+    assert not result["facts"] and "календарей" in result["missing"][0]

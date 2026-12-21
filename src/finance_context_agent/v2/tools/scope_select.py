@@ -5,9 +5,9 @@ import re
 from datetime import date
 
 from .data_contract import Gap, make_ref, norm
-from .period_scope import verified_bases
+from .period_scope import canonical_dates, verified_bases
 from .question_scope import _PERIOD, without_titles
-from .scope_request import horizon_phase, operations
+from .scope_request import all_years, annual_series, horizon_phase, operations
 
 _DROP = (
     r"исключ(?:и(?:в|ть|те)?|ая)|уб(?:ери\w*|рав|рать)|пропуст\w*|отброс\w*|"
@@ -223,9 +223,37 @@ def _ordinals(text):
         )
 
 
+# A recurring subperiod or an unbound duration is not the published horizon.
+# Reject unsupported windows before a read or use of a saved selection.
+_SUBPERIOD = re.compile(
+    r"\b(?:[qкh]\s*[1-4]|[1-4][qкh]|кв|квартал\w*|мес(?:яц\w*)?|полугод\w*|"
+    r"quarters?|months?|half[ -]year|"
+    r"(?:январ|феврал|апрел|ию[нл]|сентябр|октябр|ноябр|декабр)(?:[ьяею]|ем)|"
+    r"(?:март|август)(?:[аеу]|ом)?|ма[йяею]|янв|февр?|мар|апр|авг|сент?|окт|ноя|дек|"
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may(?! (?:i|we|you)\b)|"
+    r"june?|july?|aug(?:ust)?|"
+    r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b"
+)
+_DURATION = re.compile(rf"\b(?:{_COUNT})[ -]+(?:{_PHASE} )?(?:{_UNIT})\b")
+_SHORT_DATE = re.compile(
+    r"\b(?:fy\s*|(?:с|по|до|from|to|through) +)['’]?\d{2}\b|"
+    r"(?<!\d)\d{1,2}[./-]\d{1,2}(?!\d)"
+)
+
+
+def unresolved_window(text):
+    # Explicit keys and positional rules have independent checks.
+    remaining = re.sub(_PERIOD, " ", canonical_dates(selection_source(_ROW_TITLE.sub(" ", text))))
+    return (
+        _SUBPERIOD.search(remaining) or _DURATION.search(remaining) or _SHORT_DATE.search(remaining)
+    )
+
+
 def check_selection_intent(question, *, binary=False):
     """Don't reinterpret a negated instruction as a positive phase predicate."""
     text = without_titles(question)
+    if (all_years(text) or annual_series(text)) and unresolved_window(text):
+        raise Gap("Уточните полный перечень требуемых периодов", "ambiguous")
     if _QUARTER_RANGE.search(text):
         raise Gap("Диапазон кварталов требует явного списка всех ключей", "ambiguous")
     if any(_NEGATED.search(text[: m.start()]) for m in re.finditer(_PERIOD, text)):

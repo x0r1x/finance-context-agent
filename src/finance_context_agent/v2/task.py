@@ -49,12 +49,32 @@ def initial_task(state, job: str) -> dict:
     return {"turn": state["turn_id"], "job": job, "question": state["question"], "reads": []}
 
 
+def _restore_calendar(task):
+    """Drop only a failed lookup of the same descriptor in an old checkpoint."""
+    original = task["parts"]
+    parts = [calendar_obligation(p) for p in original]
+    hints = {i: p["periods"] for i, p in enumerate(original, 1) if p != parts[i - 1]}
+    if not hints:
+        return task
+    reads = []
+    for read in task.get("reads", []):
+        hint = hints.get(read.get("part"))
+        if (
+            hint
+            and read.get("bound") == {}
+            and not read.get("forbidden_inputs")
+            and not read.get("excluded_outputs")
+            and all(read.get(k) == hint for k in ("expected", "required", "unavailable"))
+        ):
+            continue
+        reads.append(read)
+    return {**task, "parts": parts, "reads": reads}
+
+
 def accept_task(task: dict, proposed: list[Subject] | None, question: str, *, scoped=False) -> dict:
     if scoped and task.get("parts") and not task.get("parent"):
-        # Older checkpoints may still contain the discovery hint, even when
-        # the next call references only the part number. A clarification can
-        # supply explicit periods outside the original quote.
-        task = {**task, "parts": [calendar_obligation(p) for p in task["parts"]]}
+        # A clarification can supply explicit periods outside the original quote.
+        task = _restore_calendar(task)
     if not proposed:
         return task
     if task.get("reads") and not task.get("parts"):
@@ -70,7 +90,10 @@ def accept_task(task: dict, proposed: list[Subject] | None, question: str, *, sc
     if scoped:
         if len(parts) > 1 and not resume:
             check_selection_coverage(question, [p["quote"] for p in parts])
-        parts = [normalized_subject(p) for p in parts]
+        previous = task.get("parts") or []
+        if task.get("parent") or len(previous) != len(parts):
+            previous = [None] * len(parts)
+        parts = [normalized_subject(p, old) for p, old in zip(parts, previous, strict=True)]
         for part in parts:
             _, limits = split_restrictions(without_titles(part["quote"]))
             for field in ("forbidden_inputs", "excluded_outputs"):

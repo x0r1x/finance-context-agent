@@ -3,9 +3,9 @@
 import re
 from copy import deepcopy
 
-from .data_contract import Gap, make_ref, phase_and_scenario
+from .data_contract import Gap, make_ref, norm, phase_and_scenario
 from .period_scope import matches_period
-from .scope_request import all_years, annual_values, horizon_phase
+from .scope_request import all_years, horizon_phase, year_horizon
 from .scope_select import annual_key, expected_steps, filtered, parameters, select
 
 
@@ -60,9 +60,41 @@ def _window(expected, question, entries, observed):
 
 def horizon_keys(published, calendar, question):
     keys = filtered(published, calendar, horizon_phase(question))
-    if annual_values(question) and any(not annual_key(k, calendar[k]) for k in keys):
+    if year_horizon(question) and any(not annual_key(k, calendar[k]) for k in keys):
         raise Gap("Не подтверждена годовая частота выбранного ряда", "ambiguous")
     return keys
+
+
+def check_horizon_axis(row, axes, selected, question):
+    """An observation identifies one axis, not the extent of the row's calendar."""
+    wanted = set(row.get("axis_ids") or ())
+    available = [
+        a
+        for a in axes
+        if a.get("id") in wanted and (not a.get("sheet") or norm(a["sheet"]) == norm(row["sheet"]))
+    ]
+    if (
+        selected not in wanted
+        or len(available) != len(wanted)
+        or {a["id"] for a in available} != wanted
+    ):
+        raise Gap("Не подтверждён полный календарь выбранного ряда", "ambiguous")
+    annual = year_horizon(question)
+    opposite = {"actual": "forecast", "forecast": "actual"}.get(horizon_phase(question))
+    for axis in available:
+        other_grain = annual and axis.get("grain") in ("month", "day", "quarter")
+        if axis["id"] == selected:
+            if other_grain:
+                raise Gap("Не подтверждена годовая частота выбранного ряда", "ambiguous")
+            continue
+        periods = axis.get("periods")
+        if other_grain or (
+            opposite
+            and periods
+            and all(phase_and_scenario({**p, "timeline": p})[0] == opposite for p in periods)
+        ):
+            continue
+        raise Gap("У строки несколько возможных календарей. Уточните область", "ambiguous")
 
 
 def published_window(expected, row_axes, observed, question=None):

@@ -15,8 +15,8 @@ from .question_scope import (
     without_titles,
 )
 from .row_search import requested_perimeters
-from .scope_request import all_years, annual_values
-from .scope_select import parameters, selection_source
+from .scope_request import all_years, annual_values, horizon_description
+from .scope_select import parameters, selection_source, unresolved_window
 
 _RELATIVE_YEAR = re.compile(
     r"(?:(?:перв\w*|втор\w*|трет\w*|четверт\w*|пят\w*|последн\w*|"
@@ -45,19 +45,26 @@ def frequency_only(question):
     return annual_values(question) and not requested_basis(without_titles(question))
 
 
-def calendar_obligation(part):
-    """For an open horizon the published axis supplies the required keys at read time."""
-    if not part.get("periods") or not all_years(part["quote"]):
+def calendar_obligation(part, previous=None):
+    """Keep concrete constraints, even in a request that says 'every year'."""
+    keys = part.get("periods")
+    if not keys or not all_years(part["quote"]):
         return part
     positive, _ = split_restrictions(without_titles(part["quote"]))
-    if re.search(r"\d{4}", positive):
+    if re.search(r"\d{4}", positive) or unresolved_window(positive):
         return part
-    # The planner can describe the horizon during discovery and list keys
-    # later. Neither should restrict the row or become a required period.
-    return {k: v for k, v in part.items() if k != "periods"}
+    # A legacy planner can echo page keys after discovery. Only accept plain
+    # years for a part that had no keys. Never rewrite an existing calendar.
+    if all(map(horizon_description, keys)) or (
+        previous is not None
+        and not previous.get("periods")
+        and all(re.fullmatch(r"\d{4}", k) for k in keys)
+    ):
+        return {k: v for k, v in part.items() if k != "periods"}
+    return part
 
 
-def normalized_subject(part):
+def normalized_subject(part, previous=None):
     """Keep the quoted constraints authoritative across lookup, read and compute in scope."""
     part = dict(part)
     question = part["quote"]
@@ -75,7 +82,7 @@ def normalized_subject(part):
             selection_source(without_titles(question)),
         ):
             part.pop("phase", None)
-    return calendar_obligation(part)
+    return calendar_obligation(part, previous)
 
 
 def local_question(question, row, catalog):

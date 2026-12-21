@@ -8,7 +8,13 @@ from .compute import _kind
 from .coverage import missing_keys, obligations, source_ref, unbound_exclusion
 from .data_contract import Gap, ScopedCompute, make_ref, norm, reply, show, source_label
 from .question_scope import format_money
-from .scope_calendar import calendar_selection, check_saved_selection, horizon_keys, store_record
+from .scope_calendar import (
+    calendar_selection,
+    check_horizon_axis,
+    check_saved_selection,
+    horizon_keys,
+    store_record,
+)
 from .scope_calendar import save_scope as save_scope
 from .scope_request import (
     all_years,
@@ -138,6 +144,7 @@ def calculate_scoped(
     sheets=(),
     *,
     initial=False,
+    axes=None,
 ):
     """Evaluate within a given scope. On an initial read the page has no authority of its own."""
     task = task or {}
@@ -153,6 +160,16 @@ def calculate_scoped(
     full_axis = all_years(fragment) and op not in _ROLES
     if full_axis and not series.get("published"):
         raise Gap("Не подтверждён полный календарь выбранного ряда", "ambiguous")
+    if full_axis and axes is not None:
+        # A saved series may have been read for a narrower, earlier request.
+        rows = [
+            r
+            for r in catalog
+            if all(r.get(k) == series["coverage"][k] for k in ("row_key", "sheet"))
+        ]
+        if len(rows) != 1:
+            raise Gap("Не подтверждена строка выбранного ряда", "ambiguous")
+        check_horizon_axis(rows[0], axes, series["axis_id"], fragment)
     target = horizon_keys(series["published"], calendar, fragment) if full_axis else []
     steps = proposal["select"]
     phase = horizon_phase(fragment)
@@ -166,8 +183,10 @@ def calculate_scoped(
                 raise Gap(
                     "Отбор не совпадает с календарём ряда. Проверьте начало отсчёта", "ambiguous"
                 )
-            if initial and set(required_keys) - set(chosen) and any(
-                "from" in rule for step in expected for rule in step.values()
+            if (
+                initial
+                and set(required_keys) - set(chosen)
+                and any("from" in rule for step in expected for rule in step.values())
             ):
                 raise Gap("Для позиционного отбора прочитайте все выбранные периоды", "partial")
             full_axis, target = True, required_keys
