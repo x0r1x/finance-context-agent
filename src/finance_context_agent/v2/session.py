@@ -43,7 +43,9 @@ async def select(app: Any, config: dict) -> tuple[str, Any, dict]:
 
 
 def preceding_prompt(values: dict) -> dict:
+    prompt_id = (values.get("task") or {}).get("open", {}).get("id")
     return {
+        **({"prompt_id": prompt_id} if prompt_id else {}),
         "earlier_exchange": {
             k: v
             for k, v in values.get("preceding_prompt", {}).items()

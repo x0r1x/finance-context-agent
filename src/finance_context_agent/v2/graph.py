@@ -23,10 +23,10 @@ from finance_context_agent.v2.clarification import (
     keep_independent_parts,
     last_direct_cell,
     named_scope,
+    paused_task,
     recovery_finish_matches,
     recovery_query_matches,
     recovery_result_matches,
-    scoped_question,
 )
 from finance_context_agent.v2.continuation import check_display, interrupted, reconcile_reads
 from finance_context_agent.v2.focus import (
@@ -62,6 +62,8 @@ from finance_context_agent.v2.tools.analysis import (
     resume_analysis,
     resume_parked,
 )
+from finance_context_agent.v2.tools.data import resume_prompt
+from finance_context_agent.v2.tools.data_contract import Gap
 from finance_context_agent.v2.tools.scoped_compute import parameters
 from finance_context_agent.v2.verify import assert_explicit_period, check_meaning
 
@@ -238,7 +240,39 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             if has_unfinished_analysis(mem):
                 return _end("finish_pending_analysis_before_switch")
             mem = {"active_job": ctx.job_id}
-        task = initial_task(s, ctx.job_id)
+        try:
+            prior_owner = mem.get("data_v2", {}).get("identity")
+            if (
+                profile == "scope"
+                and prior_owner
+                and prior_owner[:4] != [ctx.client, ctx.user_id, ctx.thread_id, ctx.job_id]
+            ):
+                raise Gap("stale_clarification", "unavailable")
+            task = initial_task(s, ctx.job_id)
+            subjects = task.get("parts", [])
+            if profile == "scope" and task.get("open"):
+                task, mem = await resume_prompt(ctx, task, mem)
+                if task.get("open") and task["slot"] in {"sheet", "row", "period"}:
+                    # No grounded answer. Do not let a planner choose a source or a date.
+                    ctx.task = {**task, "choice_refs": []}
+                    return {
+                        **resume_ask({"slot": task["slot"]}, ctx, state=mem),
+                        "facts": {},
+                        "transcript": [],
+                        "citations": [],
+                        "satisfactory": False,
+                    }
+                if not task.get("reply"):
+                    subjects = task.get("parts", [])
+                    task.pop("open", None)
+        except (Gap, *_UPSTREAM):
+            return {
+                **_end("stale_clarification"),
+                "facts": {},
+                "transcript": [],
+                "task": {},
+                "preceding_prompt": {},
+            }
         focus = {
             "open_book": bool(ctx.job_id),
             "previous": previous_focus(mem, ctx.job_id),
@@ -271,7 +305,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 focus["pending_selection"] = mem["pending_selection"]
             if mem.get("requested_window"):
                 focus["requested_window"] = mem["requested_window"]
-            focus["parameters"] = parameters(s["question"])
+            focus["parameters"] = (
+                {k: v for r in task["requirements"] for k, v in r["params"].items()}
+                if task.get("reply")
+                else parameters(s["question"])
+            )
             system += SCOPED
         if wire != "native":
             system += (
@@ -285,7 +323,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 "content": canonical(
                     {
                         "question": s["question"],
-                        "pending_subjects": task.get("parts", []),
+                        "pending_subjects": subjects,
+                        **({"accepted_reply": task["reply"]} if task.get("reply") else {}),
                         "confirmed_focus": focus,
                         "preceding_clarification_exchange": s.get("preceding_prompt", {}),
                     }
@@ -382,12 +421,18 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             updated_ids = [*prior_ids, *proposed_ids(response)]
             call = decode(response, wire, seq, seen_ids=prior_ids)
             if terminal and call["name"] != "finish":
-                result = resume_ask(deferred) if deferred else _end("finish_required")
+                result = (
+                    resume_ask(deferred, context(s, config))
+                    if deferred
+                    else _end("finish_required")
+                )
                 return {**result, "budget": seq}
         except _UPSTREAM:
             return {**_end("gateway_unavailable"), "budget": seq}
         except (TypeError, KeyError, ValueError):
-            result = resume_ask(deferred) if deferred else retry(s, "invalid_action")
+            result = (
+                resume_ask(deferred, context(s, config)) if deferred else retry(s, "invalid_action")
+            )
             return {**result, "budget": seq, "call_ids": updated_ids}
         return {"budget": seq, "call": call, "call_ids": updated_ids, "outcome": "execute"}
 
@@ -455,20 +500,20 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         if settings.v2_suspended:
             return _end("engine_suspended")
         if deferred and name not in deferred["allow"]:
-            return resume_ask(deferred)
+            return resume_ask(deferred, ctx)
         if name not in tools.specs:
             return invalid("unknown_action")
         try:
             args = tools.specs[name][0].model_validate(call["args"], strict=True)
         except ValidationError as exc:
             if deferred:
-                return resume_ask(deferred)
+                return resume_ask(deferred, ctx)
             details = {}
             if mode(s) == "scope":
                 details = argument_hint(name, call["args"], schemas["scope"], exc)
             return invalid("arguments_do_not_match_schema", **details)
         if deferred and not recovery_query_matches(deferred, name, args):
-            return resume_ask(deferred)
+            return resume_ask(deferred, ctx)
         try:
             # Data actions have a single admission point in execute_data, shared
             # with direct adapters. A pause has no adapter, so admit it here.
@@ -479,10 +524,9 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             ):
                 # Includes an old in-flight checkpoint created before admission.
                 ctx.task = admit(ctx, args)
-            elif isinstance(args, Interpreted):
-                if name == "clarify":
-                    ctx.task = admit(ctx, args)
-            else:
+            elif name == "clarify" and mode(s) == "scope":
+                ctx.task = admit(ctx, args)
+            elif not isinstance(args, Interpreted):
                 ctx.task = accept_task(
                     ctx.task, getattr(args, "task", None), ctx.question, scoped=mode(s) == "scope"
                 )
@@ -505,7 +549,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 if scope:
                     parts = keep_independent_parts(scope, parts, s["facts"])
                     if not recovery_finish_matches(scope, parts, s["facts"]):
-                        return resume_ask(scope)
+                        return resume_ask(scope, ctx)
             except ValueError as exc:
                 return invalid(str(exc))
             finished = {**call, "args": parts.model_dump()}
@@ -518,8 +562,12 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 "facts": checked,
             }
         if name == "clarify":
-            paused = {**ctx.task, "awaiting": args.slot}
-            question = scoped_question(ctx, args.slot) if mode(s) == "scope" else args.question
+            scoped = mode(s) == "scope"
+            if scoped and ctx.task.get("reply", {}).get("slot") == args.slot and not s["steps"]:
+                return invalid("clarification_already_answered", accepted_reply=ctx.task["reply"])
+            if not scoped:
+                ctx.task = {**ctx.task, "awaiting": args.slot}
+            prompt = {"slot": args.slot} if scoped else {"question": args.question}
             limit = (
                 settings.v2_research_calls if ctx.state.get("fas_v2") else settings.v2_model_calls
             )
@@ -529,15 +577,15 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 return {
                     "user_question": "",
                     "checked_clarification": True,
-                    "task": paused,
-                    "deferred_ask": {"question": question, "allow": allow, **hint},
+                    "task": ctx.task,
+                    "deferred_ask": {**prompt, "allow": allow, **hint},
                     "transcript": [
                         *s["transcript"],
                         *exchange(call, {"status": "check_before_asking", **hint}, wire),
                     ],
                     "outcome": "agent",
                 }
-            return {"user_question": question, "outcome": "ask_user", "task": paused}
+            return resume_ask(prompt, ctx)
         return await execute_tool(s, ctx, args, call, invalid, deferred)
 
     async def verify(s: State, config: RunnableConfig):
@@ -625,8 +673,21 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             "budget": s["budget"] + 1,
         }
 
-    def resume_ask(deferred):
-        return {"user_question": deferred["question"], "deferred_ask": {}, "outcome": "ask_user"}
+    def resume_ask(deferred, ctx, *, state=None):
+        memory = ctx.state if state is None else state
+        task = ctx.task
+        if slot := deferred.get("slot"):
+            task = paused_task(ctx, slot, memory)
+            question = task["open"]["question"]
+        else:
+            question = deferred["question"]
+        return {
+            "user_question": question,
+            "task": task,
+            "memory": memory,
+            "deferred_ask": {},
+            "outcome": "ask_user",
+        }
 
     async def execute_tool(s, ctx, args, call, invalid, deferred):
         tools = registries[mode(s)]
@@ -642,7 +703,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         )
         if key in s["seen"]:
             if deferred:
-                return resume_ask(deferred)
+                return resume_ask(deferred, ctx)
             return invalid("already_executed_use_returned_references")
         try:
             if name in ("list_books", "open_book"):
@@ -656,7 +717,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         recovery = {}
         recovered = s.get("recovered_scope")
         if recovered and name in {"read_series", "read_table"} and not out.get("facts"):
-            return resume_ask(recovered)
+            return resume_ask(recovered, ctx)
         if mode(s) == "scope":
             # A failed publication check invalidates choices from any previous lookup.
             if out["status"] == "unavailable":
@@ -671,10 +732,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             if deferred["phase"] == "lookup":
                 scope = named_scope(deferred, out, ctx.job_id)
                 if not scope:
-                    if mode(s) == "scope":
-                        question = scoped_question(ctx, "sheet", lookup_state=out.get("state", {}))
-                        deferred = {**deferred, "question": question}
-                    return resume_ask(deferred)
+                    state = out.get("state") if mode(s) == "scope" else None
+                    return resume_ask(deferred, ctx, state=state)
                 recovery["deferred_ask"] = {
                     **deferred,
                     "phase": "named_read",
@@ -682,7 +741,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                     "allow": ["read_series", "read_table"],
                 }
             elif not recovery_result_matches(deferred, out):
-                return resume_ask(deferred)
+                return resume_ask(deferred, ctx)
             else:
                 recovery.update(deferred_ask={}, recovered_scope=deferred)
         # Only the server's book adapter can change the active book.
@@ -931,11 +990,14 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         if (
             mode(s) != "scope"
             or s.get("satisfactory")
+            or (s.get("task") or {}).get("open")
+            or (s.get("task") or {}).get("reply")
             or not s.get("question")
             or not s.get("job_id")
             or memory.get("active_job") != s["job_id"]
             or "v2:book_not_available" in s.get("gaps", [])
             or "v2:unverified_saved_task" in s.get("gaps", [])
+            or "v2:stale_clarification" in s.get("gaps", [])
             or any("explicit" not in req for req in (s.get("task") or {}).get("requirements", []))
         ):
             return {}

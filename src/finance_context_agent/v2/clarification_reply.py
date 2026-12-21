@@ -1,0 +1,227 @@
+"""Bind an answer to the question and ordered choices that actually reached the user."""
+
+from __future__ import annotations
+
+import re
+
+from .interpretation import interpret
+from .tools.data_contract import Gap, make_ref, norm
+from .tools.question_scope import _SHEET, _TITLE, names_sheet, scoped_text, sheet_pair
+from .tools.scope_request import named_subject
+
+
+def _targets(requirements, slot):
+    for req in requirements:
+        if slot == "sheet" and (
+            req.get("sheet") or _SHEET.search(norm(req["quote"])) or sheet_pair(req["quote"])
+        ):
+            continue
+        if (
+            slot == "period"
+            and not req.get("shared_from")
+            and (req["date_count"] or req["conditions"] or req["horizon"] or req["year_count"])
+        ):
+            continue
+        yield {"part": req["part"], "revision": req["revision"]}
+
+
+def _prompt_id(task, fields):
+    return make_ref(
+        "pause", task["job"], fields["turn"], [fields, task["parts"], task["requirements"]]
+    )
+
+
+def open_prompt(task, identity, slot, question, options):
+    """Issue the pause together with the rendered question, never on a speculative lookup."""
+    requirements = task["requirements"]
+    task = {**task, "parts": task.get("parts") or [{"quote": r["quote"]} for r in requirements]}
+    targets = list(_targets(requirements, slot))
+    if slot == "period" and len(requirements) > 1 and len(targets) == 1:
+        question = f"За какой период нужны данные для части {targets[0]['part']}?"
+    fields = {
+        "turn": task["turn"],
+        "slot": slot,
+        "targets": targets,
+        "question": question,
+        "options": options,
+        "identity": identity,
+    }
+    opened = {**fields, "id": _prompt_id(task, fields)}
+    return {**task, "awaiting": slot, "open": opened}
+
+
+def check_prompt(task, owner):
+    opened = task["open"]
+    fields = {k: v for k, v in opened.items() if k != "id"}
+    identity = opened.get("identity") or []
+    if (
+        len(identity) != 6
+        or identity[:4] != owner
+        or not task.get("parent")
+        or task.get("parent") != opened.get("turn")
+        or not task.get("turn")
+        or task["turn"] == task["parent"]
+        or task.get("slot") != opened.get("slot")
+        or not task.get("requirements")
+        or not task.get("parts")
+        or opened.get("options")
+        and not all(identity[4:])
+        or opened.get("id") != _prompt_id(task, fields)
+    ):
+        raise Gap("stale_clarification", "unavailable")
+    return identity
+
+
+def _revise(task, numbers, slot, value, quote, turn, update):
+    requirements = list(task["requirements"])
+    parts = list(task["parts"])
+    start = task["question"].find(quote)
+    for number in numbers:
+        req = dict(requirements[number - 1])
+        part = dict(parts[number - 1])
+        update(req, part)
+        change = {
+            "slot": slot,
+            "turn": turn,
+            "quote": quote,
+            "start": start,
+            "end": start + len(quote),
+            "value": value,
+            "parent": req["revision"],
+        }
+        req["changes"] = [*req.get("changes", []), change]
+        req["revision"] = make_ref("req", task["job"], turn, req)
+        requirements[number - 1], parts[number - 1] = req, part
+    return {
+        **task,
+        "changed": numbers,
+        "parts": parts,
+        "requirements": requirements,
+        "reads": [r for r in task.get("reads", []) if r["part"] not in numbers],
+    }
+
+
+def change_period(task, part, quote, turn):
+    """Replace one point and its dependants. A local date breaks inheritance for that part."""
+    # Imported here because the graph's clarification helpers depend on runtime/admission.
+    from .clarification import _period
+
+    key = _period(quote.strip(), {"period_id": ""})
+    requirements = task["requirements"]
+    if not key or not 1 <= part <= len(requirements) or quote not in task["question"]:
+        raise Gap("unconfirmed_period", "ambiguous")
+    update = interpret(key, None)
+    numbers = [r["part"] for r in requirements if r["part"] == part or r.get("shared_from") == part]
+
+    def replace(req, subject):
+        if (
+            req["horizon"]
+            or req["year_count"]
+            or req["operands"]
+            or req["date_count"] > 1
+            or any(
+                not c.get("implicit")
+                or c.get("unit") != "periods"
+                or c["action"] != "keep"
+                or len(c["value"]) != 1
+                for c in req["conditions"]
+            )
+            or subject.get("interval")
+        ):
+            raise Gap("incompatible_period", "ambiguous")
+        for field in ("conditions", "params", "explicit", "date_count", "plain_calendar"):
+            req[field] = update[field]
+        if req["part"] == part:
+            req.pop("shared_from", None)
+        req["unresolved"] = [u for u in req["unresolved"] if u != "selection"]
+        subject["periods"] = [key]
+
+    return _revise(task, numbers, "period", key, quote, turn, replace)
+
+
+_ORDINALS = (
+    ("первый", "первая", "первую", "first"),
+    ("второй", "вторая", "вторую", "second"),
+    ("третий", "третья", "третью", "third"),
+    ("четвертый", "четвертая", "четвертую", "fourth"),
+    ("пятый", "пятая", "пятую", "fifth"),
+)
+
+
+def _choice(answer, slot, options, rows):
+    """Ordinals index the presentation. Literal answers must name one visible title."""
+    field = "sheet" if slot == "sheet" else "label"
+    titles = {r[field] for r in rows}
+    text = norm(answer).rstrip(" .!?")
+    ordinal = text.removeprefix("the ").removesuffix(" one")
+    for noun in ("лист", "sheet") if slot == "sheet" else ("строка", "строку", "row"):
+        ordinal = ordinal.removesuffix(" " + noun)
+    number = next((i for i, words in enumerate(_ORDINALS, 1) if ordinal in words), None)
+    if re.fullmatch(r"\d{1,2}", ordinal):
+        number = int(ordinal)
+    if number is not None:
+        if 1 <= number <= len(options) and options[number - 1] in titles:
+            return options[number - 1]
+        return None
+    quoted = re.fullmatch(_TITLE, text)
+    literal = quoted[1] if quoted else text
+    matches = {
+        title
+        for title in titles
+        if norm(title) == literal
+        or slot == "sheet"
+        and names_sheet(answer, title)
+        and (rest := scoped_text(answer, {"sheet": title}, sheets=titles)) is not None
+        and not rest.strip(" .!?")
+    }
+    return matches.pop() if len(matches) == 1 else None
+
+
+def apply_reply(task, identity, rows):
+    """Only a complete answer fills a slot. Keep the old quotes as separate evidence."""
+    opened = task["open"]
+    slot = opened["slot"]
+    answer, turn = task["question"], task["turn"]
+    numbers = [target["part"] for target in opened["targets"]]
+    if slot == "period" and len(numbers) == 1:
+        try:
+            updated = change_period(task, numbers[0], answer, turn)
+        except Gap:
+            return task
+        value = updated["parts"][numbers[0] - 1]["periods"][0]
+    elif slot in {"sheet", "row"} and numbers:
+        value = _choice(answer, slot, opened["options"], rows)
+        if value is None:
+            # A different, independently named measure can start its own request.
+            if any(
+                named_subject(answer, r["label"])
+                and not any(named_subject(p["quote"], r["label"]) for p in task["parts"])
+                for r in rows
+            ):
+                return {"turn": turn, "job": task["job"], "question": answer, "reads": []}
+            return task
+        if slot == "row" and len(numbers) != 1:
+            return task
+        field = "sheet" if slot == "sheet" else "label"
+
+        def choose(req, part):
+            req[field] = part[field] = value
+
+        updated = _revise(task, numbers, slot, value, answer, turn, choose)
+    else:
+        return task
+    updated.pop("open")
+    if refs := updated.pop("choice_refs", None):
+        updated["presented_refs"] = refs
+    updated["reply_identity"] = identity
+    updated["reply"] = {
+        "id": opened["id"],
+        "slot": slot,
+        "targets": opened["targets"],
+        "turn": turn,
+        "quote": answer,
+        "start": 0,
+        "end": len(answer),
+        "value": value,
+    }
+    return updated

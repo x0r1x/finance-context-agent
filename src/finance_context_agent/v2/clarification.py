@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from finance_context_agent.v2.clarification_reply import open_prompt
 from finance_context_agent.v2.focus import previous_focus, source_scope
 from finance_context_agent.v2.tools.data_contract import Gap, norm
 from finance_context_agent.v2.tools.period_scope import matches_period, verified_bases
@@ -45,33 +46,45 @@ def _lookup_options(ctx, state, field):
     data = state.get("data_v2", {})
     snapshot = state.get("fcb_etag")
     identity = [ctx.client, ctx.user_id, ctx.thread_id, ctx.job_id, snapshot]
-    if not ctx.job_id or not snapshot or data.get("identity", [])[:5] != identity:
-        return None
+    saved = data.get("identity") or []
+    if not ctx.job_id or not snapshot or len(saved) != 6 or saved[:5] != identity or not saved[5]:
+        return []
     rows = data.get("rows", {})
     titles = dict.fromkeys(rows[r][field] for r in ctx.task.get("choice_refs", []) if r in rows)
     # Never let a title break out of its quotation or introduce another line.
     if len(titles) < 2 or any(not t.isprintable() or "«" in t or "»" in t for t in titles):
-        return None
-    options = ", ".join(f"«{title}»" for title in titles)
-    return options if len(options) <= 1024 else None
+        return []
+    return list(titles) if len(_quoted_options(titles)) <= 1024 else []
 
 
-def scoped_question(ctx, slot, *, lookup_state=None):
+def _quoted_options(titles):
+    return ", ".join(f"«{title}»" for title in titles)
+
+
+def paused_task(ctx, slot, state):
+    text, options = scoped_question(ctx, slot, state)
+    owner = [ctx.client, ctx.user_id, ctx.thread_id, ctx.job_id]
+    identity = state.get("data_v2", {}).get("identity")
+    if not identity or identity[:4] != owner or len(identity) != 6:
+        identity = [*owner, state.get("fcb_etag"), None]
+    return open_prompt(ctx.task, identity, slot, text, options)
+
+
+def scoped_question(ctx, slot, state):
     """Only the slot comes from clarify. A lookup supplies names, never facts or counts."""
     if slot == "method":
         try:
             if operations(ctx.question) == {"pct_change"}:
-                return "Какую базу использовать для расчёта процентного изменения?"
+                return "Какую базу использовать для расчёта процентного изменения?", []
         except Gap:
             pass  # Ambiguous operation. Ask about the method without assuming one.
     if slot in {"sheet", "row"}:
-        state = ctx.state if lookup_state is None else lookup_state
         options = _lookup_options(ctx, state, "sheet" if slot == "sheet" else "label")
         if options:
             if slot == "sheet":
-                return f"Какой лист использовать — {options} или другой?"
-            return f"Какую строку использовать — {options} или другую?"
-    return _QUESTIONS[slot]
+                return f"Какой лист использовать — {_quoted_options(options)} или другой?", options
+            return f"Какую строку использовать — {_quoted_options(options)} или другую?", options
+    return _QUESTIONS[slot], []
 
 
 # Only an entire temporal follow-up may inherit a subject automatically. An added subject,

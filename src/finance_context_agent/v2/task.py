@@ -36,6 +36,34 @@ from .tools.selection import (
 def initial_task(state, job: str) -> dict:
     prior = state.get("task") or {}
     previous = state.get("preceding_prompt") or {}
+    if previous and prior.get("open"):
+        # Preserve the complete obligations. No contents can reach the model until
+        # resume_prompt checks the owner, catalogue and exact interrupt in prepare.
+        opened = prior["open"]
+        if (
+            prior.get("job") != job
+            or not prior.get("turn")
+            or not prior.get("awaiting")
+            or prior.get("question") != previous.get("question")
+            or opened.get("question") != previous.get("clarifying_question")
+            or opened.get("id") != previous.get("prompt_id")
+        ):
+            raise Gap("stale_clarification", "unavailable")
+        return {
+            **{
+                k: prior[k]
+                for k in ("scoped", "parts", "requirements", "reads", "open", "choice_refs")
+                if k in prior
+            },
+            "job": job,
+            "question": state["question"],
+            "parent": prior["turn"],
+            "slot": prior["awaiting"],
+            "turn": state["turn_id"],
+        }
+    if previous and prior.get("scoped") and prior.get("awaiting") in {"sheet", "row", "period"}:
+        # A pre-pause checkpoint proves neither the list order nor the publication.
+        raise Gap("stale_clarification", "unavailable")
     if (
         previous
         and prior.get("job") == job
@@ -97,6 +125,29 @@ def accept_task(task: dict, proposed: list[Subject] | None, question: str, *, sc
     if task.get("reads") and not task.get("parts"):
         raise Gap("task_already_started")
     parts = [p.model_dump(exclude_none=True, exclude_defaults=True) for p in proposed]
+    if scoped and task.get("reply"):
+        # An echo of the accepted action is optional. Its search hints cannot
+        # rename a part, add a condition or override the user's chosen value.
+        if len(parts) != len(accepted):
+            raise Gap("task_changed_during_turn")
+        for old, new, req in zip(task["parts"], parts, accepted, strict=True):
+            if new["quote"] != old["quote"] and not (
+                len(parts) == 1 and new["quote"] == question
+            ):
+                raise Gap("task_changed_during_turn")
+            for key, value in new.items():
+                if key == "quote" or value == old.get(key):
+                    continue
+                if key == "label" and not old.get(key) and named_subject(old["quote"], value):
+                    continue
+                if key == "sheet" and not old.get(key) and names_sheet(old["quote"], value):
+                    continue
+                if key == "periods" and not old.get(key) and any(
+                    c["action"] == "keep" and c["value"] == value for c in req["conditions"]
+                ):
+                    continue
+                raise Gap("clarification_changed_existing_constraint")
+        return task
     resume = scoped and task.get("parent") and task.get("slot") == "sheet"
     if "".join(p.quote for p in proposed).strip() != question.strip() and not (
         resume and [p["quote"] for p in parts] == [p["quote"] for p in task["parts"]]
@@ -162,7 +213,7 @@ def subject_for(task, args, row, question, catalog, *, scoped=False) -> tuple[in
         part["quote"] = local_question(question, row, catalog)
     if not matches_subject(part, row, scoped=scoped):
         raise Gap("Источник не соответствует предмету поручения")
-    if task.get("parent") and task.get("parts"):
+    if task.get("parent") and task.get("parts") and not (scoped and _requirements(task)):
         answer = f"на листе «{task['sheet_answer']}»" if task.get("sheet_answer") else question
         part["quote"] = part["quote"].rstrip(".!? ") + " " + answer
     # Explicitly scoped period bans still apply if a planner omits those fields.
@@ -192,7 +243,7 @@ def _subjects(task, question, source, catalog=(), *, scoped=False):
         if not matches_subject(part, source, scoped=scoped):
             continue
         req = accepted[index - 1] if accepted else None
-        if task.get("parent"):
+        if task.get("parent") and not req:
             reply = question
             if task.get("slot") == "sheet":
                 # An old witness already has a published sheet. A bare response

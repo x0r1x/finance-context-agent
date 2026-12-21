@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
 from finance_context_agent.v2.admission import Interpreted, admit
+from finance_context_agent.v2.clarification_reply import apply_reply, check_prompt
 from finance_context_agent.v2.continuation import inherited_window_source, requirement_for
 from finance_context_agent.v2.task import accept_task, check_inputs, restricted, subject_for
 
@@ -164,6 +165,33 @@ async def _snapshot(parser, job):
     return summary, str(snap), axes.get("axes") or [], str(cat)
 
 
+async def resume_prompt(ctx, task, state):
+    """Called after checking the registry, before exposing the previous prompt or any refs."""
+    owner = [ctx.client, ctx.user_id, ctx.thread_id, ctx.job_id]
+    saved = check_prompt(task, owner)
+    if not ctx.job_id:
+        if any(saved[4:]):
+            raise Gap("stale_clarification", "unavailable")
+        return task, state
+    _, snap, _, cat = await _snapshot(ctx.parser, ctx.job_id)
+    identity = [*owner, snap, cat]
+    if (
+        any(old and old != new for old, new in zip(saved, identity, strict=True))
+        or state.get("data_v2", {}).get("identity", identity) != identity
+        or state.get("fcb_etag", snap) != snap
+        or state.get("active_job", ctx.job_id) != ctx.job_id
+    ):
+        raise Gap("stale_clarification", "unavailable")
+    rows = []
+    if task["slot"] in {"sheet", "row"}:
+        catalog = await turn_rows(ctx, identity)
+        rows = [r for r in _rows(catalog, None) if r.get("kind") != "abstract"]
+        _, after, _, cat_after = await _snapshot(ctx.parser, ctx.job_id)
+        if (after, cat_after) != (snap, cat):
+            raise Gap("stale_clarification", "unavailable")
+    return apply_reply(task, identity, rows), state
+
+
 async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict:
     """Serialize allowed evidence only; commit cloned state after a publication fence."""
     try:
@@ -175,9 +203,16 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
         job = ctx.job_id
         if not job or job not in await ctx.registry.jobs(owner_key(ctx.client, ctx.user_id)):
             raise Gap("Нет доступной открытой книги", "unavailable")
+        proposed_ctx = ctx
+        if scoped and getattr(ctx, "task", {}).get("open"):
+            task, _ = await resume_prompt(ctx, ctx.task, ctx.state)
+            if task.get("open"):
+                raise Gap("unconfirmed_clarification", "ambiguous")
+            proposed_ctx = copy.copy(ctx)
+            proposed_ctx.task = task
         if isinstance(model, Interpreted):
             try:
-                task = admit(ctx, model)
+                task = admit(proposed_ctx, model)
             except Gap as exc:
                 return {**reply(exc.status, missing=[exc.reason]), "code": exc.reason}
             # The accepted requirements survive a lookup failure. Bindings and facts
@@ -186,7 +221,10 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
                 ctx.task = task
         else:
             task = accept_task(
-                getattr(ctx, "task", {}), getattr(model, "task", None), question, scoped=scoped
+                getattr(proposed_ctx, "task", {}),
+                getattr(model, "task", None),
+                question,
+                scoped=scoped,
             )
             if scoped:
                 task = {**task, "scoped": True}
@@ -199,7 +237,7 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
             raise Gap("Публикация книги изменилась; заново откройте книгу", "unavailable")
         ident = [ctx.client, ctx.user_id, ctx.thread_id, job, snap, cat]
         prior = state.get("data_v2") or {}
-        if prior and prior.get("identity") != ident:
+        if (prior and prior.get("identity") != ident) or task.get("reply_identity", ident) != ident:
             raise Gap("Книга или версия предыдущего выбора изменилась", "unavailable")
         st = copy.deepcopy(prior) if prior else {"identity": ident, "rows": {}, "obs": {}}
         if isinstance(model, (Overview, Find, ReadTable)) or isinstance(model, Read) and question:
@@ -266,7 +304,7 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
             )
         elif isinstance(model, (Read, ReadTable)):
             read = _read if isinstance(model, Read) else _table
-            independent = not task.get("parent") and not any(
+            independent = (not task.get("parent") or task.get("reply")) and not any(
                 state.get(k) for k in ("scope_focus", "pending_selection", "requested_window")
             )
             result = await read(
@@ -428,6 +466,11 @@ def _axes(row, axes):
 
 
 def _sheet_chosen(question, sheet, task):
+    if task.get("reply"):
+        return any(
+            req.get("sheet") == sheet or names_sheet(req["quote"], sheet)
+            for req in task["requirements"]
+        )
     return (
         names_sheet(question, sheet)
         or task.get("window_sheet") == sheet
@@ -482,6 +525,9 @@ def _chosen_section(catalog, row, question, task, section, requests=()):
 
 
 async def _find(parser, job, snap, args, st, axes, question, task, catalog, *, scoped=False):
+    if task.get("reply"):
+        requirements = task["requirements"]
+        question = requirements[0]["quote"] if len(requirements) == 1 else args.query
     ranked = []
     text = without_titles(question or args.query)
     wanted = requested_perimeters(text)
@@ -513,7 +559,7 @@ async def _find(parser, job, snap, args, st, axes, question, task, catalog, *, s
     # A full label may still represent multiple reports or legal entities.
     exact = [r for rank, r in ranked if rank == 3]
     single_subject = len(task.get("parts", [])) <= 1
-    if scoped and question and single_subject and not args.sheet:
+    if scoped and question and (single_subject or task.get("reply")) and not args.sheet:
         named = {
             sheet
             for sheet in {r["sheet"] for r in exact}
@@ -664,6 +710,16 @@ async def _read(
     row = st["rows"].get(args.row_ref)
     if not row:
         raise Gap("Инструмент принимает только ранее выданную строку")
+    if scoped and not row["selectable"] and args.row_ref in task.get("presented_refs", []):
+        # An unselectable lookup reference can become usable only after the missing
+        # dimension was filled and the same row is unique in the complete catalogue.
+        choice = task["reply"]
+        unique = _row_uniqueness(catalog, row)
+        if unique["sheet"] and (
+            choice["slot"] == "sheet" and row["sheet"] == choice["value"]
+            or choice["slot"] == "row" and row["label"] == choice["value"]
+        ):
+            row = {**row, "selectable": True, "uniqueness": unique}
     if not row["selectable"]:
         raise Gap("Строка не была однозначно выбрана", "ambiguous")
     task = resolve_reply(task, question, row, catalog or [])
@@ -688,7 +744,7 @@ async def _read(
         structured,
         summary.get("sheets") or (),
         scoped=scoped,
-        scoped_sheet=task.get("window_sheet"),
+        scoped_sheet=(req or {}).get("sheet") or task.get("window_sheet"),
     )
     if scoped:
         check_measure(subject["quote"], row["label"], catalog or ())

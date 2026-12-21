@@ -1,0 +1,278 @@
+"""Open questions are tied to the actual prompt, its publication and the affected parts."""
+
+import json
+from copy import deepcopy
+from unittest.mock import AsyncMock
+
+import pytest
+from langgraph.checkpoint.memory import MemorySaver
+
+from finance_context_agent.v2 import admission
+from finance_context_agent.v2.clarification_reply import change_period
+from finance_context_agent.v2.session import preceding_prompt
+from finance_context_agent.v2.task import initial_task
+from finance_context_agent.v2.tools.data import execute_data
+from tests.test_v2_admission import state
+from tests.test_v2_intent_safety import assert_incomplete, report_gap
+from tests.test_v2_scope_dialogue import Gateway, action, application, finish, previous, send
+from tests.test_v2_scope_sources import YEARS, Regions
+from tests.test_v2_scoped_clarification import ask, question
+from tests.test_v2_task_scope import context
+
+
+@pytest.fixture(params=["native", "json"])
+def wire(request):
+    return request.param
+
+
+@pytest.fixture(params=[False, True], ids=["ru", "en"])
+def english(request):
+    return request.param
+
+
+class Locations(Regions):
+    catalog = "c1"
+
+    def __init__(self, english=False, *, distinct=False):
+        super().__init__()
+        self.title = "Revenue" if english else "Выручка"
+        self.first = "City" if english else "Город"
+        self.second = "Plan 2031" if english else "План 2031"
+        for item in [*self.rows, *self.obs]:
+            west = item["row_key"] == "west"
+            item.get("source", item)["sheet"] = self.second if west else self.first
+            item["label"] = "EBITDA" if west and distinct else self.title
+
+    async def get_axes(self, job):
+        axes, _ = await super().get_axes(job)
+        return axes, self.catalog
+
+
+async def pause(parser, saver, wire, *, english=False, deferred=False):
+    q = 'Show "Revenue" for 2043.' if english else "Покажи «Выручка» за 2043 год."
+    search = action(wire, "find_rows", {"query": parser.title}, "find")
+    prompt = ask(wire, "sheet", "Untrusted? 999")
+    model = Gateway([prompt, search] if deferred else [search, prompt])
+    output = await send(application(parser, model, saver, wire), q, "pause")
+    result = state(saver)
+    task = result["task"]
+    opened = task["open"]
+    assert opened["question"] == question(output)
+    assert opened["options"] == [parser.first, parser.second]
+    assert opened["identity"] == result["memory"]["data_v2"]["identity"]
+    assert opened["identity"][4:] == [parser.etag, parser.catalog]
+    assert opened["targets"] == [{"part": 1, "revision": task["requirements"][0]["revision"]}]
+    assert "999" not in opened["question"] and len(model.history) == 2
+    return result
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_presented_order_survives_reordering_restart_and_replay(
+    wire, english, deferred, monkeypatch
+):
+    parser, saver = Locations(english), MemorySaver()
+    result = await pause(parser, saver, wire, english=english, deferred=deferred)
+    task = result["task"]
+    parser.rows.reverse()
+    rows = result["memory"]["data_v2"]["rows"]
+    [chosen] = [ref for ref in task["choice_refs"] if rows[ref]["sheet"] == parser.second]
+    assert not rows[chosen]["selectable"]
+    args = {"row_ref": chosen, "periods": ["2043"]}
+    # Reusing a selected candidate is still a fresh read. No second interpretation.
+    monkeypatch.setattr(admission, "interpret", lambda *_: pytest.fail("reinterpreted the task"))
+    model = Gateway([action(wire, "read_series", args, "read"), finish(wire, [])])
+    app = application(parser, model, saver, wire, "refs")
+    text = "The second one." if english else "Второй."
+    reply = await send(app, text, "choose")
+    assert reply["satisfactory"], reply
+    [cell] = reply["citations"]
+    assert (cell["sheet"], cell["period_id"], cell["cell"], cell["value"]) == (
+        parser.second,
+        "2043",
+        "K18",
+        "15",
+    )
+    updated = state(saver)["task"]
+    assert "open" not in updated and updated["changed"] == [1]
+    assert updated["reply"]["id"] == task["open"]["id"]
+    assert updated["reply"]["value"] == parser.second
+    assert updated["requirements"][0]["quote"] == task["question"]
+    assert updated["requirements"][0]["revision"] != task["requirements"][0]["revision"]
+    assert (await send(app, text, "choose"))["citations"] == reply["citations"]
+    assert updated == state(saver)["task"]
+
+
+async def test_no_list_then_explicit_name_is_checked_before_a_repeat(wire, english):
+    parser, saver = Locations(english), MemorySaver()
+    q = "Show revenue for 2043." if english else "Покажи выручку за 2043 год."
+    prompt = ask(wire, "sheet", "?")
+    first = application(parser, Gateway([prompt]), saver, wire)
+    question(await send(first, q, "prompt"))
+    assert state(saver)["task"]["open"]["options"] == []
+    assert state(saver)["task"]["open"]["identity"][-2:] == [None, None]
+    question(await send(first, "Second" if english else "Второй", "ordinal"))
+    table = {"rows": [{"sheet": parser.second, "label": parser.title}], "periods": ["2043"]}
+    model = Gateway([prompt, action(wire, "read_table", table, "read"), finish(wire, [])])
+    second = application(parser, model, saver, wire)
+    reply = await send(second, parser.second, "name")
+    assert reply["satisfactory"] and reply["citations"][0]["cell"] == "K18"
+    assert previous(model.history[1])["code"] == "clarification_already_answered"
+    assert json.loads(model.history[0][1]["content"])["accepted_reply"]["value"] == parser.second
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "client",
+        "user_id",
+        "thread_id",
+        "job_id",
+        "revoked",
+        "options",
+        "revision",
+        "publication",
+        "catalog",
+        "mid_lookup",
+        "none",
+    ],
+)
+async def test_adapter_checks_the_receipt_and_both_versions_before_reading(change):
+    parser, saver = Locations(), MemorySaver()
+    paused = await pause(parser, saver, "native")
+    current = {
+        **paused,
+        "turn_id": "resumed",
+        "question": "Второй",
+        "preceding_prompt": preceding_prompt(paused),
+    }
+    ctx = context(parser, current["question"])
+    ctx.turn_id = current["turn_id"]
+    ctx.task = initial_task(current, "b1")
+    ctx.client, ctx.user_id, ctx.thread_id, ctx.job_id = ctx.task["open"]["identity"][:4]
+    ctx.state = paused["memory"]
+    ctx.registry.jobs = AsyncMock(return_value=[] if change == "revoked" else ["b1", "b2"])
+    if change in {"client", "user_id", "thread_id", "job_id"}:
+        setattr(ctx, change, "b2")
+    if change == "publication":
+        parser.etag = "s2"
+    if change == "catalog":
+        parser.catalog = "c2"
+    if change == "options":
+        ctx.task["open"]["options"].reverse()
+    if change == "revision":
+        ctx.task["requirements"][0]["revision"] = "altered"
+    if change == "mid_lookup":
+
+        async def replace(job):
+            parser.catalog = "c2"
+            return parser.rows
+
+        parser.list_rows = replace
+    before = deepcopy(ctx.task)
+    args = {"rows": [{"sheet": parser.second, "label": parser.title}], "periods": ["2043"]}
+    result = await execute_data("read_table", args, ctx, scoped=True)
+    if change == "none":
+        assert result["status"] == "ok" and result["facts"][0]["citations"][0]["cell"] == "K18"
+    else:
+        assert result["status"] == "unavailable" and not result["facts"]
+        assert ctx.task == before and not parser.lookups
+
+
+@pytest.mark.parametrize("wrong", [False, True])
+async def test_period_breaks_only_the_second_parts_inherited_date(wire, english, wrong):
+    parser, saver = Locations(english, distinct=True), MemorySaver()
+    quotes = (
+        ["Show revenue for 2041.", "Also display EBITDA."]
+        if english
+        else ["Покажи выручку за 2041 год.", "И покажи EBITDA."]
+    )
+    task = [{"quote": quotes[0], "label": parser.title}, {"quote": quotes[1], "label": "EBITDA"}]
+    prompt = action(wire, "clarify", {"slot": "period", "task": task, "question": "?"}, "ask")
+    first = application(parser, Gateway([prompt]), saver, wire)
+    question(await send(first, " ".join(quotes), "prompt"))
+    before = state(saver)["task"]
+    assert before["requirements"][1]["shared_from"] == 1
+    assert [t["part"] for t in before["open"]["targets"]] == [2]
+    text = "For 2043." if english else "За 2043 год."
+    args = {
+        "rows": [
+            {"part": 1, "sheet": parser.first, "label": parser.title},
+            {"part": 2, "sheet": parser.second, "label": "EBITDA"},
+        ],
+        "periods": ["2041"] if wrong else ["2043", "2041"],
+    }
+    read = action(wire, "read_table", args, "read")
+    second = application(
+        parser, Gateway([read, finish(wire, []), report_gap(wire, text)]), saver, wire
+    )
+    reply = await send(second, text, "period")
+    after = state(saver)["task"]
+    assert after["changed"] == [2]
+    assert after["requirements"][0] == before["requirements"][0]
+    changed = after["requirements"][1]
+    assert "shared_from" not in changed
+    assert changed["revision"] != before["requirements"][1]["revision"]
+    assert changed["explicit"]["years"] == ["2043"]
+    assert changed["conditions"][0]["value"] == ["2043"]
+    assert changed["changes"][0]["quote"] == text
+    if wrong:
+        assert_incomplete(reply)
+        assert not any(c["label"] == "EBITDA" for c in reply["citations"])
+    else:
+        assert reply["satisfactory"], reply
+        assert {(c["period_id"], c["cell"]) for c in reply["citations"]} == {
+            ("2041", "B18"),
+            ("2043", "K18"),
+        }
+    modified = change_period({**before, "question": text}, 1, text, "change-common")
+    assert modified["changed"] == [1, 2]
+    assert all(r["explicit"]["years"] == ["2043"] for r in modified["requirements"])
+
+
+@pytest.mark.parametrize("missing_maximum", [False, True])
+async def test_a_shared_sheet_fills_both_goals_but_one_extremum_cannot(
+    wire, english, missing_maximum
+):
+    parser, saver = Locations(english), MemorySaver()
+    quotes = (
+        ["Find the minimum revenue for all years.", "And the maximum revenue for all years."]
+        if english
+        else ["Найди минимум выручки за все годы.", "И максимум выручки за все годы."]
+    )
+    task = [{"quote": q, "label": parser.title} for q in quotes]
+    prompt = action(wire, "clarify", {"slot": "sheet", "task": task, "question": "?"}, "ask")
+    first = application(parser, Gateway([prompt]), saver, wire)
+    question(await send(first, " ".join(quotes), "prompt"))
+    selected = parser.first
+    table = {"rows": [{"sheet": selected, "label": parser.title, "part": 1}], "periods": YEARS}
+    refs, facts = {}, []
+
+    def calculate(op):
+        def call(messages):
+            result = previous(messages)
+            if not refs:
+                refs.update(result["data"]["rows"][0]["refs"])
+            else:
+                facts.extend(result["fact_refs"])
+            args = {"scope": refs["scope_ref"], "expr": {op: refs["series_ref"]}}
+            return action(wire, "compute", args, op)
+
+        return call
+
+    def done(messages):
+        facts.extend(previous(messages)["fact_refs"])
+        part = {"quote": selected, "refs": facts}
+        return action(wire, "finish", {"parts": [part]}, "answer")
+
+    steps = [action(wire, "read_table", table, "read"), calculate("min")]
+    if not missing_maximum:
+        steps.append(calculate("max"))
+    model = Gateway([*steps, done, report_gap(wire, selected)])
+    reply = await send(application(parser, model, saver, wire), selected, "choice")
+    assert state(saver)["task"]["changed"] == [1, 2]
+    if missing_maximum:
+        assert_incomplete(reply)
+    else:
+        assert reply["satisfactory"], reply
+        assert {c["sheet"] for c in reply["citations"]} == {selected}
+        assert {c["cell"] for c in reply["citations"]} == {"B18", "C18", "D18", "E18"}

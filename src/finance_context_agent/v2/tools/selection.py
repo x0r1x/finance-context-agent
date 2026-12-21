@@ -297,7 +297,7 @@ def _section_matches(text, row, catalog):
 
 def resolve_reply(task, question, row, catalog):
     """Resolve an answer against known titles. An imperative alone cannot reset scope."""
-    if not task.get("parent"):
+    if not task.get("parent") or task.get("scoped") and task.get("requirements"):
         return task
     answer = norm(question).strip(' .!?«»"“”')
     if task.get("slot") == "sheet" and answer in {norm(r.get("sheet")) for r in catalog}:
