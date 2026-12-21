@@ -500,7 +500,7 @@ def _check_sources(task, parts, facts):
                 if correction and req["part"] == correction["part"]:
                     if not all(
                         same_source(correction["anchor"], c)
-                        and guard_observation(task["question"], c, requirement=req)
+                        and source_matches(task["question"], c, req)
                         for c in fact["citations"]
                     ):
                         raise ValueError("different_source_after_correction")
