@@ -104,7 +104,8 @@ def check_claim(match, cites, goals, source, job, units, question):
         points.append(point)
     first = points[0]
     label, sheet = first["label"], first["sheet"]
-    if fields["title"].split(" / ")[-1] != label or any(
+    title = fields["title"]
+    if not (title == label or title.endswith(" / " + label)) or any(
         p["label"] != label or p["sheet"] != sheet for p in points
     ):
         return "subject", None
@@ -135,27 +136,66 @@ def check_claim(match, cites, goals, source, job, units, question):
         return "value", None
     if not goals:
         return "manual", None
+    eligible = []
+    excluded_read = False
     for i, goal in enumerate(goals):
         if (op, sheet, label) != (goal["kind"], goal["sheet"], goal["label"]):
             continue
         expected = list(zip(map(str, goal["periods"]), goal["cells"], strict=True))
-        if "excluded" in goal and sorted(excluded) != sorted(map(str, goal["excluded"])):
-            continue
+        removed = sorted(map(str, goal.get("excluded", [])))
         if op == "read":
+            # Read lines never list exclusions. Check which periods were actually returned.
             if endpoints(points)[0] in expected:
-                return "matched", (i, first["cell"])
+                eligible.append((i, first["cell"]))
+            elif used[0] in removed:
+                excluded_read = True
+        elif "excluded" in goal and sorted(excluded) != removed:
+            continue
         elif op in ("min", "max"):
             if sorted(used + gap) == sorted(y for y, _ in expected) and all(
                 pair in expected for pair in endpoints(points)
             ):
                 if gap:
                     return "partial", None
-                return "matched", (i, None)
+                eligible.append((i, None))
         elif endpoints(points) == expected and not gap:
-            return "matched", (i, None)
+            eligible.append((i, None))
+    if eligible:
+        if excluded:
+            calendar = {
+                str(p["year"])
+                for p in source["checks"]
+                if (p["sheet"], p["label"]) == (sheet, label)
+            }
+            if not set(excluded) <= calendar:
+                return "manual", None
+        return "matched", eligible
     if op == "read":
+        if excluded_read:
+            return "excluded_read", None
+        if any((g["sheet"], g["label"]) == (sheet, label) and g["kind"] == "read" for g in goals):
+            return "extra_read", None
         return "supplement", None
     return "operation_or_scope", None
+
+
+def coverage(candidates):
+    """Maximum bipartite matching. A line covers at most one goal or read point."""
+    assignments = {}
+
+    def assign(line, seen):
+        for target in candidates[line]:
+            if target in seen:
+                continue
+            seen.add(target)
+            if target not in assignments or assign(assignments[target], seen):
+                assignments[target] = line
+                return True
+        return False
+
+    for line in range(len(candidates)):
+        assign(line, set())
+    return assignments.keys()
 
 
 def needs_question(goal, question, answer):
@@ -165,7 +205,20 @@ def needs_question(goal, question, answer):
         explicit = re.search(r"(?:уточни|спроси)\b(.+)", question, re.I)
         if explicit:
             topic = next((s for s in ("лист", "год", "строк") if s in explicit[1]), None)
-    return bool(topic and topic.casefold() in answer.casefold() and "?" in answer)
+    # Only accept a single direct question. A statement mentioning the topic,
+    # especially an unparsed monetary claim, cannot satisfy clarification.
+    query, _, tail = answer.partition("?")
+    if not topic or re.search(r"[.!?;:]", query) or re.search(r"[?\d]", tail):
+        return False
+    if re.search(r"[%₽$€]|\b(?:руб\w*|тыс|млн|млрд|RUB|USD|EUR)\b", answer, re.I):
+        return False
+    return bool(
+        re.search(
+            rf"\b(?:как(?:ой|ие|ом|ая|ую|их|ого)|which|what)\s+{re.escape(topic)}(?:а|е|ов|у|и|ы|ах|s)?\b",
+            query,
+            re.I,
+        )
+    )
 
 
 def rate(turn, row, source, job, units):
@@ -186,19 +239,13 @@ def rate(turn, row, source, job, units):
     question = None
     partial = False
     notices = set()
-    offset = 0
+    claims = []
     manual = not expected or "gaps" not in row or "ask" not in row
     lines = row["answer"].strip().splitlines()
     for line_no, line in enumerate(lines, 1):
         match = CALC.fullmatch(line) or READ.fullmatch(line)
         if match:
-            size = len(periods(match["years"]))
-            result, key = check_claim(
-                match, row["cit"][offset : offset + size], goals, source, job, units, turn["q"]
-            )
-            offset += size
-            required.discard(key)
-            checks.append({"line": line_no, "check": result})
+            claims.append((line_no, match, len(periods(match["years"]))))
         elif line == STOP_TEXT:
             stop = True
         elif NOTICE.fullmatch(line):
@@ -217,6 +264,27 @@ def rate(turn, row, source, job, units):
         else:
             manual = True
 
+    # Unparsed facts may consume their own citations. Never assign an overview's
+    # citation to a numeric claim merely because it comes first in the flat list.
+    ambiguous = manual and (
+        sum(size for _, _, size in claims) != len(row["cit"])
+        or any(not c.get("cell") for c in row["cit"])
+    )
+    candidates = []
+    offset = 0
+    for line_no, match, size in claims:
+        if ambiguous:
+            result, eligible = "manual", None
+        else:
+            result, eligible = check_claim(
+                match, row["cit"][offset : offset + size], goals, source, job, units, turn["q"]
+            )
+        offset += size
+        if eligible:
+            candidates.append(eligible)
+        checks.append({"line": line_no, "check": result})
+    required.difference_update(coverage(candidates))
+
     requested = {str(y) for e in goals for y in e["periods"]}
     # An auxiliary read may lack intermediate years irrelevant to an endpoint comparison.
     auxiliary = (
@@ -226,7 +294,7 @@ def rate(turn, row, source, job, units):
         == {"v2:partial_source", *(f"v2:missing_period:{y}" for y in notices)}
     )
     statuses = {c["check"] for c in checks}
-    if statuses - {"matched", "partial", "manual", "supplement"}:
+    if statuses - {"matched", "partial", "manual", "supplement", "extra_read"}:
         rating = "wrong"
     elif stop and not checks:
         rating = "stop"
@@ -236,8 +304,14 @@ def rate(turn, row, source, job, units):
         rating = "stop"
     elif question:
         rating = question
-    elif "supplement" in statuses and required and all(e["kind"] == "read" for e in goals):
+    elif (
+        statuses & {"supplement", "extra_read"}
+        and required
+        and all(e["kind"] == "read" for e in goals)
+    ):
         rating = "wrong"
+    elif "extra_read" in statuses:
+        rating = "manual"
     elif required or not goals or ((partial or notices) and not auxiliary) or "partial" in statuses:
         rating = "incomplete"
     elif len(goals) != len(expected) or (row["gaps"] and not auxiliary) or row["ask"]:
@@ -280,6 +354,11 @@ def validate_goals(case, source, units):
                 points.append(point)
             if not points or len(set(goal["periods"])) != len(points):
                 raise ValueError("empty or ambiguous goal")
+            excluded = list(map(str, goal.get("excluded", [])))
+            if len(set(excluded)) != len(excluded) or set(excluded).intersection(
+                map(str, goal["periods"])
+            ):
+                raise ValueError("duplicate or requested period also excluded")
             if op in ("sub", "pct_change") and len(points) != 2:
                 raise ValueError("expected two roles")
             if op != "read" and number(goal["result"]) != calculate(op, points)[0]:

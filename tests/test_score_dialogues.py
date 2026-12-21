@@ -175,3 +175,84 @@ def test_unknown_line_and_bad_oracle_never_pass():
     assert run((turn(goal()), reply(READ + "\nSales went up.", 0)))["outcome"] == "manual"
     with pytest.raises(ValueError, match="invalid expected result"):
         run((turn(goal("max", [0, 1], 99)), reply(HIGH, 0, 1)))
+
+
+READ32 = "Sales, 2032: 30 тыс. RUB (Свод!V6)."
+READ33 = "Sales, 2033: 30 тыс. RUB (Свод!W6)."
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Лист «Юг». Какой год?",
+        "На листе «Юг» ожидается 999 млн RUB. Какой год?",
+        "На листе Свод 999 тыс. RUB. Какой лист выбрать?",
+        "Какой год на листе Свод?",
+        "Which year? Pick a sheet.",
+    ],
+)
+def test_topic_outside_question_cannot_confirm_dialogue(answer):
+    topic = "sheet" if answer.startswith("Which") else "лист"
+    request = turn(dict(kind="ask", topic=topic))
+    follow = turn(goal(), q="Свод"), reply(READ, 0)
+    assert run((request, reply(answer, ask=True)), follow)["outcome"] == "manual"
+    if topic == "лист":
+        assert (
+            run((request, reply("На каком листе искать?", ask=True)), follow)["outcome"]
+            == "correct"
+        )
+
+
+def test_overlapping_goals_require_distinct_evidence_independent_of_order():
+    broad = goal("max", [0, 1], 36)
+    narrow = dict(broad, excluded=[2033])
+    specific = HIGH + " Исключены: 2033."
+    for goals in ((broad, narrow), (narrow, broad)):
+        for lines in [(specific, HIGH), (HIGH, specific)]:
+            assert run((turn(*goals), reply("\n".join(lines), 0, 1, 0, 1)))["outcome"] == "correct"
+        assert run((turn(*goals), reply(specific, 0, 1)))["outcome"] == "incomplete"
+        assert run((turn(*goals), reply(HIGH + "\n" + HIGH, 0, 1, 0, 1)))["outcome"] == "incomplete"
+    task = turn(goal(), goal("read", [0, 1]))
+    assert run((task, reply("\n".join((READ32, READ, READ)), 1, 0, 0)))["outcome"] == "correct"
+    assert run((task, reply(READ + "\n" + READ32, 0, 1)))["outcome"] == "incomplete"
+
+
+@pytest.mark.parametrize(
+    "q", ["Покажи продажи за 2032–2034 без 2033.", "Sales 2032–2034 except 2033."]
+)
+def test_read_exclusions_by_displayed_membership(q):
+    filtered = dict(goal("read", [0, 1]), excluded=[2033])
+    task = turn(filtered, q=q)
+    answer = READ + "\n" + READ32
+    assert run((task, reply(answer, 0, 1)))["outcome"] == "correct"
+    extra = reply(answer + "\n" + READ33, 0, 1, 2)
+    assert run((task, extra))["outcome"] == "wrong"
+    assert run((turn(filtered, goal("read", [2])), extra))["outcome"] == "correct"
+    with pytest.raises(ValueError, match="excluded"):
+        run((turn(dict(filtered, excluded=[2032])), extra))
+
+
+def test_full_source_label_includes_slashes(monkeypatch):
+    label = "Выручка / Revenue"
+    monkeypatch.setitem(POINTS[0], "label", label)
+    task = turn(dict(goal(), label=label))
+    for title in (label, "Финансы / " + label):
+        assert run((task, reply(READ.replace("Sales", title), 0)))["outcome"] == "correct"
+    assert run((task, reply(READ.replace("Sales", "Revenue"), 0)))["outcome"] == "wrong"
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_unparsed_overview_does_not_shift_numeric_evidence(first):
+    overview = "Лист «Свод», сводные показатели."
+    row = reply(READ, 0)
+    row["answer"] = "\n".join((overview, READ) if first else (READ, overview))
+    row["cit"].insert(0 if first else 1, dict(job_id="job", snapshot="v7", sheet="Свод"))
+    assert run((turn(goal()), row))["outcome"] == "manual"
+
+
+def test_unsupported_exclusions_and_extra_years_require_review():
+    task = turn(goal("max", [0, 1], 36))
+    assert run((task, reply(HIGH + " Исключены: 1999.", 0, 1)))["outcome"] == "manual"
+    assert run((turn(goal()), reply(READ + "\n" + READ32, 0, 1)))["outcome"] == "manual"
+    ask = turn(dict(kind="ask", topic="год"))
+    assert run((ask, reply("Какой годовой показатель выбрать?", ask=True)))["outcome"] == "manual"
