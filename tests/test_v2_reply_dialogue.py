@@ -198,3 +198,20 @@ async def test_a_missing_new_measure_cannot_be_satisfied_by_the_existing_row(wir
     assert not result["satisfactory"] and result["gaps"]
     assert all(c["cell"] == "K18" for c in result["citations"])
     assert len(state(saver)["task"]["parts"]) == 2
+
+
+@pytest.mark.parametrize(
+    "extra,label",
+    [
+        ("Покажи только прибыль за 2043.", "прибыль"),
+        ("Show only profit for 2043.", "profit"),
+        ("Покажи прибыль за 2042 за тот же год.", "прибыль"),
+    ],
+)
+async def test_a_choice_cannot_turn_a_replacement_or_conflict_into_an_addition(wire, extra, label):
+    parser, saver = Locations(), MemorySaver()
+    original = await pause(parser, saver, wire)
+    model = Gateway([proposal(wire, "Второй", additional=dict(quote=extra, label=label))])
+    result = await send(application(parser, model, saver, wire), f"Второй. {extra}", "reply")
+    assert result["awaiting_user"] and not parser.lookups and not result["citations"]
+    assert state(saver)["task"]["requirements"] == original["task"]["requirements"]

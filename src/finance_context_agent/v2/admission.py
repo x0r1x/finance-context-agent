@@ -125,15 +125,14 @@ def append_request(task, extra, rows):
     # Only a single date or an explicit reference to the parent point may be shared.
     entry = interpret(extra.quote, None)
     text = re.sub(r"^(?:и |and )?(?:еще |также |also )?", "", norm(extra.quote))
-    title = standalone_title(
-        re.sub(
-            r"\s+(?:(?:за |в )?тот же (?:год|период)|for (?:that|the same) (?:year|period))[.!?]*$",
-            "",
-            text,
-        )
+    request, same = re.subn(
+        r"\s+(?:(?:за |в )?тот же (?:год|период)|for (?:that|the same) (?:year|period))[.!?]*$",
+        "",
+        text,
     )
-    if title:
-        title = title.removeprefix("еще ")
+    if same and entry["conditions"]:
+        raise Gap("ambiguous_extra_scope")
+    title = standalone_title(request, additional=True)
     label = _canonical(norm(extra.label))
     if not title or _canonical(title) != label or re.search(r"\b(?:и|and)\b", norm(extra.label)):
         raise Gap("unconfirmed_extra_subject")
@@ -156,7 +155,7 @@ def append_request(task, extra, rows):
         ):
             raise Gap("ambiguous_extra_scope")
     if not entry["conditions"]:
-        if entry["mentions_window"] and entry.get("link") != "calendar":
+        if entry["mentions_window"] and not same:
             raise Gap("ambiguous_extra_scope")
         # "The same year" now points to this task's part, never an unrelated
         # calendar left in the previous turn's focus.

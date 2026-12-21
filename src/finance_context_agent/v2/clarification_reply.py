@@ -206,7 +206,7 @@ def _choice(answer, slot, options, rows, *, question=None):
     return matches.pop() if len(matches) == 1 else None
 
 
-def standalone_title(question):
+def standalone_title(question, *, additional=False):
     """A fresh display must account for the full turn: command, label and optional date."""
     answer = norm(question).rstrip(" .!?")
     fresh = re.match(
@@ -227,11 +227,18 @@ def standalone_title(question):
         "",
         answer[command.end() :].strip(),
     )
-    label = re.sub(r"^(?:(?:только|only) )?(?:the )?", "", label)
-    for op in _OP.values():
-        if marker := op.match(label):
-            label = label[marker.end() :].strip()
-            break
+    if additional:
+        # An exclusive request or a calculation is not a second direct observation.
+        # Do not strip qualifiers that could cancel or change the original goal.
+        if fresh or re.search(r"\b(?:только|only)\b", label):
+            return None
+        label = label.removeprefix("еще ").removeprefix("the ")
+    else:
+        label = re.sub(r"^(?:(?:только|only) )?(?:the )?", "", label)
+        for op in _OP.values():
+            if marker := op.match(label):
+                label = label[marker.end() :].strip()
+                break
     quoted = re.fullmatch(_TITLE, label)
     return quoted[1] if quoted else label
 
