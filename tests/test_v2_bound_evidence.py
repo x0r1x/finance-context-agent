@@ -65,8 +65,13 @@ async def test_saved_profit_series_reaches_the_answer(wire, question, drop):
     assert f"{year} ({parser.sheet}!{cell})" in text and f"{value} тыс. RUB" in text
 
 
-async def _page(question, *, english=False, years=YEARS):
+async def _page(question, *, english=False, years=YEARS, label=None):
     parser = Window(english)
+    if label:
+        for row in [*parser.rows, *parser.obs]:
+            if row["label"] == parser.profit:
+                row["label"] = label
+        parser.profit = label
     ctx = context(parser, question)
     ctx.turn_id = "turn"
     ctx.task = dict(turn=ctx.turn_id, job=ctx.job_id, question=question, reads=[])
@@ -224,3 +229,41 @@ async def test_a_proven_result_is_useful_only_with_an_explicit_gap_for_the_other
     partial = _present(ctx, dict(low=low), missing=True)
     assert partial["citations"] and not partial["satisfactory"]
     assert "v2:part_unconfirmed" in partial["gaps"] and "6 тыс. RUB" in partial["draft"]
+
+
+@pytest.mark.parametrize(
+    "intro,goal,label",
+    [
+        (
+            "Исследуй ряд операционных расходов.",
+            "Мне нужны годы и суммы обоих экстремумов.",
+            "Операционные расходы",
+        ),
+        ("Покажи ряд операционной прибыли.", "Найди минимум и максимум.", None),
+        ("Show the operating profit series.", "Find both extrema.", None),
+    ],
+)
+async def test_one_accepted_part_can_have_separate_display_and_result_fragments(intro, goal, label):
+    ctx, page, points = await _page(f"{intro} {goal}", english=intro.isascii(), label=label)
+    facts = dict(points)
+    for op in ("min", "max"):
+        facts[op] = await _calculate(ctx, page, op)
+
+    def finish_split(first, second):
+        parts = Finish(parts=[dict(quote=intro, refs=first), dict(quote=goal, refs=second)])
+        checked = task.check_answer(ctx.task, parts, facts)
+        verify.assert_explicit_period(parts, checked, task=ctx.task)
+        check_completion(ctx.task, parts, checked)
+        return render(parts, ctx.question, checked)
+
+    answer = finish_split(list(points), ["min", "max"])
+    assert answer["satisfactory"]
+    assert "6 тыс. RUB" in answer["draft"] and "16 тыс. RUB" in answer["draft"]
+    for lone in ("min", "max"):
+        with pytest.raises(ValueError, match="unverified_operation"):
+            finish_split(list(points), [lone])
+    if label is None:  # An explicit display needs independent evidence of every point.
+        with pytest.raises(ValueError, match="requested_series_not_displayed"):
+            finish_split(["min"], ["max"])
+        with pytest.raises(ValueError, match="requested_series_missing_inputs"):
+            finish_split(list(points)[1:], ["min", "max"])

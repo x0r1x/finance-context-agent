@@ -293,11 +293,11 @@ def _answer_goals(accepted, item, proofs):
     return [r for r in accepted if r["part"] in numbers or len(accepted) == 1]
 
 
-def _supporting_inputs(task, item, facts):
+def _supporting_inputs(task, item, facts, refs):
     """Only exact operands or winning cells may accompany a proved result."""
-    if not item.refs:
+    if not refs:
         return {}
-    proofs = [facts[r] for r in item.refs]
+    proofs = [facts[r] for r in refs]
     scoped = task.get("scoped", any(f.get("scoped") or f.get("requirement") for f in proofs))
     if not scoped:
         return {}
@@ -328,7 +328,7 @@ def _supporting_inputs(task, item, facts):
     if series and not item.missing and not displayed:
         raise ValueError("requested_series_not_displayed")
     support = {}
-    for ref, proof in zip(item.refs, proofs, strict=True):
+    for ref, proof in zip(refs, proofs, strict=True):
         if proof.get("extrema_refs") and not proof.get("missing_keys"):
             if series and not item.missing:
                 if not set(map(source_ref, proof["citations"])) <= displayed:
@@ -470,6 +470,7 @@ def check_answer(task, parts, facts) -> dict:
     independent = set()
     if task.get("scoped"):
         _check_sources(task, parts, facts)
+    shared_support = None
     # A planner cannot erase an obligation by splitting only the final quotes.
     if len(parts.parts) > 1 and not any(item.missing for item in parts.parts):
         original = task.get("question") or " ".join(item.quote for item in parts.parts)
@@ -486,8 +487,15 @@ def check_answer(task, parts, facts) -> dict:
             }
             if shown != set(pair):
                 raise ValueError("missing_sheet")
+        if len(accepted) == 1 and accepted[0]["operations"]:
+            # One admitted part may display the series and its results in
+            # separate fragments. All their sources passed the same binding.
+            refs = list(dict.fromkeys(r for item in parts.parts for r in item.refs))
+            shared_support = _supporting_inputs(task, parts.parts[0], facts, refs)
     for item in parts.parts:
-        support = _supporting_inputs(task, item, facts)
+        support = shared_support
+        if support is None:
+            support = _supporting_inputs(task, item, facts, item.refs)
         direct = [facts[r] for r in item.refs if facts[r].get("direct_read")]
         pair = sheet_pair(item.quote)
         if pair and not item.missing:
