@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from finance_context_agent.v2.interpretation import Interpretation, check_partition, interpret
 from finance_context_agent.v2.tools.data_contract import Gap
+from finance_context_agent.v2.tools.question_scope import format_money
 from finance_context_agent.v2.tools.scope_select import parameters
 
 
@@ -221,6 +222,9 @@ def test_operation_needs_positive_support():
         ("Exclude 2024–2026 and 2023. Minimum?", "Exclude 2024–2026 and 2023"),
         ("Найди минимум без учёта данных за 2025 год.", "2025"),
         ("Minimum without the year 2025.", "2025"),
+        ("Исключи 2024-й и 2025-й. Где минимум?", "Исключи 2024"),
+        ("Исключи 2024 г. и 2025 г. Где минимум?", "Исключи 2024"),
+        ("Exclude 2024 FY and 2025 FY. Minimum?", "Exclude 2024"),
     ],
 )
 def test_unresolved_selection_is_not_a_positive_period(q, fragment):
@@ -237,17 +241,63 @@ def test_unresolved_selection_is_not_a_positive_period(q, fragment):
         "By how many dollars did revenue grow from 2023 to 2027?",
     ],
 )
-def test_currency_can_specify_absolute_change_without_a_display_instruction(text):
+def test_explicit_monetary_unit_binds_the_difference(text):
     intent = interpret(text, None)
     assert intent["operations"] == ["sub"]
     assert intent["operands"] == ["2027", "2023"]
 
 
-def test_currency_does_not_turn_a_threshold_into_a_difference():
-    text = "Did revenue exceed a million dollars from 2023 to 2027?"
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Did revenue exceed a million dollars from 2023 to 2027?",
+        "Did revenue grow by more than 50 million dollars from 2023 to 2027?",
+        "Выросла ли выручка более чем на 50 млн рублей с 2023 по 2027?",
+        "Выросла ли выручка больше чем на миллион рублей с 2023 по 2027?",
+    ],
+)
+def test_currency_does_not_turn_a_threshold_into_a_difference(text):
     assert not interpret(text, None)["operations"]
     with pytest.raises(Gap):
         interpret(text, proposal("sub", ("keep", "2023 to 2027")))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Разность за 2027 и 2023 больше 50 млн рублей?",
+        "Разность за 2027 и 2023 больше миллиона рублей?",
+        "Разность за 2027 и 2023 составила 50 млн рублей?",
+    ],
+)
+def test_omitting_proposal_cannot_discard_a_threshold_from_a_difference(text):
+    assert interpret(text, None)["unresolved"]
+    with pytest.raises(Gap):
+        interpret(text, proposal("sub", ("keep", "2027 и 2023")))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Не вычисляй изменение выручки в рублях с 2023 по 2027.",
+        "Do not calculate the change in revenue in rubles from 2023 to 2027.",
+        "Не считай, на сколько рублей выросла выручка с 2023 по 2027.",
+    ],
+)
+def test_no_implicit_monetary_difference_under_negation(text):
+    assert interpret(text, None)["operations"] == []
+    with pytest.raises(Gap):
+        interpret(text, proposal("sub"))
+
+
+def test_change_uses_the_same_display_unit_as_the_accepted_request():
+    from decimal import Decimal
+
+    q = "На сколько тысяч рублей выросла выручка с 2023 по 2027?"
+    value = Decimal("40000000")
+    assert format_money(q, value, ("money", "RUB"), source_factor=1000000) == "40000 тыс. RUB"
+    for q in ("На сколько долларов выросла выручка?", "By how many dollars did revenue grow?"):
+        assert format_money(q, value, ("money", "RUB"), source_factor=1000000) is False
 
 
 @pytest.mark.parametrize(

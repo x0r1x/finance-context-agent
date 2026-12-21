@@ -87,10 +87,8 @@ _EXTRA = re.compile(
 # A unit between two period names does not release the second from the
 # governing action. Share the separator with lists and input/output bans.
 _LIST_LINK = rf"(?:\s+(?:{_UNIT})\b)?(?:\s*,\s*|\s+(?:и|and)\s+)"
-_EXPLICIT = re.compile(
-    rf"{_PREFIX}(?P<quote>{_PERIOD}(?:(?:{_LIST_LINK}|"
-    rf"\s*(?:[–—-]|по|to|through)\s*){_PERIOD})*)"
-)
+_PERIOD_LINK = rf"(?:{_LIST_LINK}|\s*(?:[–—-]|по|to|through)\s*)"
+_EXPLICIT = re.compile(rf"{_PREFIX}(?P<quote>{_PERIOD}(?:{_PERIOD_LINK}{_PERIOD})*)")
 _PHASE_ONLY = re.compile(rf"{_PREFIX}(?P<phase>{_PHASE})\b")
 _YEAR = r"\b(?:19|20)\d{2}\b(?!-\d{2}\b)"
 _LIST = re.compile(rf"(?P<quote>{_PERIOD}(?:{_LIST_LINK}{_PERIOD})+)")
@@ -99,8 +97,9 @@ _RANGE = re.compile(
 )
 _Q = r"(?:\d{4}\s*[-/]?\s*)?[qк][1-4](?:\s+\d{4})?"
 _QUARTER_RANGE = re.compile(rf"\b{_Q}\s*(?:[–—-]|по|до|to|through)\s*{_Q}\b")
-_NEGATED = re.compile(r"\b(?:не|not|don['’]t|never)(?:\s+\w+){0,3}\s+$")
-_NEGATED_AFTER = re.compile(r"\s*[,–—-]?\s*(?:не|not|don['’]t|never)\s+")
+_NEGATION = re.compile(r"\b(?:не|not|don['’]t|never)\b")
+_NEGATED = re.compile(_NEGATION.pattern + r"(?:\s+\w+){0,3}\s+$")
+_NEGATED_AFTER = re.compile(r"\s*[,–—-]?\s*" + _NEGATION.pattern + r"\s+")
 _WINDOW = re.compile(
     r"\s+(?:внутри окна|в (?:выборке|окне)|из выборки|(?:in|within) the (?:window|selection))\b\s*"
 )
@@ -526,6 +525,15 @@ def selection_evidence(text):
         if p["unit"] == "periods":
             if p.get("implicit") and _UNBOUND_EXCLUSION.search(head):
                 raise Gap("Нужно подтвердить исключаемый период", "ambiguous")
+            # If a connector survived the list parser, the next item could still
+            # belong to the preceding exclusion. Never infer a positive selection.
+            if (
+                p.get("implicit")
+                and spans
+                and spans[-1][2]["action"] == "exclude"
+                and re.search(_PERIOD_LINK + "$", head[spans[-1][1] :])
+            ):
+                raise Gap("Уточните состав исключаемого списка", "ambiguous")
             leave = _LEAVE.search(head)
             if leave:
                 start = leave.start()

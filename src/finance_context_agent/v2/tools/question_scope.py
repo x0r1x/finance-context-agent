@@ -441,10 +441,11 @@ _DISPLAY_CURRENCIES = (
     ("USD", r"(?:us )?dollars?"),
     ("EUR", r"euros?|€"),
 )
-_DISPLAY_SCALE = _SCALE + r"|thousands|millions|billions"
+_DISPLAY_SCALE = _SCALE + r"|тысяч|миллионов|миллиардов|thousands|millions|billions"
 _DISPLAY_UNIT = "|".join(form for _, form in _DISPLAY_CURRENCIES)
 _MONEY_OUTPUT = re.compile(
-    rf"\b(?:в|in)\s+(?:({_DISPLAY_SCALE})(?!\w)(?:\s+(?:of\s+)?({_DISPLAY_UNIT})(?!\w))?"
+    rf"\b(?:в|in|на сколько|how many)\s+"
+    rf"(?:({_DISPLAY_SCALE})(?!\w)(?:\s+(?:of\s+)?({_DISPLAY_UNIT})(?!\w))?"
     rf"|({_DISPLAY_UNIT})(?!\w))"
 )
 

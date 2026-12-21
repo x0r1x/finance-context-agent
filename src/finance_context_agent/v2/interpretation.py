@@ -42,15 +42,17 @@ def _requested_operations(visible):
         # The subject parser also consumes the auxiliary "did". It is not a
         # request for a difference, even next to a named currency and two dates.
         any(m[0] not in {"did", "how did"} for m in _CHANGE_VERB.finditer(visible))
-        and (
-            question.money_request(visible, scoped=True)
-            or re.search(rf"(?<!\w)(?:{question._DISPLAY_UNIT})(?!\w)", visible)
-        )
+        and not selection._NEGATION.search(visible)
+        and question.money_request(visible, scoped=True)
         and len(re.findall(question._PERIOD, visible)) == 2
         or re.search(r"\b(?:уменьшаем\w*|minuend)\b", visible)
         and re.search(r"\b(?:вычитаем\w*|subtrahend)\b", visible)
     ):
         ops.add("sub")
+    if ops & _BINARY and any(
+        re.search(rf"(?<!\w)(?:{pattern})(?!\w)", visible) for pattern in question._OP.values()
+    ):
+        raise Gap("Одной разности или темпа недостаточно для проверки условия", "ambiguous")
     return ops
 
 
@@ -208,8 +210,7 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False) 
         if (
             re.search(question._PERIOD, visible)
             and selection._WINDOW_EDIT.search(remaining)
-            or proposal
-            and selection._UNBOUND_COUNT.search(remaining)
+            or selection._UNBOUND_COUNT.search(remaining)
         ):
             raise Gap("Уточните оставшиеся условия отбора", "ambiguous")
         if missed and not proposal:
