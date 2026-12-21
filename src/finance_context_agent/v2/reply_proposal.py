@@ -37,6 +37,15 @@ class ReplyProposal(Args):
         return self
 
 
+class ChoiceQuoteRequired(Gap):
+    """The caller may validate the edit for a retry, never execute this candidate."""
+
+    def __init__(self, candidate, proposal):
+        super().__init__("choice_quote_required", "ambiguous")
+        self.candidate = candidate
+        self.proposal = proposal
+
+
 def confirmed_cancel(task, proposal: ReplyProposal, *, rows=()) -> bool:
     """The caller checks ownership and publication before consuming the live pause."""
     opened = task.get("open")
@@ -51,9 +60,10 @@ def confirmed_cancel(task, proposal: ReplyProposal, *, rows=()) -> bool:
     ):
         return False
     field = "sheet" if opened["slot"] == "sheet" else "label"
-    titles = {norm(row.get(field)) for row in rows}
-    titles.update(map(norm, opened["options"]))
-    return not any(title.rstrip(" .!") == norm(text).rstrip(" .!") for title in titles)
+    command = norm(text).rstrip(" .!")
+    return not any(norm(title).rstrip(" .!") == command for title in opened["options"]) and not any(
+        norm(row.get(field)).rstrip(" .!") == command for row in rows
+    )
 
 
 def _span(text, quote):
@@ -153,12 +163,12 @@ def _check_spans(text, slot, proposal):
     return bool(quoted)
 
 
-def _quoted_proposal(task, proposal):
+def _repair_candidate(task, proposal):
     """Test a copied menu name against one actual ordinal, solely to allow a repair."""
     question = task["question"]
     options = task["open"]["options"]
     if proposal.choice in question or proposal.choice not in options:
-        return proposal
+        return None
     ordinals = [word for word in re.findall(r"\w+", question) if ordinal_number(norm(word))]
     if len(ordinals) != 1:
         raise Gap("ambiguous_reply", "ambiguous")
@@ -189,8 +199,9 @@ def confirm_reply(task, identity, rows, proposal: ReplyProposal) -> dict:
     slot = opened["slot"]
     if slot not in {"sheet", "row", "period"} or NEGATION.search(norm(proposal.choice)):
         raise Gap("ambiguous_reply", "ambiguous")
-    original = proposal
-    proposal = _quoted_proposal(task, proposal)
+    repair = _repair_candidate(task, proposal)
+    requested = proposal.choice
+    proposal = repair or proposal
     quoted = _check_spans(task["question"], slot, proposal)
     updated = apply_reply(task, identity, rows, quote=proposal.choice)
     if updated.get("open") or quoted and norm(updated["reply"]["value"]) != norm(proposal.choice):
@@ -218,8 +229,8 @@ def confirm_reply(task, identity, rows, proposal: ReplyProposal) -> dict:
             point = updated["parts"][n - 1]["periods"][0]
             if point in req["forbidden_inputs"] + req["excluded_outputs"]:
                 raise Gap("unconfirmed_period", "ambiguous")
-    if original is not proposal:
-        if updated["reply"]["value"] != original.choice:
+    if repair:
+        if updated["reply"]["value"] != requested:
             raise Gap("unconfirmed_choice", "ambiguous")
-        raise Gap("choice_quote_required", "ambiguous")
+        raise ChoiceQuoteRequired(updated, repair)
     return updated

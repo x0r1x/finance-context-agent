@@ -160,7 +160,7 @@ _CANCEL = re.compile(
     r"(?:(?:пожалуйста|please)[, ]+)?"
     r"(?:(?:отмени(?:те)?|забудь(?:те)?)(?: (?:этот |текущий )?"
     r"(?:запрос|вопрос|расчет|задачу|поручение))?(?:[,.! ]+больше не (?:нужно|надо))?"
-    r"|cancel(?: (?:this|the|my|current))?(?: (?:request|question|task|calculation))?)"
+    r"|cancel(?: (?:this|(?:(?:this|the|my|current) )?(?:request|question|task|calculation)))?)"
     r"(?:[, ]+(?:пожалуйста|please))?[.!]*"
 )
 
@@ -195,8 +195,12 @@ def _choice(answer, slot, options, rows, *, question=None):
                     if hit.start() <= offset and offset + len(fragment) <= hit.end():
                         return None
     text = norm(answer).rstrip(" .!?")
-    if _CANCEL.fullmatch(text) or (not re.fullmatch(_TITLE, text) and NEGATION.search(text)):
+    if _CANCEL.fullmatch(text):
         return None
+    if NEGATION.search(text) and not re.fullmatch(_TITLE, text):
+        words = re.findall(r"\w+", text)
+        if any(ordinal_number(word) or _CANCEL.fullmatch(word) for word in words):
+            return None
     ordinal = text.removeprefix("the ").removesuffix(" one")
     for noun in ("лист", "sheet") if slot == "sheet" else ("строка", "строку", "row"):
         ordinal = ordinal.removesuffix(" " + noun)
