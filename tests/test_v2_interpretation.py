@@ -187,6 +187,20 @@ def test_negation_outside_or_inside_the_quote_is_not_a_positive_filter(question,
             interpret(question, proposal("min", (role, quoted)))
 
 
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Минимум за 2023–2027, за вычетом 2025 года?",
+        "Minimum over 2023–2027, apart from 2025?",
+        "Maximum for 2047–2051, save for 2051?",
+    ],
+)
+def test_range_cannot_explain_another_implicit_mention_of_the_same_period(q):
+    assert interpret(q, None)["unresolved"] == ["selection"]
+    with pytest.raises(Gap):
+        interpret(q, proposal("max" if q.startswith("Maximum") else "min", ("keep", q)))
+
+
 def test_operation_needs_positive_support():
     question = "Нужен не минимум, а максимум."
     assert interpret(question, proposal("max", ("operation", "максимум")))["operations"] == ["max"]
@@ -196,6 +210,24 @@ def test_operation_needs_positive_support():
     with pytest.raises(Gap):
         interpret("Покажи выручку", proposal("min"))
     assert interpret("Покажи выручку", None)["operations"] == []
+
+
+@pytest.mark.parametrize(
+    "q, fragment",
+    [
+        ("Не оставляй только факт. Где минимум?", "оставляй только факт"),
+        ("Do not exclude forecast. Minimum?", "exclude forecast"),
+        ("Исключи 2024–2026 и 2023. Где минимум?", "Исключи 2024–2026 и 2023"),
+        ("Exclude 2024–2026 and 2023. Minimum?", "Exclude 2024–2026 and 2023"),
+        ("Найди минимум без учёта данных за 2025 год.", "2025"),
+        ("Minimum without the year 2025.", "2025"),
+    ],
+)
+def test_unresolved_selection_is_not_a_positive_period(q, fragment):
+    assert "selection" in interpret(q, None)["unresolved"]
+    for role in ("keep", "exclude"):
+        with pytest.raises(Gap):
+            interpret(q, proposal("min", (role, fragment)))
 
 
 def test_binary_operands_retain_direction_independent_of_calendar_order():

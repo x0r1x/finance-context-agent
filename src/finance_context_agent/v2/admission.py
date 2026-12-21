@@ -1,6 +1,7 @@
 """Accept immutable, turn-local requirements before a scoped action can use them."""
 
-from .interpretation import Interpretation, interpret
+from .continuation import check_continuation
+from .interpretation import Interpretation, check_partition, interpret, names_published_measure
 from .task import accept_task
 from .tools.data_contract import Args, Gap, Read, ReadTable, ScopedCompute, make_ref
 from .tools.period_scope import matches_period
@@ -44,14 +45,23 @@ def admit(ctx, action):
             raise Gap("wrong_interpretation_part")
         if proposal.base_scope:
             _check_base(ctx, proposal.base_scope)
+            if isinstance(action, ScopedCompute) and proposal.base_scope != action.scope:
+                raise Gap("wrong_interpretation_scope")
+            check_continuation(ctx.state, proposal.base_scope, question, turn=task.get("turn"))
     saved = task.get("requirements", [])
-    if saved and (
+    if (
         task.get("job", ctx.job_id) != ctx.job_id
         or task.get("question", question) != question
         or task.get("turn")
         and task["turn"] != getattr(ctx, "turn_id", task["turn"])
     ):
         raise Gap("stale_interpretation")
+    if not saved and not task.get("parent"):
+        words = " ".join(p["quote"] for p in parts)
+        if " ".join(words.split()) != " ".join(question.split()) and (
+            "".join(p["quote"] for p in parts).strip() != question.strip()
+        ):
+            raise Gap("task_quotes_do_not_cover_question")
     if saved and len(saved) != len(parts):
         if any(r.get("proposal") for r in saved):
             raise Gap("interpretation_changed_during_turn")
@@ -82,6 +92,8 @@ def admit(ctx, action):
                 "req", ctx.job_id, task.get("turn", ""), [task.get("parent"), entry]
             )
         requirements.append(entry)
+    if not saved and len(parts) > 1 and not task.get("parent"):
+        check_partition(question, requirements)
     return {**task, "scoped": True, "requirements": requirements}
 
 
@@ -98,8 +110,7 @@ def check_compute(task, model: ScopedCompute, part, operation):
         raise Gap("wrong_interpretation_scope")
     if "selection" in req["unresolved"]:
         raise Gap("unresolved_selection", "ambiguous")
-    constrained = req["operations"] or req["unresolved"] or req.get("proposal")
-    if constrained and operation not in req["operations"]:
+    if operation not in req["operations"]:
         raise Gap("unverified_operation")
 
 
@@ -129,10 +140,25 @@ def check_completion(task, parts, facts):
         ]
         if proofs:
             check_evidence(req, [c for f in proofs for c in f.get("citations", [])])
+        supplied = {f["operation"] for f in proofs if f.get("requirement")}
+        if supplied - set(req["operations"]):
+            raise Gap("unverified_operation")
         if not partial:
             if req["unresolved"]:
                 raise Gap("unresolved_requirement")
+            if req.get("measure_pending") and (
+                not proofs
+                or not all(
+                    f.get("direct_read")
+                    and f.get("citations")
+                    and all(
+                        names_published_measure(req["quote"], c["label"]) for c in f["citations"]
+                    )
+                    for f in proofs
+                )
+            ):
+                raise Gap("unproven_measure")
             if req.get("proposal") and not proofs:
                 raise Gap("unverified_part")
-            if set(req["operations"]) - {f.get("operation") for f in proofs}:
+            if set(req["operations"]) - supplied:
                 raise Gap("unverified_operation")

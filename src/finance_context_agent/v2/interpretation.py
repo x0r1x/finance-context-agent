@@ -10,6 +10,7 @@ from .tools import question_scope as question
 from .tools import scope_request as request
 from .tools import scope_select as selection
 from .tools.data_contract import Args, Gap, ScopeRef, norm
+from .tools.selection import _CHANGE_VERB
 
 
 class Ground(Args):
@@ -26,12 +27,41 @@ class Interpretation(Args):
 
 
 # Recognising a request for an unsupported calculation does not enable it.
-_OPEN = re.compile(r"\b(?:средн(?:ее|его|ему|юю|яя|ей|ий)|average|mean|медиан\w*|median)\b")
+_OPEN = re.compile(
+    r"\b(?:средн(?:ее|его|ему|юю|яя|ей|ий)|average|mean|медиан\w*|median|"
+    r"сумм(?:у|а|иру\w*)|sum|summation)\b"
+)
 _BINARY = {"sub", "pct_change"}
+
+
+def _requested_operations(visible):
+    ops = request.operations(visible)
+    if re.search(r"\b(?:экстремум(?:ы|ов|ам|ами|ах)|extrema)\b", visible):
+        ops.update(("min", "max"))
+    if not ops and (
+        _CHANGE_VERB.search(visible)
+        and question.money_request(visible, scoped=True)
+        and len(re.findall(question._PERIOD, visible)) == 2
+        or re.search(r"\b(?:уменьшаем\w*|minuend)\b", visible)
+        and re.search(r"\b(?:вычитаем\w*|subtrahend)\b", visible)
+    ):
+        ops.add("sub")
+    return ops
 
 
 def _mask(pattern, text):
     return pattern.sub(lambda m: " " * len(m[0]), text)
+
+
+def names_published_measure(text, label):
+    """A term like 'average' must be in the requested, published title itself."""
+
+    def title(value):
+        # Permit a case change in the title of a direct read only. This comparison
+        # cannot select a row, assign an operation, or waive any source checks.
+        return re.sub(r"(?<=[а-я]{4})(?:яя|юю|ая|ую|а|у)\b", "", norm(value))
+
+    return bool(_OPEN.search(norm(label))) and request.named_subject(title(text), title(label))
 
 
 def _grounds(raw, text, proposal, required):
@@ -96,7 +126,7 @@ def interpret(text: str, proposal: Interpretation | None) -> dict:
             visible = visible[: m.start()] + " " * (end - m.start()) + visible[end:]
 
     try:
-        ops = request.operations(visible)
+        ops = _requested_operations(visible)
     except Gap:
         if proposal:
             raise
@@ -104,17 +134,32 @@ def interpret(text: str, proposal: Interpretation | None) -> dict:
         unresolved.append("operation")
     unknown = [
         m
-        for m in _OPEN.finditer(visible)
+        for m in _OPEN.finditer(_mask(request._TIE_CONDITION, visible))
         if not re.search(r"\b(?:не|not|вместо|rather than)\s+$", visible[: m.start()])
     ]
-    required.update(("open", *m.span()) for m in unknown)
+    # A direct request may refer to a published measure ("Average debt").
+    # Keep that interpretation provisional until its full title is verified.
+    measure = bool(
+        len(unknown) == 1
+        and not ops
+        and request._DISPLAY.search(visible)
+        and (not proposal or proposal.operation == "read")
+    )
+    if not measure:
+        required.update(("open", *m.span()) for m in unknown)
     if proposal:
         op = proposal.operation
-        if op == "read" and (ops or unknown) or op == "open" and ops and not unknown:
+        if (
+            op == "read"
+            and (ops or unknown and not measure)
+            or op == "open"
+            and ops
+            and not unknown
+        ):
             raise Gap("Сохраните запрошенную операцию")
         if op not in {"read", "open"} and ops != {op}:
             raise Gap("Операция не соответствует вопросу")
-    if unknown or proposal and proposal.operation == "open":
+    if (unknown and not measure) or (proposal and proposal.operation == "open"):
         unresolved.append("operation")
     operands = []
     binary = ops & _BINARY
@@ -139,7 +184,15 @@ def interpret(text: str, proposal: Interpretation | None) -> dict:
         precision, _ = question.display_precision(visible)
         selection.check_selection_intent(visible, binary=bool(binary))
         spans, missed = selection.selection_evidence(visible)
+        mentioned = set()
         for start, end, condition in spans:
+            # A repeated endpoint inside a reduction is a second instruction.
+            # Inclusion in the range cannot explain its role in that instruction.
+            if ops & {"min", "max"} and condition.get("implicit"):
+                keys = condition["value"]
+                if mentioned.intersection(keys):
+                    raise Gap("Уточните роль повторно указанного периода", "ambiguous")
+                mentioned.update(keys)
             conditions.append(condition)
             if start >= 0:
                 required.add((condition["action"], start, end))
@@ -160,6 +213,7 @@ def interpret(text: str, proposal: Interpretation | None) -> dict:
             raise
         unresolved.append("selection")
     return {
+        "measure_pending": measure,
         "operations": sorted(ops),
         "operands": operands,
         "conditions": conditions,

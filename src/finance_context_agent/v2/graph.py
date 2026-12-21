@@ -444,8 +444,10 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         try:
             # Data actions have a single admission point in execute_data, shared
             # with direct adapters. A pause has no adapter, so admit it here.
-            if name == "finish" and mode(s) == "scope" and any(
-                f.get("scoped") for f in s["facts"].values()
+            if (
+                name == "finish"
+                and mode(s) == "scope"
+                and any(f.get("scoped") for f in s["facts"].values())
             ):
                 # Includes an old in-flight checkpoint created before admission.
                 ctx.task = admit(ctx, args)
@@ -513,6 +515,17 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         if settings.v2_suspended:
             return _end("engine_suspended")
         parts = Finish.model_validate(s["call"]["args"])
+        if (
+            mode(s) == "scope"
+            and not ctx.task.get("requirements")
+            and any(f.get("scoped") for f in s["facts"].values())
+        ):
+            # A process may have stopped after an old finish but before verification.
+            try:
+                ctx.task = admit(ctx, parts)
+                check_completion(ctx.task, parts, s["facts"])
+            except ValueError:
+                return _end("unverified_saved_task")
         limit = settings.v2_research_calls if ctx.state.get("fas_v2") else settings.v2_model_calls
         if s["budget"] >= limit:
             return _end("model_budget")
@@ -566,7 +579,13 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         if tools.pin_findings is not None:
             refs = dict.fromkeys(r for p in parts.parts for r in p.refs)
             memory = tools.pin_findings(memory, [s["facts"][r] for r in refs])
-        return {**final, "memory": memory, "outcome": "check", "budget": s["budget"] + 1}
+        return {
+            **final,
+            "memory": memory,
+            "task": ctx.task,
+            "outcome": "check",
+            "budget": s["budget"] + 1,
+        }
 
     def resume_ask(deferred):
         return {"user_question": deferred["question"], "deferred_ask": {}, "outcome": "ask_user"}
@@ -574,7 +593,14 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
     async def execute_tool(s, ctx, args, call, invalid, deferred):
         tools = registries[mode(s)]
         name = call["name"]
-        key = token("step_", ctx.job_id, ctx.state.get("fcb_etag"), name, args.model_dump())
+        # Admission metadata is not an operand. Keep historical action and fact IDs stable.
+        key = token(
+            "step_",
+            ctx.job_id,
+            ctx.state.get("fcb_etag"),
+            name,
+            args.model_dump(exclude={"interpretation"}),
+        )
         if key in s["seen"]:
             if deferred:
                 return resume_ask(deferred)

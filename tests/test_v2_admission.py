@@ -186,3 +186,67 @@ async def test_lost_condition_is_unsafe_even_if_the_llm_understands_it(wire):
     assert results[-1]["missing"] == ["excluded_period_used"]
     [accepted] = state(saver)["task"]["requirements"]
     assert [step["action"] for step in accepted["conditions"]] == ["keep", "exclude"]
+
+
+@pytest.mark.parametrize(
+    "label,question",
+    [
+        ("Средний долг", "Покажи средний долг за 2025 год."),
+        ("Средняя зарплата", "Покажи среднюю зарплату за 2025 год."),
+        ("Average debt", "Show average debt for 2025."),
+    ],
+)
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_published_average_is_a_direct_read(label, question, explicit):
+    parser = Annual(reverse=explicit)
+    for row in [*parser.rows, *parser.obs]:
+        row["label"] = label
+    args = dict(rows=[dict(sheet="Баланс", label=label)], periods=["2025"])
+    if explicit:
+        args["interpretation"] = proposal(quote="2025")
+    done = finish("native", [])
+    steps = [action("native", "read_table", args, "read"), done, done, done]
+    app = application(parser, Gateway(steps), MemorySaver(), "native")
+    reply = await send(app, question, "read")
+    assert reply["satisfactory"], reply["gaps"]
+    [citation] = reply["citations"]
+    assert (citation["label"], citation["cell"], citation["value"]) == (
+        label,
+        parser.cells["2025"],
+        "65",
+    )
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_retry_without_proposal_is_not_permission_for_a_minimum(wire):
+    q = "Найди сумму за все годы."
+    done = finish(wire, [])
+
+    def attempt(with_proposal):
+        def calc(messages):
+            [current] = focus(messages)["scopes"]
+            args = {"scope": current["scope_ref"], "expr": {"min": current["series_ref"]}}
+            if with_proposal:
+                args["interpretation"] = proposal("min", quote="все годы")
+            return action(wire, "compute", args, "propose" if with_proposal else "retry")
+
+        return calc
+
+    gw = Gateway(
+        [action(wire, "read_table", table(), "read"), done, attempt(True), attempt(False), done]
+    )
+    app = application(Annual(), gw, MemorySaver(), wire)
+    assert (await send(app, OPEN, "open"))["satisfactory"]
+    result = await send(app, q, "bad")
+    assert not result["satisfactory"] and not result["citations"]
+
+
+@pytest.mark.parametrize("field", ["job", "turn", "question", "parts"])
+async def test_pre_admission_checkpoint_cannot_change_the_requested_action(field):
+    ctx = context(Annual(), OPEN)
+    ctx.turn_id = "current"
+    ctx.task = {"turn": ctx.turn_id, "question": OPEN, "job": ctx.job_id}
+    ctx.task[field] = [{"quote": "Minimum?"}] if field == "parts" else "stale"
+    rejected = await execute_data("read_table", table(), ctx, scoped=True)
+    assert rejected["status"] == "invalid" and not rejected["facts"]
+    assert "requirements" not in ctx.task

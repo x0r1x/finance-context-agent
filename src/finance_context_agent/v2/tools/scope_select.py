@@ -382,13 +382,19 @@ def _ordered_conditions(text, *, include_points=False):
 
     explicit = list(_EXPLICIT.finditer(text))
     for match in explicit:
+        if include_points and _NEGATED.search(text[: match.start()]):
+            raise Gap("Уточните действие при отрицании", "ambiguous")
         if _QUARTER_RANGE.search(match["quote"]):
             continue
         keys = re.findall(_PERIOD, match["quote"])
         if re.search(r"[–—-]|по|to|through", match["quote"]) and all(k.isdigit() for k in keys):
             if len(keys) != 2 or not 0 <= int(keys[1]) - int(keys[0]) < 32:
+                if include_points:
+                    raise Gap("Уточните состав диапазона и списка", "ambiguous")
                 continue
             keys = [str(y) for y in range(int(keys[0]), int(keys[1]) + 1)]
+        if include_points and len(keys) > 32:
+            raise Gap("Уточните список периодов", "ambiguous")
         if len(keys) <= 32:
             add(
                 match,
@@ -430,6 +436,8 @@ def _ordered_conditions(text, *, include_points=False):
                 },
             )
     for m in _PHASE_ONLY.finditer(text):
+        if include_points and _NEGATED.search(text[: m.start()]):
+            raise Gap("Уточните направление отбора по фазе", "ambiguous")
         result.append(
             (
                 m.start(),
@@ -479,6 +487,10 @@ def _conditions(question):
 
 _LEAVE = re.compile(r"\bleave\s+(?P<out>out\s+)?(?:(?:only|the)\s+)?$")
 _UNIT_AFTER = re.compile(rf"\s+(?:{_UNIT})\b")
+_UNBOUND_EXCLUSION = re.compile(
+    rf"\b(?:без(?: учета)?|without|except(?: for)?)\s+"
+    rf"(?:(?:данных|значени\w*|за|по|the|data|for|{_UNIT})\s+)*$"
+)
 
 
 def selection_evidence(text):
@@ -509,6 +521,8 @@ def selection_evidence(text):
         if not p["action"]:
             raise Gap("Уточните направление отбора", "ambiguous")
         if p["unit"] == "periods":
+            if p.get("implicit") and _UNBOUND_EXCLUSION.search(head):
+                raise Gap("Нужно подтвердить исключаемый период", "ambiguous")
             leave = _LEAVE.search(head)
             if leave:
                 start = leave.start()

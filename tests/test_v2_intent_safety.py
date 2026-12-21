@@ -82,6 +82,24 @@ DROP = ("Исключи 2025 год. Какой минимум?", "Exclude 2025.
             id="average",
         ),
         pytest.param(
+            ("Чему равна сумма за все годы?", "Find the sum over all years."),
+            None,
+            None,
+            id="sum",
+        ),
+        pytest.param(
+            ("Найди сумму и минимум за все годы.", "Give the sum and minimum for all years."),
+            None,
+            None,
+            id="minimum-and-sum",
+        ),
+        pytest.param(
+            ("Покажи значение.", "Show the figure."),
+            None,
+            None,
+            id="no-reduction-authorized",
+        ),
+        pytest.param(
             (
                 "Где минимум и каково среднее за все годы?",
                 "What are the minimum and the average for all years?",

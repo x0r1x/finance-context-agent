@@ -284,7 +284,8 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
                 independent=independent,
             )
         elif isinstance(model, ScopedCompute):
-            check_continuation(state, model.scope, question, turn=task["turn"])
+            if not model.interpretation or not model.interpretation.base_scope:
+                check_continuation(state, model.scope, question, turn=task["turn"])
             result = calculate_scoped(
                 model,
                 st,
