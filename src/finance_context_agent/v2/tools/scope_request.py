@@ -354,6 +354,7 @@ class Mention(NamedTuple):
     start: int
     end: int
     negation: tuple[int, int] | None = None
+    subject_start: int | None = None
 
 
 def _comparative_extrema(text):
@@ -381,7 +382,9 @@ def _comparative_extrema(text):
                 continue
         if _CHANGE_VERB.search(text) or re.search(r"\bна\s+[+-]?(?!\d{4}\b)\d|\d\s*%", text):
             continue
-        yield Mention("min" if direction == "lt" else "max", start, quantifier.end())
+        yield Mention(
+            "min" if direction == "lt" else "max", start, quantifier.end(), subject_start=0
+        )
 
 
 def _statement_spans(text):
@@ -410,11 +413,27 @@ def _statement_spans(text):
 def operation_spans(text):
     """A different sentence cannot supply a monetary unit or suppress an implied goal."""
     masked = _MONEY_OUTPUT.sub(lambda m: m[0].replace(".", " "), text)
-    return [
-        Mention(m.operation, sentence.start() + m.start, sentence.start() + m.end)
-        for sentence in re.finditer(r"[^.!?;]+", masked)
-        for m in _statement_spans(text[sentence.start() : sentence.end()])
-    ]
+    result = []
+    for sentence in re.finditer(r"[^.!?;]+", masked):
+        # A comma or conjunction can also separate two dated calculations,
+        # but must not split the two operands of a single comparison.
+        start, end = sentence.span()
+        dates = [m.start() for m in re.compile(_PERIOD).finditer(text, start, end)]
+        cuts = []
+        for link in _SERIES_BREAK.finditer(text, start, end):
+            if len(dates) >= 4 and dates[1] < link.start() < dates[-2]:
+                cuts.append(link.end())
+                dates = [d for d in dates if d > link.start()]
+        for left, right in pairwise([start, *cuts, end]):
+            result.extend(
+                m._replace(
+                    start=left + m.start,
+                    end=left + m.end,
+                    subject_start=left if m.subject_start is not None else None,
+                )
+                for m in _statement_spans(text[left:right])
+            )
+    return result
 
 
 def signed_mentions(text, mentions):

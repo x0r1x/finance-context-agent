@@ -35,9 +35,10 @@ _OPEN = re.compile(
 _BINARY = {"sub", "pct_change"}
 _PERIOD_CHOICE = re.compile(
     r"\b(?:когда|где|(?:в|за) как(?:ой|ом|ие) (?:год[уы]?|период\w*|квартал\w*|месяц\w*)|"
+    r"(?:год|период|квартал|месяц),?\s+в котором|"
     r"when|(?:in )?which (?:year|period|quarter|month)s?(?!\s+to\b))\b"
 )
-_ELLIPSIS = re.compile(r"\b(?:а|и) (?:в каком|где)\b")
+_ELLIPSIS = re.compile(r"\b(?:а|и) (?:в каком|где|(?:на|в) (?=[^\W\d_]))\b")
 _INPUTS = re.compile(r"\b(?:операнд(?:ы|ов|ами)|вход(?:ы|ов|ами)|operands|inputs)\b")
 _EXCHANGE = re.compile(
     r"\b(?:swap|exchange|interchange|reverse|switch|переставь(?:те)?|разверни(?:те)?|"
@@ -115,14 +116,21 @@ def _exchanges_inputs(text):
     return True
 
 
-def _operation_mentions(visible):
+def _operation_mentions(visible, mentions, partitioned):
     """Collect explicit and implied actions before assigning scope and polarity."""
-    signed = request.signed_mentions(visible, request.operation_spans(visible))
-    if any(m.operation in _BINARY and not m.negation for m in signed) and any(
+    if mentions is None:
+        mentions = request.signed_mentions(visible, request.operation_spans(visible))
+    # A verified extremum in another part is not a threshold on the change.
+    # The same check still applies to each individual part without masking.
+    if partitioned:
+        for m in mentions:
+            if m.subject_start is not None and not m.negation:
+                visible = visible[: m.start] + " " * (m.end - m.start) + visible[m.end :]
+    if any(m.operation in _BINARY and not m.negation for m in mentions) and any(
         re.search(rf"(?<!\w)(?:{pattern})(?!\w)", visible) for pattern in question._OP.values()
     ):
         raise Gap("Одной разности или темпа недостаточно для проверки условия", "ambiguous")
-    return signed
+    return mentions
 
 
 def _open_criteria(visible, mentions):
@@ -162,7 +170,8 @@ def _open_criteria(visible, mentions):
         end = choices[i + 1].start() if i + 1 < len(choices) else len(visible)
         # A criterion can precede the question word in the same clause.
         # A question referring back to that result can also follow a full stop.
-        linked = not i and re.match(r"\s+(?:он[аои]?|it)\b", visible[marker.end() :])
+        tail = visible[marker.end() : end]
+        linked = not i and (not re.search(r"\w", tail) or re.match(r"\s+(?:он[аои]?|it)\b", tail))
         if not any(
             not m.negation
             and (
@@ -175,6 +184,27 @@ def _open_criteria(visible, mentions):
         ):
             missing.append([start, end])
     return missing
+
+
+def _level_subjects(raw, mentions):
+    """Preserve the full subject of a comparison for the published-title check."""
+    subjects = []
+    text = norm(raw)
+    for index, m in enumerate(mentions):
+        if m.subject_start is None or m.negation:
+            continue
+        start = m.subject_start
+        if index and mentions[index - 1].end >= start:
+            start = mentions[index - 1].end
+            if sep := request._SERIES_BREAK.search(text, start, m.start):
+                start = sep.end()
+        head = question.without_titles(text[start : m.start])
+        head = re.sub(r"^(?:и|а|and|but)\b", "", head)
+        head = _PERIOD_CHOICE.sub(" ", request._LEVEL.sub("", head))
+        head = norm(selection._ROW_TITLE.sub(r"\1", head)).strip(" ,–—-")
+        if head and not request._LEVEL.fullmatch(head):
+            subjects.append(head)
+    return subjects
 
 
 def _mask(pattern, text):
@@ -346,9 +376,9 @@ def interpret(
     if swap:
         markers = [m for p in (_LEFT, _RIGHT, _INPUTS, _EXCHANGE) for m in p.finditer(norm(text))]
         mentions = [Mention("sub", min(m.start() for m in markers), max(m.end() for m in markers))]
-    elif mentions is None:
+    else:
         try:
-            mentions = _operation_mentions(visible)
+            mentions = _operation_mentions(visible, mentions, partitioned)
         except Gap:
             if proposal:
                 raise
@@ -462,6 +492,18 @@ def interpret(
             conditions.append(condition)
             if start >= 0:
                 required.add((condition["action"], start, end))
+        extrema = [m.start for m in mentions if not m.negation and m.operation in {"min", "max"}]
+        if not partitioned and len(extrema) > 1:
+            # An admitted part has one calendar. Do not apply the second
+            # reduction's filter to the first or let it redefine the window.
+            windows = {
+                (role, sum(pos < start for pos in extrema))
+                for role, start, _ in required
+                if role in {"keep", "exclude"}
+            }
+            common = {("keep", 0), ("exclude", len(extrema))}
+            if len({pos for _, pos in windows}) > 1 and windows != common:
+                raise Gap("Для разных условий отбора нужны отдельные части", "ambiguous")
         remaining = visible
         for _, start, end in required:
             remaining = remaining[:start] + " " * (end - start) + remaining[end:]
@@ -504,6 +546,7 @@ def interpret(
         "measure_pending": measure,
         "operations": sorted(ops),
         "operation_evidence": [m._asdict() for m in mentions],
+        "level_subjects": _level_subjects(text, mentions),
         **({"open_criteria": criteria} if criteria else {}),
         **({"blocked_input": True} if blocked_input else {}),
         **({"swap": True} if swap else {}),
@@ -556,6 +599,7 @@ def partition_operations(question, parts):
                     m.start - start,
                     m.end - start,
                     (sign[0] - start, sign[1] - start) if sign else None,
+                    max(0, m.subject_start - start) if m.subject_start is not None else None,
                 )
             )
         result.append(local)
@@ -577,6 +621,7 @@ def check_partition(question: str, requirements: list[dict], *, whole=None) -> N
     if (
         edits(whole["conditions"]) != edits(joined("conditions"))
         or set(whole["operations"]) != set(joined("operations"))
+        or whole["level_subjects"] != joined("level_subjects")
         or [(m["operation"], bool(m["negation"])) for m in whole["operation_evidence"]]
         != [(m["operation"], bool(m["negation"])) for m in joined("operation_evidence")]
         or len(whole.get("open_criteria", []))
