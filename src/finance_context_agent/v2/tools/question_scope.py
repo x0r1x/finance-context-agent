@@ -20,10 +20,19 @@ from .row_search import observed_perimeter, requested_perimeters
 # Literal workbook references are separate from scenario predicates.
 
 
-_SHEET = re.compile(
-    r"""(?:\b(?:листе|лист|вкладке|sheet|worksheet|tab)\s+"""
-    r"""(?:[«"“']([^»"”']+)[»"”']|([\w.-]+))"""
-    r"""|(?:\bon (?:the )?)(?:[«"“']([^»"”']+)[»"”']|([\w.-]+))\s+(?:sheet|worksheet|tab)\b)"""
+_MARKER = (
+    r"\b(?:(?:(?:на|с|из) )?(?:лист[еа]?|вкладк[еи])|"
+    r"(?:(?:on|from) (?:the )?)?(?:sheet|worksheet|tab))\s+"
+    r"(?!(?:на|с|из) лист[еа]?\b|(?:on|from) (?:the )?)"
+)
+_TITLE = r"""[«"“„']([^»"“”']+)[»"“”']"""
+_NAME = rf"(?:{_TITLE}|([\w.-]+))"
+_SHEET = re.compile(rf"{_MARKER}{_NAME}|\b(?:on|from) (?:the )?{_NAME}\s+(?:sheet|worksheet|tab)\b")
+_PLURAL = r"\b(?:(?:(?:на|с|из) )?(?:листах|листов|вкладках|вкладок)|(?:sheets|worksheets|tabs))\s+"
+_PAIR = re.compile(rf"{_PLURAL}{_TITLE}\s+(?:и|and)\s+{_TITLE}")
+_NEGATED_SHEET = re.compile(
+    r"\b(?:не|кроме|без|вместо|исключ\w*|not|except|without|excluding|instead of)"
+    r"(?: (?:бери|используй\w*|данн\w*|use|take|data|the|on|from)){0,3}\s+$"
 )
 _SCENES = {
     "actual": r"факт(?:ическ\w*)?|actual",
@@ -147,12 +156,30 @@ def check_exclusions(question, citations, exclusions):
     raise Gap("Исключение периодов не подтверждено условиями вопроса")
 
 
+def sheet_pair(question: str) -> tuple[str, ...]:
+    """Two explicitly coordinated titles, never a choice between alternatives."""
+    text = norm(question)
+    matches = list(_PAIR.finditer(text))
+    if len(matches) != 1:
+        return ()
+    match = matches[0]
+    if (
+        match[1] == match[2]
+        or _NEGATED_SHEET.search(text[: match.start()])
+        or re.match(r"""\s*(?:,|и\b|или\b|and\b|or\b)\s*[«"“„']""", text[match.end() :])
+    ):
+        return ()
+    return match[1], match[2]
+
+
 def names_sheet(question, sheet):
     text = norm(question)
+    if re.search(_PLURAL, text):
+        return norm(sheet) in sheet_pair(text)
+    if any(_NEGATED_SHEET.search(text[: m.start()]) for m in _SHEET.finditer(text)):
+        return False
     return bool(
-        re.search(
-            rf"\b(?:листе|лист|вкладке|sheet|worksheet|tab)\s+{re.escape(norm(sheet))}(?!\w)", text
-        )
+        re.search(rf"{_MARKER}{re.escape(norm(sheet))}(?![\w-])", text)
         or any(
             norm(next(g for g in hit.groups() if g)).rstrip(".,") == norm(sheet)
             for hit in _SHEET.finditer(text)
@@ -162,7 +189,7 @@ def names_sheet(question, sheet):
 
 def without_titles(question: str) -> str:
     """Remove sheet references before looking for amounts, dates or restrictions."""
-    return _SHEET.sub(" ", norm(question))
+    return _SHEET.sub(" ", _PAIR.sub(" ", norm(question)))
 
 
 def scoped_text(question: str, row: dict, catalog=(), sheets=()) -> str | None:
@@ -170,9 +197,15 @@ def scoped_text(question: str, row: dict, catalog=(), sheets=()) -> str | None:
     text = norm(question)
     sheet = norm(row.get("sheet"))
     if sheet:
+        if re.search(_PLURAL, text):
+            if sheet not in sheet_pair(text):
+                return None
+            text = _PAIR.sub(" ", text)
+        if any(_NEGATED_SHEET.search(text[: m.start()]) for m in _SHEET.finditer(text)):
+            return None
         titles = {norm(r.get("sheet")) for r in catalog or []}
         titles.update(norm(name) for name in sheets if isinstance(name, str))
-        for marker in re.finditer(r"\b(?:листе|лист|вкладке|sheet|worksheet|tab)\s+", text):
+        for marker in re.finditer(_MARKER, text):
             tail = text[marker.end() :]
             matches = [
                 name
@@ -183,7 +216,7 @@ def scoped_text(question: str, row: dict, catalog=(), sheets=()) -> str | None:
                 return None
         # Unquoted multiword names must match the complete published name.
         escaped = re.escape(sheet)
-        text = re.sub(rf"\b(?:листе|лист|вкладке|sheet|worksheet|tab)\s+{escaped}(?!\w)", " ", text)
+        text = re.sub(rf"{_MARKER}{escaped}(?![\w-])", " ", text)
         for hit in _SHEET.finditer(text):
             if norm(next(g for g in hit.groups() if g)).rstrip(".,") != sheet:
                 return None

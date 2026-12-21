@@ -11,9 +11,9 @@ _ALL = re.compile(
     r"\b(?:вс(?:е|ех|ем|еми)\s+(?:имеющ\w* |доступн\w* |представленн\w* )?"
     rf"(?:(?:{_PHASE})\s+)?(?:год\w*|лет|период\w*)(?:\s+(?:прогноза|факта))?|"
     r"(?:весь|всю|всем|всего|всей|целый)\s+"
-    r"(?:период\w*|горизонт\w*|модел\w*|ряд\w*)|"
+    r"(?:период\w*|горизонт\w*|модел\w*|(?:годов\w* )?ряд\w*)|"
     r"(?:all|every)\s+(?:(?:available|model|the|reported|actual|forecast)\s+)*(?:years?|periods?)|"
-    r"(?:full|whole|entire)\s+(?:period|horizon|series|timeline|model))\b"
+    r"(?:full|whole|entire)\s+(?:period|horizon|(?:(?:annual|yearly) )?series|timeline|model))\b"
 )
 
 

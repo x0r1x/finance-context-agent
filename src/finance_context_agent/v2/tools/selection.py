@@ -6,8 +6,64 @@ import re
 
 from .data_contract import Gap, norm, phase_and_scenario
 from .period_scope import requested_basis, verified_bases
-from .question_scope import guard_observation, names_sheet, qualifier_conflict, scoped_text
+from .question_scope import (
+    guard_observation,
+    names_sheet,
+    qualifier_conflict,
+    scoped_text,
+    sheet_pair,
+    without_titles,
+)
 from .row_search import requested_perimeters
+from .scope_request import annual_values
+from .scope_select import parameters, selection_source
+
+_RELATIVE_YEAR = re.compile(
+    r"(?:(?:перв\w*|втор\w*|трет\w*|четверт\w*|пят\w*|последн\w*|"
+    r"first|second|third|fourth|fifth|last) "
+    r"(?:(?:\d{1,2}|дв\w*|тр\w*|четыр\w*|пят\w*|one|two|three|four|five) )?"
+    r"(?:(?:прогноз\w*|фактическ\w*|actual|forecast) )?"
+    r"(?:год[ауы]?|лет|years?)(?: (?:прогноза|факта|модели))?)"
+)
+
+
+def relative_years(keys, question):
+    """Only replace descriptions of positions already bound to the analyst's words."""
+    if not keys or any(re.search(r"\d{3,}", k) for k in keys):
+        return False
+    phrases = {
+        p["quote"]
+        for p in parameters(question).values()
+        if p.get("position") and p["action"] and p["unit"] == "year"
+    }
+    return bool(phrases) and all(
+        norm(k) in phrases or _RELATIVE_YEAR.fullmatch(norm(k)) for k in keys
+    )
+
+
+def frequency_only(question):
+    return annual_values(question) and not requested_basis(without_titles(question))
+
+
+def normalized_subject(part):
+    """Keep the quoted constraints authoritative across lookup, read and compute in scope."""
+    part = dict(part)
+    question = part["quote"]
+    if norm(part.get("sheet")) in sheet_pair(question):
+        # A single optional planner hint cannot represent both requested titles.
+        part.pop("sheet")
+    if part.get("basis") == "full_year" and frequency_only(question):
+        part.pop("basis")
+    # A position is not an FCB key. Replay it on the published calendar.
+    # Never discard a mixed list containing an actual date or period key.
+    if relative_years(part.get("periods"), question):
+        part.pop("periods")
+        if not re.search(
+            r"\b(?:факт\w*|прогноз\w*|actuals?|forecasts?)\b",
+            selection_source(without_titles(question)),
+        ):
+            part.pop("phase", None)
+    return part
 
 
 def local_question(question, row, catalog):
@@ -102,6 +158,23 @@ def axis_matches(obs, axes):
             if declared and observed and declared != observed:
                 return False
     return True
+
+
+def annual_frequency(obs, axes):
+    """A complete interval or an unambiguous annual header can prove frequency."""
+    timeline = obs.get("timeline") or {}
+    matching = [a for a in axes if a.get("id") == timeline.get("axis_id")]
+    if "full_year" in verified_bases(obs):
+        return not any(a.get("grain") in {"month", "quarter", "day"} for a in matching)
+    if len(matching) != 1 or matching[0].get("grain") != "year":
+        return False
+    periods = matching[0].get("periods") or []
+    keys = [p.get("period_key") for p in periods]
+    return (
+        keys.count(obs["period_id"]) == 1
+        and all(re.fullmatch(r"\d{4}", k or "") for k in keys)
+        and all(not t.get("start_date") and not t.get("end_date") for t in [*periods, timeline])
+    )
 
 
 def matches_dimensions(obs, request):

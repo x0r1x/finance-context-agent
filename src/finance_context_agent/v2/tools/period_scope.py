@@ -14,7 +14,11 @@ YTD_PATTERN = (
     r"с начала года|year[ -]to[ -]date|ytd)"
 )
 _QUARTER = r"(?:(?:отдельно|только) за квартал|standalone[ -]quarter)"
-_YEAR = r"(?:за (?:весь|полный) год|full[ -]year)"
+_YEAR = (
+    r"(?:(?:весь|полн\w+)\s+(?:\d{4}\s+)?(?:(?:календарн|финансов)\w+\s+)?"
+    r"(?:год(?:а|у|ом|ы|ов|ами|ах)?|лет)"
+    r"|(?:full|whole|complete)[ -](?:(?:calendar|fiscal|financial)[ -])?years?)"
+)
 _QUARTER_CONTEXT = re.compile(
     r"\b(?:\d{4}\s*[-/]?\s*)?[qк][1-4]\b|\b(?:квартал\w*|quarter)\b"
     r"|\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})\b"

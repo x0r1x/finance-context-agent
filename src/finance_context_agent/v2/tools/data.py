@@ -45,13 +45,16 @@ from .question_scope import (
 from .row_search import probe_perimeter, rank_candidate, requested_perimeters
 from .scope_calendar import confirmed_window, display_selection, published_window
 from .scope_request import all_years, annual_values, check_measure
-from .scope_select import annual_key, check_selection_intent, selection_source, selection_subject
+from .scope_select import check_selection_intent, selection_source, selection_subject
 from .scoped_compute import ScopedCompute, calculate_scoped, save_scope
 from .selection import (
+    annual_frequency,
     check_subject,
     consistent,
+    frequency_only,
     matches_dimensions,
     read_basis,
+    relative_years,
     resolve_reply,
 )
 from .trace import inspect_cell_kind, inspect_links
@@ -140,7 +143,9 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
             raise Gap("Неизвестный инструмент")
         model = specs[name][0].model_validate(args)
         question = getattr(ctx, "question", "")
-        task = accept_task(getattr(ctx, "task", {}), getattr(model, "task", None), question)
+        task = accept_task(
+            getattr(ctx, "task", {}), getattr(model, "task", None), question, scoped=scoped
+        )
         job = ctx.job_id
         if not job or job not in await ctx.registry.jobs(owner_key(ctx.client, ctx.user_id)):
             raise Gap("Нет доступной открытой книги", "unavailable")
@@ -188,7 +193,9 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
         if isinstance(model, Overview):
             result = await _overview(ctx.parser, job, snap, model, summary, axes, catalog)
         elif isinstance(model, Find):
-            result = await _find(ctx.parser, job, snap, model, st, axes, question, task, catalog)
+            result = await _find(
+                ctx.parser, job, snap, model, st, axes, question, task, catalog, scoped=scoped
+            )
         elif isinstance(model, Read):
             result = await _read(
                 ctx.parser,
@@ -284,6 +291,7 @@ def _row_uniqueness(catalog, row):
     return {
         "book": len(matches) == 1,
         "sheet": sum(norm(r["sheet"]) == norm(row["sheet"]) for r in matches) == 1,
+        "other_sheets": any(norm(r["sheet"]) != norm(row["sheet"]) for r in matches),
     }
 
 
@@ -367,6 +375,14 @@ def _sheet_chosen(question, sheet, task):
     )
 
 
+def _ambiguity(question, row, task, uniqueness):
+    if uniqueness["other_sheets"] and not _sheet_chosen(question, row["sheet"], task):
+        return "одноимённые строки на разных листах, уточните лист"
+    if not uniqueness["sheet"]:
+        return "несколько строк на одном листе, уточните раздел"
+    return "уточните лист"
+
+
 def _chosen_section(catalog, row, question, task, section, requests=()):
     """A named section can distinguish duplicates. A table can show all of them."""
     if not section:
@@ -401,7 +417,7 @@ def _chosen_section(catalog, row, question, task, section, requests=()):
     )
 
 
-async def _find(parser, job, snap, args, st, axes, question, task, catalog):
+async def _find(parser, job, snap, args, st, axes, question, task, catalog, *, scoped=False):
     ranked = []
     text = without_titles(question or args.query)
     wanted = requested_perimeters(text)
@@ -430,6 +446,16 @@ async def _find(parser, job, snap, args, st, axes, question, task, catalog):
     )
     # A full label may still represent multiple reports or legal entities.
     exact = [r for rank, r in ranked if rank == 3]
+    single_subject = len(task.get("parts", [])) <= 1
+    if scoped and question and single_subject and not args.sheet:
+        named = {
+            sheet
+            for sheet in {r["sheet"] for r in exact}
+            if _sheet_chosen(question, sheet, task)
+            and scoped_text(question, {"sheet": sheet}, catalog) is not None
+        }
+        if named:
+            exact = [r for r in exact if r["sheet"] in named]
     confirmed = {}
     selected = None
     if wanted:
@@ -454,7 +480,9 @@ async def _find(parser, job, snap, args, st, axes, question, task, catalog):
     elif len(exact) == 1:
         selected = exact[0]
     uniqueness = _row_uniqueness(catalog, selected) if selected else {}
-    if selected and task.get("question") and not uniqueness["book"]:
+    if selected and scoped and single_subject and scoped_text(question, selected, catalog) is None:
+        selected = None
+    if selected and (task.get("question") or (scoped and question)) and not uniqueness["book"]:
         # Tool hints cannot stand in for the analyst's choice of a duplicate.
         if (not wanted or args.sheet or args.section) and not (
             uniqueness["sheet"]
@@ -516,6 +544,8 @@ async def _find(parser, job, snap, args, st, axes, question, task, catalog):
     reason = "Уточните подпись, лист или раздел"
     if wanted and exact:
         reason = "Не подтверждён единственный источник для запрошенного периметра"
+    elif scoped and ambiguous and len({norm(r["label"]) for r in exact}) == 1:
+        reason = _ambiguity(question, exact[0], task, _row_uniqueness(catalog, exact[0]))
     return reply(
         "ambiguous" if ambiguous else "ok",
         {"rows": result, "total": len(ranked), "truncated": len(result) < len(ranked)},
@@ -547,7 +577,19 @@ def _scope(obs, row, args=None):
 
 
 async def _read(
-    parser, job, snap, args, st, axes, question, task, summary, catalog=None, *, scoped=False
+    parser,
+    job,
+    snap,
+    args,
+    st,
+    axes,
+    question,
+    task,
+    summary,
+    catalog=None,
+    *,
+    scoped=False,
+    read_limit=32,
 ):
     row = st["rows"].get(args.row_ref)
     if not row:
@@ -563,6 +605,8 @@ async def _read(
     check_subject(subject, row, catalog, structured, summary.get("sheets") or ())
     if scoped:
         check_measure(subject["quote"], row["label"], catalog or ())
+        if args.basis == "full_year" and frequency_only(part["quote"]):
+            args = args.model_copy(update={"basis": None})
     part["basis"] = read_basis(part, row, args, structured)
     periods = list(dict.fromkeys(args.periods))
     declared = part.get("periods")
@@ -573,10 +617,17 @@ async def _read(
         # A table has a shared list of periods. Each independently named clause
         # can ask for a subset of those keys.
         declared = sorted(quarter_keys(part["quote"]))
+    row_axes = _axes(row, axes)
+    if scoped and relative_years(periods, part["quote"]):
+        if len(row_axes) != 1:
+            raise Gap("Для относительных периодов нужна одна ось календаря", "ambiguous")
+        keys = [p.get("period_key") for p in row_axes[0].get("periods", [])]
+        if not keys or not all(keys) or len(keys) > read_limit or len(keys) != len(set(keys)):
+            raise Gap("Передайте опубликованные ключи периодов из find_rows", "ambiguous")
+        periods = keys
     expected = declared or periods
     forbidden = part.get("forbidden_inputs", [])
     outputs = part.get("excluded_outputs", [])
-    row_axes = _axes(row, axes)
     banned = {
         p
         for p in expected
@@ -743,8 +794,10 @@ async def _read(
                 "citations": [c],
             }
         )
-    if scoped and annual_values(part["quote"]) and any(
-        not annual_key(o["period_id"], o.get("timeline") or {}) for o in observed.values()
+    if (
+        scoped
+        and annual_values(part["quote"])
+        and any(not annual_frequency(o, row_axes) for o in observed.values())
     ):
         raise Gap("Не подтверждена годовая частота выбранного ряда", "ambiguous")
     if scoped and all_years(part["quote"]) and observed:
@@ -904,7 +957,7 @@ async def _table(
         # A planner can also ask for an exact table row without calling find_rows.
         # In a graph turn its sheet argument alone cannot resolve a duplicate.
         unproven = (
-            task.get("question")
+            (task.get("question") or (scoped and question))
             and uniqueness.get("book") is False
             and not (uniqueness["sheet"] and _sheet_chosen(question, query.sheet, task))
             and not _chosen_section(catalog, matches[0], question, task, query.section, args.rows)
@@ -912,6 +965,10 @@ async def _table(
         if len(matches) != 1 or unproven:
             status = "ambiguous" if matches else "missing"
             reason = "несколько строк" if matches else "строка не найдена в указанной области"
+            if scoped and matches:
+                reason = _ambiguity(
+                    question, matches[0], task, uniqueness or _row_uniqueness(catalog, matches[0])
+                )
             groups.append({**scope, "status": status, "reason": reason, "coverage": unresolved})
             gaps.append(f"{query.sheet} / {query.label}: {reason}")
             continue
@@ -941,6 +998,7 @@ async def _table(
                 summary,
                 catalog,
                 scoped=scoped,
+                read_limit=min(12, 24 // len(args.rows)),
             )
         except Gap as exc:
             res = reply(exc.status, missing=[exc.reason])
