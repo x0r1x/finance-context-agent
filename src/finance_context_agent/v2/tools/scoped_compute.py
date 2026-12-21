@@ -8,7 +8,7 @@ from .compute import _kind
 from .coverage import missing_keys, obligations, source_ref, unbound_exclusion
 from .data_contract import Gap, ScopedCompute, make_ref, norm, reply, show, source_label
 from .question_scope import format_money
-from .scope_calendar import horizon_keys, store_record
+from .scope_calendar import calendar_selection, horizon_keys, store_record
 from .scope_calendar import save_scope as save_scope
 from .scope_request import (
     all_years,
@@ -101,8 +101,18 @@ def _evaluate(op, values, dimension, question, citations):
 
 
 def calculate_scoped(
-    model: ScopedCompute, st, job, snap, question="", task=None, catalog=(), sheets=()
+    model: ScopedCompute,
+    st,
+    job,
+    snap,
+    question="",
+    task=None,
+    catalog=(),
+    sheets=(),
+    *,
+    initial=False,
 ):
+    """Evaluate within a given scope. On an initial read the page has no authority of its own."""
     task = task or {}
     proposal = model.model_dump(by_alias=True, exclude_none=True)
     [(op, arg)] = proposal["expr"].items()
@@ -136,6 +146,14 @@ def calculate_scoped(
     if full_axis and phase and not steps and set(parent["selected"]) > set(target):
         steps = [{"keep": {"phase": phase}}]
     chosen, removed, params = select(parent, calendar, steps, fragment, binary=op in _ROLES)
+    if op not in _ROLES and (initial or full_axis):
+        _, required_keys = calendar_selection(series, fragment)
+        if required_keys is not None:
+            if set(chosen) - set(required_keys):
+                raise Gap(
+                    "Отбор не совпадает с календарём ряда. Проверьте начало отсчёта", "ambiguous"
+                )
+            full_axis, target = True, required_keys
     scope = parent
     scope_ref = model.scope
     if steps:
@@ -175,10 +193,10 @@ def calculate_scoped(
     unknown = {k: calendar[k]["reason"] for k in chosen if not calendar[k]["ref"]}
     unused = []
     if full_axis:
-        # An earlier request for a short window is not a complete axis. Only
-        # exclusions made by this request can narrow an explicit full horizon.
+        # A narrower page can omit part of the verified result even when
+        # the proposed operation and the relative order are both correct.
         for k in target:
-            if k not in parent["selected"]:
+            if k not in chosen:
                 unknown.setdefault(k, "Период за пределами исходной выборки")
     if pair:
         # A binary expression consumes exactly its two named cells. Other
@@ -221,7 +239,7 @@ def calculate_scoped(
         "basis": "ordered_pair" if pair else "published_axis" if full_axis else "selection",
     }
     if full_axis:
-        requirement["periods"] = [k for k in target if k not in removed]
+        requirement["periods"] = target
     if unused:
         coverage["unused"] = unused
     extrema = [used[i] for i in hits]

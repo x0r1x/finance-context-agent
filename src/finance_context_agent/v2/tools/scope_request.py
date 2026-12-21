@@ -4,7 +4,7 @@ import re
 
 from .data_contract import Gap, norm
 from .period_scope import matches_period
-from .question_scope import _PERIOD, without_titles
+from .question_scope import _MODIFIER, _PERIOD, without_titles
 
 _PHASE = r"прогноз\w*|факт(?:ическ\w*|а)?|forecast|actual"
 _ALL = re.compile(
@@ -51,6 +51,9 @@ _OVER = re.compile(
 def requests_series(question):
     """An explicit display is a second deliverable. 'Across the series' is a scope."""
     text = without_titles(question)
+    for clause in re.split(r"[.!?;,]|\b(?:и|and)\b", text):
+        if _DISPLAY.search(clause) and all_years(clause) and not operations(clause):
+            return True
     for hit in _SERIES.finditer(text):
         prefix = re.split(r"[.!?;,]", text[: hit.start()])[-1]
         if _OVER.search(prefix):
@@ -79,9 +82,12 @@ def _concepts(text):
     return {m.lastgroup for m in _CONCEPT.finditer(text)}
 
 
+_ADJECTIVE_END = re.compile(r"(?<=[а-я]{3})(?:ая|ой|ую|ого|ый|ому|ым|ые|ых|им)\b")
+
+
 def _canonical(text):
     text = _CONCEPT.sub(lambda m: "_" + m.lastgroup, text)
-    return re.sub(r"(?<=[а-я]{3})(?:ая|ой|ую|ого|ый|ому|ым|ые|ых|им)\b", "", text)
+    return _ADJECTIVE_END.sub("", text)
 
 
 def _contains(text, title):
@@ -95,16 +101,33 @@ def named_subject(question, label):
     return _contains(_canonical(without_titles(question)), _canonical(norm(label)))
 
 
+def _measure_head(title):
+    """A named quantity may carry an adjective or a checked component qualifier.
+
+    Its occurrence as the object of another noun (e.g. a share) is insufficient.
+    """
+    noun = _CONCEPT.search(title)
+    if not noun:
+        return False
+    prefix = title[: noun.start()].split()
+    suffix = title[noun.end() :].strip()
+    return all(_ADJECTIVE_END.search(word) for word in prefix) and (
+        not suffix or _MODIFIER.match(suffix) or suffix.startswith((",", "("))
+    )
+
+
 def check_measure(question, label, catalog=()):
     requested = _concepts(without_titles(question))
     observed = _concepts(norm(label))
-    if len(requested) == 1 and observed and requested.isdisjoint(observed):
+    if len(requested) == 1 and requested.isdisjoint(observed):
         raise Gap("Запрошен другой показатель. Уточните строку для нового расчёта", "missing")
     # A shared noun is insufficient when the full inflected title names a
     # different published row. Keep literal and synonymous matches eligible.
     if len(requested) == 1:
         text, selected = _canonical(without_titles(question)), _canonical(norm(label))
         matched = _contains(text, selected)
+        if not matched and not _measure_head(norm(label)):
+            raise Gap("Подтвердите строку запрошенного показателя", "ambiguous")
         for row in catalog:
             title = norm(row.get("label"))
             if (

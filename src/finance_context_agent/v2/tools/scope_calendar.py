@@ -187,19 +187,45 @@ def save_scope(st, job, snap, coverage, row_axes, observed, question, task, miss
     }
 
 
+def confirmed_window(memory, scope_ref):
+    """A new handle may represent the same verified sources, never just the same years."""
+    pending = memory.get("pending_selection")
+    active = [pending] if pending else memory.get("scope_focus", [])
+    data = memory.get("data_v2", {})
+
+    def witnesses(ref):
+        scope = data.get("scopes", {}).get(ref)
+        if not scope:
+            return set()
+        calendar = data["series"][scope["series_ref"]]["calendar"]
+        points = {calendar[k].get("ref") for k in scope["selected"]}
+        return points if None not in points else set()
+
+    points = witnesses(scope_ref)
+    return bool(points and any(witnesses(r.get("scope_ref")) == points for r in active))
+
+
+def calendar_selection(series, fragment):
+    """Start at the published axis. Subsequent rules count inside the preceding selection."""
+    steps = expected_steps(fragment, origin="selection")
+    if not steps:
+        return [], None
+    if not series or not series.get("published"):
+        raise Gap("Не подтверждён полный календарь отбора", "ambiguous")
+    origin = {"selected": series["published"], "excluded": {}}
+    keys, _, _ = select(origin, series["calendar"], steps, fragment)
+    return steps, keys
+
+
 def display_selection(st, saved, fragment):
     """Prove the direct display independently of the page used for exploration."""
     refs = saved.get("refs", {})
     try:
-        steps = expected_steps(fragment)
+        series = st["series"][refs["series_ref"]] if refs else None
+        steps, keys = calendar_selection(series, fragment)
         if not steps:
             return refs, None
-        series = st["series"][refs["series_ref"]] if refs else None
-        if not series or not series["published"]:
-            return refs, []
         calendar = series["calendar"]
-        origin = {"selected": list(calendar), "excluded": {}}
-        keys, _, _ = select(origin, calendar, steps, fragment)
         parent = st["scopes"][refs["scope_ref"]]
         if set(keys) < set(parent["selected"]):
             # A confirmed subset must also be the continuation after a broad

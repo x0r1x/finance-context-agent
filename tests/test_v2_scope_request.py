@@ -124,6 +124,7 @@ async def evaluate(
     parser=None,
     label="Выручка",
     shown=None,
+    selection=None,
 ):
     parser = parser or Annual(900, 940, reverse=wire == "json")
     for obj in [*parser.rows, *parser.obs]:
@@ -149,6 +150,8 @@ async def evaluate(
         else:
             inputs = refs["series_ref"]
         proposal = {"scope": refs["scope_ref"], "expr": {operation: inputs}}
+        if selection:
+            proposal["select"] = selection
         return action(wire, "compute", proposal, "calculate")
 
     def complete(messages):
@@ -442,3 +445,86 @@ async def test_overview_does_not_prove_a_minimum(wire):
     )
     answer = await send(application(Annual(), gateway, MemorySaver(), wire), q, "minimum")
     assert not answer["satisfactory"] and not answer["citations"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "q,origin,correct,wrong",
+    [
+        ("Минимум выручки за первые два прогнозных года?", "selection", YEARS[1:3], YEARS[3:]),
+        ("Minimum revenue for the last two forecast years?", "selection", YEARS[3:], YEARS[1:3]),
+        (
+            "Убери первые два прогнозных года. Где минимум?",
+            "calendar",
+            [YEARS[0], *YEARS[3:]],
+            YEARS[1:],
+        ),
+        ("Keep forecast. Minimum revenue?", "selection", YEARS[1:], YEARS[3:]),
+    ],
+)
+async def test_unconfirmed_page_does_not_set_the_counting_origin(wire, q, origin, correct, wrong):
+    steps = expected_steps(q, origin=origin)
+    for page in [wrong, correct, YEARS]:
+        answer, _, parser = await evaluate(
+            wire,
+            q,
+            "min",
+            page,
+            declared=page,
+            parser=Annual(first=75, reverse=wire == "json"),
+            selection=steps,
+        )
+        assert answer["satisfactory"] == (page != wrong)
+        if answer["satisfactory"]:
+            assert {c["cell"] for c in answer["citations"]} == {parser.cells[y] for y in correct}
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_explicitly_confirmed_window_is_a_counting_origin(wire):
+    parser, done = Annual(reverse=True), finish(wire, [])
+    args = {"rows": [{"sheet": "Баланс", "label": LABEL}], "periods": YEARS[2:]}
+    question = "Убери первые два прогнозных года внутри окна. Где минимум?"
+
+    def compute(messages):
+        [ref] = focus(messages)["scopes"]
+        proposal = {
+            "scope": ref["scope_ref"],
+            "expr": {"min": ref["series_ref"]},
+            "select": expected_steps(question),
+        }
+        return action(wire, "compute", proposal, "calculate")
+
+    gateway = Gateway([action(wire, "read_table", args, "window"), done, compute, done])
+    app = application(parser, gateway, MemorySaver(), wire)
+    first = await send(app, f"Покажи {LABEL} за 2025–2027 годы.", "open")
+    assert first["satisfactory"]
+    answer = await send(app, question, "calc")
+    assert answer["satisfactory"]
+    assert [c["cell"] for c in answer["citations"]] == [parser.cells[YEARS[-1]]]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_explicit_display_of_measure_for_all_years(wire):
+    prompt = "Покажи выручку за все годы."
+    assert (await evaluate(wire, prompt, None, YEARS))[0]["satisfactory"]
+    assert not (await evaluate(wire, prompt, "min", YEARS))[0]["satisfactory"]
+    q = "Show revenue for all years and subtract 2023 revenue from 2027 revenue."
+    for page, attach in [(YEARS[::4], False), (YEARS[::4], True), (YEARS, "all")]:
+        answer, _, _ = await evaluate(wire, q, "sub", page, order=YEARS[::-4], attach=attach)
+        assert answer["satisfactory"] == (page == YEARS)
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "label", ["Себестоимость", "Доля выручки", "Операционный денежный поток", "Продажи"]
+)
+async def test_previous_unrelated_row_cannot_fill_an_absent_measure(wire, label):
+    parser, done = Annual(), finish(wire, [])
+    for item in [*parser.rows, *parser.obs]:
+        item["label"] = label
+    args = {"rows": [{"sheet": "Баланс", "label": label}], "periods": YEARS}
+    gateway = Gateway([action(wire, "read_table", args, "read"), done, reduce(wire, "min"), done])
+    app = application(parser, gateway, MemorySaver(), wire)
+    assert (await send(app, f"Покажи {label} за 2023–2027.", "open"))["satisfactory"]
+    answer = await send(app, "Minimum revenue for the same years?", "change")
+    assert answer["satisfactory"] == (label == "Продажи")

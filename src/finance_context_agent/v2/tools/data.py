@@ -43,7 +43,7 @@ from .question_scope import (
     without_titles,
 )
 from .row_search import probe_perimeter, rank_candidate, requested_perimeters
-from .scope_calendar import display_selection, published_window
+from .scope_calendar import confirmed_window, display_selection, published_window
 from .scope_request import all_years, annual_values, check_measure
 from .scope_select import annual_key, check_selection_intent, selection_source, selection_subject
 from .scoped_compute import ScopedCompute, calculate_scoped, save_scope
@@ -228,6 +228,7 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
                 task,
                 await turn_rows(ctx, ident),
                 summary.get("sheets") or (),
+                initial=not confirmed_window(state, model.scope),
             )
         elif isinstance(model, ComputeBatch):
             result = _calculate_batch(model, st, job, snap, question, task, catalog)
