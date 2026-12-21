@@ -32,6 +32,8 @@ def requested_basis(fragment: str) -> str | None:
     plain = _QUOTED.sub("…", norm(fragment))
     plain = re.sub(r"^(?:и|and)\s+", "", plain)
     plain = re.sub(r"\b(нараст|накоп)\.(?= итог)", r"\1", plain)
+    # In a dated interval the abbreviation is not a sentence boundary.
+    plain = re.sub(r"(?<=\d{4} )г\.(?= (?:целиком|полностью)\b)", "год", plain)
     # Excluding YTD alone does not say whether a month, quarter or other span is wanted.
     text, negated = re.subn(rf"\b(?:не|not) {YTD_PATTERN}\b", " ", plain)
     if negated and not _QUARTER_CONTEXT.search(plain):

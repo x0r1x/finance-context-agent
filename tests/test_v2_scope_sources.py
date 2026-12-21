@@ -153,6 +153,8 @@ async def test_sheet_and_local_duplicates_have_different_causes(duplicate):
         'Show 2041 revenue. Do not take figures from the "Запад" tab.',
         'Show 2041 revenue. Do not use values from the "Запад" tab.',
         "Выручка за 2041. Данные с листа «Запад» в расчёт не бери.",
+        "Выручка за 2041. Исключи данные с листа «Запад».",
+        'Show 2041 revenue. Exclude data from the "Запад" tab.',
     ],
 )
 async def test_sheet_hints_cannot_choose_a_competitor_or_negated_source(q):
@@ -161,6 +163,20 @@ async def test_sheet_hints_cannot_choose_a_competitor_or_negated_source(q):
     args = dict(rows=[WEST], periods=YEARS[:1], task=[dict(quote=q, **WEST)])
     result = await execute_data("read_table", args, ctx, scoped=True)
     assert not result["facts"] and not ctx.parser.lookups
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_whole_year_abbreviation_with_verified_dates(wire):
+    parser = Regions()
+    for obs in parser.obs:
+        year = obs["period_id"]
+        obs["timeline"].update(start_date=f"{year}-01-01", end_date=f"{year}-12-31")
+    q = "Покажи годовую выручку на листе «Запад» за 2043 г. целиком."
+    args = dict(rows=[WEST], periods=["2043"], task=[dict(quote=q, **WEST, basis="full_year")])
+    model = Gateway([action(wire, "read_table", args, "read"), finish(wire, [])])
+    answer = await send(application(parser, model, MemorySaver(), wire), q, "whole")
+    assert answer["satisfactory"]
+    assert [(c["cell"], c["value"]) for c in answer["citations"]] == [("K18", "15")]
 
 
 async def test_lookup_keeps_independently_bound_sheet_and_period_per_part():

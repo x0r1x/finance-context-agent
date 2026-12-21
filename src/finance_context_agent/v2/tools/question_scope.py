@@ -161,7 +161,10 @@ def _unconfirmed_sheet(text, match):
     return (
         _NEGATED_SHEET.search(before)
         or _NEGATED_SHEET.search(after)
-        or re.search(r"\b(?:кроме|без|исключ\w*|without)\s+(?:данных\s+|data\s+)?$", before)
+        or re.search(r"\b(?:кроме|без|without)\s+(?:данн\w*\s+|data\s+)?$", before)
+        # A sheet may be the object of an exclusion even with intervening
+        # nouns. A dated exclusion is a separate period constraint.
+        or re.search(r"\b(?:исключ\w*|exclude|omit|skip)\b[^\d]*$", before)
         or re.match(r"(?:исключ\w*|пропуст\w*|exclude|skip)\b", tail)
         or re.match(r"""(?:или|либо|or)\b|(?:(?:и|and|а также)\s+)?[«"“„']""", tail)
     )
