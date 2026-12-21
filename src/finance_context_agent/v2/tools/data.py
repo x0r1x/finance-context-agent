@@ -12,7 +12,12 @@ from pydantic import ValidationError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
 from finance_context_agent.v2.admission import Interpreted, admit
-from finance_context_agent.v2.clarification_reply import apply_reply, check_prompt
+from finance_context_agent.v2.clarification_reply import (
+    BOUND_SLOTS,
+    apply_reply,
+    check_prompt,
+    new_subject,
+)
 from finance_context_agent.v2.continuation import inherited_window_source, requirement_for
 from finance_context_agent.v2.task import accept_task, check_inputs, restricted, subject_for
 
@@ -190,14 +195,19 @@ async def resume_prompt(ctx, task, state):
         or state.get("active_job", ctx.job_id) != ctx.job_id
     ):
         raise Gap("stale_clarification", "unavailable")
-    rows = []
-    if task["slot"] in {"sheet", "row"}:
-        catalog = await turn_rows(ctx, identity)
-        rows = [r for r in _rows(catalog, None) if r.get("kind") != "abstract"]
-        _, after, _, cat_after = await _snapshot(ctx.parser, ctx.job_id)
-        if (after, cat_after) != (snap, cat):
-            raise Gap("stale_clarification", "unavailable")
-    return apply_reply(task, identity, rows), state
+    lookup = task["slot"] in {"sheet", "row"}
+    if not lookup:
+        resolved = apply_reply(task, identity, [])
+        if not resolved.get("open") or task["slot"] not in BOUND_SLOTS:
+            return resolved, state
+    catalog = await turn_rows(ctx, identity)
+    rows = [r for r in _rows(catalog, None) if r.get("kind") != "abstract"]
+    _, after, _, cat_after = await _snapshot(ctx.parser, ctx.job_id)
+    if (after, cat_after) != (snap, cat):
+        raise Gap("stale_clarification", "unavailable")
+    if lookup:
+        resolved = apply_reply(task, identity, rows)
+    return new_subject(resolved, rows) if resolved.get("open") else resolved, state
 
 
 async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict:

@@ -7,7 +7,10 @@ import re
 from .interpretation import interpret
 from .tools.data_contract import Gap, make_ref, norm
 from .tools.question_scope import _SHEET, _TITLE, names_sheet, scoped_text, sheet_pair
-from .tools.scope_request import named_subject
+from .tools.scope_request import _DISPLAY, NEGATION, named_subject
+from .tools.selection import SOURCE_SLOTS, source_choice
+
+BOUND_SLOTS = SOURCE_SLOTS | {"sheet", "row", "period"}
 
 
 def _targets(requirements, slot):
@@ -180,6 +183,30 @@ def _choice(answer, slot, options, rows):
     return matches.pop() if len(matches) == 1 else None
 
 
+def new_subject(task, rows):
+    """Only an independently named request may supersede a pending clarification."""
+    answer = norm(task["question"])
+    # A choice followed by an extra request still owes the original part.
+    # The new subject must start an independent instruction of its own.
+    fresh = re.match(
+        r"(?:(?:начни )?новый (?:запрос|вопрос)|(?:start a )?new (?:question|request))[.!:]\s*",
+        answer,
+    )
+    if fresh:
+        answer = answer[fresh.end() :]
+    elif not _DISPLAY.match(answer):
+        return task
+    first = re.split(r"[.!?;,]|\b(?:и|and)\b", answer, maxsplit=1)[0]
+    if NEGATION.search(answer):
+        return task
+    candidates = {r["label"] for r in rows if named_subject(first, r["label"])}
+    if candidates and not any(
+        named_subject(part["quote"], name) for name in candidates for part in task["parts"]
+    ):
+        return {"turn": task["turn"], "job": task["job"], "question": task["question"], "reads": []}
+    return task
+
+
 def apply_reply(task, identity, rows):
     """Only a complete answer fills a slot. Keep the old quotes as separate evidence."""
     opened = task["open"]
@@ -195,13 +222,6 @@ def apply_reply(task, identity, rows):
     elif slot in {"sheet", "row"} and numbers:
         value = _choice(answer, slot, opened["options"], rows)
         if value is None:
-            # A different, independently named measure can start its own request.
-            if any(
-                named_subject(answer, r["label"])
-                and not any(named_subject(p["quote"], r["label"]) for p in task["parts"])
-                for r in rows
-            ):
-                return {"turn": turn, "job": task["job"], "question": answer, "reads": []}
             return task
         if slot == "row" and len(numbers) != 1:
             return task
@@ -211,13 +231,17 @@ def apply_reply(task, identity, rows):
             req[field] = part[field] = value
 
         updated = _revise(task, numbers, slot, value, answer, turn, choose)
-    elif slot in {"phase", "scenario", "basis", "perimeter", "report"} and numbers:
-        # Keep independently stated source restrictions separate from the prior
-        # subject. As on an original request, each observation must satisfy them.
-        value = answer
+    elif slot in SOURCE_SLOTS and numbers:
+        value = source_choice(slot, answer)
+        if not value or any(
+            r.get("clarified", {}).get(slot, value) != value for r in task["requirements"]
+        ):
+            return task
 
         def qualify(req, part):
-            req["qualifiers"] = [*req.get("qualifiers", []), answer]
+            req["clarified"] = {**req.get("clarified", {}), slot: value}
+            if slot == "basis" and not req.get("basis"):
+                req["basis"] = value
 
         updated = _revise(task, numbers, slot, value, answer, turn, qualify)
     else:

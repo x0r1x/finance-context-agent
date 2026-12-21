@@ -5,7 +5,14 @@ from __future__ import annotations
 import re
 
 from .data_contract import Gap, norm, phase_and_scenario
-from .period_scope import requested_basis, split_restrictions, verified_bases
+from .period_scope import (
+    _QUARTER,
+    _YEAR,
+    YTD_PATTERN,
+    requested_basis,
+    split_restrictions,
+    verified_bases,
+)
 from .question_scope import (
     _MODIFIER,
     _OUTPUT,
@@ -19,7 +26,7 @@ from .question_scope import (
     sheet_pair,
     without_titles,
 )
-from .row_search import _PERIMETER, requested_perimeters
+from .row_search import _PERIMETER, observed_perimeter, requested_perimeters
 from .scope_request import (
     _ALL,
     _BASE,
@@ -436,10 +443,43 @@ def matches_dimensions(obs, request):
     return not request.get("basis") or request["basis"] in verified_bases(obs)
 
 
+SOURCE_SLOTS = frozenset({"phase", "scenario", "report", "basis", "perimeter"})
+
+
+def source_choice(slot, answer):
+    """Only a whole, positive field value can close an open source question."""
+    text = norm(answer).rstrip(" .!?")
+    if slot == "report":
+        return text if text in {"мсфо", "рсбу", "ifrs"} else None
+    if slot == "perimeter":
+        match = _PERIMETER.fullmatch(text)
+        return match.lastgroup if match else observed_perimeter(text)
+    if slot == "basis":
+        if text in {"за отдельный квартал", "за год"}:
+            return "full_year" if text == "за год" else "standalone_quarter"
+        if not re.search(r"\d", text) and re.fullmatch(rf"{_QUARTER}|{YTD_PATTERN}|{_YEAR}", text):
+            return requested_basis(text)
+        return None
+    for key, pattern in _SCENES.items():
+        if (slot == "phase") != (key in {"actual", "forecast"}):
+            continue
+        if text == key or re.fullmatch(pattern, text):
+            return key
+    return None
+
+
+def matches_choice(source, requirement):
+    choice = (requirement or {}).get("clarified")
+    if not choice:
+        return True
+    if "perimeter" in choice:
+        source = {**source, "perimeter": observed_perimeter(source.get("perimeter"))}
+    return matches_dimensions(source, choice)
+
+
 def source_matches(question, source, requirement):
-    return guard_observation(question, source, requirement=requirement) and all(
-        guard_observation(qualifier, source)
-        for qualifier in (requirement or {}).get("qualifiers", [])
+    return matches_choice(source, requirement) and guard_observation(
+        question, source, requirement=requirement
     )
 
 

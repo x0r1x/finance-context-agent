@@ -457,8 +457,21 @@ def _previous_year(data, base, proposed):
     return proposed
 
 
+def _source_dimensions(data, scope):
+    """Non-temporal dimensions survive both a different row and a new date range."""
+    dimensions = set()
+    for ref, (_, _, scenario, report, perimeter) in _points(data, scope).items():
+        unit = data["obs"][ref]["citation"].get("unit") or {}
+        dimensions.add((scenario, report, perimeter, norm(unit.get("currency"))))
+    return dimensions
+
+
 def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     """Return the selection a dependent answer must use, independent of read handles."""
+    # Short replies fill a field of the original request. Their surface text
+    # cannot identify the requested measure or establish a different window.
+    if requirement and requirement.get("changes"):
+        question = requirement["quote"]
     text = without_titles(question)
     change = (requirement or {}).get("window_change")
     same = _SAME.search(text) or change in {"points", "rule"}
@@ -519,9 +532,14 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     if (
         row["sheet"] != original["sheet"]
         and not explicit_sheet
-        and inherited_window_source(memory, question, requirement)
+        and (change or inherited_window_source(memory, question, requirement))
     ):
         raise Gap("Подтвердите смену листа для нового показателя", "ambiguous")
+    if change and switched:
+        # Explicit years replace the calendar, not the source restrictions.
+        previous = _source_dimensions(data, data["scopes"][base])
+        if len(previous) != 1 or _source_dimensions(data, proposed) != previous:
+            raise Gap("Уточните сценарий, отчёт, периметр и валюту нового ряда", "ambiguous")
     sheet_change = explicit_sheet and row["label"] == original["label"]
     # Even an elliptical «А максимум?» can carry a component qualifier.
     # Dates and filters have their own handling in the selection contract.

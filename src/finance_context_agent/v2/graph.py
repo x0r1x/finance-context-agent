@@ -28,6 +28,7 @@ from finance_context_agent.v2.clarification import (
     recovery_query_matches,
     recovery_result_matches,
 )
+from finance_context_agent.v2.clarification_reply import BOUND_SLOTS
 from finance_context_agent.v2.continuation import check_display, interrupted, reconcile_reads
 from finance_context_agent.v2.focus import (
     main_series,
@@ -252,12 +253,14 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             subjects = task.get("parts", [])
             if profile == "scope" and task.get("open"):
                 task, mem = await resume_prompt(ctx, task, mem)
-                if task.get("open") and task["slot"] in {"sheet", "row", "period"}:
+                if task.get("open") and task["slot"] in BOUND_SLOTS:
                     # No grounded answer. Do not let a planner choose a source or a date.
-                    ctx.task = {**task, "choice_refs": []}
+                    # The same owner and publication were checked above. Reissue the same
+                    # options, keeping partial work private until a reply passes admission.
+                    ctx.task = task
                     return {
                         **resume_ask({"slot": task["slot"]}, ctx, state=mem),
-                        "facts": {},
+                        "facts": s.get("facts") or {},
                         "transcript": [],
                         "citations": [],
                         "satisfactory": False,
@@ -631,6 +634,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 )
                 if (
                     supported
+                    and any(part.refs for part in supported.parts)
                     and mode(s) == "scope"
                     and (
                         ctx.task.get("reply_identity")

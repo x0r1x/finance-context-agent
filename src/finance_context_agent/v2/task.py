@@ -27,6 +27,7 @@ from .tools.selection import (
     check_subject,
     grounded_label,
     local_question,
+    matches_choice,
     matches_dimensions,
     matches_subject,
     normalized_subject,
@@ -496,6 +497,8 @@ def _check_sources(task, parts, facts):
                 if len(indices) != 1 or indices[0] not in range(1, len(accepted) + 1):
                     raise ValueError("unscoped_evidence")
                 req = accepted[indices[0] - 1]
+                if not all(matches_choice(c, req) for c in fact["citations"]):
+                    raise ValueError("source_does_not_match_reply")
                 correction = task.get("period_edit")
                 if correction and req["part"] == correction["part"]:
                     if not all(

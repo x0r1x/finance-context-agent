@@ -1,12 +1,14 @@
 """Carry independent evidence across a scoped clarification or a single part correction."""
 
+import re
 from typing import Literal
 
 from pydantic import Field
 
 from .tools.coverage import same_source, source_ref
 from .tools.data_contract import Args, Find, Gap, Read, ReadTable, make_ref, norm
-from .tools.scope_request import NEGATION, named_subject
+from .tools.scope_request import NEGATION, _canonical, named_subject
+from .tools.scope_select import _COUNTS
 
 
 class PeriodEdit(Args):
@@ -99,6 +101,66 @@ def _single_source(proofs, number):
     return sources[0]
 
 
+_CORRECTION = re.compile(
+    r"\b(?:част[ьи]|частях|частей|пункт\w*|исправ\w*|поправ\w*|замени\w*|"
+    r"parts?|correct|amend|revise|replace)\b"
+)
+
+
+def needs_part_edit(ctx):
+    """A reference to a previous multi-part answer cannot silently start a fresh read."""
+    task = getattr(ctx, "task", {})
+    return (
+        not task.get("parent")
+        and not task.get("period_edit")
+        and getattr(ctx, "state", {}).get("answered_parts")
+        and _CORRECTION.search(norm(ctx.question))
+    )
+
+
+def _single_change(text, label, period, number):
+    """Account for all content in a date-only change, including after the period."""
+    from .clarification_reply import _ORDINALS
+
+    plain = _canonical(norm(text))
+    name = _canonical(norm(label))
+    rest, hits = re.subn(r"(?<!\w)" + re.escape(name) + r"(?!\w)", " ", plain)
+    if hits != 1 or rest.count(period) != 1:
+        return False
+    rest = rest.replace(period, " ")
+    ordinals = {_canonical(w): i for i, words in enumerate(_ORDINALS, 1) for w in words}
+    for word in re.findall(r"\w+|[+%/−]", rest):
+        index = ordinals.get(word, _COUNTS.get(word))
+        if word.isdigit() or index is not None:
+            if (str(index) if index else word) != str(number):
+                return False
+        elif not _CORRECTION.fullmatch(word) and word not in {
+            "за",
+            "на",
+            "в",
+            "во",
+            "для",
+            "только",
+            "год",
+            "года",
+            "период",
+            "покажи",
+            "обе",
+            "for",
+            "on",
+            "to",
+            "in",
+            "the",
+            "only",
+            "year",
+            "period",
+            "show",
+            "both",
+        }:
+            return False
+    return True
+
+
 def revise_period(ctx, action, edit):
     """The planner points at a version. Only one named, unambiguous point may move."""
     from .clarification_reply import change_period
@@ -132,7 +194,9 @@ def revise_period(ctx, action, edit):
     conditions = current["conditions"]
     if (
         NEGATION.search(norm(text))
-        or current["unresolved"]
+        # The word "only" can leave a selection open. Only a single point
+        # and a fully accounted-for correction below can disambiguate it.
+        or current["unresolved"] not in ([], ["selection"])
         or current["operations"]
         or current["forbidden_inputs"]
         or current["excluded_outputs"]
@@ -147,6 +211,7 @@ def revise_period(ctx, action, edit):
         or conditions[0].get("unit") != "periods"
         or len(conditions[0]["value"]) != 1
         or conditions[0]["quote"] not in norm(edit.quote)
+        or not _single_change(text, anchor["label"], conditions[0]["quote"], edit.part)
         or req["operations"]
         or req["horizon"]
         or len(req["conditions"]) != 1

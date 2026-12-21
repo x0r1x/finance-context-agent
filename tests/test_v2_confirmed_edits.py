@@ -417,3 +417,58 @@ async def test_new_measure_does_not_grant_access_to_a_prohibited_point(wire, ope
     answer = await send(application(parser, Gateway(steps), saver, wire), question, "next")
     assert answer["satisfactory"] and {c["period_id"] for c in answer["citations"]} == set(years)
     assert calls == [years, years]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("change", ["years", "sheet", "report", "currency", "perimeter"])
+async def test_changing_periods_does_not_release_the_source(wire, change):
+    english = wire == "json"
+    parser, saver = LongerForecast(english), MemorySaver()
+    for item in parser.rows + parser.obs:
+        if item["label"] == "EBITDA" and change == "sheet":
+            item.get("source", item)["sheet"] = "Elsewhere"
+    for obs in parser.obs:
+        obs["report"] = "IFRS" if english else "МСФО"
+        obs["perimeter"] = "group"
+        if obs["label"] == "EBITDA":
+            if change == "report":
+                obs["report"] = "РСБУ"
+            if change == "currency":
+                obs["unit"] = dict(obs["unit"], currency="USD")
+            if change == "perimeter":
+                obs["perimeter"] = "branch"
+    parser.rows.reverse()
+    parser.obs.reverse()
+    start = (
+        'Minimum operating profit for 2030–2031 on sheet "East" under IFRS in RUB?'
+        if english
+        else "Минимум операционной прибыли по МСФО за 2030–2031 годы на листе «Порт» в рублях?"
+    )
+    model = Gateway(
+        [*read(wire, parser, parser.profit, YEARS[:2]), compute(wire, "min"), finish(wire, [])]
+    )
+    first = await send(application(parser, model, saver, wire), start, "open")
+    assert first["satisfactory"], first
+    target = next(r for r in parser.rows if r["label"] == "EBITDA")
+    row = {"label": "EBITDA", "sheet": target["sheet"]}
+    q = "Now for EBITDA for 2034–2035." if english else "А теперь по EBITDA за 2034–2035 годы."
+
+    def reduce(messages):
+        body = previous(messages).get("data", {}).get("rows", [])
+        if not body or not body[0].get("refs"):
+            return finish(wire, [])(messages)
+        refs = body[0]["refs"]
+        return action(
+            wire,
+            "compute",
+            {"scope": refs["scope_ref"], "expr": {"min": refs["series_ref"]}},
+            "min",
+        )
+
+    step = action(wire, "read_table", dict(rows=[row], periods=YEARS[-2:]), "table")
+    client = Gateway([step, reduce] + [finish(wire, [])] * 5)
+    answer = await send(application(parser, client, saver, wire), q, "change")
+    assert answer["satisfactory"] == (change == "years"), answer
+    if change == "years":
+        assert {c["period_id"] for c in answer["citations"]} == {"2034", "2035"}
+        assert "210" in answer["choices"][0]["message"]["content"]

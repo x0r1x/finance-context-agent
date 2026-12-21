@@ -14,7 +14,7 @@ from .interpretation import (
     names_published_measure,
     window_request,
 )
-from .part_revision import PeriodEdit, revise_period
+from .part_revision import PeriodEdit, needs_part_edit, revise_period
 from .task import accept_task
 from .tools.data_contract import Args, Gap, Read, ReadTable, ScopedCompute, make_ref, norm
 from .tools.period_scope import matches_period
@@ -152,6 +152,8 @@ def admit(ctx, action):
     edit = getattr(action, "edit", None)
     if isinstance(edit, PeriodEdit):
         return revise_period(ctx, action, edit)
+    if isinstance(action, Interpreted) and needs_part_edit(ctx):
+        raise Gap("Укажите изменяемую часть и её версию в edit", "ambiguous")
     task = accept_task(
         getattr(ctx, "task", {}), getattr(action, "task", None), question, scoped=True
     )

@@ -72,7 +72,22 @@ async def start(wire):
 @pytest.mark.parametrize("wire", ["native", "json"])
 @pytest.mark.parametrize(
     "variant",
-    ["valid", "stale", "other", "missing", "old_handle", "old_year", "negative", "republished"],
+    [
+        "valid",
+        "stale",
+        "other",
+        "missing",
+        "old_handle",
+        "old_year",
+        "negative",
+        "republished",
+        "explicit",
+        "omitted",
+        "new_measure",
+        "qualifier",
+        "extra",
+        "other_ordinal",
+    ],
 )
 async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, variant):
     parser, saver, original, rows = await start(wire)
@@ -80,6 +95,30 @@ async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, 
     question = "Profit for 2026." if wire == "json" else "Прибыль за 2026 год."
     if variant == "negative":
         question = "Not Profit for 2026." if wire == "json" else "Не меняй прибыль за 2026 год."
+    if variant in {"explicit", "omitted", "other_ordinal"}:
+        question = (
+            "Only correct profit to 2026 in part two. Show both parts."
+            if wire == "json"
+            else "Во второй части исправь только год для прибыли на 2026. Покажи обе части."
+        )
+        if variant == "other_ordinal":
+            question = question.replace("two", "one").replace("второй", "первой")
+    if variant == "qualifier":
+        question = (
+            "Profit for 2026 excluding subsidies."
+            if wire == "json"
+            else "Прибыль без субсидий за 2026 год."
+        )
+    if variant == "new_measure":
+        question = (
+            "Profit before tax for 2026."
+            if wire == "json"
+            else "Прибыль до налогообложения за 2026 год."
+        )
+    if variant == "extra":
+        question += (
+            " Also show EBITDA for that year." if wire == "json" else " Ещё EBITDA за тот же год."
+        )
     seen = []
 
     def revise(messages):
@@ -90,6 +129,8 @@ async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, 
             edit["revision"] = "req_" + "f" * 24
         requested = "2025" if variant == "old_year" else "2026"
         args = dict(rows=[rows[1]], periods=[requested], edit=edit)
+        if variant == "omitted":
+            args = dict(rows=[dict(sheet="Баланс", label=rows[1]["label"])], periods=[requested])
         return action(wire, "read_table", args, "reread")
 
     def submit(messages):
@@ -109,7 +150,7 @@ async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, 
 
     model = Gateway([revise, submit, finish(wire, []), finish(wire, [])])
     result = await send(application(parser, model, saver, wire), question, "correction")
-    if variant != "valid":
+    if variant not in {"valid", "explicit"}:
         assert not result["satisfactory"], result
         return
     assert result["satisfactory"], [previous(x).get("code") for x in model.history[1:]]
@@ -125,7 +166,8 @@ async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, 
 
 @pytest.mark.parametrize("wire", ["native", "json"])
 @pytest.mark.parametrize("include_old", [False, True])
-async def test_open_period_preserves_a_previously_read_independent_part(wire, include_old):
+@pytest.mark.parametrize("repeat", [False, True])
+async def test_open_period_preserves_a_previously_read_independent_part(wire, include_old, repeat):
     parser, labels = await two_rows(wire == "json")
     saver = MemorySaver()
     quotes = (
@@ -149,6 +191,10 @@ async def test_open_period_preserves_a_previously_read_independent_part(wire, in
     original = state(saver)
     assert original["task"]["open"]["slot"] == "period"
     assert len(original["facts"]) == 1
+    if repeat:
+        uncertain = "2026 or 2027?" if wire == "json" else "2026 или 2027?"
+        prompt = await send(application(parser, Gateway([]), saver, wire), uncertain, "repeat")
+        assert prompt["awaiting_user"] and not prompt["citations"]
     reply = "For 2026." if wire == "json" else "За 2026 год."
     row = dict(part=2, sheet="Баланс", label=labels[1])
     received = []
