@@ -356,3 +356,44 @@ def test_unbound_calendar_phrase_cannot_silently_inherit_another_date(first, sec
     a, b = admit(ctx, schema.model_validate(args))["requirements"]
     assert a["explicit"]["years"] == ["2040"]
     assert "shared_from" not in b and "selection" in b["unresolved"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_end_date_can_reference_a_verified_year_key_for_each_row(wire):
+    q = "Покажи выручку на 2024-12-31." if wire == "native" else "Show revenue on 2024-12-31."
+    parser = Annual(reverse=wire == "json")
+    label = "Выручка" if wire == "native" else "Revenue"
+    for row in [*parser.rows, *parser.obs]:
+        row["label"] = label
+    args = dict(rows=[dict(sheet="Баланс", label=label)], periods=["2024"])
+    done = finish(wire, [])
+    res = await send(
+        application(
+            parser,
+            Gateway([action(wire, "read_table", args, "read"), done, done]),
+            MemorySaver(),
+            wire,
+        ),
+        q,
+        "asof",
+    )
+    assert res["satisfactory"], res
+    assert [(c["period_id"], c["cell"]) for c in res["citations"]] == [
+        ("2024", parser.cells["2024"])
+    ]
+
+
+def test_annual_alias_requires_the_interval_and_a_unique_endpoint_on_the_axis():
+    from finance_context_agent.v2.tools.data_contract import Gap
+    from finance_context_agent.v2.tools.scope_select import _period_keys
+
+    year, end = "2041", "2041-12-31"
+    axis = {year: {"end_date": end}}
+    assert _period_keys(axis, axis, [end])[year] == year
+    axis[year]["start_date"] = "2041-10-01"
+    assert _period_keys(axis, axis, [end])[year] == year
+    axis[year]["start_date"] = "2041-01-01"
+    assert _period_keys(axis, axis, [end])[year] == end
+    axis["2041Q4"] = {"start_date": "2041-10-01", "end_date": end}
+    with pytest.raises(Gap, match="неоднозначно"):
+        _period_keys(axis, [year], [end])

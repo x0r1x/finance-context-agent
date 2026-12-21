@@ -600,7 +600,23 @@ def annual_key(key, point):
 def _period_keys(calendar, keys, periods):
     if all(re.fullmatch(r"\d{4}", k) for k in periods):
         return {k: annual_key(k, calendar[k]) for k in keys}
-    return {k: norm(k) for k in keys}
+    mapped = {k: norm(k) for k in keys}
+    for key in keys:
+        # A closing date can name a physical year only if this axis
+        # establishes its complete interval and no other matching period.
+        end = calendar[key].get("end_date")
+        if end not in periods or not re.fullmatch(r"\d{4}", key):
+            continue
+        source = {"period_id": key, "timeline": calendar[key]}
+        if "full_year" not in verified_bases(source):
+            continue
+        if key in periods or any(
+            other != key and matches_period(end, {"period_id": other, "timeline": point})
+            for other, point in calendar.items()
+        ):
+            raise Gap("Дата неоднозначно задаёт период", "ambiguous")
+        mapped[key] = end
+    return mapped
 
 
 def interval(point):
