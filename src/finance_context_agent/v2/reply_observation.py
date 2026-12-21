@@ -7,7 +7,7 @@ from .interpretation import interpret
 from .reply_proposal import _JOIN
 from .tools.data_contract import Gap, Subject, make_ref, norm
 from .tools.period_scope import _YEAR_KEY
-from .tools.question_scope import _TITLE
+from .tools.question_scope import _TITLE, matches_source_dimensions
 from .tools.scope_request import _canonical
 
 _DATE = re.compile(rf"\b(?:(?:за|на|в|for|on|in) )?{_YEAR_KEY.pattern}(?: год[ау]?)?\b")
@@ -142,7 +142,15 @@ def _observation(task, extra, rows, *, replace):
             raise Gap("ambiguous_extra_scope")
         quote, old, offset = _replacement(quote, previous)
         start += offset
-        if old == label or subject.get("label") and _title(subject["label"]) != old:
+        # The discarded phrase must be a complete published title. A matching
+        # repetition of "revenue under IFRS" cannot erase its report constraint.
+        if (
+            old == label
+            or subject.get("label")
+            and _title(subject["label"]) != old
+            or not matches_source_dimensions(norm(previous["quote"]), {})
+            or sum(r["sheet"] == sheet and _title(r["label"]) == old for r in rows) != 1
+        ):
             raise Gap("unconfirmed_replacement")
         title, same = _measure(quote, bare=True)
     else:

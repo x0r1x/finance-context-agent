@@ -13,6 +13,7 @@ from tests.test_v2_part_revisions import two_rows
 from tests.test_v2_pending_reply import Locations, pause
 from tests.test_v2_reply_dialogue import add_metric, proposal, table
 from tests.test_v2_scope_dialogue import Gateway, action, application, finish, send
+from tests.test_v2_scoped_clarification import ask as ask_slot
 
 
 @pytest.fixture(params=["native", "json"])
@@ -85,7 +86,17 @@ async def test_cancel_survives_restart_replay_and_stale_choices(wire, cancel, or
     app = application(parser, model, saver, wire, "refs")
     assert await send(app, cancel, "cancel") == result
     assert (await send(app, paused["question"], "pause"))["awaiting_user"]
-    for index, text in enumerate([ordinal, parser.second, f"«{parser.first}»", "2"]):
+    for index, text in enumerate(
+        [
+            ordinal,
+            parser.second,
+            f"«{parser.first}»",
+            "2",
+            "По второму.",
+            "Берём второй вариант.",
+            "Второй, но за 2043 год.",
+        ]
+    ):
         response = await send(app, text, f"orphan-{index}")
         assert response["awaiting_user"] and not response["citations"]
         assert "Что проверить" in response["choices"][0]["message"]["content"]
@@ -295,3 +306,30 @@ async def test_failed_repair_never_executes_part_of_the_request(wire, failure):
         assert result["awaiting_user"]
         assert saved["task"]["requirements"] == original["task"]["requirements"]
         assert saved["task"]["open"]["id"] != original["task"]["open"]["id"]
+
+
+@pytest.mark.parametrize(
+    "slot,late",
+    [
+        ("phase", "Прогноз."),
+        ("scenario", "Базовый сценарий."),
+        ("perimeter", "По группе."),
+        ("report", "МСФО."),
+        ("basis", "За год."),
+    ],
+)
+async def test_cancel_source_prompt_blocks_late_qualification_after_restart(wire, slot, late):
+    parser, saver = Locations(distinct=True), MemorySaver()
+    cancel = "Отмени запрос."
+    gateway = Gateway([ask_slot(wire, slot, "?"), proposal(wire, "", cancel=cancel)])
+    app = application(parser, gateway, saver, wire)
+    question = "Покажи выручку за 2043."
+    assert (await send(app, question, "old"))["awaiting_user"]
+    assert state(saver)["task"]["open"]["slot"] == slot
+    reply = await send(app, cancel, "cancel")
+    assert not reply["awaiting_user"] and not reply["citations"]
+    assert "v2:request_cancelled" in reply["gaps"] and not state(saver)["task"]
+    resumed = Gateway([table(wire, parser), finish(wire, [])])
+    after = await send(application(parser, resumed, saver, wire), late, "after")
+    assert after["awaiting_user"] and not after["citations"]
+    assert not parser.lookups and not resumed.history

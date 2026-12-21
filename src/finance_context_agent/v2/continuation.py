@@ -12,8 +12,8 @@ from .tools.scope_calendar import (
     store_record,
 )
 from .tools.scope_request import (
+    RESTORE_POINT,
     RESTORE_WINDOW,
-    RESTORE_YEAR,
     SAME_REFERENCE,
     SAME_WINDOW,
     all_years,
@@ -31,10 +31,10 @@ _PREVIOUS = re.compile(
 )
 
 
-def _restore(text, *, year=None):
+def _restore(text):
     requested = False
     for clause in re.split(r"[.!?;]", text):
-        if not (change := RESTORE_WINDOW.search(clause) or year and RESTORE_YEAR.search(clause)):
+        if not (change := RESTORE_WINDOW.search(clause)):
             continue
         # Negation may govern the verb through a modal, or follow it in Russian.
         if re.search(r"\b(?:не|not|don['’]t|never)\b", clause) or re.search(
@@ -222,6 +222,17 @@ def interrupted(memory, question, *, task=None):
     text = without_titles(question)
     active = memory.get("scope_focus", [])
     data = memory.get("data_v2", {})
+    if active and RESTORE_POINT.search(text) and _DATE.search(text):
+        # Never reinterpret an unsuccessful undo as a new singleton selection.
+        if prior:
+            return memory
+        return {
+            **memory,
+            "pending_selection": {
+                "question": question[:2048],
+                "reason": "Возврат года не подтверждён. Укажите весь набор периодов.",
+            },
+        }
     try:
         if _restore(text):
             return {k: v for k, v in memory.items() if k != "pending_selection"}
@@ -490,11 +501,11 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     linked_source = link == "source"
     same = link == "calendar" or change in {"points", "rule"}
     year = (requirement or {}).get("restore_year")
-    restore = _restore(text, year=year)
+    restore = bool(year) or _restore(text)
     active = memory.get("scope_focus", [])
     pending = memory.get("pending_selection")
     window = memory.get("requested_window")
-    if year and (not restore or pending or window or len(active) != 1):
+    if year and (pending or window or len(active) != 1):
         raise Gap("Уточните, в какую выборку вернуть год", "ambiguous")
     if linked_source and not active and not (pending or {}).get("scope_ref"):
         raise Gap("Уточните, с каким источником сравнить новые периоды", "ambiguous")
@@ -794,6 +805,7 @@ def check_display(memory, question, parts, facts, turn, *, task=None):
                     memory.get("pending_selection")
                     or (req.get("link") if req else linked_dimension(without_titles(question)))
                     or (req or {}).get("window_change")
+                    or (req or {}).get("restore_year")
                 ):
                     raise Gap("Не удалось подтвердить календарь отбора", "ambiguous")
                 continue

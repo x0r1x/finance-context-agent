@@ -57,7 +57,9 @@ def linked_dimension(text):
     return "calendar" if SAME_REFERENCE.search(text) else None
 
 
-RESTORE_YEAR = re.compile(r"\b(?:верни(?:те)?|восстанови(?:те)?|restore)\s+(\d{4})\b")
+RESTORE_POINT = re.compile(
+    r"\b(?:верни(?:те)?|восстанови(?:те)?|(?:добавь|включи)(?:те)? обратно|restore|bring)\b"
+)
 RESTORE_WINDOW = re.compile(
     r"\b(?:отмен\w*|сним\w*|убер\w*)\s+(?:(?:последн|текущ)\w*\s+)?"
     r"(?:отбор\w*|фильтр\w*|исключени\w*)"
@@ -210,6 +212,9 @@ def requests_series(question, *, duration=False, mentions=None):
 # A known concept can veto a different measure even when no matching row was
 # published. It cannot establish which of several sources is the right one.
 _CASH = r"(?:денежн(?:ые|ых|ыми) средств(?:а|ах|ами)?|деньги|денег|дс)"
+_CASH_EN = r"cash(?![ -]?flows?\b)"
+_CASH_NOUN = re.compile(rf"\b(?:{_CASH}|{_CASH_EN})\b")
+_CASH_POINT = rf"(?:остат(?:ок|ки|ка|ков) )?{_CASH}(?: было)? на"
 _CONCEPTS = (
     (r"выручк(?:а|и|у|е|ой|ою)", r"revenues?", r"sales", r"продаж[аи]?"),
     (r"ebitda", r"ебитда"),
@@ -220,8 +225,9 @@ _CONCEPTS = (
     (r"капвложени[яй]", r"капзатрат[ыа]?", r"capex"),
     # The time boundary is part of a balance's identity. "Cash flow" and
     # balances of other assets cannot be admitted through a search alias.
-    (rf"{_CASH} на начало(?: периода)?", r"cash bop", r"opening cash(?: balance)?"),
-    (rf"{_CASH} на конец(?: периода)?", r"cash eop", r"closing cash(?: balance)?"),
+    (rf"{_CASH_POINT} начало(?: периода)?", r"cash bop", r"opening cash(?: balance)?"),
+    (rf"{_CASH_POINT} конец(?: периода)?", r"cash eop", r"closing cash(?: balance)?"),
+    (_CASH, _CASH_EN),
 )
 _CONCEPT = re.compile(
     r"\b(?:"
@@ -290,7 +296,9 @@ def check_measure(question, label, catalog=()):
     if len(requested) == 1:
         text, selected = _canonical(without_titles(question)), _canonical(norm(label))
         matched = _contains(text, selected)
-        if not matched and not _measure_head(norm(label)):
+        # A restricted balance is a different amount. An adjective or a
+        # parenthesis on a cash row is not evidence for the total balance.
+        if not matched and (_CASH_NOUN.search(norm(label)) or not _measure_head(norm(label))):
             raise Gap("Подтвердите строку запрошенного показателя", "ambiguous")
         for row in catalog:
             title = norm(row.get("label"))

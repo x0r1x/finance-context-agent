@@ -178,3 +178,11 @@ def test_origin_points_to_the_positive_occurrence_when_titles_overlap():
     )
     [req] = task["requirements"]
     assert req["origin"]["start"] == task["question"].rindex("прибыль")
+
+
+@pytest.mark.parametrize("qualifier", ["по МСФО", "по группе", "в стрессовом сценарии"])
+def test_repeating_the_old_qualifier_cannot_discard_it(qualifier):
+    old = "выручку " + qualifier
+    rows = ROWS + [dict(sheet="Город", label=old), dict(sheet="План 2031", label=old)]
+    with pytest.raises(Gap):
+        edit(f"Замени {old} на прибыль.", "Прибыль", original=f"Покажи {old} за 2028.", rows=rows)

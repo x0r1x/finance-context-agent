@@ -20,6 +20,7 @@ from finance_context_agent.v2.admission import (
     unsafe_inputs,
 )
 from finance_context_agent.v2.clarification_reply import (
+    _CANCEL,
     BOUND_SLOTS,
     apply_reply,
     check_prompt,
@@ -226,10 +227,11 @@ async def resume_prompt(ctx, task, state, *, propose=None):
         or state.get("active_job", ctx.job_id) != ctx.job_id
     ):
         raise Gap("stale_clarification", "unavailable")
+    cancellation = bool(_CANCEL.fullmatch(norm(task["question"])))
     lookup = task["slot"] in {"sheet", "row"}
     if not lookup:
         resolved = apply_reply(task, identity, [])
-        if not resolved.get("open") or task["slot"] not in BOUND_SLOTS:
+        if not resolved.get("open") or (task["slot"] not in BOUND_SLOTS and not cancellation):
             return resolved, state
     catalog = await turn_rows(ctx, identity)
     rows = [r for r in _rows(catalog, None) if r.get("kind") != "abstract"]
@@ -249,9 +251,12 @@ async def resume_prompt(ctx, task, state, *, propose=None):
     if resolved.get("open"):
         resolved = new_subject(resolved, rows)
     opened = resolved.get("open")
-    if not (
-        opened and opened["targets"] and opened["slot"] in {"sheet", "row", "period"} and propose
-    ):
+    # Cancellation targets the prompt itself, including source dimensions
+    # that cannot be changed by a model proposal. It needs no selected part.
+    if not opened or not propose:
+        return resolved, state
+    selectable = opened["targets"] and opened["slot"] in {"sheet", "row", "period"}
+    if not (selectable or cancellation):
         return resolved, state
 
     def revise(candidate, proposal):
@@ -267,7 +272,7 @@ async def resume_prompt(ctx, task, state, *, propose=None):
         return resolved, state
     if confirmed_cancel(resolved, proposal, rows=rows):
         return {"cancelled": True}, state
-    if not proposal.choice:
+    if not selectable or cancellation or not proposal.choice:
         return resolved, state
     try:
         candidate = confirm_reply(resolved, identity, rows, proposal)

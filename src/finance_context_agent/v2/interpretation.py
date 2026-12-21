@@ -356,6 +356,36 @@ def _grounds(raw, text, proposal, required, mentions, *, hypothesis, source_open
     return result
 
 
+_RESTORE_CONTEXT = re.compile(
+    r"\b(?:год|в (?:выборку|расчет)|где|какой|теперь|и|сейчас|"
+    r"back|into the selection|where|what|is|the|now|and)\b"
+)
+
+
+def _restored_year(text, conditions, operations):
+    year = re.search(r"\b\d{4}\b", text)
+    if not year or not request.RESTORE_POINT.search(text):
+        return None
+    # This bounded undo can inherit only an unchanged subject. Unaccounted
+    # modifiers, another metric or a bare point display require clarification.
+    residue = request.RESTORE_POINT.sub(
+        " ", text[: year.start()] + " " + text[year.end() :], count=1
+    )
+    for op in ("min", "max"):
+        residue = request._OP[op].sub(" ", residue)
+    if (
+        not operations
+        or not operations <= {"min", "max"}
+        or _RESTORE_CONTEXT.sub(" ", residue).strip(" .,!?")
+        or len(conditions) != 1
+        or not conditions[0].get("implicit")
+        or conditions[0]["value"] != [year[0]]
+        or conditions[0]["action"] != "keep"
+    ):
+        raise Gap("Уточните, какой год вернуть в выборку и что пересчитать", "ambiguous")
+    return year
+
+
 def interpret(
     text: str,
     proposal: Interpretation | None,
@@ -558,23 +588,14 @@ def interpret(
     if repeated_rule and request.SAME_WINDOW.search(visible):
         raise Gap("Уточните, повторить правило на новом ряду или взять прежние годы", "ambiguous")
     change = {}
-    # A year restored to a saved selection is a delta, never a single-point
-    # window. Keep the original evidence span for checking the proposal.
-    restoring = request.RESTORE_YEAR.search(visible)
-    if restoring and ops:
-        if (
-            len(conditions) != 1
-            or not conditions[0].get("implicit")
-            or conditions[0]["value"] != [restoring[1]]
-            or conditions[0]["action"] != "keep"
-            or not ops <= {"min", "max"}
-            or horizon
-            or count
-        ):
-            raise Gap("Уточните один возвращаемый год и исходную выборку", "ambiguous")
-        change["restore_year"] = restoring[1]
+    # Restoring a point is a change to the previous set, never a keep(year).
+    # Consume it once, preserving the original evidence offsets for the proposal.
+    if year := _restored_year(norm(text), conditions, ops):
+        if horizon or count or prior or titles:
+            raise Gap("Уточните исходную выборку для возврата года", "ambiguous")
+        change["restore_year"] = year[0]
         conditions = []
-        visible = visible[: restoring.start(1)] + "    " + visible[restoring.end(1) :]
+        visible = visible[: year.start()] + "    " + visible[year.end() :]
     if link := request.linked_dimension(visible):
         change["link"] = link
     if prior:

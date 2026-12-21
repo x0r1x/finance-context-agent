@@ -24,6 +24,20 @@ from tests.test_v2_scope_dialogue import (
 @pytest.mark.parametrize(
     "query,label,valid",
     [
+        ("Денежные средства", "Займы", False),
+        ("Денежные средства и их эквиваленты на конец периода", "Займы на конец периода", False),
+        (
+            "Денежные средства на конец периода",
+            "Ограниченные денежные средства на конец периода",
+            False,
+        ),
+        (
+            "Денежные средства на конец периода",
+            "Денежные средства на конец периода, кроме вкладов",
+            False,
+        ),
+        ("Cash balance at year end", "Loans at year end", False),
+        ("Денежные средства", "Cash", True),
         ("Денежные средства на конец периода", "Займы на конец периода", False),
         ("Денежные средства на конец периода", "Cash BOP", False),
         ("Денежные средства на конец периода", "Cash flow", False),
@@ -58,11 +72,19 @@ async def test_balance_alternative_is_only_a_search_hint(reverse, query, label, 
 
 @pytest.mark.parametrize("wire", ["json", "native"])
 @pytest.mark.parametrize(
-    "year,parent,valid", [("2025", True, True), ("2026", True, False), ("2025", False, False)]
+    "question,parent,valid",
+    [
+        ("Верни 2025. Где теперь минимум?", True, True),
+        ("Включи обратно 2025 год. Какой теперь минимум?", True, True),
+        ("Верни 2026. Где теперь минимум?", True, False),
+        ("Верни 2025. Где теперь минимум?", False, False),
+        ("Верни в выборку 2025 год. Где минимум?", False, False),
+        ("Верни 2025. Где минимум чистого денежного потока?", True, False),
+        ("Не верни 2025. Где минимум?", True, False),
+        ("Верни 2025 в выборку.", True, False),
+    ],
 )
-async def test_undo_requires_exact_parent_after_restart(
-    wire, year, parent, valid
-):
+async def test_undo_requires_exact_parent_after_restart(wire, question, parent, valid):
     results, saver = [], MemorySaver()
     # A stale minimum can have the right value if a different year was removed.
     parser = Annual(reverse=wire == "json", first=50)
@@ -85,7 +107,7 @@ async def test_undo_requires_exact_parent_after_restart(
     trimmed = await send(app, "Какой минимум без 2025 года?", "trim")
     assert trimmed["satisfactory"] and len(trimmed["citations"]) == 4, results[-1]
     app = application(parser, Gateway([reduce(wire, "min", parent=parent), done]), saver, wire)
-    restored = await send(app, f"Верни {year}. Где теперь минимум?", "again")
+    restored = await send(app, question, "again")
     assert restored["satisfactory"] == valid, (restored, results[-1])
     if valid:
         assert {i["period_id"] for i in restored["citations"]} == set(YEARS)

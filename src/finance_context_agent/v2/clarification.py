@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from finance_context_agent.v2.clarification_reply import open_prompt, ordinal_number
+from finance_context_agent.v2.clarification_reply import open_prompt, ordinal_mentions
 from finance_context_agent.v2.focus import previous_focus, source_scope
 from finance_context_agent.v2.tools.data_contract import Gap, norm
 from finance_context_agent.v2.tools.period_scope import matches_period, verified_bases
@@ -15,6 +15,7 @@ from finance_context_agent.v2.tools.question_scope import (
     without_titles,
 )
 from finance_context_agent.v2.tools.scope_request import operations
+from finance_context_agent.v2.tools.selection import SOURCE_SLOTS, source_choice
 
 _QUESTIONS = {
     "inputs": (
@@ -130,7 +131,11 @@ def orphaned_choice(question, options):
     """A choice by itself cannot start a task after the question was cancelled."""
     text = norm(question).strip(" .!?")
     titles = {norm(title).strip(" .!?") for title in options}
-    if text in titles or _PERIOD_ONLY.fullmatch(text):
+    if (
+        text in titles
+        or _PERIOD_ONLY.fullmatch(text)
+        or any(source_choice(slot, text) for slot in SOURCE_SLOTS)
+    ):
         return True
     text = re.sub(r"^(?:пожалуйста|please)[, ]+|[, ]+(?:пожалуйста|please)$", "", text)
     text = re.sub(
@@ -141,8 +146,9 @@ def orphaned_choice(question, options):
     )
     if literal := re.fullmatch(_TITLE, text):
         return literal[1] in titles
-    ordinal = re.sub(r" (?:лист|строк[ау]|вариант|one|sheet|row|option)$", "", text)
-    return text in titles or ordinal_number(ordinal) is not None
+    # A position in the cancelled menu has no binding. Use the same ordinal
+    # detector as reply resolution, regardless of surrounding words.
+    return text in titles or bool(ordinal_mentions(text))
 
 
 def last_direct_cell(s, mem, job):

@@ -171,6 +171,11 @@ def ordinal_number(word):
     return next((i for i, words in enumerate(_ORDINALS, 1) if word in words), None)
 
 
+def ordinal_mentions(text):
+    """Keep the original spelling so a proposed choice still needs its exact quote."""
+    return [word for word in re.findall(r"\w+", text) if ordinal_number(norm(word))]
+
+
 def _choice(answer, slot, options, rows, *, question=None):
     """Ordinals index the presentation. Literal answers must name one visible title."""
     field = "sheet" if slot == "sheet" else "label"

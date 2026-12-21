@@ -4,7 +4,7 @@ import re
 
 from pydantic import Field, model_validator
 
-from .clarification_reply import _CANCEL, apply_reply, change_period, check_prompt, ordinal_number
+from .clarification_reply import _CANCEL, apply_reply, change_period, check_prompt, ordinal_mentions
 from .tools.data_contract import Args, Gap, Text, norm
 from .tools.period_scope import _YEAR_KEY
 from .tools.question_scope import _TITLE
@@ -89,7 +89,7 @@ def _check_extra(quote, *, replacing):
         or re.search(r"\d", rest)
         or re.search(r"[.!?;]\s+\S", text)
         or re.search(r"\b(?:нет|или|либо|но|no|or|but)\b", text)
-        or any(ordinal_number(word) for word in re.findall(r"\w+", text))
+        or ordinal_mentions(text)
         or not replacing
         and (
             NEGATION.search(text)
@@ -169,7 +169,7 @@ def _repair_candidate(task, proposal):
     options = task["open"]["options"]
     if proposal.choice in question or proposal.choice not in options:
         return None
-    ordinals = [word for word in re.findall(r"\w+", question) if ordinal_number(norm(word))]
+    ordinals = ordinal_mentions(question)
     if len(ordinals) != 1:
         raise Gap("ambiguous_reply", "ambiguous")
     # Copying a previous subject is another quoting error only if the entire

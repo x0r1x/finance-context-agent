@@ -294,6 +294,14 @@ def guard_observation(question: str, citation: dict, *, requirement=None) -> boo
             return False
         if len(dates) == 1 and not matches_date(next(iter(dates)), citation):
             return False
+    if not matches_source_dimensions(text, citation):
+        return False
+    basis = requirement["basis"] if requirement is not None else requested_basis(text)
+    return not basis or basis in verified_bases(citation)
+
+
+def matches_source_dimensions(text, citation):
+    """Report, phase and perimeter have to follow a source across task revisions."""
     phase, scenario = phase_and_scenario(citation)
     if "conflicting" in (phase, scenario):
         return False
@@ -320,8 +328,7 @@ def guard_observation(question: str, citation: dict, *, requirement=None) -> boo
     wanted = requested_perimeters(text)
     if wanted and wanted != {observed_perimeter(citation.get("perimeter"))}:
         return False
-    basis = requirement["basis"] if requirement is not None else requested_basis(text)
-    return not basis or basis in verified_bases(citation)
+    return True
 
 
 _NUMBER = re.compile(
