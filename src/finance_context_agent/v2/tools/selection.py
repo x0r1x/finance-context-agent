@@ -169,11 +169,12 @@ _QUESTION = re.compile(
 _DATE_LINK = re.compile(rf"(?:{_BASE.pattern}|{_TO.pattern})(?=\s+{_PERIOD})")
 _CHANGE_VERB = re.compile(
     r"\b(?:изменени[еяю]|измени(?:л[аои]?|т)(?:ся|сь)|вырос(?:л[аои])?|"
-    r"снизил[аои]?сь|снизился|упал[аои]?|changed?|grew|fell|increased?|decreased?)\b"
+    r"снизил[аои]?сь|снизился|упал[аои]?|(?:how )?did|changed?|grow|grew|fall|fell|"
+    r"increased?|decreased?)\b"
 )
 _IMPLICIT_SUBJECT = re.compile(
     r"(?:[\s.,!?|]|\b(?:а|как|он[аои]?|показатель|в|с|от|за|and|the|it|this|that|"
-    r"metric|indicator|in|from|how|did)\b)*"
+    r"metric|indicator|in|from|how)\b)*"
 )
 
 
