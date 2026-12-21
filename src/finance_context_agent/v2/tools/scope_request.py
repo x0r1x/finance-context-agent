@@ -320,8 +320,8 @@ def check_distinct_requests(question):
         seen.update(requested)
 
 
-def ordered_roles(question, op, citations):
-    """Bind lexical order to source roles, separately from the time sort of a read."""
+def operand_periods(question, op):
+    """Resolve the two lexical roles before looking at any retrieved cells."""
     text = without_titles(question)
     periods = list(re.finditer(_PERIOD, text))
     if not periods:
@@ -356,6 +356,14 @@ def ordered_roles(question, op, citations):
     expected = [first[0], second[0]]
     if first_is_base:
         expected.reverse()
+    return expected
+
+
+def ordered_roles(question, op, citations):
+    """Bind lexical order to source roles, separately from the time sort of a read."""
+    expected = operand_periods(question, op)
+    if not expected:
+        return []
     if not all(matches_period(k, c) for k, c in zip(expected, citations, strict=True)):
         raise Gap("Порядок входов не соответствует указанным периодам")
     return expected

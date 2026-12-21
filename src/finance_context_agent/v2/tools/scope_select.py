@@ -365,9 +365,8 @@ def _phase(word):
     return "forecast" if word.startswith(("прогноз", "forecast")) else "actual"
 
 
-def _conditions(question):
+def _ordered_conditions(text, *, include_points=False):
     """Keep occurrence offsets until every relative instruction has been ordered."""
-    text = without_titles(question)
     result = list(_ordinals(text))
 
     def add(match, param):
@@ -434,6 +433,24 @@ def _conditions(question):
         )
     if phase := horizon_phase(text):
         result.append((-1, {"action": "keep", "phase": phase}))
+    if include_points:
+        # A second mention of a range endpoint has its own role. Do not use
+        # membership in the expanded range or the parameter ID as evidence.
+        spans = [(i, i + len(p["quote"])) for i, p in result if "quote" in p]
+        for m in re.finditer(_PERIOD, text):
+            if not any(a <= m.start() < b for a, b in spans):
+                result.append(
+                    (
+                        m.start(),
+                        {
+                            "quote": m[0],
+                            "unit": "periods",
+                            "value": [m[0]],
+                            "implicit": True,
+                            "action": "keep",
+                        },
+                    )
+                )
     result.sort(key=lambda pair: pair[0])
     # The window is an input to the ordinal, even when named after it.
     for i in range(1, len(result)):
@@ -442,7 +459,70 @@ def _conditions(question):
         if before.get("origin") == "selection" and after.get("implicit"):
             if _WINDOW.fullmatch(text[start + len(before["quote"]) : end]):
                 result[i - 1], result[i] = result[i], result[i - 1]
-    return [(make_ref("p", "", "", p) if "quote" in p else None, p) for _, p in result]
+    return result
+
+
+def _conditions(question):
+    return [
+        (make_ref("p", "", "", p) if "quote" in p else None, p)
+        for _, p in _ordered_conditions(without_titles(question))
+    ]
+
+
+_LEAVE = re.compile(r"\bleave\s+(?P<out>out\s+)?(?:(?:only|the)\s+)?$")
+_UNIT_AFTER = re.compile(rf"\s+(?:{_UNIT})\b")
+
+
+def selection_evidence(text):
+    """Attach the whole action to each mention, retaining the existing execution order."""
+    spans, missed = [], False
+    for start, p in _ordered_conditions(text, include_points=True):
+        if start < 0:  # A phase of the horizon is grounded by the horizon itself.
+            spans.append((start, start, p))
+            continue
+        if "quote" not in p:
+            spans.append((start, _PHASE_ONLY.match(text, start).end(), p))
+            continue
+        end = start + len(p["quote"])
+        head, tail = text[:start], text[end:]
+        if origin := _WINDOW.match(tail) or _MODEL.match(tail):
+            end += len(origin[0].rstrip())
+        elif unit := _UNIT_AFTER.match(tail):
+            end += unit.end()
+        prefix = _BEFORE.search(head)
+        suffix = _AFTER.match(text[end:])
+        if suffix and re.match(
+            rf"\s+(?:the )?(?:(?:{_COUNT})\s+)?(?:{_PERIOD}|{_PHASE}|{_EDGE})",
+            text[end + suffix.end() :],
+        ):
+            suffix = None
+        if re.match(r"\s*[,–—-]?\s*(?:не|not|don['’]t|never)\s+", text[end:]):
+            raise Gap("Уточните отбор при отрицании", "ambiguous")
+        if prefix:
+            start = prefix.start()
+        if suffix:
+            end += suffix.end()
+        if not p["action"]:
+            raise Gap("Уточните направление отбора", "ambiguous")
+        if p["unit"] == "periods":
+            leave = _LEAVE.search(head)
+            if leave:
+                start = leave.start()
+                if not leave["out"]:
+                    out = re.match(r"\s+out\b", text[end:])
+                    if not out:
+                        raise Gap("Уточните направление отбора", "ambiguous")
+                    end += out.end()
+            if leave or suffix and suffix["exclude"]:
+                if prefix and prefix["keep"] and not leave:
+                    raise Gap("Противоречивые условия отбора", "ambiguous")
+                missed |= p["action"] != "exclude"
+                p["action"] = "exclude"
+                p.pop("implicit", None)
+            elif suffix and suffix["keep"] and p["action"] == "exclude":
+                raise Gap("Противоречивые условия отбора", "ambiguous")
+        spans.append((start, end, p))
+    return spans, missed
 
 
 def parameters(question: str) -> dict:

@@ -1,0 +1,163 @@
+"""Accept a scope proposal against an entire part, before choosing any workbook data."""
+
+import re
+from typing import Literal
+
+from pydantic import Field
+
+from .tools import period_scope as periods
+from .tools import question_scope as question
+from .tools import scope_request as request
+from .tools import scope_select as selection
+from .tools.data_contract import Args, Gap, ScopeRef, norm
+
+
+class Ground(Args):
+    role: Literal["keep", "exclude", "forbid", "hide", "precision", "operation", "open"]
+    quote: str = Field(min_length=1, max_length=256)
+    occurrence: int = Field(default=1, ge=1, le=2048)
+
+
+class Interpretation(Args):
+    part: int = Field(default=1, ge=1, le=8)
+    operation: Literal["min", "max", "sub", "pct_change", "read", "open"]
+    grounds: list[Ground] = Field(max_length=32)
+    base_scope: ScopeRef | None = None
+
+
+# Recognising a request for an unsupported calculation does not enable it.
+_OPEN = re.compile(r"\b(?:средн(?:ее|его|ему|юю|яя|ей|ий)|average|mean|медиан\w*|median)\b")
+_BINARY = {"sub", "pct_change"}
+
+
+def _mask(pattern, text):
+    return pattern.sub(lambda m: " " * len(m[0]), text)
+
+
+def _grounds(raw, text, proposal, required):
+    """Find literal occurrences before projecting their endpoints onto normalized text."""
+    result = []
+    offset = 0
+    for item in proposal.grounds:
+        q = item.quote
+        hits = enumerate(re.finditer(re.escape(q), raw), 1)
+        hit = next((m for i, m in hits if i == item.occurrence), None)
+        if (
+            not hit
+            or hit.start() < offset
+            or not q.strip()
+            or re.search(r"\w$", raw[: hit.start()])
+            and re.match(r"\w", q)
+            or re.search(r"\w$", q)
+            and re.match(r"\w", raw[hit.end() :])
+        ):
+            raise Gap("Укажите точные непересекающиеся цитаты в порядке вопроса")
+        offset = hit.end()
+        end = len(norm(raw[:offset]))
+        start = end - len(norm(q))
+        fragment = text[start:end]
+        covered = {r for r in required if r[0] == item.role and start <= r[1] and r[2] <= end}
+        if item.role == "operation":
+            if request.operations(fragment) != {proposal.operation}:
+                raise Gap("Цитата не подтверждает операцию")
+        elif not covered and not (
+            item.role == "open" and proposal.operation == "open" and fragment.strip()
+        ):
+            raise Gap("Цитата не подтверждает роль условия целиком")
+        required -= covered
+        result.append({"role": item.role, "quote": q, "start": hit.start(), "end": offset})
+    if required:
+        raise Gap("Пропущены условия вопроса: " + ", ".join(sorted({r[0] for r in required})))
+    return result
+
+
+def interpret(text: str, proposal: Interpretation | None) -> dict:
+    """Retain compatible hints for old calls. Never let a proposal erase a requirement."""
+    visible = norm(text)
+    for title in (question._PAIR, question._SHEET, selection._ROW_TITLE):
+        visible = _mask(title, visible)
+    required = set()
+    unresolved = []
+    _, limits = periods.split_restrictions(visible)
+    for key, prefix in periods._RESTRICTIONS.items():
+        role = "forbid" if key == "forbidden_inputs" else "hide"
+        restriction = re.compile(prefix + periods._PERIOD_TOKEN)
+        required.update((role, *m.span()) for m in restriction.finditer(visible))
+        visible = _mask(restriction, visible)
+
+    try:
+        ops = request.operations(visible)
+    except Gap:
+        if proposal:
+            raise
+        ops = set()
+        unresolved.append("operation")
+    unknown = [
+        m
+        for m in _OPEN.finditer(visible)
+        if not re.search(r"\b(?:не|not|вместо|rather than)\s+$", visible[: m.start()])
+    ]
+    required.update(("open", *m.span()) for m in unknown)
+    if proposal:
+        op = proposal.operation
+        if op == "read" and (ops or unknown) or op == "open" and ops and not unknown:
+            raise Gap("Сохраните запрошенную операцию")
+        if op not in {"read", "open"} and ops != {op}:
+            raise Gap("Операция не соответствует вопросу")
+    if unknown or proposal and proposal.operation == "open":
+        unresolved.append("operation")
+    operands = []
+    binary = ops & _BINARY
+    if len(binary) == 1:
+        try:
+            operands = request.operand_periods(visible, next(iter(binary)))
+        except Gap:
+            if proposal:
+                raise
+
+    horizon = request.requests_horizon(visible)
+    count = selection.requested_year_count(visible)
+    if horizon:
+        pattern = request._ALL if request._ALL.search(visible) else request._ANNUAL_SERIES
+        required.update(("keep", *m.span()) for m in pattern.finditer(visible))
+    required.update(("keep", *m.span()) for m in selection._YEARS.finditer(visible))
+    for pattern in (question._PRECISION, question._EN_PRECISION):
+        required.update(("precision", *m.span()) for m in pattern.finditer(visible))
+
+    precision, conditions = None, []
+    try:
+        precision, _ = question.display_precision(visible)
+        selection.check_selection_intent(visible, binary=bool(binary))
+        spans, missed = selection.selection_evidence(visible)
+        for start, end, condition in spans:
+            conditions.append(condition)
+            if start >= 0:
+                required.add((condition["action"], start, end))
+        remaining = visible
+        for _, start, end in required:
+            remaining = remaining[:start] + " " * (end - start) + remaining[end:]
+        if (
+            re.search(question._PERIOD, visible)
+            and selection._WINDOW_EDIT.search(remaining)
+            or proposal
+            and selection._UNBOUND_COUNT.search(remaining)
+        ):
+            raise Gap("Уточните оставшиеся условия отбора", "ambiguous")
+        if missed and not proposal:
+            unresolved.append("selection")
+    except Gap:
+        if proposal:
+            raise
+        unresolved.append("selection")
+    return {
+        "operations": sorted(ops),
+        "operands": operands,
+        "conditions": conditions,
+        "grounds": _grounds(text, visible, proposal, required) if proposal else [],
+        "forbidden_inputs": limits.get("forbidden_inputs", []),
+        "excluded_outputs": limits.get("excluded_outputs", []),
+        "precision": precision,
+        "year_count": count,
+        "horizon": horizon,
+        "unresolved": sorted(set(unresolved)),
+    }
