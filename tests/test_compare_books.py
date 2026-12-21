@@ -536,6 +536,16 @@ async def test_a_different_marker_blocks_the_difference() -> None:
     assert f"units_unchecked:{METRIC}" not in snap.values["gaps"]
 
 
+async def test_repeated_values_in_the_second_book_are_checked_before_comparison() -> None:
+    fas = _fas()
+    rows = fas.analyses[METRIC]["result_data"]["ratios"]
+    rows.extend([{**rows[0], "value_f": 9.5}, dict(rows[1])])
+    snap = await _ask(fas, ASK)
+    assert "period_conflict:dscr:2026" in snap.values["gaps"]
+    assert "| 2026 | 1.80 | — | — | — |" in snap.values["draft"]
+    assert "| 2027 | 2.25 | 2.70 | +0.45 | +20.00% |" in snap.values["draft"]
+
+
 async def test_an_unconfirmed_row_of_book_b_blocks_the_difference() -> None:
     fas = _fas()
     analysis = _analysis(_values(METRIC, {"2026": 2.1, "2027": 2.7}), build="bk-other")

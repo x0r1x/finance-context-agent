@@ -88,13 +88,14 @@ GAP_KINDS: dict[str, str] = {
         operation_first_condition operation_first_unverified operation_base_unclear
         operation_roles_unverified operation_kind_unconfirmed aggregate_operation_unresolved"""),
     **_kinds(WHAT_PERIOD, """
-        period_absent period_all period_anchor_none period_axes_none period_axes_unavailable
+        period_absent period_conflict period_all period_anchor_none period_axes_none
+        period_axes_unavailable
         period_exclusion_not_applied period_form_unrecognized period_month_absent
         period_offset_out_of_axis period_offset_truncated period_quarter_absent
         period_range_invalid period_reference_empty period_reference_unresolved
         period_year_absent period_year_missing row_period_miss row_period_absent
         period_century_unresolved condition_periods_missing period_quarter_count_invalid
-        row_window_axes_unavailable row_window_incomplete
+        row_window_axes_unavailable row_window_incomplete row_truncated
         aggregate_periods_missing aggregate_window_incomplete no_period"""),
     **_kinds(
         WHAT_SHEET,

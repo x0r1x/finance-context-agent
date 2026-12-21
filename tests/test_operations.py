@@ -285,6 +285,16 @@ async def test_an_undecided_row_is_named_when_the_turn_ends_before_the_table():
     ]
 
 
+async def test_a_change_cannot_use_the_first_value_of_a_conflicting_period():
+    parser = _segment_book()
+    parser.observations["job-1", "m"].append(observation("m", "2023", "150", "D5"))
+    snap, _ = await _ask(parser, "Рост Маржа по сегменту B с 2022 по 2023")
+    assert "period_conflict:m:2023" in snap.values["gaps"]
+    assert "| 2022 | 100 |" in snap.values["draft"]
+    assert "+25.00" not in snap.values["draft"] and "+50.00" not in snap.values["draft"]
+    assert not [step for step in snap.values["steps"] if step.get("name") == "calculate"]
+
+
 async def test_a_noun_form_over_two_periods_is_a_change_and_over_many_is_a_plain_series():
     snap, _ = await _ask(_segment_book(), "Рост Маржа по сегменту B с 2022 по 2023")
     assert "+25.00" in snap.values["draft"]
