@@ -197,13 +197,24 @@ def names_sheet(question, sheet):
     )
 
 
+_SHEET_WORD = re.compile(r"\b(?:лист(?:а|е|у|ы|ах|ов)?|вкладк[а-я]*|(?:work)?sheets?|tabs?)\b")
+_SAME_SHEET = re.compile(
+    r"\b(?:(?:э?т(?:ом|ой|ого)) же (?:лист[еа]|вкладке|вкладки)|"
+    r"(?:this |the )?same (?:sheet|worksheet|tab))\b"
+)
+
+
 def implicit_sheet(question, sheets):
     """A relative sheet request cannot silently reuse the previous source."""
     text = norm(question)
-    if not re.search(r"\b(?:лист(?:а|е|у|ы|ах|ов)?|вкладк[а-я]*|(?:work)?sheets?|tabs?)\b", text):
+    if not _SHEET_WORD.search(text):
         return True
     if any(names_sheet(question, s) for s in sheets if isinstance(s, str) and s):
         return False
+    if not _NEGATED_SHEET.search(text) and not _SHEET_WORD.search(
+        _SAME_SHEET.sub(" ", text, count=1)
+    ):
+        return True
     raise Gap("Уточните название листа для продолжения", "ambiguous")
 
 

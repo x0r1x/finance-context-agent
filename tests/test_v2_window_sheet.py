@@ -123,6 +123,9 @@ async def confirmed(q):
     "q, sheet, change, valid",
     [
         (NEXT, "Запад", None, True),
+        ("Валовая прибыль за те же годы на том же листе.", "Запад", None, True),
+        ("Валовая прибыль за те же годы на этой же вкладке.", "Запад", None, True),
+        ("Валовая прибыль за те же годы не на том же листе.", "Запад", None, False),
         (NEXT, "Восток", None, False),
         (NEXT, "Запад", "pending", False),
         (NEXT, "Запад", "two", False),
