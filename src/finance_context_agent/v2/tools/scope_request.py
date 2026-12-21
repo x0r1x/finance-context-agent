@@ -313,7 +313,7 @@ def signed_operations(text, mentions, *, distinct=False):
         local = [(op, m) for op, m in mentions if start <= m.start() < stop]
         negated = NEGATION.search(text, start, stop)
         if negated and not local:
-            raise Gap("Уточните, к какому действию относится отрицание", "ambiguous")
+            raise Gap("Уточните действие при отрицании", "ambiguous")
         for op, match in local:
             if negated or re.search(r"\b(?:вместо|rather than)\s+$", text[start : match.start()]):
                 negative.add(op)
