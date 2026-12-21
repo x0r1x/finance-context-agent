@@ -44,6 +44,46 @@ def check_minimum(answer, result, parser, years, winner):
     ]
 
 
+async def test_saved_range_and_later_exclusion_are_both_addressable(wire, language):
+    parser, results, model = Annual(reverse=wire == "json"), [], Gateway([])
+    app = application(parser, model, MemorySaver(), wire)
+    done = finish(wire, results)
+    model.replies.extend([action(wire, "read_table", table(), "show"), done])
+    first = await send(app, OPEN, "open")
+    assert first["satisfactory"]
+    span = "2023–2027"
+    drop = ("2025 год исключи", "Leave out 2025")[language]
+    question = (f"Какой минимум за {span}? {drop}.", f"Minimum for {span}. {drop}.")[language]
+
+    def compute(messages):
+        current = focus(messages)
+        [refs] = current["scopes"]
+        params = current["parameters"]
+        assert sorted((p["action"], p["value"]) for p in params.values()) == [
+            ("exclude", ["2025"]),
+            ("keep", YEARS),
+        ]
+        handles = {p["action"]: key for key, p in params.items()}
+        args = {
+            "scope": refs["scope_ref"],
+            "expr": {"min": refs["series_ref"]},
+            "select": [{role: {"periods": handles[role]}} for role in ("keep", "exclude")],
+            "interpretation": {
+                "operation": "min",
+                "base_scope": refs["scope_ref"],
+                "grounds": [
+                    {"role": "keep", "quote": span},
+                    {"role": "exclude", "quote": drop},
+                ],
+            },
+        }
+        return action(wire, "compute", args, "calc")
+
+    model.replies.extend([compute, done])
+    answer = await send(app, question, "reduce")
+    check_minimum(answer, results[-1], parser, REST, "2026")
+
+
 async def selection(wire, language, clause, *, saved=False, empty=None, step="exclude", pages=None):
     parser, results = Annual(reverse=wire == "json"), []
     if empty:

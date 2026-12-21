@@ -10,6 +10,19 @@ from finance_context_agent.v2.tools.scope_request import check_distinct_requests
 from finance_context_agent.v2.tools.scope_select import parameters
 
 
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Покажи выручку за 2031 год.",
+        "Покажи ряд «План 2031 год исключи» за 2032 год.",
+        "Не используй 2031 год. Не показывай 2032 год.",
+        "Show revenue for 2030. Do not use 2031.",
+    ],
+)
+def test_hints_do_not_turn_dates_titles_or_bans_into_series_selection(question):
+    assert parameters(question) == {}
+
+
 def proposal(operation, *grounds):
     return Interpretation.model_validate(
         {"operation": operation, "grounds": [dict(role=r, quote=q) for r, q in grounds]}
@@ -25,8 +38,9 @@ def proposal(operation, *grounds):
     ],
 )
 def test_range_cannot_absorb_a_later_exclusion(question, window, drop, year):
-    # Existing hints alone lose the edit, even when that year is a range endpoint.
-    assert {p["action"] for p in parameters(question).values()} == {"keep"}
+    # Offering both handles cannot stand in for acceptance of the later edit.
+    hints = parameters(question)
+    assert [p["action"] for p in hints.values()] == ["keep", "exclude"]
     assert interpret(question, None)["unresolved"] == ["selection"]
     keep = ("keep", window)
     exclude = ("exclude", drop)
@@ -34,6 +48,7 @@ def test_range_cannot_absorb_a_later_exclusion(question, window, drop, year):
     assert result["operations"] == ["min"]
     assert result["unresolved"] == []
     assert [p["action"] for p in result["conditions"]] == ["keep", "exclude"]
+    assert result["params"] == hints
     assert year in result["conditions"][0]["value"]
     assert result["conditions"][1]["value"] == [year]
     for wrong in [(keep,), (exclude,), (keep, ("keep", drop)), (exclude, keep)]:

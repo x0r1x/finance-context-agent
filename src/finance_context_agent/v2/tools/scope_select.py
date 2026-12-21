@@ -5,7 +5,7 @@ import re
 from datetime import date
 
 from .data_contract import Gap, make_ref, norm
-from .period_scope import canonical_dates, matches_period, verified_bases
+from .period_scope import canonical_dates, matches_period, split_restrictions, verified_bases
 from .question_scope import _PERIOD, display_precision, without_titles
 from .scope_request import NEGATION, annual_series, horizon_phase, operations, requests_horizon
 
@@ -566,7 +566,13 @@ def selection_evidence(text):
 def parameters(question: str) -> dict:
     """Hints only. An ambiguous request must never break graph preparation."""
     try:
-        return {ref: p for ref, p in _conditions(question) if ref}
+        visible, _ = split_restrictions(_ROW_TITLE.sub(" ", without_titles(question)))
+        spans, _ = selection_evidence(visible)
+        # Expose the same handles admission will check, including later edits.
+        # A bare date may be an operand, not an instruction to narrow the series.
+        return condition_parameters(
+            p for _, _, p in spans if not (p.get("implicit") and p.get("value") == [p.get("quote")])
+        )
     except Gap:
         return {}
 
