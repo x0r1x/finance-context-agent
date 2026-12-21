@@ -489,10 +489,16 @@ def _check_sources(task, parts, facts):
     reads = {facts[r].get("table_read") for answer in parts.parts for r in answer.refs}
     one_table = not task.get("parts") and len(reads) == 1 and None not in reads
     seen = {}
-    for answer in parts.parts:
+    for number, answer in enumerate(parts.parts, 1):
         for ref in answer.refs:
             fact = facts[ref]
             indices = fact.get("parts") or [fact.get("part")]
+            if task.get("reply") and (
+                not accepted
+                or indices != [number]
+                or not (fact.get("direct_read") or fact.get("requirement"))
+            ):
+                raise ValueError("wrong_task_part")
             if accepted and (fact.get("direct_read") or fact.get("requirement")):
                 if len(indices) != 1 or indices[0] not in range(1, len(accepted) + 1):
                     raise ValueError("unscoped_evidence")
@@ -703,7 +709,11 @@ def check_answer(task, parts, facts) -> dict:
                 raise ValueError("unscoped_read")
             goal = goals[n - 1]
             if len(goals) > 1:
-                if task.get("parent") and norm(item.quote) == norm(task["question"]):
+                if (
+                    task.get("parent")
+                    and not task.get("reply")
+                    and norm(item.quote) == norm(task["question"])
+                ):
                     seen = {
                         n
                         for r in item.refs

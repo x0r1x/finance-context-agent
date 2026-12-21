@@ -8,7 +8,7 @@ from collections.abc import Collection
 from typing import Any
 
 from finance_context_agent.clients.llm import OpenAIChat
-from finance_context_agent.v2.runtime import Finish, canonical
+from finance_context_agent.v2.runtime import Finish, Part, canonical
 
 # No valid call can have an empty ID. If an invalid response exceeds the
 # reservation budget, do not let any later native call bypass the ledger.
@@ -217,9 +217,100 @@ def exchange(call: dict, result: dict, mode: str) -> list[dict]:
     ]
 
 
-def render(parts: Finish, question: str, facts: dict) -> dict[str, Any]:
+def _reply_quotes(task, question):
+    reply = task["reply"]
+    quotes = [p["quote"].strip() for p in task.get("parts", [])]
+    requirements = task.get("requirements", [])
+    if (
+        not task.get("parent")
+        or not reply.get("id")
+        or not reply.get("turn")
+        or reply["turn"] != task.get("turn")
+        or question != task.get("question")
+        or not reply.get("quote")
+        or reply["quote"] not in question
+        or not quotes
+        or quotes != [r["quote"].strip() for r in requirements]
+        or any(r.get("part") != i or not r.get("revision") for i, r in enumerate(requirements, 1))
+    ):
+        raise ValueError("unverified_saved_task")
+    return quotes
+
+
+def _same_quote(proposed, original):
+    # A missing final stop after a confirmed choice does not change its value.
+    text = " ".join(original.split()).casefold()
+    return " ".join(proposed.split()).casefold() in (text, text.removesuffix("."))
+
+
+def adapt_reply_finish(task: dict, parts: Finish, facts: dict) -> Finish:
+    """Map legacy quotes to admitted parts before checking the proposed evidence."""
+    reply = task.get("reply")
+    if not reply:
+        return parts
+    quotes = _reply_quotes(task, task["question"])
+    items = list(parts.parts)
+    choice = reply["quote"]
+    added = reply.get("added", [])
+    if added and (added != [len(quotes)] or len(quotes) < 2):
+        raise ValueError("unverified_saved_task")
+    prior = len(quotes) - len(added)
+    if len(items) == 1 and _same_quote(items[0].quote, task["question"]):
+        # A single answer to the current turn may cite several earlier goals.
+        # The binding on each fact, never its position, determines its owner.
+        [item] = items
+        groups = [[] for _ in quotes]
+        for ref in item.refs:
+            if ref not in facts:
+                raise ValueError("unknown_evidence")
+            fact = facts[ref]
+            numbers = fact.get("parts") or [fact.get("part")]
+            if len(numbers) != 1 or numbers[0] not in range(1, len(groups) + 1):
+                raise ValueError("unscoped_evidence")
+            groups[numbers[0] - 1].append(ref)
+        covered = all(groups)
+        if not item.missing and not covered:
+            raise ValueError("missing_resumed_part")
+        # Preserve an unlocated gap when every part has at least one reference.
+        # Otherwise the empty groups carry the gap and the others must prove
+        # full coverage independently.
+        return Finish(
+            parts=[
+                Part(quote=q, refs=refs, missing=not refs or item.missing and covered)
+                for q, refs in zip(quotes, groups, strict=True)
+            ]
+        )
+    if len(items) == len(quotes) + 1 and _same_quote(items[prior].quote, choice):
+        # Older planners repeated the same proof for the question and its
+        # clarification. A redundant echo cannot add evidence or hide a gap.
+        echo = items.pop(prior)
+        targets = {t["part"] for t in reply.get("targets", [])}
+        repeated = {
+            ref for n, item in enumerate(items[:prior], 1) if n in targets for ref in item.refs
+        }
+        if not echo.refs or echo.missing or not set(echo.refs) <= repeated:
+            raise ValueError("invalid_reply_echo")
+    if len(items) != len(quotes):
+        raise ValueError("uncovered_question")
+    for i, (item, quote) in enumerate(zip(items, quotes, strict=True)):
+        if not _same_quote(item.quote, quote) and not (
+            i == 0 and prior == 1 and _same_quote(item.quote, choice)
+        ):
+            raise ValueError("uncovered_question")
+    return Finish(
+        parts=[
+            Part(quote=q, refs=p.refs, missing=p.missing)
+            for q, p in zip(quotes, items, strict=True)
+        ]
+    )
+
+
+def render(parts: Finish, question: str, facts: dict, *, task=None) -> dict[str, Any]:
     word = lambda s: "".join(s.split()).casefold()  # noqa: E731
-    if "".join(word(p.quote) for p in parts.parts) != word(question):
+    if task and task.get("reply"):
+        if [p.quote for p in parts.parts] != _reply_quotes(task, question):
+            raise ValueError("uncovered_question")
+    elif "".join(word(p.quote) for p in parts.parts) != word(question):
         raise ValueError("uncovered_question")
     selected, used, gaps = [], set(), []
     for part in parts.parts:
