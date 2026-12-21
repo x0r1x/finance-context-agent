@@ -20,7 +20,7 @@ def all_years(question):
 
 
 def requests_series(question):
-    return all_years(question) or bool(
+    return bool(
         re.search(
             r"\b(?:ряд|таблиц\w*|по годам|series|table|year by year)\b", without_titles(question)
         )
@@ -47,14 +47,15 @@ def _concepts(text):
 
 
 def named_subject(question, label):
-    """Recognize a complete label or an explicit name of its financial subject."""
-    text = without_titles(question)
+    """Match a full label. A component of a derived measure is not its name."""
+
+    def canonical(text):
+        text = _CONCEPT.sub(lambda m: "_" + m.lastgroup, text)
+        return re.sub(r"(?<=[а-я]{3})(?:ая|ой|ую|ого|ый|ому|ым|ые|ых|им)\b", "", text)
+
+    text = canonical(without_titles(question))
     title = norm(label)
-    return bool(
-        title
-        and re.search(r"(?<!\w)" + re.escape(title) + r"(?!\w)", text)
-        or _concepts(text) & _concepts(title)
-    )
+    return bool(title and re.search(r"(?<!\w)" + re.escape(canonical(title)) + r"(?!\w)", text))
 
 
 def check_measure(question, label):
@@ -74,7 +75,8 @@ _OP = {
     "pct_change": re.compile(
         r"\b(?:в процентах|на сколько процент\w*|процентн\w+ (?:измен\w*|рост\w*|прирост\w*)|"
         r"относительн\w+ измен\w*|percent(?:age)? (?:change|increase|growth|decrease|difference)|"
-        r"by (?:what|how many) percent|in percent(?:age)?|growth rate)\b|%"
+        r"by (?:what|how many) percent|in percent(?:age)?|growth rate)\b"
+        r"|%\s*(?:change|growth)|(?:измен\w*|прирост\w*)\b[^.!?;]*%"
     ),
     "sub": re.compile(
         r"\b(?:выч(?:ти\w*|есть|итани\w*)|отними\w*|разност\w*|минус|в деньгах|"
@@ -82,10 +84,10 @@ _OP = {
     ),
 }
 _DIFFERENCE = re.compile(r"\b(?:разниц\w*|difference)\b")
-_FROM = re.compile(r"\b(?:из|от|from)\b")
+_FROM = re.compile(r"\b(?:из|from)\b")
 _SUBTRACT = re.compile(r"\b(?:вычти\w*|вычесть|отними\w*|subtract\w*|deduct\w*)\b")
 _MINUS = re.compile(r"\b(?:минус|minus|вычти\w*|вычесть|отними\w*)\b|−|\s-\s")
-_TO = re.compile(r"\b(?:по|к|до|to|through)\b|→|->")
+_TO = re.compile(r"\b(?:по|к|до|to|through)\b")
 _BASE = re.compile(
     r"\b(?:к|относительно|по сравнению с|против|relative to|compared (?:to|with)|vs|versus)\b"
 )
@@ -94,9 +96,15 @@ _BASE = re.compile(
 def operations(question):
     """Only explicit operations are binding. 'Change' alone leaves its unit open."""
     text = without_titles(question)
-    found = {op for op, pattern in _OP.items() if pattern.search(text)}
+    found, negative = set(), set()
+    for op, pattern in _OP.items():
+        for m in pattern.finditer(text):
+            negated = re.search(r"\b(?:не|not|вместо|rather than)\s+$", text[: m.start()])
+            (negative if negated else found).add(op)
     if _DIFFERENCE.search(text) and "pct_change" not in found:
         found.add("sub")
+    if negative and (not found or negative & found):
+        raise Gap("Уточните требуемую операцию", "ambiguous")
     return found
 
 
@@ -105,6 +113,8 @@ def ordered_roles(question, op, citations):
     text = without_titles(question)
     periods = list(re.finditer(_PERIOD, text))
     if not periods:
+        if op in operations(question):
+            raise Gap("Уточните периоды и порядок входов", "ambiguous")
         return []
     if len(periods) != 2:
         raise Gap("Уточните два периода для сравнения", "ambiguous")
@@ -114,11 +124,17 @@ def ordered_roles(question, op, citations):
     # In 'subtract X from Y' and 'вычти из Y X' the source of subtraction
     # follows the preposition, irrespective of the labels next to each period.
     if op == "sub" and _SUBTRACT.search(text) and _FROM.search(text):
+        if bool(_FROM.search(before)) == bool(_FROM.search(between)):
+            raise Gap("Уточните, из какого периода вычитать", "ambiguous")
         first_is_base = bool(_FROM.search(between))
-    elif op == "sub" and _MINUS.search(between):
+    elif op == "sub" and (
+        _MINUS.search(between)
+        or re.search(r"\bразност\w*\b", before)
+        and re.search(r"\bи\b", between)
+    ):
         first_is_base = False
-    elif _TO.search(between) and (
-        re.search(r"\b(?:с|от|from)\b", before) or re.search(r"→|->", between)
+    elif re.search(r"→|->", between) or (
+        _TO.search(between) and re.search(r"\b(?:с|от|from)\s+$", before)
     ):
         first_is_base = True
     elif _BASE.search(between):

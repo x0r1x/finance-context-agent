@@ -18,7 +18,9 @@ _ACTION = (
     rf"\b(?:(?P<exclude>без(?: учета)?|кроме|за исключением|except(?: for)?|without|{_DROP})|"
     rf"(?P<keep>{_RETAIN}))\b"
 )
-_PREFIX = _ACTION + r"\s+(?:(?:the|из расчета|из выборки|из ряда|только за)\s+)?"
+_PREFIX = (
+    _ACTION + r"\s+(?:(?:only|только|just)\s+)?(?:(?:the|из расчета|из выборки|из ряда|за)\s+)?"
+)
 _BEFORE = re.compile(_PREFIX + "$")
 _AFTER = re.compile(r"^\s*(?:[,–—-]\s*)?(?:(?:пожалуйста|please)\s*,?\s*)?" + _ACTION)
 _WITHIN = re.compile(
@@ -32,7 +34,7 @@ _ORDINAL = re.compile(
     r"one|two|three|four|five)\s+)?"
     rf"(?:(?P<phase>{_PHASE})\s+)?"
     r"(?P<unit>лет|год\w*|квартал\w*|месяц\w*|years?|quarters?|months?|прогноз(?:а|ов)?|forecasts?)"
-    r"(?:\s+(?P<trailing>прогноза|факта))?\b)"
+    r"(?:\s+(?:of (?:the )?)?(?P<trailing>прогноза|факта|forecast|actuals?))?\b)"
 )
 _EXPLICIT = re.compile(
     rf"{_PREFIX}(?P<quote>{_PERIOD}(?:(?:\s*,\s*|\s+(?:и|and)\s+|"

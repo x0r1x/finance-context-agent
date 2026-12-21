@@ -3,7 +3,7 @@
 import pytest
 
 from finance_context_agent.v2.tools.data_contract import Gap
-from finance_context_agent.v2.tools.scope_request import all_years, named_subject
+from finance_context_agent.v2.tools.scope_request import all_years, named_subject, operations
 from finance_context_agent.v2.tools.scope_select import expected_steps, parameters
 from tests.test_v2_scope_dialogue import (
     LABEL,
@@ -33,6 +33,8 @@ from tests.test_v2_scope_dialogue import (
         ("Первые два года прогноза оставь. Какой минимум?", "keep"),
         ("What is the minimum over the first two forecast years?", "keep"),
         ("Remove the first two forecast years. What is the minimum?", "exclude"),
+        ("Убери только первые два прогнозных года. Какой минимум?", "exclude"),
+        ("Exclude only the first two years of the forecast. Minimum?", "exclude"),
     ],
 )
 @pytest.mark.parametrize("proposal", ["keep", "exclude"])
@@ -72,6 +74,14 @@ def test_no_implicit_action_for_a_bare_ordinal():
     assert p["action"] is None
     with pytest.raises(Gap, match="оставить или исключить"):
         expected_steps(q)
+
+
+def test_subject_and_operation_boundaries():
+    assert named_subject("Максимум чистой прибыли?", "Чистая прибыль")
+    assert not named_subject("Минимум выручки", "Доля выручки")
+    assert not named_subject("Где минимум на листе «Выручка»?", "Выручка")
+    assert operations("На листе «Максимум» найди наименьшую ставку в %.") == {"min"}
+    assert operations("Покажи не минимум выручки, а максимум.") == {"max"}
 
 
 def test_replay_orders_calendar_and_phase_instructions():
@@ -201,6 +211,8 @@ async def test_series_and_extremum_need_all_years_and_the_requested_operation(wi
         ("Вычти выручку за 2027 из выручки за 2023.", YEARS[::4], "-40000000"),
         ("Subtract 2023 revenue from 2027 revenue.", YEARS[::-4], "40000000"),
         ("Revenue for 2023 minus revenue for 2027", YEARS[::4], "-40000000"),
+        ("Вычти из выручки от продаж 2023 выручку от продаж 2027.", YEARS[::4], "-40000000"),
+        ("Разность выручки за 2027 и 2023 годы", YEARS[::-4], "40000000"),
     ],
 )
 async def test_subtraction_binds_the_minuend(wire, q, order, expected):
@@ -276,3 +288,24 @@ async def test_keep_phase_with_same_named_row_in_catalog(wire):
     assert answer["satisfactory"]
     assert results[-1]["data"]["coverage"]["used"] == YEARS[1:]
     assert all(c["label"] == LABEL for c in answer["citations"])
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_approved_alias_and_equal_values_cannot_prove_direction(wire):
+    q = "На сколько процентов изменилась выручка с НДС в 2027 году к 2023 году?"
+    for pair in (YEARS[::4], YEARS[::-4]):
+        answer, _, _ = await evaluate(
+            wire,
+            q,
+            "pct_change",
+            YEARS,
+            order=pair,
+            parser=Annual(80, 80),
+            label="Продажи с НДС",
+        )
+        assert answer["satisfactory"] == (pair == YEARS[::-4])
+    q = "Найди минимум выручки за все годы."
+    for label in ["Продажи", "Revenue"]:
+        answer, _, _ = await evaluate(wire, q, "min", YEARS, label=label)
+        assert answer["satisfactory"]
+        assert all(c["label"] == label for c in answer["citations"])
