@@ -30,7 +30,7 @@ _NAME = rf"(?:{_TITLE}|([\w.-]+))"
 _SHEET = re.compile(rf"{_MARKER}{_NAME}|\b(?:on|from) (?:the )?{_NAME}\s+(?:sheet|worksheet|tab)\b")
 _PLURAL = r"\b(?:(?:(?:на|с|из) )?(?:листах|листов|вкладках|вкладок)|(?:sheets|worksheets|tabs))\s+"
 _PAIR = re.compile(rf"{_PLURAL}{_TITLE}\s+(?:и|and)\s+{_TITLE}")
-_NEGATED_SHEET = re.compile(r"\b(?:не|not|don't|вместо|исключая|except|excluding|instead of)\b")
+_NEGATED_SHEET = re.compile(r"\b(?:не|not|don't|вместо|instead of)\b")
 _SCENES = {
     "actual": r"факт(?:ическ\w*)?|actual",
     "forecast": r"прогноз\w*|forecast",
@@ -164,7 +164,7 @@ def _unconfirmed_sheet(text, match):
         or re.search(r"\b(?:кроме|без|without)\s+(?:данн\w*\s+|data\s+)?$", before)
         # A sheet may be the object of an exclusion even with intervening
         # nouns. A dated exclusion is a separate period constraint.
-        or re.search(r"\b(?:исключ\w*|exclude|omit|skip)\b[^\d]*$", before)
+        or re.search(r"\b(?:исключ\w*|exclud\w*|except|omit|skip)\b[^\d]*$", before)
         or re.match(r"(?:исключ\w*|пропуст\w*|exclude|skip)\b", tail)
         or re.match(r"""(?:или|либо|or)\b|(?:(?:и|and|а также)\s+)?[«"“„']""", tail)
     )
