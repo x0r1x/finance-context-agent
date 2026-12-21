@@ -227,6 +227,7 @@ _CONCEPTS = (
     # balances of other assets cannot be admitted through a search alias.
     (rf"{_CASH_POINT} начало(?: периода)?", r"cash bop", r"opening cash(?: balance)?"),
     (rf"{_CASH_POINT} конец(?: периода)?", r"cash eop", r"closing cash(?: balance)?"),
+    (rf"{_CASH} и (?:их )?эквивалент\w*", r"cash and (?:cash )?equivalents"),
     (_CASH, _CASH_EN),
 )
 _CONCEPT = re.compile(

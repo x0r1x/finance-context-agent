@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import re
 
-from finance_context_agent.v2.clarification_reply import open_prompt, ordinal_mentions
+from finance_context_agent.v2.clarification_reply import (
+    open_prompt,
+    ordinal_mentions,
+    standalone_title,
+)
 from finance_context_agent.v2.focus import previous_focus, source_scope
 from finance_context_agent.v2.tools.data_contract import Gap, norm
 from finance_context_agent.v2.tools.period_scope import matches_period, verified_bases
 from finance_context_agent.v2.tools.period_scope import requested_basis as _requested_basis
 from finance_context_agent.v2.tools.question_scope import (
-    _TITLE,
     scoped_text,
     without_titles,
 )
-from finance_context_agent.v2.tools.scope_request import operations
+from finance_context_agent.v2.tools.scope_request import _concepts, operations
 from finance_context_agent.v2.tools.selection import SOURCE_SLOTS, source_choice
 
 _QUESTIONS = {
@@ -137,18 +140,15 @@ def orphaned_choice(question, options):
         or any(source_choice(slot, text) for slot in SOURCE_SLOTS)
     ):
         return True
-    text = re.sub(r"^(?:пожалуйста|please)[, ]+|[, ]+(?:пожалуйста|please)$", "", text)
-    text = re.sub(
-        r"^(?:(?:выбираю|давай(?:те)?|choose|use) )?(?:the )?"
-        r"(?:(?:на )?листе? |строк[уа] |вариант |sheet |row |option )?",
-        "",
-        text,
-    )
-    if literal := re.fullmatch(_TITLE, text):
-        return literal[1] in titles
-    # A position in the cancelled menu has no binding. Use the same ordinal
-    # detector as reply resolution, regardless of surrounding words.
-    return text in titles or bool(ordinal_mentions(text))
+    # A new task needs a subject of its own. A quoted option, a location
+    # or a year cannot provide it. Ignore numbers inside sheet names.
+    visible = without_titles(text)
+    subject = standalone_title(visible)
+    if subject and not ordinal_mentions(subject):
+        return False
+    for title in sorted(titles, key=len, reverse=True):
+        visible = visible.replace(title, " ")
+    return not _concepts(visible)
 
 
 def last_direct_cell(s, mem, job):

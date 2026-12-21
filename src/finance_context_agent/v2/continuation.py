@@ -12,6 +12,7 @@ from .tools.scope_calendar import (
     store_record,
 )
 from .tools.scope_request import (
+    _OVER,
     RESTORE_POINT,
     RESTORE_WINDOW,
     SAME_REFERENCE,
@@ -216,13 +217,41 @@ def _save(memory, scope, question, requirement=None):
     }
 
 
+def _ambiguous_reentry(memory, text, requirement):
+    """An excluded year mentioned on its own need not be the whole new window."""
+    active = memory.get("scope_focus", [])
+    if len(active) != 1 or not requirement or not requirement["operations"]:
+        return False
+    conditions = requirement["conditions"]
+    if len(conditions) != 1 or not conditions[0].get("implicit"):
+        return False
+    point = conditions[0]
+    if point["action"] != "keep" or point["unit"] != "periods" or len(point["value"]) != 1:
+        return False
+    data = memory["data_v2"]
+    scope = data["scopes"][active[0]["scope_ref"]]
+    calendar = data["series"][scope["series_ref"]]["calendar"]
+    [year] = point["value"]
+    if not any(annual_key(k, calendar[k]) == year for k in scope.get("excluded", [])):
+        return False
+    # A direct date qualifier can ask about just this point ("за 2025 год").
+    # Without it, a fresh single-row read is not proof of that restriction.
+    return not _OVER.search(text.partition(year)[0])
+
+
 def interrupted(memory, question, *, task=None):
     """Never replace a pending change with the text of an unsuccessful follow-up."""
     prior = memory.get("pending_selection")
     text = without_titles(question)
     active = memory.get("scope_focus", [])
     data = memory.get("data_v2", {})
-    if active and RESTORE_POINT.search(text) and _DATE.search(text):
+    req = requirement_for(task)
+    if (
+        active
+        and RESTORE_POINT.search(text)
+        and _DATE.search(text)
+        or _ambiguous_reentry(memory, text, req)
+    ):
         # Never reinterpret an unsuccessful undo as a new singleton selection.
         if prior:
             return memory
@@ -240,7 +269,6 @@ def interrupted(memory, question, *, task=None):
         return memory
     if prior and prior["question"] == question:
         return memory
-    req = requirement_for(task)
     if not req and (task or {}).get("requirements"):
         # A single saved window cannot represent unrelated parts.
         return memory
@@ -505,6 +533,8 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     active = memory.get("scope_focus", [])
     pending = memory.get("pending_selection")
     window = memory.get("requested_window")
+    if _ambiguous_reentry(memory, text, requirement):
+        raise Gap("Вернуть год в выборку или считать только за этот год?", "ambiguous")
     if year and (pending or window or len(active) != 1):
         raise Gap("Уточните, в какую выборку вернуть год", "ambiguous")
     if linked_source and not active and not (pending or {}).get("scope_ref"):

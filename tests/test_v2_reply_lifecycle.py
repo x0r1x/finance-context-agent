@@ -93,6 +93,10 @@ async def test_cancel_survives_restart_replay_and_stale_choices(wire, cancel, or
             f"«{parser.first}»",
             "2",
             "По второму.",
+            "Последний вариант.",
+            "Второго.",
+            f"Берём «{parser.first}».",
+            f"По строке «{parser.second}».",
             "Берём второй вариант.",
             "Второй, но за 2043 год.",
         ]
@@ -333,3 +337,11 @@ async def test_cancel_source_prompt_blocks_late_qualification_after_restart(wire
     after = await send(application(parser, resumed, saver, wire), late, "after")
     assert after["awaiting_user"] and not after["citations"]
     assert not parser.lookups and not resumed.history
+
+
+def test_new_request_after_cancel_may_name_a_sheet_with_a_number():
+    from finance_context_agent.v2.clarification import orphaned_choice
+
+    assert not orphaned_choice(
+        "Покажи выручку за 2043 год на листе «Филиал 2».", ["Группа", "Магазин"]
+    )

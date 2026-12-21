@@ -30,6 +30,7 @@ from .row_search import _PERIMETER, observed_perimeter, requested_perimeters
 from .scope_request import (
     _ALL,
     _BASE,
+    _CASH_NOUN,
     _CHANGE_VERB,
     _CONCEPT,
     _DISPLAY,
@@ -199,6 +200,8 @@ def _complete_measure(text, label, *, replacing=False, bound_input=False):
     if not (
         replacing
         or comparison
+        or _CASH_NOUN.search(label)
+        and _CASH_NOUN.search(text)
         or any(uses_synonym(text, noun) for noun in _CONCEPT.finditer(label))
     ):
         return True
@@ -248,6 +251,9 @@ def _complete_measure(text, label, *, replacing=False, bound_input=False):
         " | ",
         text,
     )
+    # Bind a compound cash label before splitting independent subjects on "and".
+    if _CASH_NOUN.search(label):
+        text = _canonical(text)
     matched = False
     for phrase in re.split(r"[|,.;!?]|\b(?:и|and)\b", text):
         remainder, count = span.subn(" ", _canonical(norm(phrase)))
