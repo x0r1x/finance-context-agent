@@ -502,7 +502,13 @@ def change_outcome(
     years = year_ranges(question)[0]
     lines: list[str] = []
     for name in names:
-        if not ends.get(name) or ends[name] == series[name]:
+        if not ends.get(name):
+            continue
+        # Сортировка двух концов меняет порядок, но шаги добавляем только при сокращении ряда.
+        if len(ends[name]) == len(series[name]):
+            if years:
+                logger.info("operation range steps skipped reason=no_reduction periods=%d",
+                            len(series[name]))
             continue
         seen: dict[str, set[Any]] = {}
         for period, value in series[name]:
