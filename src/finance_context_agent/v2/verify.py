@@ -43,43 +43,70 @@ class Verdict(Arguments):
     ]
 
 
-def assert_explicit_period(parts: Finish, facts: dict) -> None:
+def _period_evidence(parts, facts, task):
+    """Sources of another part cannot prove an explicit period of this one."""
+    requirements = (task or {}).get("requirements", [])
     for part in parts.parts:
-        if not part.refs:
-            continue
         records = [facts[r] for r in part.refs]
-        sources = [c for f in records for c in (f.get("citations") or [])]
-        # Literal period vetos are for numerical answers, not for an inventory/summary of periods.
-        if not sources or not any(c.get("value") is not None for c in sources):
+        if not requirements or "explicit" not in requirements[0]:
+            yield part, records, None
             continue
-        text = part.quote
-        for c in sources:
-            clean = scoped_text(text, c)
-            if clean is not None:
-                text = clean
-        # An exclusion must occur in the user's own fragment. A planner-supplied
-        # exclusion alone cannot waive an explicit key, including for derived facts.
-        text = without_titles(text)
-        exclusions = waived_keys(text)
+        for req in requirements:
+            own = [
+                f
+                for f in records
+                if len(requirements) == 1 or req["part"] in (f.get("parts") or [f.get("part")])
+            ]
+            if own:
+                yield part, own, req
+
+
+def _legacy_periods(text, sources, waived):
+    for c in sources:
+        clean = scoped_text(text, c)
+        if clean is not None:
+            text = clean
+    text = without_titles(text)
+    exclusions = waived_keys(text)
+    text = without_excluded_keys(text, exclusions | waived)
+    spans, dates = date_constraints(text)
+    return quarter_keys(text), spans, dates - exclusions, set(_YEAR.findall(text))
+
+
+def assert_explicit_period(parts: Finish, facts: dict, *, task=None) -> None:
+    for part, records, req in _period_evidence(parts, facts, task):
+        sources = [c for f in records for c in (f.get("citations") or [])]
+        # Literal period vetoes are for numerical answers, not inventories.
+        if not any(c.get("value") is not None for c in sources):
+            continue
         # A reported gap is not an assertion of a value for that key. Leave
         # all other period vetoes intact, including for independent answers.
-        gaps = {key.upper() for f in records for key in f.get("missing_keys", [])}
+        waived = {key.upper() for f in records for key in f.get("missing_keys", [])}
         claims = [f for f in records if f.get("supporting_result") not in part.refs]
-        if len(claims) == 1 and claims[0].get("refs", {}).get("result_ref"):
-            # A named window may be narrowed by a verified ordinal exclusion.
-            # Never transfer that waiver to an independent claim.
-            exclusions |= {k.upper() for k in claims[0].get("selection_exclusions", [])}
-        text = without_excluded_keys(text, exclusions | gaps)
-        requested = quarter_keys(text)
+        if req:
+            # A position can remove an endpoint of an explicit interval.
+            # Require the same certified exclusion on every independent page.
+            if claims:
+                waived |= set.intersection(
+                    *({k.upper() for k in f.get("selection_exclusions", [])} for f in claims)
+                )
+            explicit = req["explicit"]
+            waived.update(req["forbidden_inputs"] + req["excluded_outputs"])
+            requested = set(explicit["quarters"]) - waived
+            spans = set(map(tuple, explicit["spans"]))
+            dates = set(explicit["dates"]) - waived
+            years = set(explicit["years"]) - waived
+        else:
+            if len(claims) == 1 and claims[0].get("refs", {}).get("result_ref"):
+                waived.update(k.upper() for k in claims[0].get("selection_exclusions", []))
+            requested, spans, dates, years = _legacy_periods(part.quote, sources, waived)
         periods = [str(c.get("period_id") or "") for c in sources]
         actual = set().union(*(quarter_keys(p) for p in periods))
         if any(not any(matches_period(key, c) for c in sources) for key in requested - actual):
             raise ValueError("explicit_quarter_not_supported")
-        spans, dates = date_constraints(text)
         if spans - {source_interval(c) for c in sources}:
             raise ValueError("explicit_interval_not_supported")
-        years = set(_YEAR.findall(text))
-        if any(not any(matches_date(key, c) for c in sources) for key in dates - exclusions):
+        if any(not any(matches_date(key, c) for c in sources) for key in dates):
             raise ValueError("explicit_date_not_supported")
         source_years = set().union(*(set(_YEAR.findall(p)) for p in periods))
         for start, end in spans:

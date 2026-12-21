@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from .tools.coverage import missing_keys, obligations, same_source, source_ref
-from .tools.data_contract import Gap, Subject, norm
+from .tools.arithmetic import extreme
+from .tools.coverage import _same_series, missing_keys, obligations, same_source, source_ref
+from .tools.data_contract import Gap, Subject, dec, norm
 from .tools.period_scope import matches_period, split_restrictions
 from .tools.question_scope import guard_observation, names_sheet, sheet_pair, without_titles
+from .tools.scope_calendar import OPERAND_ROLES
 from .tools.scope_request import (
     check_distinct_requests,
     named_subject,
@@ -79,8 +81,15 @@ def _restore_calendar(task):
     return {**task, "parts": parts, "reads": reads}
 
 
+def _requirements(task):
+    """Old, unversioned callers still need their original checks."""
+    entries = task.get("requirements", [])
+    return entries if all("explicit" in entry for entry in entries) else []
+
+
 def accept_task(task: dict, proposed: list[Subject] | None, question: str, *, scoped=False) -> dict:
-    if scoped and task.get("parts") and not task.get("parent"):
+    accepted = _requirements(task) if scoped else []
+    if scoped and not accepted and task.get("parts") and not task.get("parent"):
         # A clarification can supply explicit periods outside the original quote.
         task = _restore_calendar(task)
     if not proposed:
@@ -96,14 +105,18 @@ def accept_task(task: dict, proposed: list[Subject] | None, question: str, *, sc
         if " ".join(" ".join(p.quote for p in proposed).split()) != " ".join(question.split()):
             raise Gap("task_quotes_do_not_cover_question")
     if scoped:
-        if len(parts) > 1 and not resume:
+        if [p["quote"] for p in parts] != [r["quote"] for r in accepted]:
+            accepted = []
+        if len(parts) > 1 and not resume and not accepted:
             check_selection_coverage(question, [p["quote"] for p in parts])
         previous = task.get("parts") or []
         if task.get("parent") or len(previous) != len(parts):
             previous = [None] * len(parts)
-        parts = [normalized_subject(p, old) for p, old in zip(parts, previous, strict=True)]
-        for part in parts:
-            _, limits = split_restrictions(without_titles(part["quote"]))
+        for i, (part, old) in enumerate(zip(parts, previous, strict=True)):
+            limits = accepted[i] if accepted else None
+            parts[i] = normalized_subject(part, old, requirement=limits)
+            if limits is None:
+                _, limits = split_restrictions(without_titles(part["quote"]))
             for field in ("forbidden_inputs", "excluded_outputs"):
                 if {key.upper() for key in part.get(field, [])} - set(limits.get(field, [])):
                     raise Gap(
@@ -153,14 +166,18 @@ def subject_for(task, args, row, question, catalog, *, scoped=False) -> tuple[in
         answer = f"на листе «{task['sheet_answer']}»" if task.get("sheet_answer") else question
         part["quote"] = part["quote"].rstrip(".!? ") + " " + answer
     # Explicitly scoped period bans still apply if a planner omits those fields.
-    return index, with_restrictions(part)
+    accepted = _requirements(task) if scoped else []
+    return index, with_restrictions(part, accepted[index - 1] if accepted else None)
 
 
-def with_restrictions(part: dict) -> dict:
+def with_restrictions(part: dict, requirement=None) -> dict:
     part = dict(part)
-    _, limits = split_restrictions(without_titles(part["quote"]))
-    for field, extra in limits.items():
-        part[field] = list(dict.fromkeys([*part.get(field, []), *extra]))
+    limits = requirement
+    if limits is None:
+        _, limits = split_restrictions(without_titles(part["quote"]))
+    for field in ("forbidden_inputs", "excluded_outputs"):
+        if extra := limits.get(field):
+            part[field] = list(dict.fromkeys([*part.get(field, []), *extra]))
     return part
 
 
@@ -170,9 +187,11 @@ def restricted(periods: list, source: dict) -> bool:
 
 def _subjects(task, question, source, catalog=(), *, scoped=False):
     parts = task.get("parts") or [{"quote": local_question(question, source, catalog)}]
+    accepted = _requirements(task) if scoped else []
     for index, part in enumerate(parts, 1):
         if not matches_subject(part, source, scoped=scoped):
             continue
+        req = accepted[index - 1] if accepted else None
         if task.get("parent"):
             reply = question
             if task.get("slot") == "sheet":
@@ -184,22 +203,35 @@ def _subjects(task, question, source, catalog=(), *, scoped=False):
                 elif not sheet or not names_sheet(question, sheet):
                     continue
             part = {**part, "quote": part["quote"].rstrip(".!? ") + " " + reply}
-        yield index, with_restrictions(part)
+            if req:
+                # A clarification can supply a sheet, report or perimeter.
+                req = {**req, **{k: req[k] + " " + reply for k in ("subject", "source")}}
+        yield index, with_restrictions(part, req), req
 
 
-def _matches_input(source, part, catalog, sheets, scoped):
+def _matches_input(source, part, catalog, sheets, scoped, requirement):
     # Reuse the same longest-title and literal-label checks as a new read.
     # A mismatch rules out this part only, not an independent second part.
+    subject = question = part["quote"]
+    if requirement:
+        subject, question = requirement["subject"], requirement["source"]
+    elif scoped:
+        subject, question = selection_subject(subject), selection_source(question)
     try:
-        subject = {**part, "quote": selection_subject(part["quote"])} if scoped else part
-        check_subject(subject, source, catalog, sheets=sheets, scoped=scoped, bound_input=True)
+        check_subject(
+            {**part, "quote": subject},
+            source,
+            catalog,
+            sheets=sheets,
+            scoped=scoped,
+            bound_input=True,
+        )
     except Gap:
         return False
-    question = selection_source(part["quote"]) if scoped else part["quote"]
     return (
         matches_dimensions(source, part)
         and (not part.get("periods") or restricted(part["periods"], source))
-        and guard_observation(question, source)
+        and guard_observation(question, source, requirement=requirement)
     )
 
 
@@ -214,18 +246,51 @@ def check_inputs(task, question, refs, store, catalog, sheets, comparator, *, sc
                 # the exact left and right phrases, including the threshold address.
                 matches = {
                     index
-                    for index, part in _subjects(task, question, source, catalog, scoped=scoped)
+                    for index, part, req in _subjects(
+                        task, question, source, catalog, scoped=scoped
+                    )
                     if not restricted(part.get("forbidden_inputs", []), source)
                     and (
                         comparator
                         and not task.get("parts")
-                        or _matches_input(source, part, catalog, sheets, scoped)
+                        or _matches_input(source, part, catalog, sheets, scoped, req)
                     )
                 }
                 if not matches:
                     raise Gap("Источник вне текущего поручения")
                 subjects.update(matches)
             item["parts"] = sorted(subjects)
+
+
+def _legacy_request(task, item, proofs):
+    """Only unversioned checkpoints and stand-alone adapters lack accepted requirements."""
+    question = item.quote
+    if task.get("parent") and len(task.get("parts", [])) == 1:
+        question = task["parts"][0]["quote"] + " " + question
+    requested = operations(question)
+    if not item.missing and requested:
+        check_distinct_requests(question)
+    supplied = {p["operation"] for p in proofs if p.get("requirement")}
+    if requested and (supplied - requested or (requested - supplied and not item.missing)):
+        raise ValueError("unverified_operation")
+    duration = requested_year_count(question) is not None
+    series = requests_series(question, duration=duration) or (duration and not requested)
+    for proof in proofs:
+        if proof.get("requirement", {}).get("basis") == "ordered_pair":
+            order = ordered_roles(question, proof["operation"], proof["citations"])
+            if order != proof["requirement"]["periods"]:
+                raise ValueError("unverified_operand_order")
+    return series, requests_matches(question)
+
+
+def _answer_goals(accepted, item, proofs):
+    # A resumed answer can refer to several earlier parts. A tie annotation
+    # deliberately refers to the calculation of the preceding part.
+    exact = [r for r in accepted if norm(r["quote"]) == norm(item.quote)]
+    if exact:
+        return exact
+    numbers = {n for p in proofs for n in p.get("parts") or [p.get("part")]}
+    return [r for r in accepted if r["part"] in numbers or len(accepted) == 1]
 
 
 def _supporting_inputs(task, item, facts):
@@ -236,23 +301,29 @@ def _supporting_inputs(task, item, facts):
     scoped = task.get("scoped", any(f.get("scoped") or f.get("requirement") for f in proofs))
     if not scoped:
         return {}
-    question = item.quote
-    if task.get("parent") and len(task.get("parts", [])) == 1:
-        question = task["parts"][0]["quote"] + " " + question
-    requested = operations(question)
-    if not item.missing and requested:
-        check_distinct_requests(question)
-    supplied = {p["operation"] for p in proofs if p.get("requirement")}
-    if requested and (supplied - requested or (requested - supplied and not item.missing)):
-        raise ValueError("unverified_operation")
-    if (
-        requests_matches(question)
-        and not item.missing
-        and not any(proof.get("extrema_refs") for proof in proofs)
-    ):
+    if accepted := _requirements(task):
+        goals = _answer_goals(accepted, item, proofs)
+        series = any(r["series"] or r["year_count"] and not r["operations"] for r in goals)
+        matches = any(r["matches"] for r in goals)
+        if not item.missing:
+            for req in goals:
+                if not req["distinct"]:
+                    raise ValueError("unverified_operation")
+                supplied = {
+                    p["operation"]
+                    for p in proofs
+                    if p.get("requirement") and req["part"] in p.get("parts", [])
+                }
+                if set(req["operations"]) - supplied:
+                    raise ValueError("unverified_operation")
+                if req["series"] and not any(
+                    p.get("direct_read") and p.get("part") == req["part"] for p in proofs
+                ):
+                    raise ValueError("requested_series_not_displayed")
+    else:
+        series, matches = _legacy_request(task, item, proofs)
+    if matches and not item.missing and not any(p.get("extrema_refs") for p in proofs):
         raise ValueError("repeat_extremum_for_matching_periods")
-    duration = requested_year_count(question) is not None
-    series = requests_series(question, duration=duration) or (duration and not requested)
     displayed = {source_ref(c) for p in proofs if p.get("direct_read") for c in p["citations"]}
     if series and not item.missing and not displayed:
         raise ValueError("requested_series_not_displayed")
@@ -267,9 +338,6 @@ def _supporting_inputs(task, item, facts):
             if not series and displayed <= set(proof["extrema_refs"]):
                 support.update(dict.fromkeys(proof["extrema_refs"], ref))
         if proof.get("requirement", {}).get("basis") == "ordered_pair":
-            order = ordered_roles(question, proof["operation"], proof["citations"])
-            if order != proof["requirement"]["periods"]:
-                raise ValueError("unverified_operand_order")
             pair = {source_ref(c) for c in proof["citations"]}
             if series and not item.missing and not pair <= displayed:
                 raise ValueError("requested_series_missing_inputs")
@@ -278,9 +346,83 @@ def _supporting_inputs(task, item, facts):
     return support
 
 
+def _check_read(req, fact):
+    coverage = fact.get("coverage") or {}
+    if (
+        fact.get("revision") != req["revision"]
+        or coverage.get("part") != req["part"]
+        or len(fact.get("citations", [])) != 1
+    ):
+        raise ValueError("unverified_read")
+    [citation] = fact["citations"]
+    ref = source_ref(citation)
+    if not _same_series(coverage, citation) or not any(
+        ref == bound and matches_period(key, citation)
+        for key, bound in coverage.get("bound", {}).items()
+    ):
+        raise ValueError("unverified_read_source")
+
+
+def _check_calculation(req, fact):
+    """Bind every actual operand, including ties and non-winning candidates."""
+    binding = fact["requirement"]
+    operation = fact.get("operation")
+    inputs, citations = fact.get("inputs", []), fact.get("citations", [])
+    if (
+        binding.get("revision") != req["revision"]
+        or operation not in req["operations"]
+        or operation not in binding.get("operation", [])
+        or not inputs
+        or len(inputs) != len(citations)
+        or len(inputs) != fact.get("input_count")
+    ):
+        raise ValueError("unverified_calculation")
+    refs = []
+    for operand, source in zip(inputs, citations, strict=True):
+        ref = source_ref(source)
+        if (
+            operand.get("ref") != ref
+            or operand.get("sheet") != source["sheet"]
+            or operand.get("cell") != source["cell"]
+            or operand.get("status") != source["value_status"]
+            or source["timeline"].get("axis_id") != binding.get("axis_id")
+            or not matches_period(operand.get("period_id"), source)
+        ):
+            raise ValueError("unverified_calculation_input")
+        refs.append(ref)
+    used = [i["period_id"] for i in inputs]
+    if len(set(refs)) != len(refs) or len(set(used)) != len(used):
+        raise ValueError("duplicate_calculation_input")
+    roles = [i.get("role") for i in inputs]
+    periods = binding.get("periods", [])
+    if operation in OPERAND_ROLES:
+        if (
+            binding.get("basis") != "ordered_pair"
+            or roles != OPERAND_ROLES[operation]
+            or len(periods) != 2
+            or periods != req["operands"]
+            or not all(matches_period(k, c) for k, c in zip(periods, citations, strict=True))
+        ):
+            raise ValueError("unverified_operand_order")
+        return
+    missing = set(fact.get("missing_keys", []))
+    if (
+        roles != ["candidate"] * len(inputs)
+        or binding.get("basis") not in ("selection", "published_axis")
+        or set(used) - set(periods)
+        or set(periods) - set(used) - missing
+    ):
+        raise ValueError("unverified_calculation_scope")
+    # same_source requires an identical unit and scale across all candidates.
+    _, hits = extreme([dec(c["value"]) for c in citations], operation)
+    if [refs[i] for i in hits] != fact.get("extrema_refs"):
+        raise ValueError("unverified_extremum_matches")
+
+
 def _check_sources(task, parts, facts):
     """A previous calculation or page cannot stand in for the corrected subject."""
     goals = task.get("parts") or [{"quote": task.get("question", "")}]
+    accepted = _requirements(task)
     # One unstructured table may display several independently certified rows.
     # Keep those rows separate. This does not apply to combining different pages
     # or to calculations, even if they cite the same table.
@@ -290,7 +432,19 @@ def _check_sources(task, parts, facts):
     for answer in parts.parts:
         for ref in answer.refs:
             fact = facts[ref]
-            for index in fact.get("parts") or [fact.get("part")]:
+            indices = fact.get("parts") or [fact.get("part")]
+            if accepted and (fact.get("direct_read") or fact.get("requirement")):
+                if len(indices) != 1 or indices[0] not in range(1, len(accepted) + 1):
+                    raise ValueError("unscoped_evidence")
+                req = accepted[indices[0] - 1]
+                if fact.get("direct_read"):
+                    _check_read(req, fact)
+                else:
+                    _check_calculation(req, fact)
+                limits = req["forbidden_inputs"] + req["excluded_outputs"]
+                if any(restricted(limits, c) for c in fact["citations"]):
+                    raise ValueError("excluded_output")
+            for index in indices:
                 if not index or index > len(goals):
                     continue
                 goal = goals[index - 1]
@@ -308,6 +462,10 @@ def _check_sources(task, parts, facts):
 def check_answer(task, parts, facts) -> dict:
     """Bind each answer to its own question fragment and the actual selected inputs."""
     goals = task.get("parts") or []
+    accepted = _requirements(task)
+    # For an accepted task, the calendar binding is authoritative even on
+    # an old handle. Legacy obligations can synthesize a window from prose.
+    coverage_task = {**task, "parts": []} if accepted else task
     checked = dict(facts)
     independent = set()
     if task.get("scoped"):
@@ -315,7 +473,7 @@ def check_answer(task, parts, facts) -> dict:
     # A planner cannot erase an obligation by splitting only the final quotes.
     if len(parts.parts) > 1 and not any(item.missing for item in parts.parts):
         original = task.get("question") or " ".join(item.quote for item in parts.parts)
-        if task.get("scoped") and len(goals) <= 1:
+        if task.get("scoped") and not accepted and len(goals) <= 1:
             check_distinct_requests(original)
         pair = sheet_pair(original)
         if pair:
@@ -357,7 +515,7 @@ def check_answer(task, parts, facts) -> dict:
                             for c in facts[r].get("citations", [])
                         ]
                     )
-                    scopes = obligations(task, indices, [], inputs)
+                    scopes = obligations(coverage_task, indices, [], inputs)
                     missing = list(fact.get("missing_keys", []))
                     if fact["reduction"] is False and missing:
                         # Recheck newly bound keys against the points actually
@@ -382,12 +540,15 @@ def check_answer(task, parts, facts) -> dict:
                             quotes.add(norm(tail))
                     if norm(item.quote) not in quotes:
                         raise ValueError("wrong_task_part")
+                if accepted and fact.get("requirement"):
+                    # _check_sources has verified the actual inputs on this revision.
+                    continue
                 for source in fact.get("citations", []):
                     if not source.get("period_id"):
                         continue
                     eligible = [
                         part
-                        for i, part in _subjects(
+                        for i, part, _ in _subjects(
                             task, task.get("question", ""), source, scoped=task.get("scoped")
                         )
                         if (not indices or i in indices)
@@ -423,11 +584,16 @@ def check_answer(task, parts, facts) -> dict:
                 sources = [c for f in direct if f.get("part") == n for c in f["citations"]]
                 if "display_periods" in fact:
                     keys = fact["display_periods"]
+                    if accepted and not accepted[n - 1]["excluded_outputs"]:
+                        if set(keys) != set(fact["coverage"]["required"]):
+                            raise ValueError("unverified_display_scope")
                     if not all(restricted(keys, c) for c in fact["citations"]):
                         raise ValueError("outside_requested_selection")
                     scopes = [{**fact["coverage"], "required": keys}]
                 else:
-                    scopes = obligations(task, [n], [], fact["citations"])
+                    scopes = obligations(coverage_task, [n], [], fact["citations"])
+                    if accepted and not scopes:
+                        scopes = [fact["coverage"]]
                 missing = list(
                     dict.fromkeys(k for scope in scopes for k in missing_keys(scope, sources))
                 )
@@ -440,7 +606,13 @@ def check_answer(task, parts, facts) -> dict:
                         if (
                             page.get("part") == n
                             and page.get("refs")
-                            and not complete.get("unavailable")
+                            and (
+                                set(complete["required"]) <= complete["bound"].keys()
+                                and set(complete["required"]) == set(fact["coverage"]["required"])
+                                and page.get("revision") == fact.get("revision")
+                                if accepted
+                                else not complete.get("unavailable")
+                            )
                             and page.get("display_periods") == fact.get("display_periods")
                             and complete.get("bound", {}).items()
                             > fact["coverage"]["bound"].items()
