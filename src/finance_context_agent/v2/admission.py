@@ -19,7 +19,7 @@ from .interpretation import (
 from .part_revision import PeriodEdit, needs_part_edit, revise_period
 from .task import accept_task
 from .tools.data_contract import Args, Gap, Read, ReadTable, ScopedCompute, Subject, make_ref, norm
-from .tools.period_scope import _INPUT_BAN, matches_period, unresolved_input
+from .tools.period_scope import _INPUT_BAN, _YEAR_KEY, matches_period, unresolved_input
 from .tools.question_scope import without_titles
 from .tools.scope_request import SAME_WINDOW, _canonical
 from .tools.scope_select import _ROW_TITLE
@@ -124,8 +124,16 @@ def append_request(task, extra, rows):
     # A proposed label must account for the complete subject, including modifiers.
     # Only a single date or an explicit reference to the parent point may be shared.
     entry = interpret(extra.quote, None)
-    text = re.sub(r"^(?:и )?(?:еще |также )?", "", norm(extra.quote))
-    title = standalone_title(re.sub(r"\s+(?:за |в )?(?:тот же год|тот же период)[.!?]*$", "", text))
+    text = re.sub(r"^(?:и |and )?(?:еще |также |also )?", "", norm(extra.quote))
+    title = standalone_title(
+        re.sub(
+            r"\s+(?:(?:за |в )?тот же (?:год|период)|for (?:that|the same) (?:year|period))[.!?]*$",
+            "",
+            text,
+        )
+    )
+    if title:
+        title = title.removeprefix("еще ")
     label = _canonical(norm(extra.label))
     if not title or _canonical(title) != label or re.search(r"\b(?:и|and)\b", norm(extra.label)):
         raise Gap("unconfirmed_extra_subject")
@@ -150,6 +158,9 @@ def append_request(task, extra, rows):
     if not entry["conditions"]:
         if entry["mentions_window"] and entry.get("link") != "calendar":
             raise Gap("ambiguous_extra_scope")
+        # "The same year" now points to this task's part, never an unrelated
+        # calendar left in the previous turn's focus.
+        entry.pop("link", None)
         entry.update(
             shared_from=target,
             **{k: previous[k] for k in ("conditions", "params", "explicit", "date_count")},
@@ -162,6 +173,7 @@ def append_request(task, extra, rows):
         and point["action"] == "keep"
         and point.get("unit") == "periods"
         and len(point["value"]) == 1
+        and _YEAR_KEY.fullmatch(point["value"][0])
     ):
         raise Gap("ambiguous_extra_scope")
     titles = {
@@ -176,7 +188,14 @@ def append_request(task, extra, rows):
         sheet=sheet,
         periods=point["value"],
     )
-    entry.update(part=number, quote=extra.quote, sheet=sheet, label=part.label)
+    start = task["question"].index(extra.quote)
+    entry.update(
+        part=number,
+        quote=extra.quote,
+        sheet=sheet,
+        label=part.label,
+        origin={"turn": task["turn"], "start": start, "end": start + len(extra.quote)},
+    )
     entry["revision"] = make_ref("req", task["job"], task["turn"], [task["parent"], entry])
     return {
         **task,

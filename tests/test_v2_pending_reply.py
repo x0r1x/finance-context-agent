@@ -106,11 +106,19 @@ async def test_no_list_then_explicit_name_is_checked_before_a_repeat(wire, engli
     parser, saver = Locations(english), MemorySaver()
     q = "Show revenue for 2043." if english else "Покажи выручку за 2043 год."
     prompt = ask(wire, "sheet", "?")
-    first = application(parser, Gateway([prompt]), saver, wire)
+    ordinal = "Second" if english else "Второй"
+
+    def without_options(messages):
+        prompt_id = json.loads(messages[1]["content"])["open_prompt"]["id"]
+        args = {"prompt_id": prompt_id, "choice": ordinal}
+        return action(wire, "resolve_reply", args, "resolve")
+
+    first = application(parser, Gateway([prompt, without_options]), saver, wire)
     question(await send(first, q, "prompt"))
     assert state(saver)["task"]["open"]["options"] == []
     assert state(saver)["task"]["open"]["identity"][-2:] == [None, None]
-    question(await send(first, "Second" if english else "Второй", "ordinal"))
+    question(await send(first, ordinal, "ordinal"))
+    assert not parser.lookups
     table = {"rows": [{"sheet": parser.second, "label": parser.title}], "periods": ["2043"]}
     model = Gateway([prompt, action(wire, "read_table", table, "read"), finish(wire, [])])
     second = application(parser, model, saver, wire)

@@ -76,7 +76,7 @@ async def test_sheet_choices_survive_replay_and_resume_on_the_chosen_source(wire
     assert question(await send(app, q, "source")) == text and not model.history
     answer = await send(app, "Баланс", "selected")
     context = json.loads(model.history[0][1]["content"])
-    assert context["pending_subjects"] == subject
+    assert context["pending_subjects"] == [dict(subject[0], sheet="Баланс")]
     assert context["preceding_clarification_exchange"]["clarifying_question"] == text
     assert answer["satisfactory"]
     [cell] = answer["citations"]
