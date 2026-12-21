@@ -358,6 +358,27 @@ async def test_replacement_must_match_the_whole_compound_title(label, ask, allow
     assert [c["label"] for c in answer["citations"]] == ([label] if allowed else [])
 
 
+@pytest.mark.parametrize("label", ["Чистый долг", "Net debt"])
+@pytest.mark.parametrize(
+    "q",
+    [
+        "На сколько процентов изменился «Чистый долг к капиталу» в 2043 году к 2041 году?",
+        "На сколько процентов изменился чистый долг к активам в 2043 по сравнению с 2041 годом?",
+        'Find the percentage change of "Net debt relative to equity" in 2043 relative to 2041.',
+    ],
+)
+async def test_comparison_base_cannot_erase_ratio_denominator(q, label):
+    parser, wire = Regions(), "native"
+    for row in parser.rows + parser.obs:
+        row["label"] = label if row["row_key"] == "west" else "Долг"
+    args = dict(rows=[dict(sheet=WEST["sheet"], label=label)], periods=["2043", "2041"])
+    done = finish(wire, [])
+    steps = [action(wire, "read_table", args, "read"), done, done]
+    app = application(parser, Gateway(steps), MemorySaver(), wire)
+    reply = await send(app, q, "ratio")
+    assert not reply["satisfactory"] and not parser.lookups
+
+
 @pytest.mark.parametrize("measure", ["выручку нетто", "выручку от экспорта"])
 async def test_correction_cannot_reduce_full_title_to_a_shared_word(measure):
     q = f"Покажи {measure} за 2043 год на листе «Запад»."

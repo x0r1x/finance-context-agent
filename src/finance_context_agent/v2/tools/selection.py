@@ -165,11 +165,19 @@ _QUESTION = re.compile(
     r"\b(?:каков[аоы]?|сколько(?: состав\w*)?|сравни(?:те)?|"
     r"what(?: is| was| are| were)?|how much|compare)\b"
 )
+_BASE_DATE = re.compile(rf"{_BASE.pattern}(?=\s+{_PERIOD})")
 
 
 def _complete_measure(text, label, *, replacing=False):
     """Match the entire requested measure, including modifiers around a compound title."""
-    if not replacing and not any(uses_synonym(text, noun) for noun in _CONCEPT.finditer(label)):
+    comparison = _OP["pct_change"].search(text) and len(re.findall(_PERIOD, text)) == 2
+    # A base marker without a date may be part of a ratio's name. Its
+    # denominator must survive source matching even in the original language.
+    if not (
+        replacing
+        or (comparison and _BASE.search(_BASE_DATE.sub(" ", text)))
+        or any(uses_synonym(text, noun) for noun in _CONCEPT.finditer(label))
+    ):
         return True
     title = _canonical(label)
     span = re.compile(r"(?<!\w)" + re.escape(title) + r"(?!\w)")
@@ -185,9 +193,9 @@ def _complete_measure(text, label, *, replacing=False):
     ):
         return False
     # Remove intervening dates without losing modifiers on either side.
-    if _OP["pct_change"].search(text) and len(re.findall(_PERIOD, text)) == 2:
+    if comparison:
         # The comparison verb and base-period marker belong to ordered_roles.
-        text = _BASE.sub(" | ", text)
+        text = _BASE_DATE.sub(" | ", text)
         text = re.sub(r"\b(?:измени(?:л[аои]?|т)(?:ся|сь)|changed?)\b", " | ", text)
     text = _ALL.sub(" ", text)
     text = re.sub(rf"{_PERIOD}(?: (?:{_UNIT}))?|\b(?:{_COUNT}) (?:{_UNIT})\b", " ", text)
