@@ -75,6 +75,11 @@ def selection_source(question):
     return _ORDINAL.sub(" ", norm(question))
 
 
+def selection_subject(question):
+    """'Keep forecast' names a filter. A quoted row title remains a subject."""
+    return _PHASE_ONLY.sub(" ", selection_source(question))
+
+
 def check_selection_intent(question, *, binary=False):
     """Don't reinterpret a negated instruction as a positive phase predicate."""
     text = without_titles(question)

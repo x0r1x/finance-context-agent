@@ -16,6 +16,7 @@ from tests.test_v2_scope_dialogue import (
     application,
     finish,
     focus,
+    previous,
     read,
     reduce,
     send,
@@ -94,3 +95,184 @@ async def test_earlier_measure_cannot_answer_named_request_without_a_catalog_mat
     assert (await send(app, OPEN, "start"))["satisfactory"]
     answer = await send(app, q, "switch")
     assert not answer["satisfactory"] and not answer["citations"]
+
+
+async def evaluate(
+    wire,
+    q,
+    operation,
+    periods,
+    *,
+    declared=None,
+    order=None,
+    attach=False,
+    parser=None,
+    label="Выручка",
+):
+    parser = parser or Annual(900, 940, reverse=wire == "json")
+    for obj in [*parser.rows, *parser.obs]:
+        obj["label"] = label
+    args = {"rows": [{"sheet": "Баланс", "label": label}], "periods": periods}
+    if declared:
+        args["task"] = [{"quote": q, "label": label, "periods": declared}]
+    history, supporting = [], []
+
+    def compute(messages):
+        result = previous(messages)
+        history.append(result)
+        [row] = result["data"]["rows"]
+        refs = row["refs"]
+        if order:
+            inputs = [row["coverage"]["bound"][p] for p in order]
+            supporting.extend(
+                ref
+                for ref, obs in zip(result["fact_refs"], row["observations"], strict=True)
+                if obs["ref"] in inputs
+            )
+        else:
+            inputs = refs["series_ref"]
+        proposal = {"scope": refs["scope_ref"], "expr": {operation: inputs}}
+        return action(wire, "compute", proposal, "calculate")
+
+    def complete(messages):
+        result = previous(messages)
+        history.append(result)
+        refs = result.get("fact_refs", [])
+        if attach and refs:
+            refs = [*supporting, *refs]
+        parts = [{"quote": q, "refs": refs, "missing": not refs}]
+        return action(wire, "finish", {"parts": parts}, "final")
+
+    plan = [action(wire, "read_table", args, "read")]
+    if operation:
+        plan.append(compute)
+    plan.append(complete)
+    # Permit a repair after a rejected finish (e.g. a table with no calculation).
+    plan.append(action(wire, "finish", {"parts": [{"quote": q, "missing": True}]}, "gap"))
+    app = application(parser, Gateway(plan), MemorySaver(), wire)
+    result = await send(app, q, "turn")
+    return result, history, parser
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("declared", [False, True])
+@pytest.mark.parametrize(
+    "question", ["Где минимум выручки за все годы?", "Minimum revenue across all years?"]
+)
+async def test_whole_calendar_is_not_the_page_or_planner_declaration(wire, declared, question):
+    for keys in [YEARS[:2], YEARS]:
+        answer, history, parser = await evaluate(
+            wire, question, "min", keys, declared=keys if declared else None
+        )
+        assert set(history[0]["data"]["rows"][0]["coverage"]["required"]) == set(YEARS)
+        assert answer["satisfactory"] == (keys == YEARS)
+        if keys == YEARS:
+            assert history[-1]["data"]["value"] == "65000000"
+            assert history[-1]["data"]["periods"] == ["2025"]
+            assert parser.cells["2025"] in answer["choices"][0]["message"]["content"]
+        else:
+            assert set(history[-1]["data"]["coverage"]["unknown"]) == set(YEARS[2:])
+            assert "2025" in answer["choices"][0]["message"]["content"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_series_and_extremum_need_all_years_and_the_requested_operation(wire):
+    q = "Покажи ряд выручки за весь горизонт."
+    assert not (await evaluate(wire, q, None, YEARS[::4]))[0]["satisfactory"]
+    q = "В каком году была максимальная выручка за все годы?"
+    for op in [None, "min", "max"]:
+        answer, history, _ = await evaluate(wire, q, op, YEARS)
+        assert answer["satisfactory"] == (op == "max")
+        if op == "max":
+            assert history[-1]["data"]["value"] == "940000000"
+    missing = Annual(900, 940)
+    missing.obs[2].update(value=None, value_status="empty")
+    answer, history, _ = await evaluate(wire, q, "max", YEARS, parser=missing)
+    assert not answer["satisfactory"]
+    assert "2025" in history[-1]["data"]["coverage"]["unknown"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "q,order,expected",
+    [
+        ("Вычти из выручки 2023 года выручку 2027 года.", YEARS[::4], "-40000000"),
+        ("Из выручки 2027 года вычти выручку за 2023.", YEARS[::-4], "40000000"),
+        ("Вычти выручку за 2027 из выручки за 2023.", YEARS[::4], "-40000000"),
+        ("Subtract 2023 revenue from 2027 revenue.", YEARS[::-4], "40000000"),
+        ("Revenue for 2023 minus revenue for 2027", YEARS[::4], "-40000000"),
+    ],
+)
+async def test_subtraction_binds_the_minuend(wire, q, order, expected):
+    for pair in [order, order[::-1]]:
+        answer, history, parser = await evaluate(
+            wire, q, "sub", YEARS[::4], declared=YEARS, order=pair, attach=True
+        )
+        assert answer["satisfactory"] == (pair == order)
+        if pair == order:
+            data = history[-1]["data"]
+            assert data["value"] == expected
+            assert [i["role"] for i in data["inputs"]] == ["minuend", "subtrahend"]
+            assert [i["cell"] for i in data["inputs"]] == [parser.cells[p] for p in order]
+            assert {c["period_id"] for c in answer["citations"]} == set(order)
+        else:
+            assert not answer["citations"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Посчитай изменение чистого долга в процентах с 2023 по 2027 год.",
+        "Find the percentage change of net debt in 2027 relative to 2023.",
+    ],
+)
+async def test_endpoint_attachments_do_not_turn_change_into_a_table(wire, question):
+    for order, op in [
+        (YEARS[::-4], "pct_change"),
+        (YEARS[::4], "pct_change"),
+        (YEARS[::-4], "sub"),
+    ]:
+        parser = Annual(80, 100, reverse=wire == "json")
+        parser.obs[2].update(value=None, value_status="empty")
+        answer, history, _ = await evaluate(
+            wire,
+            question,
+            op,
+            YEARS,
+            declared=YEARS,
+            order=order,
+            attach=True,
+            label="Чистый долг",
+            parser=parser,
+        )
+        assert answer["satisfactory"] == (order == YEARS[::-4] and op == "pct_change")
+        if answer["satisfactory"]:
+            assert history[-1]["data"]["value"] == "0.25"
+            assert [i["role"] for i in history[-1]["data"]["inputs"]] == ["current", "base"]
+            assert {c["cell"] for c in answer["citations"]} == {parser.cells[k] for k in order}
+            assert "25%" in answer["choices"][0]["message"]["content"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_keep_phase_with_same_named_row_in_catalog(wire):
+    parser, results = Annual(reverse=True), []
+    parser.rows.insert(0, dict(row_key="phase", label="Прогноз", sheet="Баланс", axis_ids=["fy"]))
+    done = finish(wire, results)
+
+    def compute(messages):
+        [ref] = focus(messages)["scopes"]
+        args = {
+            "scope": ref["scope_ref"],
+            "expr": {"min": ref["series_ref"]},
+            "select": [{"keep": {"phase": "forecast"}}],
+        }
+        return action(wire, "compute", args, "forecast")
+
+    gateway = Gateway([*read(wire), done, compute, done])
+    app = application(parser, gateway, MemorySaver(), wire)
+    assert (await send(app, OPEN, "open"))["satisfactory"]
+    answer = await send(app, "Оставь прогноз. Где минимум?", "forecast")
+    assert answer["satisfactory"]
+    assert results[-1]["data"]["coverage"]["used"] == YEARS[1:]
+    assert all(c["label"] == LABEL for c in answer["citations"])

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from .tools.coverage import missing_keys, obligations
+from .tools.coverage import missing_keys, obligations, source_ref
 from .tools.data_contract import Gap, Subject, norm
 from .tools.period_scope import matches_period, split_restrictions
 from .tools.question_scope import guard_observation, names_sheet, without_titles
-from .tools.scope_select import selection_source
+from .tools.scope_request import operations, ordered_roles, requests_series
+from .tools.scope_select import selection_source, selection_subject
 from .tools.selection import check_subject, local_question, matches_dimensions
 
 
@@ -113,7 +114,8 @@ def _matches_input(source, part, catalog, sheets, scoped):
     # Reuse the same longest-title and literal-label checks as a new read.
     # A mismatch rules out this part only, not an independent second part.
     try:
-        check_subject(part, source, catalog, sheets=sheets)
+        subject = {**part, "quote": selection_subject(part["quote"])} if scoped else part
+        check_subject(subject, source, catalog, sheets=sheets)
     except Gap:
         return False
     question = selection_source(part["quote"]) if scoped else part["quote"]
@@ -149,17 +151,47 @@ def check_inputs(task, question, refs, store, catalog, sheets, comparator, *, sc
             item["parts"] = sorted(subjects)
 
 
+def _supporting_inputs(task, item, facts):
+    """Only exact citations of a proved pair may accompany it as supporting facts."""
+    if not item.refs:
+        return set()
+    proofs = [facts[r] for r in item.refs]
+    scoped = task.get("scoped", any(f.get("scoped") or f.get("requirement") for f in proofs))
+    if not scoped:
+        return set()
+    question = item.quote
+    if task.get("parent") and len(task.get("parts", [])) == 1:
+        question = task["parts"][0]["quote"] + " " + question
+    requested = operations(question)
+    supplied = {p["operation"] for p in proofs if p.get("requirement")}
+    if requested and (supplied - requested or (requested - supplied and not item.missing)):
+        raise ValueError("unverified_operation")
+    support = set()
+    for proof in proofs:
+        if proof.get("requirement", {}).get("basis") == "ordered_pair":
+            order = ordered_roles(question, proof["operation"], proof["citations"])
+            if order != proof["requirement"]["periods"]:
+                raise ValueError("unverified_operand_order")
+            if not requests_series(question):
+                support.update(map(source_ref, proof["citations"]))
+    return support
+
+
 def check_answer(task, parts, facts) -> dict:
     """Bind each answer to its own question fragment and the actual selected inputs."""
     goals = task.get("parts") or []
     checked = dict(facts)
     for item in parts.parts:
+        support = _supporting_inputs(task, item, facts)
         direct = [facts[r] for r in item.refs if facts[r].get("direct_read")]
         for ref in item.refs:
             fact = facts[ref]
             if not fact.get("direct_read"):
                 indices = fact.get("parts") or []
-                if "reduction" in fact:
+                if (
+                    "reduction" in fact
+                    and fact.get("requirement", {}).get("basis") != "ordered_pair"
+                ):
                     # Later reads can extend the required calendar. Only pointwise
                     # outputs may share witnesses. A filter's threshold is not a point.
                     inputs = fact["citations"][: fact.get("input_count")]
@@ -214,7 +246,9 @@ def check_answer(task, parts, facts) -> dict:
                         raise ValueError("excluded_output")
                 continue
             n = fact.get("part")
-            if fact.get("coverage"):
+            if support and all(source_ref(c) in support for c in fact["citations"]):
+                checked[ref] = {**fact, "partial": False, "missing_keys": []}
+            elif fact.get("coverage"):
                 sources = [c for f in direct if f.get("part") == n for c in f["citations"]]
                 scopes = obligations(task, [n], [], fact["citations"])
                 missing = list(

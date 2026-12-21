@@ -1,6 +1,5 @@
 """Execute a bounded expression on a saved read. No lookup by label, value or address."""
 
-import re
 from decimal import Context, localcontext
 
 from ..task import check_inputs
@@ -8,10 +7,10 @@ from .arithmetic import extreme, relative_change, subtract
 from .compute import _kind
 from .coverage import missing_keys, obligations, source_ref, unbound_exclusion
 from .data_contract import Gap, ScopedCompute, make_ref, norm, reply, show, source_label
-from .question_scope import format_money, without_titles
+from .question_scope import format_money
 from .scope_calendar import save_scope as save_scope
 from .scope_calendar import store_record
-from .scope_request import check_measure
+from .scope_request import all_years, check_measure, operations, ordered_roles
 from .scope_select import interval, parameters, select
 
 _PRECISION = 320
@@ -64,31 +63,6 @@ def _align(citations, calendar, keys):
             raise Gap("Не доказаны непересекающиеся интервалы ряда")
 
 
-def _check_roles(question, op, periods):
-    """When the user states the order, equal amounts cannot excuse a swap."""
-    text = without_titles(question)
-    key = r"\b(\d{4}(?:q[1-4]|-\d\d-\d\d)?)\b(?:\s+(?:год[ауе]?|г\.|year)\b)?"
-    forward = rf"\b(?:с|от|from)\s+{key}\s+(?:по|к|до|to|through)\s+{key}"
-    expected = [[b, a] for a, b in re.findall(forward, text)]
-    # 'From A to B' and 'B relative to A' give the same ordered pair.
-    remaining = re.sub(forward, " ", text)
-    expected.extend([b, a] for a, b in re.findall(rf"{key}\s*→\s*{key}", remaining))
-    expected.extend(
-        [a, b]
-        for a, b in re.findall(
-            rf"{key}\s+(?:к|относительно|relative to|compared (?:to|with))\s+{key}", remaining
-        )
-    )
-    if op == "sub":
-        expected.extend([a, b] for a, b in re.findall(rf"{key}\s*(?:−|минус|minus)\s*{key}", text))
-    named = set(re.findall(key, text))
-    if (expected and list(map(norm, periods)) not in expected) or (
-        len(named) == 2 and set(map(norm, periods)) != named
-    ):
-        raise Gap("Порядок входов не соответствует указанным периодам")
-    return bool(expected) or len(named) == 2
-
-
 def _evaluate(op, values, dimension, question, citations):
     if op in {"min", "max"}:
         result, hits = extreme(values, op)
@@ -129,6 +103,8 @@ def calculate_scoped(
     calendar = series["calendar"]
     fragment = question
     goals = task.get("parts") or []
+    if task.get("parent") and len(goals) == 1:
+        fragment = goals[0]["quote"] + " " + question
     if len(goals) > 1:
         candidates = [
             g
@@ -141,6 +117,12 @@ def calculate_scoped(
         if len(candidates) != 1:
             raise Gap("Нужно однозначно подтвердить часть поручения", "ambiguous")
         fragment = candidates[0]["quote"]
+    requested = operations(fragment)
+    if requested and op not in requested:
+        raise Gap("Операция не соответствует вопросу")
+    full_axis = all_years(fragment) and op not in _ROLES
+    if full_axis and not series.get("published"):
+        raise Gap("Не подтверждён полный календарь выбранного ряда", "ambiguous")
     chosen, removed, params = select(
         parent, calendar, proposal["select"], fragment, binary=op in _ROLES
     )
@@ -166,13 +148,13 @@ def calculate_scoped(
         if len(set(arg)) != 2 or not set(arg) <= known.keys():
             raise Gap("Нужны две разные точки выбранного ряда")
         refs, roles = arg, _ROLES[op]
-        explicit_pair = _check_roles(fragment, op, [known[r] for r in refs])
     if not refs:
         raise Gap("Нет чисел среди выбранных периодов", "missing")
     check_inputs(task, question, refs, st, catalog, sheets, False, scoped=True)
     operands = [st["obs"][r] for r in refs]
     citations = [o["citation"] for o in operands]
     check_measure(fragment, citations[0]["label"])
+    pair = ordered_roles(fragment, op, citations) if op in _ROLES else []
     _align(citations, calendar, [k for k in chosen if calendar[k]["ref"] in refs])
     parts = sorted(set.intersection(*(set(o["parts"]) for o in operands)))
     if not parts:
@@ -180,7 +162,13 @@ def calculate_scoped(
     excluded = [calendar[k]["ref"] or unbound_exclusion(series["coverage"], k) for k in removed]
     unknown = {k: calendar[k]["reason"] for k in chosen if not calendar[k]["ref"]}
     unused = []
-    if op in _ROLES and explicit_pair:
+    if full_axis:
+        # An earlier request for a short window is not a complete axis. Only
+        # exclusions made by this request can narrow an explicit full horizon.
+        for k in series["published"]:
+            if k not in parent["selected"]:
+                unknown.setdefault(k, "Период за пределами исходной выборки")
+    if pair:
         # A binary expression consumes exactly its two named cells. Other
         # members of the saved series are neither unknown nor operands.
         unused = [k for k in chosen if k not in {known[r] for r in refs}]
@@ -188,9 +176,10 @@ def calculate_scoped(
         excluded.extend(
             calendar[k]["ref"] or unbound_exclusion(series["coverage"], k) for k in unused
         )
-    for required in obligations(task, parts, operands, citations):
-        for key in missing_keys(required, citations, excluded):
-            unknown.setdefault(key, "Нет входа для обязательного периода")
+    else:
+        for required in obligations(task, parts, operands, citations):
+            for key in missing_keys(required, citations, excluded):
+                unknown.setdefault(key, "Нет входа для обязательного периода")
     with localcontext(Context(prec=_PRECISION)):
         pairs = [_kind(c) for c in citations]
         dimension = pairs[0][0]
@@ -212,6 +201,15 @@ def calculate_scoped(
     ]
     used = [known[r] for r in refs]
     coverage = {"used": used, "excluded": removed, "unknown": unknown}
+    requirement = {
+        "quote": fragment,
+        "operation": sorted(requested),
+        "axis_id": series["axis_id"],
+        "periods": pair or chosen,
+        "basis": "ordered_pair" if pair else "published_axis" if full_axis else "selection",
+    }
+    if full_axis:
+        requirement["periods"] = [k for k in series["published"] if k not in removed]
     if unused:
         coverage["unused"] = unused
     extrema = [used[i] for i in hits]
@@ -232,6 +230,7 @@ def calculate_scoped(
         "rounding": "ROUND_HALF_EVEN",
         "result": result,
         "inputs": inputs,
+        "requirement": requirement,
         "status": status,
         "question": question,
         "fragment": fragment,
@@ -256,6 +255,8 @@ def calculate_scoped(
         text += f" Нет подтверждения: {', '.join(unknown)}."
     fact = {
         "text": text,
+        "operation": op,
+        "requirement": requirement,
         "refs": refs_out,
         "parts": parts,
         "citations": citations,

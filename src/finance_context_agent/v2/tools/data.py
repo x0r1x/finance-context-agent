@@ -43,7 +43,9 @@ from .question_scope import (
     without_titles,
 )
 from .row_search import probe_perimeter, rank_candidate, requested_perimeters
-from .scope_select import check_selection_intent, selection_source
+from .scope_calendar import published_window
+from .scope_request import all_years, check_measure
+from .scope_select import check_selection_intent, selection_source, selection_subject
 from .scoped_compute import ScopedCompute, calculate_scoped, save_scope
 from .selection import (
     check_subject,
@@ -553,7 +555,10 @@ async def _read(
     if scoped:
         check_selection_intent(part["quote"], binary=True)
     structured = bool(task.get("parts"))
-    check_subject(part, row, catalog, structured, summary.get("sheets") or ())
+    subject = {**part, "quote": selection_subject(part["quote"])} if scoped else part
+    check_subject(subject, row, catalog, structured, summary.get("sheets") or ())
+    if scoped:
+        check_measure(part["quote"], row["label"])
     part["basis"] = read_basis(part, row, args, structured)
     periods = list(dict.fromkeys(args.periods))
     declared = part.get("periods")
@@ -734,6 +739,11 @@ async def _read(
                 "citations": [c],
             }
         )
+    if scoped and all_years(part["quote"]) and observed:
+        published = published_window(expected, row_axes, observed)
+        if not published:
+            raise Gap("Не подтверждён полный календарь выбранного ряда", "ambiguous")
+        expected = list(dict.fromkeys([*expected, *published]))
     coverage = {
         "part": index,
         "row_key": row["row_key"],
@@ -783,8 +793,9 @@ async def _read(
         saved = save_scope(
             st, job, snap, coverage, row_axes, observed, question, task, missing=missing
         )
-        if saved.get("refs"):
-            for fact in facts:
+        for fact in facts:
+            fact["scoped"] = True
+            if saved.get("refs"):
                 fact["refs"] = saved["refs"]
     return reply(
         status,

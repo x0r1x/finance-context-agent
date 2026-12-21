@@ -5,6 +5,7 @@ from copy import deepcopy
 
 from .data_contract import Gap, make_ref, phase_and_scenario
 from .period_scope import matches_period
+from .scope_request import all_years
 from .scope_select import annual_key, parameters
 
 
@@ -57,6 +58,31 @@ def _window(expected, question, entries, observed):
     return sorted(required)
 
 
+def published_window(expected, row_axes, observed):
+    # A requested alias can already stand for a published ISO period. Count
+    # the header once, keeping the requested key as its handle in this scope.
+    axes = {(o.get("timeline") or {}).get("axis_id") for o in observed.values()}
+    matching = [a for a in row_axes if a["id"] and axes == {a["id"]}]
+    if len(matching) != 1:
+        return []
+    entries = matching[0].get("periods", ())
+    headers = {p["period_key"]: p for p in entries}
+    if not headers or len(headers) != len(entries):
+        return []
+    keys = {}
+    for key in expected:
+        actual = observed.get(key, {}).get("period_id")
+        if not actual:
+            aliases = [k for k, h in headers.items() if matches_period(key, h)]
+            if len(aliases) != 1:
+                return []
+            actual = aliases[0]
+        if actual not in headers or actual in keys:
+            return []
+        keys[actual] = key
+    return [keys.get(h, h) for h in headers]
+
+
 def save_scope(st, job, snap, coverage, row_axes, observed, question, task, missing=()):
     axes = {(o.get("timeline") or {}).get("axis_id") for o in observed.values()}
     if len(axes) != 1 or None in axes:
@@ -74,7 +100,13 @@ def save_scope(st, job, snap, coverage, row_axes, observed, question, task, miss
         fragment = task["parts"][coverage["part"] - 1]["quote"]
     else:
         fragment = question
-    window = _window(expected, fragment, headers, observed)
+    published = published_window(expected, row_axes, observed)
+    if all_years(fragment):
+        if not published:
+            return {}
+        window = published.copy()
+    else:
+        window = _window(expected, fragment, headers, observed)
     # FCB may publish a strictly annual axis without dates. This is a
     # chronological order, never evidence for a particular start or end date.
     ordinal = (
@@ -125,6 +157,7 @@ def save_scope(st, job, snap, coverage, row_axes, observed, question, task, miss
         "coverage": coverage,
         "calendar": calendar,
         "axis_id": axis,
+        "published": published,
         "window": window,
         "identity": st["identity"],
         "quote": fragment,
