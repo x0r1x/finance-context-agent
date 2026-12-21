@@ -1,6 +1,7 @@
 """Accept a scope proposal against an entire part, before choosing any workbook data."""
 
 import re
+from itertools import pairwise
 from typing import Literal
 
 from pydantic import Field
@@ -10,7 +11,7 @@ from .tools import question_scope as question
 from .tools import scope_request as request
 from .tools import scope_select as selection
 from .tools.data_contract import Args, Gap, ScopeRef, norm
-from .tools.scope_request import _LEFT, _RIGHT, Mention
+from .tools.scope_request import _LEFT, _PERIOD_CHOICE, _RIGHT, Mention
 from .tools.selection import _QUESTION, SOURCE_SLOTS
 
 
@@ -33,11 +34,6 @@ _OPEN = re.compile(
     r"сумм(?:у|а|иру\w*)|sum|summation)\b"
 )
 _BINARY = {"sub", "pct_change"}
-_PERIOD_CHOICE = re.compile(
-    r"\b(?:когда|где|(?:в|за) как(?:ой|ом|ие) (?:год[уы]?|период\w*|квартал\w*|месяц\w*)|"
-    r"(?:год|период|квартал|месяц),?\s+в котором|"
-    r"when|(?:in )?which (?:year|period|quarter|month)s?(?!\s+to\b))\b"
-)
 _ELLIPSIS = re.compile(r"\b(?:а|и) (?:в каком|где|(?:на|в) (?=[^\W\d_]))\b")
 _INPUTS = re.compile(r"\b(?:операнд(?:ы|ов|ами)|вход(?:ы|ов|ами)|operands|inputs)\b")
 _EXCHANGE = re.compile(
@@ -171,14 +167,19 @@ def _open_criteria(visible, mentions):
         # A criterion can precede the question word in the same clause.
         # A question referring back to that result can also follow a full stop.
         tail = visible[marker.end() : end]
-        linked = not i and (not re.search(r"\w", tail) or re.match(r"\s+(?:он[аои]?|it)\b", tail))
+        linked = not i and re.fullmatch(r"(?:\s+(?:он[аои]?|it)(?:\s+\w+)?)?[\s?.!]*", tail)
         if not any(
             not m.negation
             and (
                 start <= m.start < end
                 and not re.search(r"[.!?;]", visible[start : m.start])
                 or m.end <= start
-                and (linked or not i and not request._CLAUSE_BREAK.search(visible, m.end, start))
+                and (
+                    linked
+                    and not re.search(r"[.!?;]\s*\w", visible[m.end : start])
+                    or not i
+                    and not request._CLAUSE_BREAK.search(visible, m.end, start)
+                )
             )
             for m in mentions
         ):
@@ -202,6 +203,9 @@ def _level_subjects(raw, mentions):
         head = re.sub(r"^(?:и|а|and|but)\b", "", head)
         head = _PERIOD_CHOICE.sub(" ", request._LEVEL.sub("", head))
         head = norm(selection._ROW_TITLE.sub(r"\1", head)).strip(" ,–—-")
+        # A pronoun may refer to the measure in an introductory statement.
+        if not index and start and (not head or request._LEVEL.fullmatch(head)):
+            head = question.without_titles(text[:start]).strip(" ,;.!?")
         if head and not request._LEVEL.fullmatch(head):
             subjects.append(head)
     return subjects
@@ -490,17 +494,31 @@ def interpret(
             conditions.append(condition)
             if start >= 0:
                 required.add((condition["action"], start, end))
-        extrema = [m.start for m in mentions if not m.negation and m.operation in {"min", "max"}]
-        if not partitioned and len(extrema) > 1:
+        extrema = [m for m in mentions if not m.negation and m.operation in {"min", "max"}]
+        # Repeated operations on unedited horizons still go through the
+        # independent proof check for each occurrence at completion.
+        if not partitioned and len(extrema) > 1 and (conditions or {"min", "max"} <= ops):
             # An admitted part has one calendar. Do not apply the second
             # reduction's filter to the first or let it redefine the window.
             windows = {
-                (role, sum(pos < start for pos in extrema))
+                (role, sum(m.start < start for m in extrema))
                 for role, start, _ in required
                 if role in {"keep", "exclude"}
             }
             common = {("keep", 0), ("exclude", len(extrema))}
-            if len({pos for _, pos in windows}) > 1 and windows != common:
+            # A filter can apply to a coordinated pair of operations. Once
+            # the first operation has its own object or sentence, its local
+            # filter must not change the other reduction's inputs.
+            paired = all(
+                not request._JOIN.sub("", visible[a.end : b.start]).strip(" ,")
+                for a, b in pairwise(extrema)
+            )
+            if (
+                len({pos for _, pos in windows}) > 1
+                and windows != common
+                or not paired
+                and any(not c.get("implicit") for c in conditions)
+            ):
                 raise Gap("Для разных условий отбора нужны отдельные части", "ambiguous")
         remaining = visible
         for _, start, end in required:
