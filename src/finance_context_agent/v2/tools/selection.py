@@ -22,6 +22,7 @@ from .question_scope import (
 from .row_search import _PERIMETER, requested_perimeters
 from .scope_request import (
     _ALL,
+    _BASE,
     _CONCEPT,
     _DISPLAY,
     _OP,
@@ -184,6 +185,10 @@ def _complete_measure(text, label, *, replacing=False):
     ):
         return False
     # Remove intervening dates without losing modifiers on either side.
+    if _OP["pct_change"].search(text) and len(re.findall(_PERIOD, text)) == 2:
+        # The comparison verb and base-period marker belong to ordered_roles.
+        text = _BASE.sub(" | ", text)
+        text = re.sub(r"\b(?:измени(?:л[аои]?|т)(?:ся|сь)|changed?)\b", " | ", text)
     text = _ALL.sub(" ", text)
     text = re.sub(rf"{_PERIOD}(?: (?:{_UNIT}))?|\b(?:{_COUNT}) (?:{_UNIT})\b", " ", text)
     # Delimit the noun phrase with conditions checked elsewhere. Unknown
@@ -194,9 +199,9 @@ def _complete_measure(text, label, *, replacing=False):
         _PERIMETER,
         SAME_WINDOW,
         _DISPLAY,
-        _QUESTION,
         _SERIES,
         *_OP.values(),
+        _QUESTION,
     ):
         text = marker.sub(" | ", text)
     text = re.sub(
