@@ -28,6 +28,7 @@ from .scope_request import (
     _OP,
     _OVER,
     _SERIES,
+    _TO,
     _WINDOW_EN,
     SAME_WINDOW,
     _canonical,
@@ -165,17 +166,17 @@ _QUESTION = re.compile(
     r"\b(?:каков[аоы]?|сколько(?: состав\w*)?|сравни(?:те)?|"
     r"what(?: is| was| are| were)?|how much|compare)\b"
 )
-_BASE_DATE = re.compile(rf"{_BASE.pattern}(?=\s+{_PERIOD})")
+_DATE_LINK = re.compile(rf"(?:{_BASE.pattern}|{_TO.pattern})(?=\s+{_PERIOD})")
 
 
 def _complete_measure(text, label, *, replacing=False):
     """Match the entire requested measure, including modifiers around a compound title."""
     comparison = _OP["pct_change"].search(text) and len(re.findall(_PERIOD, text)) == 2
-    # A base marker without a date may be part of a ratio's name. Its
-    # denominator must survive source matching even in the original language.
+    # A two-date change must identify the entire measure even if the model
+    # chose the numerator directly and neither title needs translation.
     if not (
         replacing
-        or (comparison and _BASE.search(_BASE_DATE.sub(" ", text)))
+        or comparison
         or any(uses_synonym(text, noun) for noun in _CONCEPT.finditer(label))
     ):
         return True
@@ -195,8 +196,8 @@ def _complete_measure(text, label, *, replacing=False):
     # Remove intervening dates without losing modifiers on either side.
     if comparison:
         # The comparison verb and base-period marker belong to ordered_roles.
-        text = _BASE_DATE.sub(" | ", text)
-        text = re.sub(r"\b(?:измени(?:л[аои]?|т)(?:ся|сь)|changed?)\b", " | ", text)
+        text = _DATE_LINK.sub(" | ", text)
+        text = re.sub(r"\b(?:изменени[еяю]|измени(?:л[аои]?|т)(?:ся|сь)|changed?)\b", " | ", text)
     text = _ALL.sub(" ", text)
     text = re.sub(rf"{_PERIOD}(?: (?:{_UNIT}))?|\b(?:{_COUNT}) (?:{_UNIT})\b", " ", text)
     # Delimit the noun phrase with conditions checked elsewhere. Unknown
@@ -296,10 +297,11 @@ def check_subject(
         raise Gap("Раздел источника не подтверждён", "missing")
     if qualifier_conflict(text, row.get("label")):
         raise Gap("Подпись противоречит условию вопроса", "missing")
-    if scoped and _CONCEPT.search(label := norm(row.get("label"))):
+    label = norm(row.get("label"))
+    if scoped and label and not _complete_measure(text, label):
+        raise Gap("Уточните полную подпись запрошенного показателя", "ambiguous")
+    if scoped and _CONCEPT.search(label):
         title = _canonical(label)
-        if not _complete_measure(text, label):
-            raise Gap("Уточните полную подпись запрошенного показателя", "ambiguous")
         # "Sales excluding tax" cannot turn into just "Revenue". Neither a
         # query nor an alternative can pick between two synonymous titles.
         if qualifier_conflict(_canonical(text), title):

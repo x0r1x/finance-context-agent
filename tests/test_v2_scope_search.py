@@ -365,6 +365,8 @@ async def test_replacement_must_match_the_whole_compound_title(label, ask, allow
         "На сколько процентов изменился «Чистый долг к капиталу» в 2043 году к 2041 году?",
         "На сколько процентов изменился чистый долг к активам в 2043 по сравнению с 2041 годом?",
         'Find the percentage change of "Net debt relative to equity" in 2043 relative to 2041.',
+        "На сколько процентов изменился «Чистый долг / Капитал» в 2043 году к 2041 году?",
+        "Find the percentage change of net debt to equity in 2043 relative to 2041.",
     ],
 )
 async def test_comparison_base_cannot_erase_ratio_denominator(q, label):
@@ -377,6 +379,38 @@ async def test_comparison_base_cannot_erase_ratio_denominator(q, label):
     app = application(parser, Gateway(steps), MemorySaver(), wire)
     reply = await send(app, q, "ratio")
     assert not reply["satisfactory"] and not parser.lookups
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("full", [False, True])
+async def test_endpoint_measure_is_checked_even_outside_the_alias_dictionary(wire, full):
+    parser = Regions()
+    label = "Loans / Assets" if full else "Loans"
+    for row in parser.rows + parser.obs:
+        row["label"] = label if row["row_key"] == "west" else "Other"
+    if full:
+        for obs in parser.obs:
+            if obs["row_key"] == "west":
+                obs.update(unit={"kind": "ratio", "scale": "unit"}, scale_factor=1)
+    q = "What is the percentage change of Loans / Assets in 2043 relative to 2041?"
+    args = dict(rows=[dict(sheet=WEST["sheet"], label=label)], periods=["2043", "2041"])
+    done = finish(wire, [])
+
+    def change(messages):
+        result = previous(messages)
+        if not result.get("fact_refs"):
+            return done(messages)
+        [row] = result["data"]["rows"]
+        inputs = [row["coverage"]["bound"][k] for k in args["periods"]]
+        calc = dict(scope=row["refs"]["scope_ref"], expr={"pct_change": inputs})
+        return action(wire, "compute", calc, "change")
+
+    steps = [action(wire, "read_table", args, "read"), change, done, done, done]
+    app = application(parser, Gateway(steps), MemorySaver(), wire)
+    reply = await send(app, q, "source")
+    assert bool(parser.lookups) is full
+    assert reply["satisfactory"] is full
+    assert {c["cell"] for c in reply["citations"]} == ({"K18", "X18"} if full else set())
 
 
 @pytest.mark.parametrize("measure", ["выручку нетто", "выручку от экспорта"])
