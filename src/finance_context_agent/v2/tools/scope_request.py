@@ -37,9 +37,7 @@ _SOURCE_LINK = re.compile(
     rf"\b(?:{_SAME_RU}|same)\s+(?:отчет\w*|источник\w*|лист\w*|валют\w*|сценари\w*|"
     r"периметр\w*|масштаб\w*|единиц\w*|report|source|sheet|currency|scenario|perimeter|scale|units?)\b"
 )
-SAME_REFERENCE = re.compile(
-    rf"{SAME_WINDOW.pattern}|{_SOURCE_LINK.pattern}|\b(?:{_SAME_RU}|оставш\w*|same(?=[,.!?]|$))\b"
-)
+SAME_REFERENCE = re.compile(rf"{SAME_WINDOW.pattern}|\b(?:{_SAME_RU}|оставш\w*|same)\b")
 
 
 def linked_dimension(text):

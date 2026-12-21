@@ -524,10 +524,19 @@ async def test_changing_periods_does_not_release_the_source(wire, change):
 
 
 @pytest.mark.parametrize("wire", ["native", "json"])
-@pytest.mark.parametrize("explicit_source", [False, True])
+@pytest.mark.parametrize(
+    "english,russian",
+    [
+        ("Now the same, but {}", "Теперь то же, но {}"),
+        ("Now the same but {}", "Теперь то же но {}"),
+        ("Same {}", "То же {}"),
+        ("Under the same report, but {}", "По тому же отчёту, но {}"),
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("keep_old", [False, True])
 async def test_retaining_the_source_does_not_cancel_a_component_change(
-    wire, explicit_source, keep_old
+    wire, english, russian, reverse, keep_old
 ):
     from tests.test_v2_scope_dialogue import YEARS as periods
     from tests.test_v2_selection_recovery import TwoMeasures, reread
@@ -538,6 +547,8 @@ async def test_retaining_the_source_does_not_cancel_a_component_change(
         if en
         else ("Оптовая цена без НДС", "Оптовая цена с НДС")
     )
+    if reverse:
+        old, new = new, old
     parser, saver = TwoMeasures(label=new), MemorySaver()
     parser.rows[0]["label"], parser.rows[1]["label"] = old, new
     for rows, label in ((parser.obs, old), (parser.revenue, new)):
@@ -546,9 +557,10 @@ async def test_retaining_the_source_does_not_cancel_a_component_change(
     if en:
         parser.rows.reverse()
     q = f"Show {old} for 2023–2027." if en else f"Покажи {old} за 2023–2027 годы."
-    other = "Now the same, but with VAT." if en else "Теперь то же, но с НДС."
-    if explicit_source:
-        other = "Under the same report, but with VAT." if en else "По тому же отчёту, но с НДС."
+    component = (
+        ("without VAT" if reverse else "with VAT") if en else ("без НДС" if reverse else "с НДС")
+    )
+    other = (english if en else russian).format(component) + "."
     proposed = old if keep_old else new
     done = finish(wire, [])
     gw = Gateway(
