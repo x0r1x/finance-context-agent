@@ -413,6 +413,39 @@ async def test_endpoint_measure_is_checked_even_outside_the_alias_dictionary(wir
     assert {c["cell"] for c in reply["citations"]} == ({"K18", "X18"} if full else set())
 
 
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "question,allowed",
+    [
+        ("Как изменился показатель с 2041 по 2044 год в процентах?", True),
+        ("А на сколько процентов она изменилась в 2044 году к 2041 году?", True),
+        ("And the percentage change from 2041 to 2044?", True),
+        ("На сколько процентов выросла выручка в 2044 году к 2041 году?", True),
+        ("На сколько процентов выросла выручка / активы в 2044 к 2041?", False),
+        ("And the percentage change of reserves from 2041 to 2044?", False),
+    ],
+)
+async def test_bound_endpoint_inputs_only_fill_an_omitted_subject(wire, question, allowed):
+    parser, results = Regions(), []
+    args = dict(rows=[WEST], periods=YEARS)
+    done = finish(wire, results)
+
+    def change(messages):
+        [row] = results[0]["data"]["rows"]
+        [saved] = focus(messages)["scopes"]
+        inputs = [row["coverage"]["bound"][k] for k in ("2044", "2041")]
+        calc = dict(scope=saved["scope_ref"], expr={"pct_change": inputs})
+        return action(wire, "compute", calc, "change")
+
+    steps = [action(wire, "read_table", args, "read"), done, change, done, done, done]
+    app = application(parser, Gateway(steps), MemorySaver(), wire)
+    opening = "Покажи выручку за 2041–2044 годы с листа «Запад»."
+    assert (await send(app, opening, "series"))["satisfactory"]
+    reply = await send(app, question, "change")
+    assert reply["satisfactory"] is allowed, results[-1]
+    assert {c["cell"] for c in reply["citations"]} == ({"F18", "X18"} if allowed else set())
+
+
 @pytest.mark.parametrize("measure", ["выручку нетто", "выручку от экспорта"])
 async def test_correction_cannot_reduce_full_title_to_a_shared_word(measure):
     q = f"Покажи {measure} за 2043 год на листе «Запад»."

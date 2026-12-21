@@ -192,7 +192,7 @@ def _matches_input(source, part, catalog, sheets, scoped):
     # A mismatch rules out this part only, not an independent second part.
     try:
         subject = {**part, "quote": selection_subject(part["quote"])} if scoped else part
-        check_subject(subject, source, catalog, sheets=sheets, scoped=scoped)
+        check_subject(subject, source, catalog, sheets=sheets, scoped=scoped, bound_input=True)
     except Gap:
         return False
     question = selection_source(part["quote"]) if scoped else part["quote"]

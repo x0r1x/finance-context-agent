@@ -167,9 +167,17 @@ _QUESTION = re.compile(
     r"what(?: is| was| are| were)?|how much|compare)\b"
 )
 _DATE_LINK = re.compile(rf"(?:{_BASE.pattern}|{_TO.pattern})(?=\s+{_PERIOD})")
+_CHANGE_VERB = re.compile(
+    r"\b(?:изменени[еяю]|измени(?:л[аои]?|т)(?:ся|сь)|вырос(?:л[аои])?|"
+    r"снизил[аои]?сь|снизился|упал[аои]?|changed?|grew|fell|increased?|decreased?)\b"
+)
+_IMPLICIT_SUBJECT = re.compile(
+    r"(?:[\s.,!?|]|\b(?:а|как|он[аои]?|показатель|в|с|от|за|and|the|it|this|that|"
+    r"metric|indicator|in|from|how|did)\b)*"
+)
 
 
-def _complete_measure(text, label, *, replacing=False):
+def _complete_measure(text, label, *, replacing=False, bound_input=False):
     """Match the entire requested measure, including modifiers around a compound title."""
     comparison = _OP["pct_change"].search(text) and len(re.findall(_PERIOD, text)) == 2
     # A two-date change must identify the entire measure even if the model
@@ -184,11 +192,11 @@ def _complete_measure(text, label, *, replacing=False):
     span = re.compile(r"(?<!\w)" + re.escape(title) + r"(?!\w)")
     original = _canonical(norm(text))
     head = span.search(original)
-    if not head:
+    if not head and not (comparison and bound_input):
         return False
     # A component can be named after the date or another condition. Keep
     # calendar exclusions subject to the same checks as adjacent modifiers.
-    if any(
+    if head and any(
         qualifier_conflict(f"{title} {original[m.start() :]}", title)
         for m in _MODIFIER.finditer(original, head.end())
     ):
@@ -197,7 +205,15 @@ def _complete_measure(text, label, *, replacing=False):
     if comparison:
         # The comparison verb and base-period marker belong to ordered_roles.
         text = _DATE_LINK.sub(" | ", text)
-        text = re.sub(r"\b(?:изменени[еяю]|измени(?:л[аои]?|т)(?:ся|сь)|changed?)\b", " | ", text)
+        if not head:
+            # An existing input can survive an elliptical follow-up. Never
+            # strip a free-form span before '%' that could name a new measure.
+            if "%" in text:
+                return False
+            rest = _CHANGE_VERB.sub(" ", _OP["pct_change"].sub(" ", text))
+            rest = re.sub(rf"{_PERIOD}(?: (?:{_UNIT}))?", " ", rest)
+            return bool(_IMPLICIT_SUBJECT.fullmatch(rest))
+        text = _CHANGE_VERB.sub(" | ", text)
     text = _ALL.sub(" ", text)
     text = re.sub(rf"{_PERIOD}(?: (?:{_UNIT}))?|\b(?:{_COUNT}) (?:{_UNIT})\b", " ", text)
     # Delimit the noun phrase with conditions checked elsewhere. Unknown
@@ -288,7 +304,15 @@ def resolve_reply(task, question, row, catalog):
 
 
 def check_subject(
-    part, row, catalog, structured=False, sheets=(), *, scoped=False, scoped_sheet=None
+    part,
+    row,
+    catalog,
+    structured=False,
+    sheets=(),
+    *,
+    scoped=False,
+    scoped_sheet=None,
+    bound_input=False,
 ):
     text = scoped_text(part["quote"], {"sheet": row["sheet"]}, catalog, sheets)
     if text is None or (scoped_sheet and row["sheet"] != scoped_sheet):
@@ -298,7 +322,7 @@ def check_subject(
     if qualifier_conflict(text, row.get("label")):
         raise Gap("Подпись противоречит условию вопроса", "missing")
     label = norm(row.get("label"))
-    if scoped and label and not _complete_measure(text, label):
+    if scoped and label and not _complete_measure(text, label, bound_input=bound_input):
         raise Gap("Уточните полную подпись запрошенного показателя", "ambiguous")
     if scoped and _CONCEPT.search(label):
         title = _canonical(label)
