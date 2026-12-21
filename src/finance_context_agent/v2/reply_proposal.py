@@ -1,0 +1,150 @@
+"""Bind proposed spans to a live clarification before admitting any new goal."""
+
+import re
+
+from pydantic import Field, model_validator
+
+from .clarification_reply import _ORDINALS, apply_reply, change_period, check_prompt
+from .tools.data_contract import Args, Gap, Text, norm
+from .tools.period_scope import _YEAR_KEY
+from .tools.question_scope import _TITLE
+from .tools.scope_request import NEGATION
+
+_ORDINAL_WORDS = {word for group in _ORDINALS for word in group}
+
+
+class Additional(Args):
+    quote: str = Field(min_length=1, max_length=2048)
+    label: Text
+
+
+class ReplyProposal(Args):
+    prompt_id: str = Field(min_length=1, max_length=80)
+    choice: str = Field(max_length=256)
+    additional: Additional | None = None
+    period: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def one_change(self):
+        if self.additional and self.period is not None:
+            raise ValueError("conflicting_reply_changes")
+        return self
+
+
+def _span(text, quote):
+    """An ambiguous occurrence cannot serve as the origin of a revision."""
+    pattern = re.compile(rf"(?<!\w){re.escape(quote)}(?!\w)")
+    hit = pattern.search(text)
+    if (
+        not quote.strip()
+        or not hit
+        or hit.start() != text.find(quote)
+        or pattern.search(text, hit.end())
+    ):
+        raise Gap("unconfirmed_reply_fragment", "ambiguous")
+    return hit.span()
+
+
+def _check_extra(quote):
+    """A second goal cannot contain a competing choice. Its subject is checked separately."""
+    text = norm(quote)
+    rest, years = re.subn(rf"\b{_YEAR_KEY.pattern}\b", " ", text)
+    if (
+        years > 1
+        or re.search(r"\d", rest)
+        or re.search(r"[.!?;]\s+\S", text)
+        or NEGATION.search(text)
+        or re.search(r"\b(?:нет|или|либо|вместо|но|no|or|instead|but)\b", text)
+        or _ORDINAL_WORDS.intersection(re.findall(r"\w+", text))
+    ):
+        raise Gap("ambiguous_reply", "ambiguous")
+
+
+def _frame(text):
+    return norm(re.sub(r"[,.;!?]", " ", text))
+
+
+def _check_spans(text, slot, proposal):
+    """Only neutral framing may remain outside the two exact fragments."""
+    start, end = _span(text, proposal.choice)
+    quoted = start > 0 and re.fullmatch(_TITLE, text[start - 1 : end + 1])
+    if quoted:
+        start, end = start - 1, end + 1
+    left, right = text[:start], text[end:]
+    if extra := proposal.additional:
+        _check_extra(extra.quote)
+        a, b = _span(text, extra.quote)
+        if a >= end and not _frame(text[b:]):
+            right = re.sub(r"\b(?:и |and )?(?:еще|также|also|и|and)$", "", _frame(text[end:a]))
+        elif b <= start and not _frame(text[:a]):
+            left = text[b:start]
+            # A trailing number or title can still belong to the new label.
+            if not _frame(left) and not re.search(r"[,.;!?]", text[b - 1 : start]):
+                raise Gap("ambiguous_reply", "ambiguous")
+        else:
+            raise Gap("unconfirmed_reply_fragment", "ambiguous")
+    elif proposal.period is not None:
+        a, _ = _span(text, proposal.period)
+        # Bare digits after a title might be part of the title itself.
+        if a < end or not re.fullmatch(
+            rf"(?:но |but )?(?:уже |now )?(?:за|в|на|for|on) {_YEAR_KEY.pattern}(?: году?)?"
+            r"(?: пожалуйста| please)?",
+            _frame(text[end:]),
+        ):
+            raise Gap("unconfirmed_period", "ambiguous")
+        right = ""
+
+    markers = {
+        "sheet": ("(?:на )?листе?|(?:on )?(?:the )?sheet", "лист|sheet"),
+        "row": ("строку|(?:the )?row", "строку|строка|row"),
+        "period": ("за|в|на|for|on", "год|году|year"),
+    }
+    before, after = markers[slot]
+    frame = norm(f"{_frame(left)} @ {_frame(right)}")
+    if not re.fullmatch(
+        rf"(?:(?:пожалуйста|please) )?(?:(?:давай(?:те)?|выбираю|use|choose) )?"
+        rf"(?:(?:{before}) )?@(?: (?:{after}|вариант|option))?(?: (?:пожалуйста|please))?",
+        frame,
+    ):
+        raise Gap("unconfirmed_reply_fragment", "ambiguous")
+    return bool(quoted)
+
+
+def confirm_reply(task, identity, rows, proposal: ReplyProposal) -> dict:
+    """Return a candidate task. The caller must admit any additional goal before commit."""
+    opened = task.get("open")
+    if (
+        not opened
+        or proposal.prompt_id != opened.get("id")
+        or len(identity) != 6
+        or not all(identity[4:])
+        or task["job"] != identity[3]
+    ):
+        raise Gap("stale_clarification", "unavailable")
+    saved = check_prompt(task, identity[:4])
+    if any(old and old != new for old, new in zip(saved, identity, strict=True)):
+        raise Gap("stale_clarification", "unavailable")
+    slot = opened["slot"]
+    if slot not in {"sheet", "row", "period"} or NEGATION.search(norm(proposal.choice)):
+        raise Gap("ambiguous_reply", "ambiguous")
+    quoted = _check_spans(task["question"], slot, proposal)
+    updated = apply_reply(task, identity, rows, quote=proposal.choice)
+    if updated.get("open") or quoted and norm(updated["reply"]["value"]) != norm(proposal.choice):
+        raise Gap("unconfirmed_choice", "ambiguous")
+    if proposal.period is not None:
+        if slot == "period" or len(updated["changed"]) != 1:
+            raise Gap("unconfirmed_period", "ambiguous")
+        [number] = updated["changed"]
+        updated = change_period(updated, number, proposal.period, task["turn"])
+    if slot == "period" or proposal.period:
+        for n in updated["changed"]:
+            req = task["requirements"][n - 1]
+            if proposal.period and (
+                len(req["conditions"]) != 1
+                or not _YEAR_KEY.fullmatch(req["conditions"][0]["value"][0])
+            ):
+                raise Gap("unconfirmed_period", "ambiguous")
+            point = updated["parts"][n - 1]["periods"][0]
+            if point in req["forbidden_inputs"] + req["excluded_outputs"]:
+                raise Gap("unconfirmed_period", "ambiguous")
+    return updated

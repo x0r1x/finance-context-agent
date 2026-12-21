@@ -239,11 +239,14 @@ def new_subject(task, rows):
     return task
 
 
-def apply_reply(task, identity, rows):
-    """Only a complete answer fills a slot. Keep the old quotes as separate evidence."""
+def apply_reply(task, identity, rows, *, quote=None):
+    """Fill one slot from a complete answer or an already checked fragment."""
     opened = task["open"]
     slot = opened["slot"]
-    answer, turn = task["question"], task["turn"]
+    answer, turn = task["question"] if quote is None else quote, task["turn"]
+    start = task["question"].find(answer)
+    if start < 0 or not answer.strip():
+        return task
     numbers = [target["part"] for target in opened["targets"]]
     if slot == "period" and len(numbers) == 1:
         try:
@@ -288,8 +291,8 @@ def apply_reply(task, identity, rows):
         "targets": opened["targets"],
         "turn": turn,
         "quote": answer,
-        "start": 0,
-        "end": len(answer),
+        "start": start,
+        "end": start + len(answer),
         "value": value,
     }
     return updated
