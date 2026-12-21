@@ -3,6 +3,7 @@
 import re
 from copy import deepcopy
 
+from .coverage import complete_page
 from .data_contract import Gap, make_ref, norm, phase_and_scenario
 from .period_scope import matches_period
 from .scope_request import all_years, horizon_phase, year_horizon
@@ -145,7 +146,9 @@ def published_window(expected, row_axes, observed, question=None):
     return horizon_keys(published, points, question)
 
 
-def save_scope(st, job, snap, coverage, row_axes, observed, question, task, missing=()):
+def save_scope(
+    st, job, snap, coverage, row_axes, observed, question, task, missing=(), *, requested=None
+):
     axes = {(o.get("timeline") or {}).get("axis_id") for o in observed.values()}
     if len(axes) != 1 or None in axes:
         return {}
@@ -185,6 +188,9 @@ def save_scope(st, job, snap, coverage, row_axes, observed, question, task, miss
     )
     if len(window) > 32:
         raise Gap("Область ответа длиннее 32 ключей", "partial")
+    if requested and task.get("reads"):
+        observed = dict(observed)
+        coverage = complete_page(task, st, coverage, observed, window, requested)
     calendar = {}
     for key in window:
         options = [o for o in observed.values() if matches_period(key, o)]

@@ -157,6 +157,8 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
         task = accept_task(
             getattr(ctx, "task", {}), getattr(model, "task", None), question, scoped=scoped
         )
+        if scoped:
+            task = {**task, "scoped": True}
         job = ctx.job_id
         if not job or job not in await ctx.registry.jobs(owner_key(ctx.client, ctx.user_id)):
             raise Gap("Нет доступной открытой книги", "unavailable")
@@ -208,7 +210,14 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
             )
             for refs, comparator in checks:
                 check_inputs(
-                    task, question, refs, st, catalog, summary.get("sheets") or (), comparator
+                    task,
+                    question,
+                    refs,
+                    st,
+                    catalog,
+                    summary.get("sheets") or (),
+                    comparator,
+                    scoped=scoped,
                 )
         if isinstance(model, Overview):
             result = await _overview(ctx.parser, job, snap, model, summary, axes, catalog)
@@ -616,7 +625,7 @@ async def _read(
     if not row["selectable"]:
         raise Gap("Строка не была однозначно выбрана", "ambiguous")
     task = resolve_reply(task, question, row, catalog or [])
-    index, part = subject_for(task, args, row, question, catalog or [])
+    index, part = subject_for(task, args, row, question, catalog or [], scoped=scoped)
     if scoped:
         check_selection_intent(part["quote"], binary=True)
     structured = bool(task.get("parts"))
@@ -627,6 +636,7 @@ async def _read(
         catalog,
         structured,
         summary.get("sheets") or (),
+        scoped=scoped,
         scoped_sheet=task.get("window_sheet"),
     )
     if scoped:
@@ -878,22 +888,36 @@ async def _read(
     scenarios = {phase_and_scenario(o)[1] for o in observations}
     if len(scenarios) == 1 and None not in scenarios:
         coverage["dimensions"]["scenario"] = scenarios.pop()
+    gaps = {
+        p: f"{p}: точка поручения не прочитана" for p in coverage["unavailable"] if p not in local
+    }
+    saved = {}
+    if scoped:
+        saved = save_scope(
+            st,
+            job,
+            snap,
+            coverage,
+            row_axes,
+            observed,
+            question,
+            task,
+            missing=[*missing, *gaps.values()],
+            requested=local,
+        )
+        if refs := saved.get("refs"):
+            coverage = st["series"][refs["series_ref"]]["coverage"]
+            covered = coverage["bound"]
     for entry in observations:
         st["obs"][entry["ref"]]["coverage"] = coverage
     for fact in facts:
         fact["coverage"] = coverage
         fact["missing_keys"] = [p for p in coverage["required"] if p not in covered]
-    for p in coverage["unavailable"]:
-        if p not in local:
-            missing.append(f"{p}: точка поручения не прочитана")
+    missing.extend(gaps[p] for p in coverage["unavailable"] if p in gaps)
     if not local:
         missing.append("В запросе нет разрешённых периодов этой части поручения")
     status = ("partial" if facts else "ambiguous" if ambiguous else "missing") if missing else "ok"
-    saved = {}
     if scoped:
-        saved = save_scope(
-            st, job, snap, coverage, row_axes, observed, question, task, missing=missing
-        )
         refs, keys = display_selection(st, saved, part["quote"])
         for fact in facts:
             if refs:
