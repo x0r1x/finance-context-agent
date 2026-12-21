@@ -25,11 +25,23 @@ from .tools.scope_select import _ROW_TITLE
 from .tools.selection import grounded_label
 
 
+def unsafe_inputs(requirements):
+    """An old checkpoint may contain operation evidence but no input decision."""
+    for req in requirements:
+        if req.get("blocked_input"):
+            return True
+        if "blocked_input" not in req:
+            text = _ROW_TITLE.sub(" ", without_titles(req.get("quote", "")))
+            if _INPUT_BAN.search(text):
+                return True
+    return False
+
+
 def input_blocked(question, task=None):
     """Check the whole turn even before an action has supplied parts or a plan."""
     if task and not task.get("open") and task.get("question") == question:
         if accepted := task.get("requirements"):
-            return any(r.get("blocked_input") for r in accepted)
+            return unsafe_inputs(accepted)
     if not _INPUT_BAN.search(norm(question)):
         return False
     return unresolved_input(_ROW_TITLE.sub(" ", without_titles(question)))

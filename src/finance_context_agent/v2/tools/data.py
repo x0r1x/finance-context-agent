@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
-from finance_context_agent.v2.admission import Interpreted, admit, input_blocked
+from finance_context_agent.v2.admission import Interpreted, admit, input_blocked, unsafe_inputs
 from finance_context_agent.v2.clarification_reply import (
     BOUND_SLOTS,
     apply_reply,
@@ -199,6 +199,8 @@ async def resume_prompt(ctx, task, state):
             fresh = {"turn": task["turn"], "job": ctx.job_id, "question": question, "reads": []}
             return fresh, state
         return task, state
+    if unsafe_inputs(task["requirements"]):
+        raise Gap("stale_clarification", "unavailable")
     if not ctx.job_id:
         if any(saved[4:]):
             raise Gap("stale_clarification", "unavailable")

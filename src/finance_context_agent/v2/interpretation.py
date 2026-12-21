@@ -546,7 +546,7 @@ def interpret(
         "operation_evidence": [m._asdict() for m in mentions],
         "level_subjects": _level_subjects(text, mentions),
         **({"open_criteria": criteria} if criteria else {}),
-        **({"blocked_input": True} if blocked_input else {}),
+        "blocked_input": blocked_input,
         **({"swap": True} if swap else {}),
         **change,
         "operands": operands,

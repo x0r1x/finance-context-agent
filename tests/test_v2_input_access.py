@@ -103,6 +103,18 @@ async def test_overview_skips_unfiltered_probe_only_for_input_ban(reverse):
     assert sample["cell"] == parser.cells[first] and parser.lookups == 1
 
 
+@pytest.mark.parametrize("restriction", ["Не читай прогноз.", "Do not read 2034."])
+async def test_old_operation_evidence_does_not_authorize_discovery(restriction):
+    parser = Annual()
+    parser.get_summary = AsyncMock(side_effect=AssertionError("old unverified input policy"))
+    ctx = context(parser, "Какие листы есть в книге? " + restriction)
+    old = {"quote": ctx.question, "operation_evidence": [], "forbidden_inputs": []}
+    ctx.task = {"question": ctx.question, "requirements": [old]}
+    result = await execute_data("book_overview", {}, ctx, scoped=True)
+    assert result["status"] == "ambiguous" and not result["facts"]
+    parser.get_summary.assert_not_called()
+
+
 @pytest.mark.parametrize("wire", ["native", "json"])
 async def test_new_ban_precedes_reopening_sources_and_requires_a_fresh_request(wire):
     parser, saver = Locations(), MemorySaver()
