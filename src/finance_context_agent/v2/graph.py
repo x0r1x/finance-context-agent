@@ -53,6 +53,7 @@ from finance_context_agent.v2.part_revision import (
 from finance_context_agent.v2.pending import has_unfinished_analysis
 from finance_context_agent.v2.prompts import SCOPED, SELECTED_BOOK_SYSTEM, SYSTEM
 from finance_context_agent.v2.protocol import (
+    adapt_reply_finish,
     complete,
     decode,
     exchange,
@@ -60,6 +61,7 @@ from finance_context_agent.v2.protocol import (
     proposed_ids,
     render,
 )
+from finance_context_agent.v2.reply_resolution import ACCEPTED, propose_reply
 from finance_context_agent.v2.runtime import Finish, ToolContext, canonical, configured_tools, token
 from finance_context_agent.v2.session import preceding_prompt
 from finance_context_agent.v2.state import State
@@ -219,6 +221,25 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         tools = registries[profile]
         specs = schemas[profile]
         ctx = context(s, config)
+        initial_ids = []
+        initial_budget = 0
+
+        async def propose(pending):
+            nonlocal initial_budget
+            # Reserve the same budget and deadline as an ordinary action. Never retry
+            # an invalid interpretation as a planner action on the workbook.
+            limit = settings.v2_research_calls if mem.get("fas_v2") else settings.v2_model_calls
+            if limit < 4 or not ctx.question.strip() or settings.v2_suspended:
+                return None
+            initial_budget = 1
+            try:
+                async with asyncio.timeout_at(config["configurable"].get("v2_deadline")):
+                    call_id, proposal = await propose_reply(model, wire, pending)
+            except (ModelError, TimeoutError, TypeError, KeyError, ValueError):
+                return None
+            initial_ids.append(call_id)
+            return proposal
+
         mem = ctx.state
         build = s.get("pending_op", {})
         if build.get("kind") == "book_build":
@@ -275,7 +296,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                     "satisfactory": False,
                 }
             if profile == "scope" and task.get("open"):
-                task, mem = await resume_prompt(ctx, task, mem)
+                task, mem = await resume_prompt(ctx, task, mem, propose=propose)
                 if task.get("open") and task["slot"] in BOUND_SLOTS | {"inputs"}:
                     # No grounded answer. Do not let a planner choose a source or a date.
                     # The same owner and publication were checked above. Reissue the same
@@ -284,12 +305,15 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                     return {
                         **resume_ask({"slot": task["slot"]}, ctx, state=mem),
                         "facts": s.get("facts") or {},
+                        "budget": initial_budget,
+                        "call_ids": initial_ids,
+                        "steps": [],
                         "transcript": [],
                         "citations": [],
                         "satisfactory": False,
                     }
+                subjects = task.get("parts", [])
                 if not task.get("reply"):
-                    subjects = task.get("parts", [])
                     task.pop("open", None)
         except (Gap, *_UPSTREAM):
             return {
@@ -337,6 +361,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 else parameters(s["question"])
             )
             system += SCOPED
+            if task.get("reply"):
+                system += ACCEPTED
         if wire != "native":
             system += (
                 '\nОтвет: JSON {"name":"tool","arguments":{…}} без разметки. Действия: '
@@ -373,7 +399,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             "job_id": ctx.job_id,
             "pending_op": {} if build.get("kind") == "book_build" else build,
             "memory": mem,
-            "budget": 0,
+            "budget": initial_budget,
             "checked_clarification": False,
             "deferred_ask": {},
             "recovered_scope": {},
@@ -381,7 +407,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             "repairs": 0,
             "facts": carried,
             "seen": [],
-            "call_ids": [],
+            "call_ids": initial_ids,
             "transcript": messages,
             "draft": "",
             "gaps": [],
@@ -571,7 +597,9 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 ):
                     return resume_ask({"slot": "method"}, ctx)
             try:
-                render(parts, s["question"], s["facts"])
+                if mode(s) == "scope":
+                    parts = adapt_reply_finish(ctx.task, parts, s["facts"])
+                render(parts, s["question"], s["facts"], task=ctx.task)
                 checked = check_answer(
                     {**ctx.task, "scoped": mode(s) == "scope"}, parts, s["facts"]
                 )
@@ -638,9 +666,9 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         if version and version != _finish_version(s, ctx, s["call"]["args"], s["facts"]):
             return _end("unverified_saved_task")
         requirements = ctx.task.get("requirements", [])
-        if (
-            mode(s) == "scope"
-            and (
+        if mode(s) == "scope" and (
+            ctx.task.get("reply")
+            or (
                 not version
                 or not requirements
                 or any("operation_evidence" not in r for r in requirements)
@@ -651,6 +679,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             # unchanged. Recheck the goals under the current admission contract.
             try:
                 ctx.task = admit(ctx, parts)
+                parts = adapt_reply_finish(ctx.task, parts, s["facts"])
+                render(parts, s["question"], s["facts"], task=ctx.task)
                 checked = check_answer(ctx.task, parts, s["facts"])
                 assert_explicit_period(parts, checked, task=ctx.task)
                 check_completion(ctx.task, parts, checked)
@@ -706,7 +736,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 "call_ids": ids,
             }
         parts = supported
-        final = render(parts, s["question"], s["facts"])
+        final = render(parts, s["question"], s["facts"], task=ctx.task)
         memory = {
             **ctx.state,
             "focus": remember(ctx.state, ctx.job_id, s["question"], parts, s["facts"]),

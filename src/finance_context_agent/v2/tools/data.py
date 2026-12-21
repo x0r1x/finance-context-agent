@@ -11,7 +11,13 @@ from pydantic import ValidationError
 
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
-from finance_context_agent.v2.admission import Interpreted, admit, input_blocked, unsafe_inputs
+from finance_context_agent.v2.admission import (
+    Interpreted,
+    admit,
+    append_request,
+    input_blocked,
+    unsafe_inputs,
+)
 from finance_context_agent.v2.clarification_reply import (
     BOUND_SLOTS,
     apply_reply,
@@ -20,6 +26,7 @@ from finance_context_agent.v2.clarification_reply import (
     standalone_title,
 )
 from finance_context_agent.v2.continuation import inherited_window_source, requirement_for
+from finance_context_agent.v2.reply_proposal import confirm_reply
 from finance_context_agent.v2.task import accept_task, check_inputs, restricted, subject_for
 
 from .catalog_cache import turn_rows
@@ -185,7 +192,7 @@ async def confirm_publication(ctx):
         raise Gap("stale_followup", "unavailable")
 
 
-async def resume_prompt(ctx, task, state):
+async def resume_prompt(ctx, task, state, *, propose=None):
     """Called after checking the registry, before exposing the previous prompt or any refs."""
     owner = [ctx.client, ctx.user_id, ctx.thread_id, ctx.job_id]
     saved = check_prompt(task, owner)
@@ -226,7 +233,31 @@ async def resume_prompt(ctx, task, state):
         raise Gap("stale_clarification", "unavailable")
     if lookup:
         resolved = apply_reply(task, identity, rows)
-    return new_subject(resolved, rows) if resolved.get("open") else resolved, state
+    if resolved.get("open"):
+        resolved = new_subject(resolved, rows)
+    opened = resolved.get("open")
+    if not (
+        opened and opened["targets"] and opened["slot"] in {"sheet", "row", "period"} and propose
+    ):
+        return resolved, state
+
+    proposal = await propose(resolved)
+    # Even asking the same question again must not expose stale options.
+    if ctx.job_id not in await ctx.registry.jobs(owner_key(ctx.client, ctx.user_id)):
+        raise Gap("stale_clarification", "unavailable")
+    _, after, _, cat_after = await _snapshot(ctx.parser, ctx.job_id)
+    if (after, cat_after) != (snap, cat):
+        raise Gap("stale_clarification", "unavailable")
+    if proposal and proposal.choice:
+        try:
+            candidate = confirm_reply(resolved, identity, rows, proposal)
+            if proposal.additional:
+                candidate = append_request(candidate, proposal.additional, rows)
+            return candidate, state
+        except (Gap, ValidationError):
+            # Atomic: an unsupported extra request also leaves the original choice open.
+            pass
+    return resolved, state
 
 
 async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict:

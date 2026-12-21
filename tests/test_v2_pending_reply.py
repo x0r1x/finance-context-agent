@@ -376,7 +376,10 @@ async def test_retry_only_counts_options_offered_again(wire, english):
     result = await pause(parser, saver, wire, english=english)
     parser.rows.reverse()
     prompt = "Neither one yet." if english else "Пока не знаю."
-    reply = await send(application(parser, Gateway([]), saver, wire), prompt, "retry")
+    payload = {"prompt_id": result["task"]["open"]["id"], "choice": ""}
+    model = Gateway([action(wire, "resolve_reply", payload, "resolve")])
+    reply = await send(application(parser, model, saver, wire), prompt, "retry")
+    assert len(model.history) == 1 and not parser.lookups
     assert question(reply) == result["task"]["open"]["question"]
     reopened = state(saver)["task"]["open"]
     assert reopened["id"] != result["task"]["open"]["id"]
@@ -491,7 +494,8 @@ async def test_a_second_request_in_a_choice_cannot_cancel_the_open_one(wire, eng
     else:
         question(result)
         assert state(saver)["task"]["open"]["options"] == [parser.first, parser.second]
-        assert not model.history
+        assert len(model.history) == 1 and not parser.lookups
+        assert json.loads(model.history[0][1]["content"])["open_prompt"]["slot"] == "sheet"
 
 
 async def test_unknown_new_measure_has_no_permission_to_read_an_old_choice(wire, english):

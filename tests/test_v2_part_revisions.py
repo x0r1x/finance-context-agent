@@ -215,7 +215,11 @@ async def test_open_period_preserves_a_previously_read_independent_part(wire, in
     assert len(original["facts"]) == 1
     if repeat:
         uncertain = "2026 or 2027?" if wire == "json" else "2026 или 2027?"
-        prompt = await send(application(parser, Gateway([]), saver, wire), uncertain, "repeat")
+        payload = {"prompt_id": original["task"]["open"]["id"], "choice": "2026"}
+        model = Gateway([action(wire, "resolve_reply", payload, "resolve")])
+        prompt = await send(application(parser, model, saver, wire), uncertain, "repeat")
+        assert len(model.history) == 1
+        assert state(saver)["facts"] == original["facts"]
         assert prompt["awaiting_user"] and not prompt["citations"]
     reply = "For 2026." if wire == "json" else "За 2026 год."
     row = dict(part=2, sheet="Баланс", label=labels[1])
