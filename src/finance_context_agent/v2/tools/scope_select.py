@@ -6,7 +6,7 @@ from datetime import date
 
 from .data_contract import Gap, make_ref, norm
 from .period_scope import canonical_dates, verified_bases
-from .question_scope import _PERIOD, without_titles
+from .question_scope import _PERIOD, display_precision, without_titles
 from .scope_request import annual_series, horizon_phase, operations, requests_horizon
 
 _DROP = (
@@ -242,12 +242,43 @@ _SHORT_DATE = re.compile(
     r"\b(?:fy\s*|(?:с|по|до|from|to|through) +)['’]?\d{2}\b|"
     r"(?<!\d)\d{1,2}[./-]\d{1,2}(?!\d)"
 )
+_YEARS = re.compile(
+    rf"\b(?:за|из|for|over|of|during)\s+(?P<n>(?!\d{{4}}\b)(?:{_COUNT}))\s+(?:лет|года?|years?)\b"
+)
+_DURATION = re.compile(rf"\b(?!\d{{4}}\b)(?:{_COUNT})\b(?:\s+\w+){{0,2}}\s+(?:лет|года?|years?)\b")
+
+
+def _duration(match):
+    word = match["n"]
+    return int(word) if word.isdecimal() and len(word) <= 2 else _COUNTS.get(word, 0)
+
+
+def requested_year_count(question):
+    """An unpositioned duration constrains the length, never the starting point."""
+    text = _ROW_TITLE.sub(" ", without_titles(question))
+    match = _YEARS.search(text)
+    return _duration(match) if match else None
 
 
 def unresolved_window(text):
     # After binding dates, titles and ordinal selections, a remaining count
     # may constrain the horizon regardless of word order or intervening words.
-    remaining = re.sub(_PERIOD, " ", canonical_dates(selection_source(_ROW_TITLE.sub(" ", text))))
+    remaining = selection_source(_ROW_TITLE.sub(" ", text))
+    _, remaining = display_precision(remaining)
+    if match := _YEARS.search(remaining):
+        # A duration alone cannot identify a subset, combine two constraints,
+        # or override a dated, negated or filtered selection.
+        if (
+            not 1 <= _duration(match) <= 32
+            or _NEGATED.search(remaining[: match.start()])
+            or _ORDINAL.search(text)
+            or re.search(_PERIOD, remaining)
+            or _PHASE_ONLY.search(remaining)
+            or _BEFORE.search(remaining[: match.start()])
+        ):
+            return True
+        remaining = remaining[: match.start()] + " " + remaining[match.end() :]
+    remaining = re.sub(_PERIOD, " ", canonical_dates(remaining))
     remaining = re.sub(r"\b\d+(?:[.,]\d+)?\s*%", " ", remaining)
     return (
         _SUBPERIOD.search(remaining)
@@ -259,7 +290,9 @@ def unresolved_window(text):
 def check_selection_intent(question, *, binary=False):
     """Don't reinterpret a negated instruction as a positive phase predicate."""
     text = without_titles(question)
-    if (requests_horizon(text) or annual_series(text)) and unresolved_window(text):
+    if (
+        requests_horizon(text) or annual_series(text) or _DURATION.search(selection_source(text))
+    ) and unresolved_window(text):
         raise Gap("Уточните полный перечень требуемых периодов", "ambiguous")
     if _QUARTER_RANGE.search(text):
         raise Gap("Диапазон кварталов требует явного списка всех ключей", "ambiguous")
@@ -277,6 +310,13 @@ def check_selection_intent(question, *, binary=False):
 def check_selection_coverage(question, fragments):
     """Splitting a task cannot drop a count, polarity, phase or counting origin."""
     check_selection_intent(question, binary=True)
+    count = requested_year_count(question)
+    places, _ = display_precision(without_titles(question))
+    if (count is not None or places is not None) and not any(
+        requested_year_count(q) == count and display_precision(without_titles(q))[0] == places
+        for q in fragments
+    ):
+        raise Gap("Сохраните число лет и точность в одной части поручения", "ambiguous")
     original = [p for _, p in _ordinals(without_titles(question))]
     parts = [p for q in fragments for _, p in _ordinals(without_titles(q))]
     # A filter-only clause is not an independent request. Splitting it off

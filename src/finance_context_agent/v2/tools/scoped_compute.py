@@ -25,7 +25,14 @@ from .scope_request import (
     ordered_roles,
     requests_matches,
 )
-from .scope_select import annual_key, interval, parameters, select, selection_subject
+from .scope_select import (
+    annual_key,
+    interval,
+    parameters,
+    requested_year_count,
+    select,
+    selection_subject,
+)
 
 _PRECISION = 320
 _LABEL = {"min": "Минимум", "max": "Максимум", "sub": "Разность", "pct_change": "Изменение"}
@@ -94,16 +101,13 @@ def _evaluate(op, values, dimension, question, citations):
             if len(shown) > 32:
                 shown = "≈" + format(result * 100, ".12g")
             return show(result), "fraction", f"{shown}%", hits
-    display = format_money(question, result, dimension) if dimension[0] == "money" else None
+    display = None
+    if dimension[0] == "money":
+        factors = {c["scale_factor"] for c in citations}
+        factor = factors.pop() if len(factors) == 1 else 1
+        display = format_money(question, result, dimension, source_factor=factor)
     if display is False:
         raise Gap("Не подтверждены единицы вывода")
-    if not display and dimension[0] == "money":
-        factors = {c["scale_factor"] for c in citations}
-        if len(factors) == 1:
-            factor = factors.pop()
-            scale = {1000: "тыс.", 1000000: "млн", 1000000000: "млрд"}.get(factor)
-            if scale:
-                display = f"{show(result / factor)} {scale} {dimension[1]}"
     return show(result), dimension[1], display or f"{show(result)} {dimension[1]}", hits
 
 
@@ -157,7 +161,9 @@ def calculate_scoped(
     requested = operations(fragment)
     if requested and op not in requested:
         raise Gap("Операция не соответствует вопросу")
-    full_axis = all_years(fragment) and op not in _ROLES
+    full_axis = (
+        all_years(fragment) or requested_year_count(fragment) is not None
+    ) and op not in _ROLES
     if full_axis and not series.get("published"):
         raise Gap("Не подтверждён полный календарь выбранного ряда", "ambiguous")
     if full_axis and axes is not None:

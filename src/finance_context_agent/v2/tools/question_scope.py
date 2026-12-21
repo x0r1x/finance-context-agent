@@ -452,20 +452,46 @@ _PLACES = r"\s+(?:десятичн\w*\s+)?знак(?:а|ов|ами|ом)?\b"
 _PRECISION = re.compile(
     r"\b(?:(?:до|со?)\s+" + _DIGITS + _PLACES + r"|" + _DIGITS + _PLACES + r"\s+после запятой\b)"
 )
+_EN_PLACES = {
+    w: n for n, w in enumerate("zero one two three four five six seven eight nine".split())
+}
+_EN_PRECISION = re.compile(
+    r"\b(?:to|with)\s+([0-9]|" + "|".join(_EN_PLACES) + r")\s+decimal(?:s| places?)\b"
+)
 
 
-def _money_precision(text):
+def display_precision(text, *, scoped=True):
+    """Use exactly the same spans to bind decimal places and to exclude them from durations."""
     counts = set()
-    for match in _PRECISION.finditer(text):
-        word = match[1] or match[2]
-        counts.add(int(word) if word.isdigit() else _PRECISION_WORDS[word])
-    return counts.pop() if len(counts) == 1 else None
+    remaining = text
+    patterns = [(_PRECISION, _PRECISION_WORDS)]
+    if scoped:
+        patterns.append((_EN_PRECISION, _EN_PLACES))
+    for pattern, words in patterns:
+        for match in pattern.finditer(text):
+            word = next(w for w in match.groups() if w)
+            counts.add(int(word) if word.isdigit() else words[word])
+            if scoped and (
+                len(counts) > 1
+                or re.search(
+                    r"\b(?:не|not|don['’]t|never)(?:\s+\w+){0,3}\s+$", text[: match.start()]
+                )
+            ):
+                raise Gap("Уточните точность отображения результата", "ambiguous")
+        remaining = pattern.sub(" ", remaining)
+    return (counts.pop() if len(counts) == 1 else None), remaining
 
 
-def format_money(question, amount, dimension):
+def format_money(question, amount, dimension, *, source_factor=None):
     target = money_request(question)
+    t = without_titles(question)
+    places, _ = display_precision(t, scoped=source_factor is not None)
     if target is None:
-        return None
+        if source_factor is None:
+            return None
+        # Precision alone preserves the source scale. Inputs stay in base units.
+        scale = {1000: "тыс.", 1000000: "млн", 1000000000: "млрд"}.get(source_factor, "")
+        target = (None, scale)
     if target is False:
         return False
     currency, scale = target
@@ -481,16 +507,16 @@ def format_money(question, amount, dimension):
     else:
         factor, label = 1, ""
     display = amount / factor
-    t = without_titles(question)
-    places = _money_precision(t)
     out = show(display) if places is None else format(display, f".{places}f").replace(".", ",")
     if display > 0 and re.search(r"\b(?:со знаком|со знаком плюс)\b", t):
         out = "+" + out
     return f"{out} {label}{code}"
 
 
-def requested_money_display(question, citation):
-    if money_request(question) is None:
+def requested_money_display(question, citation, *, scoped=False):
+    if money_request(question) is None and (
+        not scoped or display_precision(without_titles(question))[0] is None
+    ):
         return None
     unit = citation["unit"] or {}
     code = str(unit.get("currency") or "").upper()
@@ -502,7 +528,12 @@ def requested_money_display(question, citation):
         or _FACTOR.get(unit.get("scale")) != s
     ):
         return False
-    return format_money(question, dec(citation["value"]) * s, ("money", code))
+    return format_money(
+        question,
+        dec(citation["value"]) * s,
+        ("money", code),
+        source_factor=s if scoped else None,
+    )
 
 
 # Match the complete comparative expression nearest the value, not a suffix such as

@@ -21,7 +21,7 @@ from .scope_request import (
     requests_horizon,
     undated_annual_series,
 )
-from .scope_select import parameters, selection_source, unresolved_window
+from .scope_select import parameters, requested_year_count, selection_source, unresolved_window
 
 _RELATIVE_YEAR = re.compile(
     r"(?:(?:перв\w*|втор\w*|трет\w*|четверт\w*|пят\w*|последн\w*|"
@@ -53,7 +53,11 @@ def frequency_only(question):
 def calendar_obligation(part, previous=None):
     """Keep concrete constraints, even in a request that says 'every year'."""
     keys = part.get("periods")
-    if not keys or not (requests_horizon(part["quote"]) or undated_annual_series(part["quote"])):
+    if not keys or not (
+        requests_horizon(part["quote"])
+        or undated_annual_series(part["quote"])
+        or requested_year_count(part["quote"])
+    ):
         return part
     positive, _ = split_restrictions(without_titles(part["quote"]))
     if re.search(r"\d{4}", positive) or unresolved_window(positive):
