@@ -17,6 +17,7 @@ from finance_context_agent.v2 import replay
 from finance_context_agent.v2.argument_hints import argument_hint
 from finance_context_agent.v2.books import allowed, books
 from finance_context_agent.v2.clarification import (
+    choice_refs,
     inspect_before_asking,
     keep_independent_parts,
     last_direct_cell,
@@ -575,10 +576,14 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         recovered = s.get("recovered_scope")
         if recovered and name in {"read_series", "read_table"} and not out.get("facts"):
             return resume_ask(recovered)
-        if mode(s) == "scope" and name == "find_rows":
-            # The task is reset on a new turn or book. Never reuse a previous search.
-            rows = (out.get("data") or {}).get("rows", [])
-            ctx.task = {**ctx.task, "choice_refs": [r["ref"] for r in rows]}
+        if mode(s) == "scope":
+            # A failed publication check invalidates choices from any previous lookup.
+            if out["status"] == "unavailable":
+                ctx.task = {**ctx.task, "choice_refs": []}
+            elif name == "find_rows":
+                rows = (out.get("data") or {}).get("rows", [])
+                refs = choice_refs(ctx.question, args.query, rows)
+                ctx.task = {**ctx.task, "choice_refs": refs}
         if deferred:
             if out["status"] == "unavailable":
                 return _end("gateway_unavailable")

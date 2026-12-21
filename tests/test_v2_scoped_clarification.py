@@ -112,6 +112,29 @@ async def test_an_unconfirmed_sheet_does_not_prove_duplicate_rows(wire, slot):
         assert "Баланс" in text and "План 2031" in text
 
 
+@pytest.mark.parametrize("wrong", ["query", "alternative", "publication"])
+async def test_sheet_suggestions_need_both_the_subject_and_current_publication(wire, wrong):
+    parser = sheets()
+    query = LABEL if wrong != "alternative" else "Выручка"
+    lookup = {"query": query, "alternatives": [LABEL] if wrong == "alternative" else []}
+    steps = [action(wire, "find_rows", lookup, "find")]
+
+    def change_publication(messages):
+        parser.etag = "new-version"
+        table = {"rows": [{"sheet": "Баланс", "label": LABEL}], "periods": ["2026"]}
+        return action(wire, "read_table", table, "table")
+
+    if wrong == "publication":
+        steps.append(change_publication)
+    model = Gateway([*steps, ask(wire, "sheet", "Взять «Свод»?")])
+    app = application(parser, model, MemorySaver(), wire)
+    subject = LABEL if wrong == "publication" else "Выручка"
+    text = question(await send(app, f"Какая {subject} за 2026?", "check"))
+    if wrong == "publication":
+        assert previous(model.history[-1])["status"] == "unavailable"
+    assert text == "Какой лист использовать?"
+
+
 async def test_row_candidates_are_current_and_bound_to_one_search(wire):
     parser = Annual()
     parser.rows.append(dict(parser.rows[0], label="EBITDA с субсидиями", row_key="s"))

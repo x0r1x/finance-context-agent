@@ -8,6 +8,7 @@ from finance_context_agent.v2.focus import previous_focus, source_scope
 from finance_context_agent.v2.tools.data_contract import Gap, norm
 from finance_context_agent.v2.tools.period_scope import matches_period, verified_bases
 from finance_context_agent.v2.tools.period_scope import requested_basis as _requested_basis
+from finance_context_agent.v2.tools.question_scope import without_titles
 from finance_context_agent.v2.tools.scope_request import operations
 
 _QUESTIONS = {
@@ -23,6 +24,17 @@ _QUESTIONS = {
     "basis": "За какой интервал нужны данные — за отдельный квартал, с начала года или за год?",
     "other": "Какой результат вы хотите получить?",
 }
+
+
+def choice_refs(question, query, rows):
+    """A lookup can propose synonyms. Only suggest literal, user-grounded candidates."""
+    term = norm(query)
+    if not term or not any(ch.isalpha() for ch in term):
+        return []
+    token = re.compile(r"(?<!\w)" + re.escape(term) + r"(?!\w)")
+    if not token.search(without_titles(question)):
+        return []
+    return [r["ref"] for r in rows if token.search(norm(r.get("label")))]
 
 
 def _lookup_options(ctx, state, field):
