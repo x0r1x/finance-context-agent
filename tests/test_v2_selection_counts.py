@@ -99,6 +99,12 @@ def test_subject_and_part_boundaries():
             check_selection_coverage(" ".join(split), split)
 
 
+def test_cannot_separate_a_phase_filter_from_the_ordinal_it_governs():
+    parts = ["Оставь только прогноз,", "покажи выручку за первые два года."]
+    with pytest.raises(Gap):
+        check_selection_coverage(" ".join(parts), parts)
+
+
 def test_calendar_membership_uses_groups_and_phase_before_exclusions():
     points = {
         f"{year}Q{q}": {
@@ -139,14 +145,27 @@ def test_saved_edit_must_match_the_original_question_and_points():
         check_saved_selection(st, ref)
 
 
-def test_old_unfiltered_result_cannot_become_a_confirmed_window():
+@pytest.mark.parametrize("window", [False, True])
+def test_old_unfiltered_result_cannot_become_a_confirmed_window(window):
     st, root, *_ = snapshot()
     st["series"][root["series_ref"]]["coverage"]["label"] = "EBITDA без субсидий"
+    if window:
+        q = "Убери 2023. Где минимум?"
+        root = run(st, root, q, expected_steps(q))["data"]["refs"]
     refs = run(st, root, "Минимум")["data"]["refs"]
     st["results"][refs["result_ref"]]["fragment"] = "Минимум за первые шесть лет?"
     memory = {"active_job": "book", "fcb_etag": "version", "data_v2": st, "scope_focus": [refs]}
     with pytest.raises(Gap):
         check_continuation(memory, refs["scope_ref"], "А максимум?")
+
+
+def test_old_edit_with_one_valid_exclusion_can_have_lost_another_condition():
+    st, root, *_ = snapshot()
+    q = "Исключи 2027. Минимум?"
+    refs = run(st, root, q, expected_steps(q))["data"]["refs"]
+    st["results"][refs["result_ref"]]["fragment"] = "Оставь первые два периода, исключи 2027."
+    with pytest.raises(Gap):
+        check_saved_selection(st, refs["scope_ref"])
 
 
 @pytest.mark.parametrize("wire", ["native", "json"])

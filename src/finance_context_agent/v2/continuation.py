@@ -47,17 +47,18 @@ def _basis(memory, ref, *, restore=False):
         raise Gap("Нет подтверждённой выборки в текущей публикации", "unavailable")
     if not restore:
         check_saved_selection(data, ref)
-        # In older checkpoints an entirely missed ordinal could have left a
-        # successful result on the unfiltered root, with no selection steps.
-        if not scope["parent_ref"]:
-            for entry in memory.get("scope_focus", []):
-                if entry["scope_ref"] != ref:
-                    continue
-                result = data.get("results", {}).get(entry.get("result_ref"), {})
-                fragment = result.get("fragment", series["quote"])
-                steps = expected_steps(fragment)
-                if any("from" in rule for step in steps for rule in step.values()):
-                    select(scope, series["calendar"], [], fragment)
+        # An older planner could have skipped an entire edit on a root
+        # or on a previously narrowed window. Check its latest use too.
+        for entry in memory.get("scope_focus", []):
+            if entry["scope_ref"] != ref:
+                continue
+            result = data.get("results", {}).get(entry.get("result_ref"), {})
+            if scope["parent_ref"] and result.get("proposal", {}).get("scope") != ref:
+                continue  # Creation was checked against the parent above.
+            fragment = result.get("fragment", series["quote"])
+            steps = expected_steps(fragment)
+            if any("from" in rule for step in steps for rule in step.values()):
+                select(scope, series["calendar"], [], fragment)
     return series["coverage"]
 
 

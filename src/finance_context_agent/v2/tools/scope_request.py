@@ -12,7 +12,8 @@ _ALL = re.compile(
     rf"(?:(?:{_PHASE})\s+)?(?:год\w*|лет|период\w*)(?:\s+(?:прогноза|факта))?|"
     r"(?:весь|всю|всем|всего|всей|целый)\s+"
     r"(?:период\w*|горизонт\w*|модел\w*|(?:годов\w* )?ряд\w*)|"
-    r"(?:all|every)\s+(?:(?:available|model|the|reported|actual|forecast)\s+)*(?:years?|periods?)|"
+    rf"кажд\w*\s+(?:(?:{_PHASE})\s+)?(?:год\w*|период\w*)|"
+    r"(?:all|every|each)\s+(?:(?:available|model|the|reported|actual|forecast)\s+)*(?:years?|periods?)|"
     r"(?:full|whole|entire)\s+(?:period|horizon|(?:(?:annual|yearly) )?series|timeline|model))\b"
 )
 
@@ -43,7 +44,7 @@ def annual_values(question):
 
 _SERIES = re.compile(r"\b(?:ряд|таблиц[ау]|по годам|series|table|year by year)\b")
 _DISPLAY = re.compile(
-    r"\b(?:покажи\w*|выведи\w*|дай\w*|нуж[ен]\w*|представь\w*|show|display|list|give|return)\b"
+    r"\b(?:покажи\w*|выведи\w*|перечисли\w*|дай\w*|нуж[ен]\w*|представь\w*|show|display|list|give|return)\b"
 )
 _OVER = re.compile(
     r"\b(?:из|за|по|в|на|среди|для|in|for|of|from|over|across|within)\s+"
@@ -151,6 +152,8 @@ def _measure_head(title):
 def check_measure(question, label, catalog=()):
     requested = _concepts(without_titles(question))
     observed = _concepts(norm(label))
+    if len(requested) > 1 and not requested <= observed:
+        raise Gap("Разделите расчёты по разным показателям на части поручения", "ambiguous")
     if len(requested) == 1 and requested.isdisjoint(observed):
         raise Gap("Запрошен другой показатель. Уточните строку для нового расчёта", "missing")
     # A shared noun is insufficient when the full inflected title names a
@@ -218,6 +221,16 @@ def operations(question):
     if negative and (not found or negative & found):
         raise Gap("Уточните требуемую операцию", "ambiguous")
     return found
+
+
+def check_distinct_requests(question):
+    """Repeated actions in separate clauses need separately scoped proofs."""
+    seen = set()
+    for clause in re.split(r"[.!?;]|\b(?:и|and)\b", without_titles(question)):
+        requested = operations(clause)
+        if seen & requested:
+            raise Gap("Укажите отдельную часть ответа для каждого расчёта", "ambiguous")
+        seen.update(requested)
 
 
 def ordered_roles(question, op, citations):

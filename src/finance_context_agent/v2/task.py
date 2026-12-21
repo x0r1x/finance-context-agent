@@ -6,7 +6,13 @@ from .tools.coverage import missing_keys, obligations, source_ref
 from .tools.data_contract import Gap, Subject, norm
 from .tools.period_scope import matches_period, split_restrictions
 from .tools.question_scope import guard_observation, names_sheet, sheet_pair, without_titles
-from .tools.scope_request import operations, ordered_roles, requests_matches, requests_series
+from .tools.scope_request import (
+    check_distinct_requests,
+    operations,
+    ordered_roles,
+    requests_matches,
+    requests_series,
+)
 from .tools.scope_select import check_selection_coverage, selection_source, selection_subject
 from .tools.selection import check_subject, local_question, matches_dimensions, normalized_subject
 
@@ -177,6 +183,8 @@ def _supporting_inputs(task, item, facts):
     if task.get("parent") and len(task.get("parts", [])) == 1:
         question = task["parts"][0]["quote"] + " " + question
     requested = operations(question)
+    if not item.missing and requested:
+        check_distinct_requests(question)
     supplied = {p["operation"] for p in proofs if p.get("requirement")}
     if requested and (supplied - requested or (requested - supplied and not item.missing)):
         raise ValueError("unverified_operation")

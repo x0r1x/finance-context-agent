@@ -215,6 +215,15 @@ async def test_two_explicit_sources_with_equal_numbers_need_two_witnesses(wire, 
 
 
 @pytest.mark.parametrize("wire", ["native", "json"])
+async def test_refs_cannot_confirm_a_pair_from_a_single_sheet_without_task(wire):
+    q = "Покажи выручку за 2043 на листах «Запад» и «Восток»."
+    read = action(wire, "read_table", dict(rows=[WEST], periods=["2043"]), "read")
+    done = finish(wire, [])
+    app = application(Regions(), Gateway([read, done, done, done]), MemorySaver(), wire, "refs")
+    assert not (await send(app, q, "only-one"))["satisfactory"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
 @pytest.mark.parametrize("relative_action", [True, False])
 @pytest.mark.parametrize(
     "q,declared,expected",

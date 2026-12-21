@@ -39,6 +39,14 @@ from tests.test_v2_scoped_compute import run, snapshot
         ("Highest EBITDA across all years?", "2023", False),
         ("Покажи весь ряд EBITDA и найди максимум.", "2024", False),
         ("Show the entire EBITDA series and the maximum.", "2024", False),
+        ("Покажи значения EBITDA за каждый год и найди максимум.", "2024", False),
+        ("Show EBITDA for each year and give the maximum.", "2024", False),
+        ("Найди максимум EBITDA без субсидий. Перечисли значения за все годы.", "2024", False),
+        (
+            "Максимум EBITDA за все фактические годы. Максимум EBITDA за все прогнозные годы.",
+            "2024",
+            False,
+        ),
     ],
 )
 async def test_only_a_winning_point_supports_the_calculation(wire, question, shown, ok):
@@ -67,6 +75,26 @@ async def test_only_a_winning_point_supports_the_calculation(wire, question, sho
         assert not answer["gaps"]
         assert {c["cell"] for c in answer["citations"]} == set(parser.cells.values())
         assert parser.cells[shown] in answer["choices"][0]["message"]["content"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_one_reduction_cannot_prove_the_same_operation_on_two_measures(wire):
+    q = "Найди максимум EBITDA без субсидий. Найди максимум выручки."
+    args = {"rows": [{"label": LABEL, "sheet": "Баланс"}], "periods": YEARS}
+    results = []
+    done = finish(wire, results)
+
+    def attempt(messages):
+        rows = (previous(messages).get("data") or {}).get("rows", [])
+        if not rows or not rows[0].get("refs"):
+            return done(messages)
+        refs = rows[0]["refs"]
+        calc = {"scope": refs["scope_ref"], "expr": {"max": refs["series_ref"]}}
+        return action(wire, "compute", calc, "calc")
+
+    gateway = Gateway([action(wire, "read_table", args, "read"), attempt, done, done, done])
+    app = application(Annual(), gateway, MemorySaver(), wire)
+    assert not (await send(app, q, "both"))["satisfactory"]
 
 
 @pytest.mark.parametrize("wire", ["native", "json"])

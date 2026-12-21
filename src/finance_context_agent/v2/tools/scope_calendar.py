@@ -210,18 +210,19 @@ def check_saved_selection(st, ref):
     scope = st["scopes"][ref]
     while parent_ref := scope.get("parent_ref"):
         parent = st["scopes"][parent_ref]
-        if any("from" in rule for step in scope["select"] for rule in step.values()):
-            series = st["series"][scope["series_ref"]]
-            # A later reduction can share the scope. Only its *creation*
-            # identifies the question that authorized this selection.
-            fragment = scope.get("instruction") or next(
-                (
-                    r["fragment"]
-                    for r in st.get("results", {}).values()
-                    if r.get("scope_ref") == ref and r["proposal"]["scope"] == parent_ref
-                ),
-                series["quote"],
-            )
+        series = st["series"][scope["series_ref"]]
+        # An older edit might have retained only explicit years. Check the
+        # question that created it even when its recorded steps lack a count.
+        fragment = scope.get("instruction") or next(
+            (
+                r["fragment"]
+                for r in st.get("results", {}).values()
+                if r.get("scope_ref") == ref and r["proposal"]["scope"] == parent_ref
+            ),
+            series["quote"],
+        )
+        steps = [*scope["select"], *expected_steps(fragment)]
+        if any("from" in rule for step in steps for rule in step.values()):
             keys, removed, params = select(parent, series["calendar"], scope["select"], fragment)
             if (keys, removed, params) != (
                 scope["selected"],

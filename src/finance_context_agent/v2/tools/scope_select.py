@@ -7,7 +7,7 @@ from datetime import date
 from .data_contract import Gap, make_ref, norm
 from .period_scope import verified_bases
 from .question_scope import _PERIOD, without_titles
-from .scope_request import horizon_phase
+from .scope_request import horizon_phase, operations
 
 _DROP = (
     r"исключ(?:и(?:в|ть|те)?|ая)|уб(?:ери\w*|рав|рать)|пропуст\w*|отброс\w*|"
@@ -244,7 +244,15 @@ def check_selection_coverage(question, fragments):
     check_selection_intent(question, binary=True)
     original = [p for _, p in _ordinals(without_titles(question))]
     parts = [p for q in fragments for _, p in _ordinals(without_titles(q))]
-    if original != parts:
+    # A filter-only clause is not an independent request. Splitting it off
+    # would count on a different calendar even with the same ordinal text.
+    separated = original and any(
+        _PHASE_ONLY.search(without_titles(q))
+        and not operations(q)
+        and not any(_ordinals(without_titles(q)))
+        for q in fragments
+    )
+    if original != parts or separated:
         raise Gap("Сохраните условие отбора целиком в одной части поручения", "ambiguous")
 
 
