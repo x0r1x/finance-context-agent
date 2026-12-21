@@ -557,10 +557,13 @@ def display_precision(text, *, scoped=True):
     return (counts.pop() if len(counts) == 1 else None), remaining
 
 
-def format_money(question, amount, dimension, *, source_factor=None):
-    target = money_request(question, scoped=source_factor is not None)
+def format_money(question, amount, dimension, *, source_factor=None, requirement=None):
     t = without_titles(question)
-    places, _ = display_precision(t, scoped=source_factor is not None)
+    if requirement is not None and "money" in requirement:
+        target, places = requirement["money"], requirement["precision"]
+    else:
+        target = money_request(question, scoped=source_factor is not None)
+        places, _ = display_precision(t, scoped=source_factor is not None)
     if target is None:
         if source_factor is None:
             return None
@@ -588,8 +591,11 @@ def format_money(question, amount, dimension, *, source_factor=None):
     return f"{out} {label}{code}"
 
 
-def requested_money_display(question, citation, *, scoped=False):
-    if money_request(question, scoped=scoped) is None and (
+def requested_money_display(question, citation, *, scoped=False, requirement=None):
+    if requirement is not None and "money" in requirement:
+        if requirement["money"] is None and requirement["precision"] is None:
+            return None
+    elif money_request(question, scoped=scoped) is None and (
         not scoped or display_precision(without_titles(question))[0] is None
     ):
         return None
@@ -608,6 +614,7 @@ def requested_money_display(question, citation, *, scoped=False):
         dec(citation["value"]) * s,
         ("money", code),
         source_factor=s if scoped else None,
+        requirement=requirement,
     )
 
 

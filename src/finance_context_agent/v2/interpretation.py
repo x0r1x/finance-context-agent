@@ -78,6 +78,7 @@ def _execution_fields(raw, visible, required, conditions, count, horizon):
     annual = request.annual_values(visible)
     undated = request.undated_annual_series(visible)
     basis = periods.requested_basis(visible)
+    display = question.money_request(visible, scoped=True)
     try:
         request.check_distinct_requests(visible)
         distinct = True
@@ -105,6 +106,7 @@ def _execution_fields(raw, visible, required, conditions, count, horizon):
         "phase": request.horizon_phase(visible),
         "undated_annual_series": undated,
         "basis": basis,
+        "money": list(display) if display else display,
         "frequency_only": annual and not basis,
         "plain_calendar": bool(horizon or undated or count)
         and not re.search(r"\d{4}", visible)
@@ -263,6 +265,10 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False) 
         remaining = visible
         for _, start, end in required:
             remaining = remaining[:start] + " " * (end - start) + remaining[end:]
+        if not ops:
+            # A percentage in a row title is not a duration. Calculations
+            # still require evidence for any numerical threshold.
+            remaining = re.sub(r"\b\d+(?:[.,]\d+)?\s*%", " ", remaining)
         if (
             re.search(question._PERIOD, visible)
             and selection._WINDOW_EDIT.search(remaining)

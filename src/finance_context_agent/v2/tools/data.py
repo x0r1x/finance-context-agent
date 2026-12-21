@@ -735,7 +735,7 @@ async def _read(
     )
     banned = {
         p
-        for p in expected
+        for p in set(expected).union(periods)
         if restricted(forbidden, {"period_id": p})
         or any(
             matches_period(p, entry) and restricted(forbidden, entry)
@@ -743,6 +743,10 @@ async def _read(
             for entry in a.get("periods", [])
         )
     }
+    if req and banned.intersection(args.periods):
+        # The tool can retry with a legal page. Never silently turn a
+        # request for prohibited inputs into a different successful read.
+        raise Gap("Действие явно запрашивает запрещённые периоды", "ambiguous")
     local = {}
     for text in periods:
         # Request all evidenced aliases, including possible competitors. The
@@ -772,7 +776,7 @@ async def _read(
         )
     if doc.get("truncated"):
         raise Gap("FCB обрезал ряд: единственность и полнота не подтверждены", "partial")
-    facts, observations, missing, states = [], [], [], []
+    facts, observations, failures, states = [], [], {}, []
     covered = {}
     observed = {}
     if req:
@@ -817,10 +821,7 @@ async def _read(
         ]
         if len(options) != 1:
             ambiguous |= len(options) > 1
-            missing.append(
-                f"{text}: "
-                + ("несколько наблюдений" if options else "нет данных в указанной области")
-            )
+            failures[text] = "несколько наблюдений" if options else "нет данных в указанной области"
             continue
         o = options[0]
         if (
@@ -828,10 +829,10 @@ async def _read(
             or not matches_dimensions(o, filters)
             or (scoped and not matches_dimensions(o, part))
         ):
-            missing.append(f"{text}: выбор действия расходится с подтверждённой областью")
+            failures[text] = "выбор действия расходится с подтверждённой областью"
             continue
         if not part["basis"] and args.basis and args.basis not in verified_bases(o):
-            missing.append(f"{text}: не подтверждён базис периода")
+            failures[text] = "не подтверждён базис периода"
             continue
         observed[text] = o
         period = o["period_id"]
@@ -843,7 +844,7 @@ async def _read(
             states.append(
                 {"period_id": period, "cell": src["cell"], "value_status": status, "value": val}
             )
-            missing.append(f"{text}: {status or 'нет статуса'}; это не ноль")
+            failures[text] = f"{status or 'нет статуса'}; это не ноль"
             continue
         c = {
             "job_id": job,
@@ -863,9 +864,11 @@ async def _read(
             "phase": phase_and_scenario(o)[0],
             **{k: o[k] for k in ("report", "perimeter") if o.get(k)},
         }
-        display = requested_money_display(scoped_text(part["quote"], c) or "", c, scoped=scoped)
+        display = requested_money_display(
+            scoped_text(part["quote"], c) or "", c, scoped=scoped, requirement=req
+        )
         if display is False:
-            missing.append(f"{text}: не подтверждены запрошенная валюта или масштаб")
+            failures[text] = "не подтверждены запрошенная валюта или масштаб"
             continue
         ref = make_ref("obs", job, snap, c)
         covered.update({p: ref for p in expected if matches_period(p, c)})
@@ -969,7 +972,9 @@ async def _read(
     gaps = {
         p: f"{p}: точка поручения не прочитана" for p in coverage["unavailable"] if p not in local
     }
+    missing = [f"{p}: {reason}" for p, reason in failures.items()]
     saved = {}
+    binding = None
     if scoped:
         saved = save_scope(
             st,
@@ -988,11 +993,16 @@ async def _read(
             series = st["series"][refs["series_ref"]]
             coverage = series["coverage"]
             covered = coverage["bound"]
-            if series.get("binding"):
+            binding = series.get("binding")
+            if binding:
                 # Reconcile this page's diagnostic with the full accepted selection.
                 # An unread required point survives. An excluded blank is irrelevant.
                 unknown = set(coverage["unavailable"])
-                missing = [m for m in missing if m.split(":", 1)[0] in unknown]
+                missing = [
+                    f"{p}: {reason}"
+                    for p, reason in failures.items()
+                    if p in unknown or local[p] & unknown
+                ]
                 for key in unknown:
                     if key not in local:
                         gaps[key] = f"{key}: точка поручения не прочитана"
@@ -1009,7 +1019,21 @@ async def _read(
     status = ("partial" if facts else "ambiguous" if ambiguous else "missing") if missing else "ok"
     if scoped:
         refs, keys = display_selection(st, saved, part["quote"], requirement=req)
+        if binding and outputs:
+            visible = binding["required"] if keys is None else keys
+            keys = [
+                k
+                for k in visible
+                if not restricted(outputs, {"period_id": k})
+                and not any(
+                    matches_period(k, p) and restricted(outputs, p)
+                    for axis in row_axes
+                    for p in axis.get("periods", [])
+                )
+            ]
         for fact in facts:
+            if binding and binding["excluded"]:
+                fact["selection_exclusions"] = list(binding["excluded"])
             if refs:
                 fact["refs"] = refs
             if keys is not None:
