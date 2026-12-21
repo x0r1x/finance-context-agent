@@ -337,13 +337,21 @@ def filtered(keys, calendar, phase):
     return [k for k in keys if calendar[k]["phase"] == phase]
 
 
-def _match(rule, action, keys, calendar, params):
+def _match(rule, action, keys, calendar, params, index):
     if "phase" in rule:
         return filtered(keys, calendar, rule["phase"]), {"action": action, **rule}
     field = next(k for k in ("periods", "first", "last") if k in rule)
     p = params.get(rule[field])
-    if not p or p["action"] != action:
-        raise Gap("Нет подтверждённого параметра для этого отбора")
+    if not p:
+        raise Gap(
+            f"select[{index}].{action}.{field}: неизвестная ссылка. "
+            "Скопируй точный ключ из confirmed_focus.parameters, если он есть."
+        )
+    if p["action"] != action:
+        raise Gap(
+            f"select[{index}].{action}.{field}: действие не совпадает с параметром. "
+            "Сверь keep и exclude с action в confirmed_focus.parameters."
+        )
     if field == "periods":
         if p["unit"] != "periods":
             raise Gap("Нужен параметр со списком периодов")
@@ -396,9 +404,9 @@ def select(parent, calendar, steps, question, *, binary=False):
             if ref not in supplied and (binary or available == set(p["value"])):
                 continue
         required.append(p)
-    for step in steps:
+    for index, step in enumerate(steps):
         [(action, rule)] = step.items()
-        chosen, param = _match(rule, action, keys, calendar, params)
+        chosen, param = _match(rule, action, keys, calendar, params, index)
         if (
             rule.get("from") == "calendar"
             and not param.get("origin")

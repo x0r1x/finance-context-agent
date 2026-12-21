@@ -169,6 +169,45 @@ async def test_scope_repairs_require_a_new_valid_proposal(wire):
 
 
 @pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("question", ["Без 2024 года какой минимум?", "Exclude 2024. Minimum?"])
+async def test_unknown_parameter_and_wrong_action_need_different_repairs(wire, question):
+    results = []
+    done = finish(wire, results)
+
+    def propose(attempt):
+        def step(messages):
+            current = focus(messages)
+            [ref] = current["scopes"]
+            [key] = current["parameters"]
+            typo = key[:-1] + ("1" if key[-1] == "0" else "0")
+            if attempt:
+                error = previous(messages)
+                assert error["status"] == "invalid" and not error["fact_refs"]
+                [why] = error["missing"]
+                assert key not in why and typo not in why
+                if attempt == 1:
+                    assert "select[0].exclude.periods: неизвестная ссылка" in why
+                else:
+                    assert "select[0].keep.periods: действие не совпадает" in why
+            operation = "keep" if attempt == 1 else "exclude"
+            args = {
+                "scope": ref["scope_ref"],
+                "expr": {"min": ref["series_ref"]},
+                "select": [{operation: {"periods": key if attempt else typo}}],
+            }
+            return action(wire, "compute", args, f"select-{attempt}")
+
+        return step
+
+    gateway = Gateway([*read(wire), done, propose(0), propose(1), propose(2), done])
+    app = application(Annual(reverse=True), gateway, MemorySaver(), wire)
+    assert (await send(app, OPEN, "open"))["satisfactory"]
+    answer = await send(app, question, "repair")
+    assert answer["satisfactory"]
+    assert {c["period_id"] for c in answer["citations"]} == set(YEARS) - {"2024"}
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
 @pytest.mark.parametrize("profile", ["scope", "refs"])
 async def test_repeated_errors_do_not_expand_repair_limit_or_echo_unknown_keys(wire, profile):
     args = {"query": "abc", "task": [{"quote": OPEN, "secret-key" * 500: "private"}]}
