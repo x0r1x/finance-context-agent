@@ -558,6 +558,23 @@ def interpret(
     if repeated_rule and request.SAME_WINDOW.search(visible):
         raise Gap("Уточните, повторить правило на новом ряду или взять прежние годы", "ambiguous")
     change = {}
+    # A year restored to a saved selection is a delta, never a single-point
+    # window. Keep the original evidence span for checking the proposal.
+    restoring = request.RESTORE_YEAR.search(visible)
+    if restoring and ops:
+        if (
+            len(conditions) != 1
+            or not conditions[0].get("implicit")
+            or conditions[0]["value"] != [restoring[1]]
+            or conditions[0]["action"] != "keep"
+            or not ops <= {"min", "max"}
+            or horizon
+            or count
+        ):
+            raise Gap("Уточните один возвращаемый год и исходную выборку", "ambiguous")
+        change["restore_year"] = restoring[1]
+        conditions = []
+        visible = visible[: restoring.start(1)] + "    " + visible[restoring.end(1) :]
     if link := request.linked_dimension(visible):
         change["link"] = link
     if prior:

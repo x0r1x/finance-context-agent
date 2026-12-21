@@ -194,7 +194,7 @@ def calculate_scoped(
         not model.interpretation
         or not model.interpretation.base_scope
         or req
-        and req.get("window_change")
+        and (req.get("window_change") or req.get("restore_year"))
     ):
         # Only the uniquely matched task part can define a continuation.
         check_continuation(memory, model.scope, question, turn=task["turn"], requirement=req)

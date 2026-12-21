@@ -13,6 +13,7 @@ from .tools.scope_calendar import (
 )
 from .tools.scope_request import (
     RESTORE_WINDOW,
+    RESTORE_YEAR,
     SAME_REFERENCE,
     SAME_WINDOW,
     all_years,
@@ -30,10 +31,10 @@ _PREVIOUS = re.compile(
 )
 
 
-def _restore(text):
+def _restore(text, *, year=None):
     requested = False
     for clause in re.split(r"[.!?;]", text):
-        if not (change := RESTORE_WINDOW.search(clause)):
+        if not (change := RESTORE_WINDOW.search(clause) or year and RESTORE_YEAR.search(clause)):
             continue
         # Negation may govern the verb through a modal, or follow it in Russian.
         if re.search(r"\b(?:не|not|don['’]t|never)\b", clause) or re.search(
@@ -488,10 +489,13 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     link = requirement.get("link") if requirement else linked_dimension(text)
     linked_source = link == "source"
     same = link == "calendar" or change in {"points", "rule"}
-    restore = _restore(text)
+    year = (requirement or {}).get("restore_year")
+    restore = _restore(text, year=year)
     active = memory.get("scope_focus", [])
     pending = memory.get("pending_selection")
     window = memory.get("requested_window")
+    if year and (not restore or pending or window or len(active) != 1):
+        raise Gap("Уточните, в какую выборку вернуть год", "ambiguous")
     if linked_source and not active and not (pending or {}).get("scope_ref"):
         raise Gap("Уточните, с каким источником сравнить новые периоды", "ambiguous")
     if not active and not pending and not same and not window:
@@ -575,6 +579,8 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
         raise Gap("Подтвердите строку нового показателя", "ambiguous")
     if switched and not (named or sheet_change or variant):
         raise Gap("Подтвердите смену показателя или листа", "ambiguous")
+    if year and (switched or all_requested or change):
+        raise Gap("Вернуть год можно только в исходную выборку", "ambiguous")
     if switched and change == "rule":
         binding = series.get("binding", {})
         if (
@@ -621,6 +627,18 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
                 raise Gap("Для отмены нужен родитель подтверждённой выборки", "ambiguous")
         _basis(memory, base)
         target = data["scopes"][base]
+        if year:
+            current = data["scopes"][active[0]["scope_ref"]]
+            delta = set(target["selected"]) - set(current["selected"])
+            calendar = data["series"][target["series_ref"]]["calendar"]
+            if (
+                current["series_ref"] != target["series_ref"]
+                or current.get("parent_ref") != base
+                or not set(current["selected"]) < set(target["selected"])
+                or len(delta) != 1
+                or any(annual_key(k, calendar[k]) != year for k in delta)
+            ):
+                raise Gap("Год не совпадает с последним исключением", "ambiguous")
     else:
         # A new window or a point question is not a reduction on the old window.
         endpoints = dates == 2 and (

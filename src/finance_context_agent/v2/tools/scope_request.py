@@ -57,6 +57,7 @@ def linked_dimension(text):
     return "calendar" if SAME_REFERENCE.search(text) else None
 
 
+RESTORE_YEAR = re.compile(r"\b(?:верни(?:те)?|восстанови(?:те)?|restore)\s+(\d{4})\b")
 RESTORE_WINDOW = re.compile(
     r"\b(?:отмен\w*|сним\w*|убер\w*)\s+(?:(?:последн|текущ)\w*\s+)?"
     r"(?:отбор\w*|фильтр\w*|исключени\w*)"
@@ -208,6 +209,7 @@ def requests_series(question, *, duration=False, mentions=None):
 
 # A known concept can veto a different measure even when no matching row was
 # published. It cannot establish which of several sources is the right one.
+_CASH = r"(?:денежн(?:ые|ых|ыми) средств(?:а|ах|ами)?|деньги|денег|дс)"
 _CONCEPTS = (
     (r"выручк(?:а|и|у|е|ой|ою)", r"revenues?", r"sales", r"продаж[аи]?"),
     (r"ebitda", r"ебитда"),
@@ -216,6 +218,10 @@ _CONCEPTS = (
     (r"долг(?:а|у|ом|е)?", r"debt"),
     (r"расход(?:ы|ов|ам|ами|ах)", r"expenses?"),
     (r"капвложени[яй]", r"капзатрат[ыа]?", r"capex"),
+    # The time boundary is part of a balance's identity. "Cash flow" and
+    # balances of other assets cannot be admitted through a search alias.
+    (rf"{_CASH} на начало(?: периода)?", r"cash bop", r"opening cash(?: balance)?"),
+    (rf"{_CASH} на конец(?: периода)?", r"cash eop", r"closing cash(?: balance)?"),
 )
 _CONCEPT = re.compile(
     r"\b(?:"

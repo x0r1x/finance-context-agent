@@ -181,7 +181,7 @@ _SECTION = re.compile(rf"\b(?:раздел[ае]?|section)\s+(?:{_TITLE})?|{_TIT
 
 
 _VALUE_QUESTION = re.compile(
-    r"\b(?:каков[аоы]?|сколько(?: состав\w*)?|what(?: is| was| are| were)?|how much)\b"
+    r"\b(?:каков[аоы]?|какие|сколько(?: состав\w*)?|what(?: is| was| are| were)?|how much)\b"
 )
 _QUESTION = re.compile(rf"{_VALUE_QUESTION.pattern}|\b(?:сравни(?:те)?|compare)\b")
 _DATE_LINK = re.compile(rf"(?:{_BASE.pattern}|{_TO.pattern})(?=\s+{_PERIOD})")
