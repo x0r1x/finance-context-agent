@@ -24,6 +24,7 @@ from finance_context_agent.v2.clarification import (
     recovery_finish_matches,
     recovery_query_matches,
     recovery_result_matches,
+    scoped_question,
 )
 from finance_context_agent.v2.continuation import check_display, interrupted, reconcile_reads
 from finance_context_agent.v2.focus import (
@@ -464,6 +465,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             }
         if name == "clarify":
             paused = {**ctx.task, "awaiting": args.slot}
+            question = scoped_question(ctx, args.slot) if mode(s) == "scope" else args.question
             limit = (
                 settings.v2_research_calls if ctx.state.get("fas_v2") else settings.v2_model_calls
             )
@@ -474,14 +476,14 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                     "user_question": "",
                     "checked_clarification": True,
                     "task": paused,
-                    "deferred_ask": {"question": args.question, "allow": allow, **hint},
+                    "deferred_ask": {"question": question, "allow": allow, **hint},
                     "transcript": [
                         *s["transcript"],
                         *exchange(call, {"status": "check_before_asking", **hint}, wire),
                     ],
                     "outcome": "agent",
                 }
-            return {"user_question": args.question, "outcome": "ask_user", "task": paused}
+            return {"user_question": question, "outcome": "ask_user", "task": paused}
         return await execute_tool(s, ctx, args, call, invalid, deferred)
 
     async def verify(s: State, config: RunnableConfig):
@@ -571,12 +573,19 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         recovered = s.get("recovered_scope")
         if recovered and name in {"read_series", "read_table"} and not out.get("facts"):
             return resume_ask(recovered)
+        if mode(s) == "scope" and name == "find_rows":
+            # The task is reset on a new turn or book. Never reuse a previous search.
+            rows = (out.get("data") or {}).get("rows", [])
+            ctx.task = {**ctx.task, "choice_refs": [r["ref"] for r in rows]}
         if deferred:
             if out["status"] == "unavailable":
                 return _end("gateway_unavailable")
             if deferred["phase"] == "lookup":
                 scope = named_scope(deferred, out, ctx.job_id)
                 if not scope:
+                    if mode(s) == "scope":
+                        question = scoped_question(ctx, "sheet", lookup_state=out.get("state", {}))
+                        deferred = {**deferred, "question": question}
                     return resume_ask(deferred)
                 recovery["deferred_ask"] = {
                     **deferred,

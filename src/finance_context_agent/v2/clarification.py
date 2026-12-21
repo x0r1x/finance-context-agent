@@ -1,13 +1,62 @@
-"""A bounded read-before-ask policy. It proposes a lookup, never an answer or source choice."""
+"""Bounded read-before-ask policy and server-rendered choices for scope dialogues."""
 
 from __future__ import annotations
 
 import re
 
 from finance_context_agent.v2.focus import previous_focus, source_scope
-from finance_context_agent.v2.tools.data_contract import norm
+from finance_context_agent.v2.tools.data_contract import Gap, norm
 from finance_context_agent.v2.tools.period_scope import matches_period, verified_bases
 from finance_context_agent.v2.tools.period_scope import requested_basis as _requested_basis
+from finance_context_agent.v2.tools.scope_request import operations
+
+_QUESTIONS = {
+    "book": "Какую книгу открыть?",
+    "sheet": "Какой лист использовать?",
+    "row": "Какую строку использовать? Укажите её название и при необходимости раздел.",
+    "period": "Какие периоды нужно учесть?",
+    "scenario": "Какой сценарий использовать?",
+    "method": "Какую методику расчёта использовать?",
+    "phase": "Какие периоды считать фактом, а какие — прогнозом?",
+    "perimeter": "Какой периметр отчётности использовать?",
+    "report": "Какой отчёт использовать?",
+    "basis": "За какой интервал нужны данные — за отдельный квартал, с начала года или за год?",
+    "other": "Какой результат вы хотите получить?",
+}
+
+
+def _lookup_options(ctx, state, field):
+    data = state.get("data_v2", {})
+    snapshot = state.get("fcb_etag")
+    identity = [ctx.client, ctx.user_id, ctx.thread_id, ctx.job_id, snapshot]
+    if not ctx.job_id or not snapshot or data.get("identity", [])[:5] != identity:
+        return None
+    rows = data.get("rows", {})
+    titles = dict.fromkeys(rows[r][field] for r in ctx.task.get("choice_refs", []) if r in rows)
+    # Never let a title break out of its quotation or introduce another line.
+    if len(titles) < 2 or any(not t.isprintable() or "«" in t or "»" in t for t in titles):
+        return None
+    options = ", ".join(f"«{title}»" for title in titles)
+    return options if len(options) <= 1024 else None
+
+
+def scoped_question(ctx, slot, *, lookup_state=None):
+    """Only the slot comes from clarify. A lookup supplies names, never facts or counts."""
+    if slot == "method":
+        try:
+            if operations(ctx.question) == {"pct_change"}:
+                return "Какую базу использовать для расчёта процентного изменения?"
+        except Gap:
+            pass  # Ambiguous operation. Ask about the method without assuming one.
+    if slot in {"sheet", "row"}:
+        state = ctx.state if lookup_state is None else lookup_state
+        options = _lookup_options(ctx, state, "sheet" if slot == "sheet" else "label")
+        if options:
+            if slot == "sheet":
+                return f"Какой лист использовать — {options} или другой?"
+            return f"Какую строку использовать — {options} или другую?"
+    return _QUESTIONS[slot]
+
 
 # Only an entire temporal follow-up may inherit a subject automatically. An added subject,
 # book, operation, scenario or qualifier leaves the ordinary planner in control.
