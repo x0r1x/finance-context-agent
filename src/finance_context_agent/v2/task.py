@@ -204,7 +204,9 @@ def _supporting_inputs(task, item, facts):
             if series and not item.missing:
                 if not set(map(source_ref, proof["citations"])) <= displayed:
                     raise ValueError("requested_series_missing_inputs")
-            if not series:
+            # A full series shown alongside the result is a separate display.
+            # Removing its winning cell would leave an artificial gap.
+            if not series and displayed <= set(proof["extrema_refs"]):
                 support.update(dict.fromkeys(proof["extrema_refs"], ref))
         if proof.get("requirement", {}).get("basis") == "ordered_pair":
             order = ordered_roles(question, proof["operation"], proof["citations"])

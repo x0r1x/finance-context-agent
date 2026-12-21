@@ -36,6 +36,7 @@ from tests.test_v2_scoped_compute import run, snapshot
     [
         ("Когда максимум EBITDA без субсидий за 2023–2027 годы?", "2024", True),
         ("Highest EBITDA across all years?", "2024", True),
+        ("Highest EBITDA across all years?", "all", True),
         ("Highest EBITDA across all years?", "2023", False),
         ("Покажи весь ряд EBITDA и найди максимум.", "2024", False),
         ("Show the entire EBITDA series and the maximum.", "2024", False),
@@ -57,7 +58,10 @@ async def test_only_a_winning_point_supports_the_calculation(wire, question, sho
     def calculate(messages):
         table = previous(messages)
         [row] = table["data"]["rows"]
-        result.append(table["fact_refs"][YEARS.index(shown)])
+        if shown == "all":
+            result.extend(table["fact_refs"])
+        else:
+            result.append(table["fact_refs"][YEARS.index(shown)])
         refs = row["refs"]
         args = {"scope": refs["scope_ref"], "expr": {"max": refs["series_ref"]}}
         return action(wire, "compute", args, "calc")
@@ -74,7 +78,8 @@ async def test_only_a_winning_point_supports_the_calculation(wire, question, sho
     if ok:
         assert not answer["gaps"]
         assert {c["cell"] for c in answer["citations"]} == set(parser.cells.values())
-        assert parser.cells[shown] in answer["choices"][0]["message"]["content"]
+        for year in YEARS if shown == "all" else [shown]:
+            assert parser.cells[year] in answer["choices"][0]["message"]["content"]
 
 
 @pytest.mark.parametrize("wire", ["native", "json"])
