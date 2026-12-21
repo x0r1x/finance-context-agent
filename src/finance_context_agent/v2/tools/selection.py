@@ -7,6 +7,10 @@ import re
 from .data_contract import Gap, norm, phase_and_scenario
 from .period_scope import requested_basis, split_restrictions, verified_bases
 from .question_scope import (
+    _MODIFIER,
+    _OUTPUT,
+    _PERIOD,
+    _SCENES,
     _TITLE,
     guard_observation,
     names_sheet,
@@ -15,17 +19,25 @@ from .question_scope import (
     sheet_pair,
     without_titles,
 )
-from .row_search import requested_perimeters
+from .row_search import _PERIMETER, requested_perimeters
 from .scope_request import (
+    _ALL,
     _CONCEPT,
+    _DISPLAY,
+    _OP,
+    _OVER,
+    _SERIES,
+    _WINDOW_EN,
+    SAME_WINDOW,
     _canonical,
     annual_values,
     horizon_description,
     named_subject,
     requests_horizon,
     undated_annual_series,
+    uses_synonym,
 )
-from .scope_select import parameters, selection_source, unresolved_window
+from .scope_select import _COUNT, _UNIT, parameters, selection_source, unresolved_window
 
 _RELATIVE_YEAR = re.compile(
     r"(?:(?:перв\w*|втор\w*|трет\w*|четверт\w*|пят\w*|последн\w*|"
@@ -85,7 +97,7 @@ def matches_subject(part, row, *, scoped=False):
         or scoped
         and _CONCEPT.search(wanted) is not None
         and _canonical(wanted) == _canonical(actual)
-        and named_subject(part["quote"], wanted)
+        and grounded_label(part["quote"], wanted)
     )
 
 
@@ -135,6 +147,61 @@ def _mentioned(text, title):
 
 
 _SECTION = re.compile(rf"\b(?:раздел[ае]?|section)\s+(?:{_TITLE})?|{_TITLE}\s+section\b")
+
+
+def _bare_measure(text, label, *, replacing=False):
+    """The noun in 'cost of sales' cannot authorize the unqualified sales row."""
+    noun = _CONCEPT.fullmatch(label)
+    if not noun or not (replacing or uses_synonym(text, noun)):
+        return True
+    head = next((m for m in _CONCEPT.finditer(text) if m.lastgroup == noun.lastgroup), None)
+    if not head:
+        return True
+    # A component can be named after the date or another condition. Keep
+    # calendar exclusions subject to the same checks as adjacent modifiers.
+    if any(
+        qualifier_conflict(f"{label} {text[m.start() :]}", label)
+        for m in _MODIFIER.finditer(text, head.end())
+    ):
+        return False
+    # Remove intervening dates without losing modifiers on either side.
+    text = _ALL.sub(" ", text)
+    text = re.sub(rf"{_PERIOD}(?: (?:{_UNIT}))?|\b(?:{_COUNT}) (?:{_UNIT})\b", " ", text)
+    # Delimit the noun phrase with conditions checked elsewhere. Unknown
+    # content inside it needs a more specific title, not a guessed synonym.
+    for marker in (
+        _SECTION,
+        _OUTPUT,
+        _PERIMETER,
+        SAME_WINDOW,
+        _DISPLAY,
+        _SERIES,
+        *_OP.values(),
+    ):
+        text = marker.sub(" | ", text)
+    text = re.sub(
+        rf"\b(?:{'|'.join(_SCENES.values())}|on (?:that|this) (?:{_WINDOW_EN}))\b",
+        " | ",
+        text,
+    )
+    for phrase in re.split(r"[|,.;!?]|\b(?:и|and)\b", text):
+        if not any(m.lastgroup == noun.lastgroup for m in _CONCEPT.finditer(phrase)):
+            continue
+        words = re.findall(r"\w+", _CONCEPT.sub(" ", phrase))
+        if any(
+            word not in {"с", "от", "the"}
+            and not _OVER.fullmatch(word + " ")
+            and not annual_values(word)
+            for word in words
+        ):
+            return False
+    return True
+
+
+def grounded_label(question, label):
+    return named_subject(question, label) and _bare_measure(
+        selection_source(without_titles(question)), norm(label), replacing=True
+    )
 
 
 def _section_matches(text, row, catalog):
@@ -189,6 +256,8 @@ def check_subject(part, row, catalog, structured=False, sheets=(), *, scoped=Fal
         raise Gap("Подпись противоречит условию вопроса", "missing")
     if scoped and _CONCEPT.search(label := norm(row.get("label"))):
         title = _canonical(label)
+        if not _bare_measure(text, label):
+            raise Gap("Уточните полную подпись запрошенного показателя", "ambiguous")
         # "Sales excluding tax" cannot turn into just "Revenue". Neither a
         # query nor an alternative can pick between two synonymous titles.
         if qualifier_conflict(_canonical(text), title):

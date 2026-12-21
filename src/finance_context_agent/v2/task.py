@@ -18,6 +18,7 @@ from .tools.scope_select import check_selection_coverage, selection_source, sele
 from .tools.selection import (
     calendar_obligation,
     check_subject,
+    grounded_label,
     local_question,
     matches_dimensions,
     matches_subject,
@@ -113,7 +114,7 @@ def accept_task(task: dict, proposed: list[Subject] | None, question: str, *, sc
             and all(
                 old == new
                 or new.get("label")
-                and named_subject(old["quote"], new["label"])
+                and grounded_label(old["quote"], new["label"])
                 and not named_subject(old["quote"], old.get("label"))
                 and new == {**old, "label": new["label"]}
                 for old, new in zip(task["parts"], parts, strict=True)
