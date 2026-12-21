@@ -8,7 +8,7 @@ from .interpretation import interpret
 from .tools.data_contract import Gap, make_ref, norm
 from .tools.question_scope import _PERIOD, _SHEET, _TITLE, names_sheet, scoped_text, sheet_pair
 from .tools.scope_request import _DISPLAY, _OP, NEGATION, _canonical, _concepts, named_subject
-from .tools.selection import _QUESTION, SOURCE_SLOTS, source_choice
+from .tools.selection import _QUESTION, _VALUE_QUESTION, SOURCE_SLOTS, source_choice
 
 BOUND_SLOTS = SOURCE_SLOTS | {"sheet", "row", "period"}
 
@@ -217,7 +217,7 @@ def standalone_title(question, *, additional=False):
         answer = answer[fresh.end() :]
     command = (
         _DISPLAY.match(answer)
-        or _QUESTION.match(answer)
+        or (_VALUE_QUESTION if additional else _QUESTION).match(answer)
         or re.match(r"(?:как(?:ая|ое|ой|ие)|найди(?:те)?|find)\b", answer)
     )
     if not command:

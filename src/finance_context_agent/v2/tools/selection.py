@@ -180,10 +180,10 @@ def _mentioned(text, title):
 _SECTION = re.compile(rf"\b(?:раздел[ае]?|section)\s+(?:{_TITLE})?|{_TITLE}\s+section\b")
 
 
-_QUESTION = re.compile(
-    r"\b(?:каков[аоы]?|сколько(?: состав\w*)?|сравни(?:те)?|"
-    r"what(?: is| was| are| were)?|how much|compare)\b"
+_VALUE_QUESTION = re.compile(
+    r"\b(?:каков[аоы]?|сколько(?: состав\w*)?|what(?: is| was| are| were)?|how much)\b"
 )
+_QUESTION = re.compile(rf"{_VALUE_QUESTION.pattern}|\b(?:сравни(?:те)?|compare)\b")
 _DATE_LINK = re.compile(rf"(?:{_BASE.pattern}|{_TO.pattern})(?=\s+{_PERIOD})")
 _IMPLICIT_SUBJECT = re.compile(
     r"(?:[\s.,!?|]|\b(?:а|как|он[аои]?|показатель|в|с|от|за|and|the|it|this|that|"

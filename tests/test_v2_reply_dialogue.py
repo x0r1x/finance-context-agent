@@ -209,6 +209,8 @@ async def test_a_missing_new_measure_cannot_be_satisfied_by_the_existing_row(wir
     [
         ("Покажи только прибыль за 2043.", "прибыль"),
         ("Show only profit for 2043.", "profit"),
+        ("Сравни прибыль за 2042.", "прибыль"),
+        ("Compare profit for that year.", "profit"),
         ("Покажи прибыль за 2042 за тот же год.", "прибыль"),
     ],
 )
