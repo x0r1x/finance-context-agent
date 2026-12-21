@@ -163,7 +163,12 @@ async def test_precision_is_not_a_component_of_a_saved_measure(q):
 
 @pytest.mark.parametrize(
     "q",
-    [f"Покажи {LABEL} за пять лет, округли до двух знаков.", f"Show {LABEL} for five years."],
+    [
+        f"Покажи {LABEL} за пять лет, округли до двух знаков.",
+        f"Show {LABEL} for five years.",
+        f"Покажи {LABEL} за пять лет и найди минимум, округли до двух знаков.",
+        f"Show {LABEL} for five years and find the minimum.",
+    ],
 )
 async def test_minimum_cannot_replace_a_duration_read(q):
     result, _ = await _answer(Annual(reverse=True), q, compute=True)

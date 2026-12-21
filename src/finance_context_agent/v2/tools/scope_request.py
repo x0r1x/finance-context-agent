@@ -144,7 +144,7 @@ def requests_matches(clause):
     return bool(re.search(r"совпадения|совпавшие|matching|matches|tied|ties", text))
 
 
-def requests_series(question):
+def requests_series(question, *, duration=False):
     """An explicit display is a second deliverable. 'Across the series' is a scope."""
     text = without_titles(question)
     for sentence in re.split(r"[.!?;]", text):
@@ -154,7 +154,11 @@ def requests_series(question):
             if (
                 _DISPLAY.search(clause)
                 and not operations(clause)
-                and (requests_horizon(clause) or len(set(re.findall(_PERIOD, sentence))) > 1)
+                and (
+                    duration
+                    or requests_horizon(clause)
+                    or len(set(re.findall(_PERIOD, sentence))) > 1
+                )
             ):
                 return True
     for hit in _SERIES.finditer(text):

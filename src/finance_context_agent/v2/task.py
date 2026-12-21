@@ -250,9 +250,8 @@ def _supporting_inputs(task, item, facts):
         and not any(proof.get("extrema_refs") for proof in proofs)
     ):
         raise ValueError("repeat_extremum_for_matching_periods")
-    series = requests_series(question) or (
-        not requested and requested_year_count(question) is not None
-    )
+    duration = requested_year_count(question) is not None
+    series = requests_series(question, duration=duration) or (duration and not requested)
     displayed = {source_ref(c) for p in proofs if p.get("direct_read") for c in p["citations"]}
     if series and not item.missing and not displayed:
         raise ValueError("requested_series_not_displayed")
