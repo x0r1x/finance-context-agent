@@ -246,6 +246,8 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
             )
             if scoped:
                 task = {**task, "scoped": True}
+        if scoped and any(req.get("blocked_input") for req in task.get("requirements", [])):
+            raise Gap("Уточните, какие данные запрещено использовать", "ambiguous")
         summary, snap, axes, cat = await _snapshot(ctx.parser, job)
         if not task.get("turn"):
             # A direct tool consumer may have no graph turn identifier.
@@ -268,7 +270,7 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
             and not task.get("parent")
             and isinstance(model, (Find, Read, ReadTable, ScopedCompute))
             and implicit_sheet(
-                question,
+                (requirement_for(task) or {}).get("sheet_question", question),
                 chain(summary.get("sheets") or (), (r.get("sheet") for r in catalog or ())),
             )
             and catalog
@@ -488,11 +490,11 @@ def _sheet_chosen(question, sheet, task):
         return correction["anchor"]["sheet"] == sheet
     if task.get("reply"):
         return any(
-            req.get("sheet") == sheet or names_sheet(req["quote"], sheet)
+            req.get("sheet") == sheet or names_sheet(req.get("sheet_question", req["quote"]), sheet)
             for req in task["requirements"]
         )
     return (
-        names_sheet(question, sheet)
+        names_sheet((requirement_for(task) or {}).get("sheet_question", question), sheet)
         or task.get("window_sheet") == sheet
         or (
             task.get("parent")
@@ -548,6 +550,8 @@ async def _find(parser, job, snap, args, st, axes, question, task, catalog, *, s
     if task.get("reply"):
         requirements = task["requirements"]
         question = requirements[0]["quote"] if len(requirements) == 1 else args.query
+    if scoped:
+        question = (requirement_for(task) or {}).get("sheet_question", question)
     ranked = []
     text = without_titles(question or args.query)
     wanted = requested_perimeters(text)

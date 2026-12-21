@@ -1,0 +1,320 @@
+"""The approving judge cannot replace a missing or ungrounded calculation."""
+
+from unittest.mock import AsyncMock
+
+import pytest
+
+from finance_context_agent.v2.admission import admit
+from finance_context_agent.v2.interpretation import interpret
+from finance_context_agent.v2.tools import scope_request
+from finance_context_agent.v2.tools.data import ScopedFind, execute_data
+from finance_context_agent.v2.tools.data_contract import Gap
+from tests.test_v2_admission import state
+from tests.test_v2_intent_safety import assert_incomplete, report_gap
+from tests.test_v2_interpretation import proposal
+from tests.test_v2_pending_reply import Locations
+from tests.test_v2_scope_dialogue import (
+    YEARS,
+    Annual,
+    Gateway,
+    MemorySaver,
+    action,
+    application,
+    finish,
+    previous,
+    send,
+)
+from tests.test_v2_task_scope import context
+
+
+@pytest.fixture(params=["native", "json"])
+def wire(request):
+    return request.param
+
+
+WINDOW = "2023–2027"
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "была ниже всех затрат",
+        "была больше всего долга",
+        "была ниже плана",
+        "меньше всего выросла",
+        "просела меньше всего",
+        "отклонилась от плана больше всего",
+        "выросла меньше всего",
+        "была на нижней отметке",
+    ],
+)
+def test_no_threshold_other_operand_or_change_can_authorize_a_level(phrase):
+    q = f"В каком году выручка {phrase} за {WINDOW}?"
+    for plan in (None, proposal("read", ("keep", WINDOW))):
+        req = interpret(q, plan)
+        assert not req["operations"]
+        assert "operation" in req["unresolved"]
+
+
+@pytest.mark.parametrize(
+    "phrase", ["была не меньше 50 млн", "была выше остальных на 5%", "была меньше всего на 10%"]
+)
+def test_unknown_threshold_is_neither_a_calculation_nor_an_unconditional_display(phrase):
+    q = f"В каком году выручка {phrase} за {WINDOW}?"
+    req = interpret(q, None)
+    assert not req["operations"] and "operation" in req["unresolved"]
+    with pytest.raises(Gap, match="условия отбора"):
+        interpret(q, proposal("read", ("keep", WINDOW)))
+
+
+@pytest.mark.parametrize(
+    "question,goals",
+    [
+        ("Выручка за 2023–2027 была самой низкой в каком году?", ["min"]),
+        ("Максимум выручки в каком году был?", ["max"]),
+        ("За 2023–2027 годы найди минимум показателя. В каком году он достигнут?", ["min"]),
+        (
+            "В каком году выручка была меньше всего за 2023–2027 годы, а где больше всего?",
+            ["max", "min"],
+        ),
+    ],
+)
+def test_period_question_can_precede_or_follow_its_calculation(question, goals):
+    req = interpret(question, None)
+    assert req["operations"] == goals and not req["unresolved"]
+
+
+def test_a_place_in_the_book_does_not_imply_a_period_selection():
+    assert interpret("Где была выручка на нижней отметке?", None)["open_criteria"]
+    assert interpret("Где выручка была на нижней отметке за 2023–2027 годы?", None)["open_criteria"]
+    assert interpret("Где Revenue просела меньше всего за 2023–2027 годы?", None)["open_criteria"]
+    assert not interpret("Где в книге указана выручка?", None)["unresolved"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Покажи годовой ряд выручки за все годы.",
+        "Какова выручка за 2025, когда открылся филиал?",
+        "На каком листе выручка за 2025 год?",
+        'Show the full series for row "Minimum revenue".',
+        "Show EBITDA. Ask me which year to use.",
+    ],
+)
+def test_display_or_open_source_is_not_a_request_to_select_a_winner(text):
+    req = interpret(text, None)
+    assert not req["operations"] and not req["unresolved"]
+
+
+def test_one_operation_pass_for_all_grounds_and_parts(monkeypatch):
+    first = "В каком году выручка была меньше всего за 2023–2027?"
+    second = "И в каком году прибыль была выше всех за 2030–2034?"
+    ctx = context(Annual(), first + " " + second)
+    calls = []
+    spans = scope_request.operation_spans
+
+    def collect(text):
+        calls.append(text)
+        return spans(text)
+
+    monkeypatch.setattr(scope_request, "operation_spans", collect)
+    plan = proposal("min", ("operation", first), ("keep", WINDOW))
+    args = ScopedFind(
+        query="выручка", task=[{"quote": first}, {"quote": second}], interpretation=plan
+    )
+    low, high = admit(ctx, args)["requirements"]
+    assert (low["operations"], high["operations"]) == (["min"], ["max"])
+    assert len(calls) == 1
+    assert high["operation_evidence"][0]["start"] == second.index("выше")
+    assert low["conditions"][0]["value"] == YEARS
+    with pytest.raises(Gap):
+        interpret(first, proposal("min", ("operation", "меньше"), ("keep", WINDOW)))
+    with pytest.raises(Gap):
+        interpret(first, proposal("min", ("operation", first)))
+
+
+def test_each_occurrence_remains_bound_to_its_own_polarity_and_selection():
+    q = "На листе «Максимум» нужен не максимум, а минимум."
+    plan = proposal("min", ("operation", "максимум"))
+    with pytest.raises(Gap):
+        interpret(q, plan)
+    req = interpret(q, proposal("min", ("operation", "минимум")))
+    assert req["operations"] == ["min"]
+    assert [(m["operation"], bool(m["negation"])) for m in req["operation_evidence"]] == [
+        ("max", True),
+        ("min", False),
+    ]
+    assert not interpret("Минимум за 2023–2024 и минимум за 2026–2027.", None)["distinct"]
+    for split in [("Не", "минимум, а максимум."), ("Выручка была меньше", "всего?")]:
+        ctx = context(Annual(), " ".join(split))
+        with pytest.raises(Gap):
+            admit(ctx, ScopedFind(query="выручка", task=[{"quote": q} for q in split]))
+
+
+@pytest.mark.parametrize("tool", ["find_rows", "read_table", "compute"])
+@pytest.mark.parametrize("ban", ["Не используй 2025 и 2026.", "Do not use forecast years."])
+async def test_unknown_input_ban_precedes_any_lookup(tool, ban):
+    parser = Annual()
+    parser.get_axes = AsyncMock(side_effect=AssertionError("premature access"))
+    ctx = context(parser, "Где минимум выручки? " + ban)
+    args = {
+        "find_rows": {"query": "выручка"},
+        "read_table": {"rows": [{"label": "выручка", "sheet": "Баланс"}], "periods": YEARS},
+        "compute": {"scope": "s_" + "1" * 24, "expr": {"min": "r_" + "1" * 24}},
+    }
+    out = await execute_data(tool, args[tool], ctx, scoped=True)
+    assert out["status"] == "ambiguous" and not out["facts"]
+    parser.get_axes.assert_not_called()
+
+
+async def exercise(
+    wire, phrase, proposed, calculations, *, grounds=(), missing=False, lookup=False
+):
+    parser = Annual(reverse=wire == "json")
+    label = "Revenue" if wire == "json" else "Выручка"
+    for row in parser.rows + parser.obs:
+        row["label"] = label
+    prefix = f"В каком году {label} на листе «Баланс» была {phrase}"
+    q = f"{prefix} за {WINDOW} годы?"
+    args = {"task": [{"quote": q, "label": label, "sheet": "Баланс", "periods": YEARS}]}
+    if proposed:
+        quotes = [("operation", prefix if g == "long" else g) for g in grounds]
+        args["interpretation"] = proposal(proposed, *quotes, ("keep", WINDOW)).model_dump(
+            exclude_none=True
+        )
+    refs, proofs = {}, []
+
+    def read(messages):
+        [row] = previous(messages)["data"]["rows"]
+        return action(
+            wire, "read_series", {"row_ref": row["ref"], "periods": YEARS[::-1]}, "series"
+        )
+
+    def calculate(op):
+        def compute(messages):
+            out = previous(messages)
+            if not refs:
+                data = out["data"]
+                refs.update(data["refs"] if lookup else data["rows"][0]["refs"])
+            else:
+                proofs.extend(out["fact_refs"])
+            args = {"scope": refs["scope_ref"], "expr": {op: refs["series_ref"]}}
+            return action(wire, "compute", args, op)
+
+        return compute
+
+    def close(messages):
+        proofs.extend(previous(messages).get("fact_refs", []))
+        parts = [{"quote": q, "refs": proofs, "missing": missing or not proofs}]
+        return action(wire, "finish", {"parts": parts}, "finish")
+
+    if lookup:
+        steps = [action(wire, "find_rows", dict(query=label, **args), "find"), read]
+    else:
+        table = dict(rows=[{"sheet": "Баланс", "label": label}], periods=YEARS[::-1], **args)
+        steps = [action(wire, "read_table", table, "read")]
+    saver = MemorySaver()
+    model = Gateway([*steps, *map(calculate, calculations), close, report_gap(wire, q)])
+    reply = await send(application(parser, model, saver, wire), q, "q")
+    return reply, state(saver)["task"], parser
+
+
+@pytest.mark.parametrize(
+    "phrase,op,year,value",
+    [
+        ("меньше всего", "min", "2025", "65"),
+        ("больше всего", "max", "2024", "120"),
+        ("не самой высокой, а самой низкой", "min", "2025", "65"),
+    ],
+)
+@pytest.mark.parametrize("grounds", [(), ("long",)])
+async def test_lookup_and_calculation_use_the_same_direction(
+    wire, phrase, op, year, value, grounds
+):
+    reply, task, parser = await exercise(wire, phrase, op, [op], grounds=grounds, lookup=True)
+    assert reply["satisfactory"], reply
+    [req] = task["requirements"]
+    assert req["operations"] == [op] and not req["unresolved"]
+    assert len(reply["citations"]) == 5
+    assert {(c["period_id"], c["cell"]) for c in reply["citations"]} == set(parser.cells.items())
+    text = reply["choices"][0]["message"]["content"]
+    assert f"{value} млн RUB" in text and f"{year} (Баланс!{parser.cells[year]})" in text
+
+
+@pytest.mark.parametrize("proposed", ["max", "read", None])
+async def test_no_approval_for_the_opposite_or_a_whole_series(wire, proposed):
+    reply, _, _ = await exercise(wire, "меньше всего", proposed, [])
+    assert_incomplete(reply)
+    assert not reply["citations"]
+
+
+@pytest.mark.parametrize(
+    "goals,missing", [(["min", "max"], False), (["max"], False), (["min"], True)]
+)
+async def test_both_extrema_are_required_even_if_the_proposal_only_starts_one(wire, goals, missing):
+    phrase = "самой низкой, а в каком больше всего"
+    grounds = ("самой низкой", "больше всего") if len(goals) == 2 else (phrase,)
+    reply, task, parser = await exercise(
+        wire, phrase, goals[0], goals, grounds=grounds, missing=missing
+    )
+    assert task["requirements"][0]["operations"] == ["max", "min"]
+    assert reply["satisfactory"] == (len(goals) == 2)
+    if missing or reply["satisfactory"]:
+        text = reply["choices"][0]["message"]["content"]
+        assert f"2025 (Баланс!{parser.cells['2025']})" in text and "65 млн RUB" in text
+        if not missing:
+            assert f"2024 (Баланс!{parser.cells['2024']})" in text and "120 млн RUB" in text
+    else:
+        assert not reply["citations"]
+
+
+@pytest.mark.parametrize("proposed", ["min", "read", None, "partial"])
+async def test_unknown_period_criterion_remains_a_hypothesis(wire, proposed):
+    phrase = "на нижней отметке"
+    if proposed == "partial":
+        phrase, proposed = "самой низкой, а в каком на верхней отметке", "min"
+    goals = ["min"] if proposed == "min" else []
+    reply, task, _ = await exercise(
+        wire, phrase, proposed, goals, grounds=(phrase,) if goals else ()
+    )
+    assert reply["awaiting_user"] and not reply["satisfactory"] and not reply["citations"]
+    [req] = task["requirements"]
+    assert req.get("operation") == proposed
+    assert req["operations"] == (["min"] if "самой" in phrase else [])
+    assert req["unresolved"] == ["operation"] and req["conditions"][0]["value"] == YEARS
+    assert "выбрать период" in task["open"]["question"]
+    assert task["open"]["targets"] == [{"part": 1, "revision": req["revision"]}]
+
+
+async def test_sheet_pause_preserves_read_with_nested_period(wire):
+    parser, saver = Locations(), MemorySaver()
+    q = "Какова выручка за 2043? Сначала уточни лист."
+    plan = proposal(
+        "read",
+        ("operation", "Какова выручка за 2043"),
+        ("keep", "2043"),
+        ("open", "Сначала уточни лист"),
+    )
+    args = dict(
+        slot="sheet", question="Какой лист?", interpretation=plan.model_dump(exclude_none=True)
+    )
+    table = dict(rows=[{"sheet": parser.second, "label": parser.title}], periods=["2043"])
+    model = Gateway(
+        [
+            action(wire, "clarify", args, "ask"),
+            action(wire, "read_table", table, "read"),
+            finish(wire, []),
+        ]
+    )
+    app = application(parser, model, saver, wire)
+    assert (await send(app, q, "ask"))["awaiting_user"]
+    assert not state(saver)["task"]["requirements"][0]["unresolved"]
+    answer = await send(app, parser.second, "chosen")
+    assert answer["satisfactory"]
+    [cell] = answer["citations"]
+    assert (cell["sheet"], cell["period_id"], cell["cell"], cell["value"]) == (
+        parser.second,
+        "2043",
+        "K18",
+        "15",
+    )

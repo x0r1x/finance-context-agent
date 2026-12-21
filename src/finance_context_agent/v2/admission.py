@@ -12,6 +12,7 @@ from .interpretation import (
     check_partition,
     interpret,
     names_published_measure,
+    partition_operations,
     window_request,
 )
 from .part_revision import PeriodEdit, needs_part_edit, revise_period
@@ -195,6 +196,9 @@ def admit(ctx, action):
         # A lookup without a task may still be followed by a grounded split before reading.
         saved = []
     requirements = []
+    whole = None
+    if not saved and len(parts) > 1 and not task.get("parent"):
+        whole, projected = partition_operations(question, parts)
     for number, part in enumerate(parts, 1):
         proposed = proposal if proposal and proposal.part == number else None
         text = part["quote"]
@@ -207,8 +211,8 @@ def admit(ctx, action):
             entry = saved[number - 1]
             if entry["quote"] != text or (proposal_ref and proposal_ref != entry.get("proposal")):
                 raise Gap("interpretation_changed_during_turn")
-            if "explicit" not in entry:
-                # Pre-binding checkpoints have no execution fields. Only upgrade
+            if "operation_evidence" not in entry:
+                # Checkpoints predating operation binding may lack goals. Only upgrade
                 # if every existing constraint is still provable from its source.
                 restored = interpret(text, proposed)
                 for key, value in restored.items():
@@ -219,7 +223,13 @@ def admit(ctx, action):
             prior = None
             if len(parts) == 1 and not task.get("parent") and not task.get("reply"):
                 prior = _prior_window(ctx, text, proposed)
-            spec = interpret(text, proposed, prior=prior)
+            spec = interpret(
+                text,
+                proposed,
+                prior=prior,
+                slot=getattr(action, "slot", None),
+                mentions=projected[number - 1] if whole else None,
+            )
             entry = {**spec, "part": number, "quote": text}
             if prior:
                 for key in ("forbidden_inputs", "excluded_outputs"):
@@ -239,8 +249,8 @@ def admit(ctx, action):
                     entry["base_scope"] = proposed.base_scope
         requirements.append(entry)
     if not saved:
-        if len(parts) > 1 and not task.get("parent"):
-            check_partition(question, requirements)
+        if whole:
+            check_partition(question, requirements, whole=whole)
             _share_point(requirements)
         if any(r.get("swap") for r in requirements):
             if len(parts) != 1 or task.get("parent") or task.get("reply"):
@@ -323,6 +333,8 @@ def check_completion(task, parts, facts):
         supplied = {f["operation"] for f in proofs if f.get("requirement")}
         if supplied - set(req["operations"]):
             raise Gap("unverified_operation")
+        if req.get("open_criteria") and proofs and not supplied:
+            raise Gap("unresolved_requirement", "ambiguous")
         if not partial:
             labels = {norm(c.get("label")) for f in proofs for c in f.get("citations", [])}
             if set(req.get("titles", ())) - labels:

@@ -10,7 +10,8 @@ from .tools import question_scope as question
 from .tools import scope_request as request
 from .tools import scope_select as selection
 from .tools.data_contract import Args, Gap, ScopeRef, norm
-from .tools.selection import _CHANGE_VERB
+from .tools.scope_request import Mention
+from .tools.selection import _QUESTION, SOURCE_SLOTS
 
 
 class Ground(Args):
@@ -32,6 +33,11 @@ _OPEN = re.compile(
     r"сумм(?:у|а|иру\w*)|sum|summation)\b"
 )
 _BINARY = {"sub", "pct_change"}
+_PERIOD_CHOICE = re.compile(
+    r"\b(?:когда|где|в (?:каком|какие) (?:году|годы|период\w*|квартал\w*|месяц\w*)|"
+    r"when|(?:in )?which (?:year|period|quarter|month)s?(?!\s+to\b))\b"
+)
+_ELLIPSIS = re.compile(r"\b(?:а|и) (?:в каком|где)\b")
 _LEFT = re.compile(r"\b(?:уменьшаем\w*|minuend)\b")
 _RIGHT = re.compile(r"\b(?:вычитаем\w*|subtrahend)\b")
 _INPUTS = re.compile(r"\b(?:операнд(?:ы|ов|ами)|вход(?:ы|ов|ами)|operands|inputs)\b")
@@ -93,7 +99,7 @@ def _exchanges_inputs(text):
         or (len(left), len(right), len(both)) not in {(1, 1, 0), (0, 0, 1)}
         or verb[0].startswith(("поменя", "меня", "измени"))
         and not _ORDER.search(text)
-        or request.signed_operations(text, [("sub", verb)]) != {"sub"}
+        or not request.signed_mentions(text, [Mention("sub", *verb.span())])
     ):
         raise Gap("Уточните изменение порядка двух входов", "ambiguous")
     # Allow either role order and either placement of the imperative. A
@@ -111,40 +117,101 @@ def _exchanges_inputs(text):
     return True
 
 
-def _requested_operations(visible):
-    ops = request.operations(visible)
-    implied = []
+def _operation_mentions(visible):
+    """Collect explicit and implied actions before assigning scope and polarity."""
+    mentions = request.operation_spans(visible)
     for m in re.finditer(r"\b(?:экстремум(?:ы|ов|ам|ами|ах)|extrema)\b", visible):
-        implied.extend((("min", m), ("max", m)))
-    if not ops and not implied:
+        mentions.extend(Mention(op, *m.span()) for op in ("min", "max"))
+    if not mentions:
         # The subject parser also consumes the auxiliary "did". It is not a
         # request for a difference, even next to a named currency and two dates.
         if (
             question.money_request(visible, scoped=True)
             and len(re.findall(question._PERIOD, visible)) == 2
         ):
-            implied.extend(
-                ("sub", m) for m in _CHANGE_VERB.finditer(visible) if m[0] not in {"did", "how did"}
+            mentions.extend(
+                Mention("sub", *m.span())
+                for m in request._CHANGE_VERB.finditer(visible)
+                if m[0] not in {"did", "how did"}
             )
         left = _LEFT.search(visible)
         right = _RIGHT.search(visible)
         if left and right:
-            implied.extend((("sub", left), ("sub", right)))
-    ops.update(request.signed_operations(visible, implied))
-    if ops & _BINARY and any(
+            mentions.append(
+                Mention("sub", min(left.start(), right.start()), max(left.end(), right.end()))
+            )
+    signed = request.signed_mentions(visible, mentions)
+    if any(m.operation in _BINARY and not m.negation for m in signed) and any(
         re.search(rf"(?<!\w)(?:{pattern})(?!\w)", visible) for pattern in question._OP.values()
     ):
         raise Gap("Одной разности или темпа недостаточно для проверки условия", "ambiguous")
-    return ops
+    return signed
+
+
+def _open_criteria(visible, mentions):
+    """Each independent request to select a period needs its own criterion."""
+    choices = []
+    for marker in _PERIOD_CHOICE.finditer(visible):
+        if marker[0] == "где" and not choices:
+            # A workbook location is not a request for a winning period.
+            local = re.split(r"[.!?;]", visible[marker.end() :], maxsplit=1)[0]
+            if not (
+                re.search(r"\bбыл[аои]?\b", local)
+                or request._WHOLE_SET.search(local)
+                or selection._RANGE.search(local)
+                or request._ALL.search(local)
+            ):
+                continue
+        choices.append(marker)
+    if not choices:
+        return []
+    if (
+        len(choices) == 1
+        and len(re.findall(question._PERIOD, visible)) == 1
+        and re.search(question._PERIOD, visible[: choices[0].start()])
+        and (_QUESTION.search(visible) or request._DISPLAY.search(visible))
+        and not request.requests_horizon(visible)
+    ):
+        return []
+    for m in _ELLIPSIS.finditer(visible, choices[0].end()):
+        if not any(m.start() <= c.start() < m.end() for c in choices):
+            choices.append(m)
+    choices.sort(key=lambda m: m.start())
+    missing = []
+    for i, marker in enumerate(choices):
+        start = marker.start()
+        end = choices[i + 1].start() if i + 1 < len(choices) else len(visible)
+        # A criterion can precede the question word in the same clause.
+        # A question referring back to that result can also follow a full stop.
+        linked = not i and re.match(r"\s+(?:он[аои]?|it)\b", visible[marker.end() :])
+        if not any(
+            not m.negation
+            and (
+                start <= m.start < end
+                and not re.search(r"[.!?;]", visible[start : m.start])
+                or m.end <= start
+                and (linked or not i and not request._CLAUSE_BREAK.search(visible, m.end, start))
+            )
+            for m in mentions
+        ):
+            missing.append([start, end])
+    return missing
 
 
 def _mask(pattern, text):
     return pattern.sub(lambda m: " " * len(m[0]), text)
 
 
-def _execution_fields(raw, visible, required, conditions, count, horizon):
+def _execution_fields(raw, visible, required, conditions, count, horizon, mentions):
     """Compile lexical constraints while their roles and original offsets are known."""
     source, positive = norm(raw), visible
+    # A directly bound negation cannot also veto a nearby sheet. Keep other
+    # negations, including prohibitions on sources, in the source checks.
+    for m in mentions:
+        if m.negation and not source[m.negation[1] : m.start].strip() and m.negation[1] <= m.start:
+            start, end = m.negation
+            source = source[:start] + " " * (end - start) + source[end:]
+    subject = source
     for role, start, end in required:
         if role in {"exclude", "forbid", "hide"}:
             blank = " " * (end - start)
@@ -156,20 +223,10 @@ def _execution_fields(raw, visible, required, conditions, count, horizon):
     undated = request.undated_annual_series(visible)
     basis = periods.requested_basis(visible)
     display = question.money_request(visible, scoped=True)
-    try:
-        request.check_distinct_requests(visible)
-        distinct = True
-    except Gap:
-        distinct = False
-    # Negative parts are checked together with the complete operation request.
-    # A second deliverable needs independent evidence of a series.
-    try:
-        series = request.requests_series(visible, duration=count is not None)
-    except Gap:
-        series = True
     return {
         "source": selection.selection_source(source),
-        "subject": selection.selection_subject(raw),
+        "subject": selection.selection_subject(subject),
+        **({"sheet_question": subject} if subject != norm(raw) else {}),
         "explicit": {
             "years": years,
             "quarters": sorted(periods.quarter_keys(positive)),
@@ -188,9 +245,9 @@ def _execution_fields(raw, visible, required, conditions, count, horizon):
         "plain_calendar": bool(horizon or undated or count)
         and not re.search(r"\d{4}", visible)
         and not selection.unresolved_window(visible),
-        "series": series,
+        "series": request.requests_series(visible, duration=count is not None, mentions=mentions),
         "matches": request.requests_matches(visible),
-        "distinct": distinct,
+        "distinct": request.distinct_requests(visible, mentions),
         "date_count": len(re.findall(r"\b\d{4}\b", visible)),
         "mentions_window": bool(re.search(rf"\b(?:{selection._UNIT})\b", visible)),
     }
@@ -207,10 +264,11 @@ def names_published_measure(text, label):
     return bool(_OPEN.search(norm(label))) and request.named_subject(title(text), title(label))
 
 
-def _grounds(raw, text, proposal, required):
+def _grounds(raw, text, proposal, required, mentions, *, hypothesis, source_open):
     """Find literal occurrences before projecting their endpoints onto normalized text."""
     result = []
-    offset = 0
+    offset = envelope = 0
+    cited = set()
     for item in proposal.grounds:
         q = item.quote
         hits = enumerate(re.finditer(re.escape(q), raw), 1)
@@ -218,35 +276,61 @@ def _grounds(raw, text, proposal, required):
         if (
             not hit
             or hit.start() < offset
+            or hit.start() < envelope
+            and (item.role == "operation" or hit.end() > envelope)
             or not q.strip()
             or re.search(r"\w$", raw[: hit.start()])
             and re.match(r"\w", q)
             or re.search(r"\w$", q)
             and re.match(r"\w", raw[hit.end() :])
         ):
-            raise Gap("Укажите точные непересекающиеся цитаты в порядке вопроса")
+            raise Gap("Укажите точные цитаты в порядке вопроса")
         offset = hit.end()
-        end = len(norm(raw[:offset]))
+        end = len(norm(raw[: hit.end()]))
         start = end - len(norm(q))
         fragment = text[start:end]
         covered = {r for r in required if r[0] == item.role and start <= r[1] and r[2] <= end}
         if item.role == "operation":
-            if request.operations(fragment) != {proposal.operation} and not (
-                proposal.operation == "sub" and _exchanges_inputs(fragment)
+            # An action can enclose its own date or precision. These still
+            # need their separate grounds and must appear in order.
+            envelope, offset = hit.end(), hit.start()
+            actions = {
+                m.operation
+                for m in mentions
+                if not m.negation and start <= m.start and m.end <= end
+            }
+            if not actions and not (
+                (hypothesis or proposal.operation == "read")
+                and re.search(r"[^\W\d_]", fragment)
+                and not request.NEGATION.search(fragment)
+                and not any(start < m.end and m.start < end for m in mentions)
             ):
                 raise Gap("Цитата не подтверждает операцию")
+            cited.update(actions)
         elif not covered and not (
-            item.role == "open" and proposal.operation == "open" and fragment.strip()
+            item.role == "open"
+            and (source_open or proposal.operation == "open")
+            and fragment.strip()
         ):
             raise Gap("Цитата не подтверждает роль условия целиком")
         required -= covered
-        result.append({"role": item.role, "quote": q, "start": hit.start(), "end": offset})
+        result.append({"role": item.role, "quote": q, "start": hit.start(), "end": hit.end()})
+    if cited and proposal.operation not in cited and proposal.operation != "open":
+        raise Gap("Цитата не подтверждает предложенную операцию")
     if required:
         raise Gap("Пропущены условия вопроса: " + ", ".join(sorted({r[0] for r in required})))
     return result
 
 
-def interpret(text: str, proposal: Interpretation | None, *, partitioned=False, prior=None) -> dict:
+def interpret(
+    text: str,
+    proposal: Interpretation | None,
+    *,
+    partitioned=False,
+    prior=None,
+    slot=None,
+    mentions=None,
+) -> dict:
     """Retain compatible hints for old calls. Never let a proposal erase a requirement."""
     visible = norm(text)
     for title in (question._PAIR, question._SHEET):
@@ -257,6 +341,7 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False, 
     visible = _mask(selection._ROW_TITLE, visible)
     required = set()
     unresolved = []
+    blocked_input = False
     _, limits = periods.split_restrictions(visible)
     for key, prefix in periods._RESTRICTIONS.items():
         role = "forbid" if key == "forbidden_inputs" else "hide"
@@ -270,18 +355,28 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False, 
                 if proposal:
                     raise Gap("Уточните запрет для каждого периода", "ambiguous")
                 unresolved.append("selection")
+                blocked_input |= role == "forbid"
             end = more.end() if more else m.end()
             required.add((role, m.start(), end))
             visible = visible[: m.start()] + " " * (end - m.start()) + visible[end:]
+    if re.search(periods._RESTRICTIONS["forbidden_inputs"], visible):
+        blocked_input = True
+        unresolved.append("selection")
 
     swap = _exchanges_inputs(norm(text))
-    try:
-        ops = {"sub"} if swap else _requested_operations(visible)
-    except Gap:
-        if proposal:
-            raise
-        ops = set()
-        unresolved.append("operation")
+    if swap:
+        markers = [m for p in (_LEFT, _RIGHT, _INPUTS, _EXCHANGE) for m in p.finditer(norm(text))]
+        mentions = [Mention("sub", min(m.start() for m in markers), max(m.end() for m in markers))]
+    elif mentions is None:
+        try:
+            mentions = _operation_mentions(visible)
+        except Gap:
+            if proposal:
+                raise
+            mentions = []
+            unresolved.append("operation")
+    ops = {m.operation for m in mentions if not m.negation}
+    criteria = _open_criteria(visible, mentions)
     unknown = [
         m
         for m in _OPEN.finditer(_mask(request._TIE_CONDITION, visible))
@@ -297,16 +392,18 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False, 
     )
     if not measure:
         required.update(("open", *m.span()) for m in unknown)
-    # signed_operations has already separated a rejected proposal from
+    # signed_mentions has already separated a rejected proposal from
     # a positive replacement. An unresolved negation cannot inherit one.
     if prior and not ops and request.NEGATION.search(visible):
         raise Gap("Уточните, какие условия сохранить", "ambiguous")
-    if prior and not (ops or unresolved or unknown or request._DISPLAY.search(visible)):
+    if prior and not (ops or unresolved or unknown or criteria or request._DISPLAY.search(visible)):
         previous = prior.get("operation")
         if previous in {"min", "max"}:
             ops.add(previous)
         elif previous:
             raise Gap("Уточните операцию и входы нового показателя", "ambiguous")
+    source_open = slot in SOURCE_SLOTS | {"sheet", "row", "period"}
+    hypothesis = False
     if proposal:
         op = proposal.operation
         if (
@@ -314,18 +411,40 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False, 
             and (ops or unknown and not measure)
             or op == "open"
             and ops
-            and not unknown
+            and not (unknown or criteria or source_open)
         ):
             raise Gap("Сохраните запрошенную операцию")
-        if op not in {"read", "open"} and ops != {op}:
-            raise Gap("Операция не соответствует вопросу")
-    if (unknown and not measure) or (proposal and proposal.operation == "open"):
+        if op not in {"read", "open"} and op not in ops:
+            # A proposal with no independent support may guide discovery.
+            # It is not added to the set of executable operations.
+            if (
+                ops
+                or unknown
+                or request.NEGATION.search(visible)
+                or not criteria
+                and (
+                    request._DISPLAY.search(visible)
+                    or not any(g.role == "operation" for g in proposal.grounds)
+                )
+            ):
+                raise Gap("Операция не соответствует вопросу")
+            hypothesis = True
+    if (
+        (unknown and not measure)
+        or criteria
+        or hypothesis
+        or proposal
+        and proposal.operation == "open"
+        and not (
+            source_open and (ops or _QUESTION.search(visible) or request._DISPLAY.search(visible))
+        )
+    ):
         unresolved.append("operation")
     operands = []
     binary = ops & _BINARY
     if len(binary) == 1 and not swap:
         try:
-            operands = request.operand_periods(visible, next(iter(binary)))
+            operands = request.operand_periods(visible, next(iter(binary)), explicit=True)
         except Gap:
             if proposal:
                 raise
@@ -401,15 +520,28 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False, 
             mode = "new_periods"
         change.update(window_change=mode, named_measure=bool(_CARRY.search(visible)))
     return {
-        **_execution_fields(text, visible, required, conditions, count, horizon),
+        **_execution_fields(text, visible, required, conditions, count, horizon, mentions),
         "titles": titles,
         "measure_pending": measure,
         "operations": sorted(ops),
+        "operation_evidence": [m._asdict() for m in mentions],
+        **({"open_criteria": criteria} if criteria else {}),
+        **({"blocked_input": True} if blocked_input else {}),
         **({"swap": True} if swap else {}),
         **change,
         "operands": operands,
         "conditions": conditions,
-        "grounds": _grounds(text, visible, proposal, required) if proposal else [],
+        "grounds": _grounds(
+            text,
+            visible,
+            proposal,
+            required,
+            mentions,
+            hypothesis=hypothesis,
+            source_open=source_open,
+        )
+        if proposal
+        else [],
         "forbidden_inputs": limits.get("forbidden_inputs", []),
         "excluded_outputs": limits.get("excluded_outputs", []),
         "precision": precision,
@@ -419,9 +551,41 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False, 
     }
 
 
-def check_partition(question: str, requirements: list[dict]) -> None:
-    """A part boundary must not change a mention's role or detach a filter."""
+def partition_operations(question, parts):
+    """Project whole-question offsets. Splitting must not flip or detach an action."""
     whole = interpret(question, None, partitioned=True)
+    text = norm(question)
+    mentions = [Mention(**item) for item in whole["operation_evidence"]]
+    result = []
+    offset = 0
+    for part in parts:
+        fragment = norm(part["quote"])
+        start = text.find(fragment, offset)
+        if start < 0:
+            raise Gap("task_quotes_do_not_cover_question")
+        offset = start + len(fragment)
+        local = []
+        for m in mentions:
+            if not start <= m.start < offset:
+                continue
+            sign = m.negation
+            if m.end > offset or sign and not (start <= sign[0] and sign[1] <= offset):
+                raise Gap("Сохраните действие и его отрицание в одной части", "ambiguous")
+            local.append(
+                Mention(
+                    m.operation,
+                    m.start - start,
+                    m.end - start,
+                    (sign[0] - start, sign[1] - start) if sign else None,
+                )
+            )
+        result.append(local)
+    return whole, result
+
+
+def check_partition(question: str, requirements: list[dict], *, whole=None) -> None:
+    """A part boundary must not change a mention's role or detach a filter."""
+    whole = whole or interpret(question, None, partitioned=True)
 
     def joined(key):
         return [value for req in requirements for value in req[key]]
@@ -434,6 +598,10 @@ def check_partition(question: str, requirements: list[dict]) -> None:
     if (
         edits(whole["conditions"]) != edits(joined("conditions"))
         or set(whole["operations"]) != set(joined("operations"))
+        or [(m["operation"], bool(m["negation"])) for m in whole["operation_evidence"]]
+        != [(m["operation"], bool(m["negation"])) for m in joined("operation_evidence")]
+        or len(whole.get("open_criteria", []))
+        > sum(len(r.get("open_criteria", [])) for r in requirements)
         or set(whole["unresolved"]) - set(joined("unresolved"))
         or any(whole[k] != joined(k) for k in ("forbidden_inputs", "excluded_outputs"))
         or any(
