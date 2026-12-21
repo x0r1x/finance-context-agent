@@ -152,6 +152,10 @@ def admit(ctx, action):
     edit = getattr(action, "edit", None)
     if isinstance(edit, PeriodEdit):
         return revise_period(ctx, action, edit)
+    if getattr(ctx, "task", {}).get("unmatched_subject") and isinstance(
+        action, (Read, ReadTable, ScopedCompute)
+    ):
+        raise Gap("Уточните полную подпись нового показателя", "missing")
     if isinstance(action, Interpreted) and needs_part_edit(ctx):
         raise Gap("Укажите изменяемую часть и её версию в edit", "ambiguous")
     task = accept_task(

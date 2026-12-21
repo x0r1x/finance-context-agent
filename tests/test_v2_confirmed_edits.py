@@ -431,13 +431,17 @@ async def test_new_measure_does_not_grant_access_to_a_prohibited_point(wire, ope
         "same_report",
         "same_currency",
         "same_years",
+        "implicit_years",
+        "implicit_currency",
+        "implicit_report",
     ],
 )
 async def test_changing_periods_does_not_release_the_source(wire, change):
     english = wire == "json"
     parser, saver = LongerForecast(english), MemorySaver()
-    same = change.startswith("same_")
-    change = change.removeprefix("same_")
+    implicit = change.startswith("implicit_")
+    same = change.startswith("same_") or implicit
+    change = change.removeprefix("same_").removeprefix("implicit_")
     label = parser.profit if same else "EBITDA"
     for item in parser.rows + parser.obs:
         if item["label"] == "EBITDA" and change == "sheet":
@@ -470,6 +474,12 @@ async def test_changing_periods_does_not_release_the_source(wire, change):
 
     if same:
         q = q.replace("EBITDA", "operating profit" if english else "операционной прибыли")
+    if implicit:
+        q = (
+            "And the minimum for 2034–2035 under the same report?"
+            if english
+            else "А минимум за 2034–2035 годы по тому же отчёту?"
+        )
 
     def reduce(messages):
         body = previous(messages).get("data", {}).get("rows", [])

@@ -89,6 +89,8 @@ async def start(wire):
         "other_ordinal",
         "implicit_both",
         "standalone",
+        "question",
+        "fresh",
     ],
 )
 async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, variant):
@@ -113,6 +115,12 @@ async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, 
         )
     if variant == "standalone":
         question = "Show profit for 2026." if wire == "json" else "Покажи прибыль за 2026 год."
+    if variant in {"fresh", "question"}:
+        question = (
+            "What is the profit for 2026?" if wire == "json" else "Какая прибыль за 2026 год?"
+        )
+        if variant == "fresh":
+            question = ("New question. " if wire == "json" else "Новый вопрос. ") + question
     if variant == "qualifier":
         question = (
             "Profit for 2026 excluding subsidies."
@@ -139,7 +147,7 @@ async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, 
             edit["revision"] = "req_" + "f" * 24
         requested = "2025" if variant == "old_year" else "2026"
         args = dict(rows=[rows[1]], periods=[requested], edit=edit)
-        if variant in {"omitted", "implicit_both", "standalone"}:
+        if variant in {"omitted", "implicit_both", "standalone", "fresh", "question"}:
             args = dict(rows=[dict(sheet="Баланс", label=rows[1]["label"])], periods=[requested])
         return action(wire, "read_table", args, "reread")
 
@@ -160,7 +168,7 @@ async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, 
 
     model = Gateway([revise, submit, finish(wire, []), finish(wire, [])])
     result = await send(application(parser, model, saver, wire), question, "correction")
-    if variant == "standalone":
+    if variant in {"standalone", "question", "fresh"}:
         assert result["satisfactory"] and len(result["citations"]) == 1
         assert result["citations"][0]["cell"] == parser.cells["2026"][0] + "87"
         return

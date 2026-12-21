@@ -492,3 +492,16 @@ async def test_a_second_request_in_a_choice_cannot_cancel_the_open_one(wire, eng
         question(result)
         assert state(saver)["task"]["open"]["options"] == [parser.first, parser.second]
         assert not model.history
+
+
+async def test_unknown_new_measure_has_no_permission_to_read_an_old_choice(wire, english):
+    parser, saver = Locations(english), MemorySaver()
+    await pause(parser, saver, wire, english=english)
+    text = "What is total debt?" if english else "Каков общий долг?"
+    args = dict(rows=[dict(sheet=parser.second, label=parser.title)], periods=["2043"])
+    model = Gateway([action(wire, "read_table", args, "read"), report_gap(wire, text)])
+    result = await send(application(parser, model, saver, wire), text, "absent")
+    assert not result["satisfactory"] and not result["citations"]
+    assert not parser.lookups
+    assert json.loads(model.history[0][1]["content"])["pending_subjects"] == []
+    assert previous(model.history[1])["status"] == "missing"

@@ -121,7 +121,7 @@ def needs_part_edit(ctx):
     prior = _previous(ctx)
     if not prior:
         return True
-    title = standalone_title(ctx.question)
+    title = _canonical(standalone_title(ctx.question) or "")
     named = {
         _number(f): c["label"]
         for f in prior["proofs"]

@@ -535,8 +535,9 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
         and (change or inherited_window_source(memory, question, requirement))
     ):
         raise Gap("Подтвердите смену листа для нового показателя", "ambiguous")
-    if change:
-        # Explicit years replace the calendar, not the source restrictions.
+    if not standalone and proposed != data["scopes"][base]:
+        # A dependent request may replace the calendar without naming the row.
+        # Compare the evidence regardless of whether the model proposed an edit.
         previous = _source_dimensions(data, data["scopes"][base])
         if len(previous) != 1 or _source_dimensions(data, proposed) != previous:
             raise Gap("Уточните сценарий, отчёт, периметр и валюту нового ряда", "ambiguous")

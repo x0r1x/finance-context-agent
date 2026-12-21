@@ -7,8 +7,8 @@ import re
 from .interpretation import interpret
 from .tools.data_contract import Gap, make_ref, norm
 from .tools.question_scope import _PERIOD, _SHEET, _TITLE, names_sheet, scoped_text, sheet_pair
-from .tools.scope_request import _DISPLAY, _canonical, named_subject
-from .tools.selection import SOURCE_SLOTS, source_choice
+from .tools.scope_request import _DISPLAY, _OP, NEGATION, _canonical, _concepts, named_subject
+from .tools.selection import _QUESTION, SOURCE_SLOTS, source_choice
 
 BOUND_SLOTS = SOURCE_SLOTS | {"sheet", "row", "period"}
 
@@ -192,7 +192,11 @@ def standalone_title(question):
     )
     if fresh:
         answer = answer[fresh.end() :]
-    command = _DISPLAY.match(answer)
+    command = (
+        _DISPLAY.match(answer)
+        or _QUESTION.match(answer)
+        or re.match(r"(?:как(?:ая|ое|ой|ие)|найди(?:те)?|find)\b", answer)
+    )
     if not command:
         return None
     label = re.sub(
@@ -200,8 +204,13 @@ def standalone_title(question):
         "",
         answer[command.end() :].strip(),
     )
+    label = re.sub(r"^(?:(?:только|only) )?(?:the )?", "", label)
+    for op in _OP.values():
+        if marker := op.match(label):
+            label = label[marker.end() :].strip()
+            break
     quoted = re.fullmatch(_TITLE, label)
-    return _canonical(quoted[1] if quoted else label)
+    return quoted[1] if quoted else label
 
 
 def new_subject(task, rows):
@@ -209,11 +218,24 @@ def new_subject(task, rows):
     title = standalone_title(task["question"])
     if not title:
         return task
-    candidates = {r["label"] for r in rows if _canonical(norm(r["label"])) == title}
-    if candidates and not any(
-        named_subject(part["quote"], name) for name in candidates for part in task["parts"]
+    candidates = {r["label"] for r in rows if _canonical(norm(r["label"])) == _canonical(title)}
+    fresh = {"turn": task["turn"], "job": task["job"], "question": task["question"], "reads": []}
+    if candidates:
+        if any(named_subject(p["quote"], name) for name in candidates for p in task["parts"]):
+            return task
+        return fresh
+    # An independent question can name a measure the catalogue does not contain.
+    # Discard stale suggestions, but do not turn a missing title into a binding.
+    prior = _concepts(" ".join(norm(p["quote"]) for p in task["parts"]))
+    named = _concepts(title)
+    if (
+        _QUESTION.match(norm(task["question"]))
+        and len(named) == 1
+        and named.isdisjoint(prior)
+        and re.fullmatch(r"[^\W\d_]+(?:[ -][^\W\d_]+)*", title)
+        and not NEGATION.search(title)
     ):
-        return {"turn": task["turn"], "job": task["job"], "question": task["question"], "reads": []}
+        return {**fresh, "unmatched_subject": True}
     return task
 
 
