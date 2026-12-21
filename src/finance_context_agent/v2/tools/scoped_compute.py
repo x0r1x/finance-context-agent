@@ -26,6 +26,7 @@ from .scope_request import (
     requests_matches,
 )
 from .scope_select import annual_key, interval, parameters, select, selection_subject
+from .selection import matches_subject
 
 _PRECISION = 320
 _LABEL = {"min": "Минимум", "max": "Максимум", "sub": "Разность", "pct_change": "Изменение"}
@@ -117,9 +118,7 @@ def _task_fragment(task, question, series, op):
     candidates = {
         i: goal["quote"]
         for i, goal in enumerate(goals, 1)
-        if all(
-            not goal.get(k) or norm(goal[k]) == norm(coverage.get(k)) for k in ("label", "sheet")
-        )
+        if matches_subject(goal, coverage, scoped=True)
     }
     requested = {i for i, g in enumerate(goals, 1) if op in operations(g["quote"])}
     if requested or operations(question):

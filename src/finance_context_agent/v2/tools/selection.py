@@ -7,6 +7,7 @@ import re
 from .data_contract import Gap, norm, phase_and_scenario
 from .period_scope import requested_basis, split_restrictions, verified_bases
 from .question_scope import (
+    _TITLE,
     guard_observation,
     names_sheet,
     qualifier_conflict,
@@ -16,8 +17,11 @@ from .question_scope import (
 )
 from .row_search import requested_perimeters
 from .scope_request import (
+    _CONCEPT,
+    _canonical,
     annual_values,
     horizon_description,
+    named_subject,
     requests_horizon,
     undated_annual_series,
 )
@@ -69,10 +73,29 @@ def calendar_obligation(part, previous=None):
     return part
 
 
+def matches_subject(part, row, *, scoped=False):
+    """In scope, allow a known synonym of the full measure named by the analyst."""
+    if part.get("sheet") and norm(part["sheet"]) != norm(row.get("sheet")):
+        return False
+    wanted = norm(part.get("label"))
+    actual = norm(row.get("label"))
+    return (
+        not wanted
+        or wanted == actual
+        or scoped
+        and _CONCEPT.search(wanted) is not None
+        and _canonical(wanted) == _canonical(actual)
+        and named_subject(part["quote"], wanted)
+    )
+
+
 def normalized_subject(part, previous=None):
     """Keep the quoted constraints authoritative across lookup, read and compute in scope."""
     part = dict(part)
     question = part["quote"]
+    if previous and previous.get("label") and matches_subject(previous, part, scoped=True):
+        # A repeated task can echo a published alias. Keep the original constraint.
+        part["label"] = previous["label"]
     if norm(part.get("sheet")) in sheet_pair(question):
         # A single optional planner hint cannot represent both requested titles.
         part.pop("sheet")
@@ -111,6 +134,32 @@ def _mentioned(text, title):
     )
 
 
+_SECTION = re.compile(rf"\b(?:раздел[ае]?|section)\s+(?:{_TITLE})?|{_TITLE}\s+section\b")
+
+
+def _section_matches(text, row, catalog):
+    """A unique label does not override an explicitly named section."""
+    for hit in _SECTION.finditer(text):
+        if re.search(
+            r"\b(?:не|без|кроме|исключ\w*|not|without|except|exclud\w*)\s+"
+            r"(?:(?:из|в|from|in) (?:the )?)?$",
+            text[: hit.start()],
+        ):
+            return False
+        title = hit[1] or hit[2]
+        if not title:
+            tail = text[hit.end() :]
+            names = {norm(p) for r in catalog or () for p in r.get("label_path") or ()}
+            title = max(
+                (p for p in names if tail.startswith(p) and re.match(r"(?![\w-])", tail[len(p) :])),
+                key=len,
+                default=None,
+            )
+        if not title or title not in map(norm, row.get("label_path") or ()):
+            return False
+    return True
+
+
 def resolve_reply(task, question, row, catalog):
     """Resolve an answer against known titles. An imperative alone cannot reset scope."""
     if not task.get("parent"):
@@ -130,12 +179,31 @@ def resolve_reply(task, question, row, catalog):
     return task
 
 
-def check_subject(part, row, catalog, structured=False, sheets=()):
+def check_subject(part, row, catalog, structured=False, sheets=(), *, scoped=False):
     text = scoped_text(part["quote"], {"sheet": row["sheet"]}, catalog, sheets)
     if text is None:
         raise Gap("Выбран другой лист", "missing")
+    if scoped and not _section_matches(text, row, catalog):
+        raise Gap("Раздел источника не подтверждён", "missing")
     if qualifier_conflict(text, row.get("label")):
         raise Gap("Подпись противоречит условию вопроса", "missing")
+    if scoped and _CONCEPT.search(label := norm(row.get("label"))):
+        title = _canonical(label)
+        # "Sales excluding tax" cannot turn into just "Revenue". Neither a
+        # query nor an alternative can pick between two synonymous titles.
+        if qualifier_conflict(_canonical(text), title):
+            raise Gap("Подпись противоречит условию вопроса", "missing")
+        if not _mentioned(text, label) and any(
+            r.get("kind") != "abstract"
+            and not r.get("hidden")
+            and r.get("disposition") != "excluded"
+            and norm(r.get("label")) != label
+            and _canonical(norm(r.get("label"))) == title
+            and _section_matches(text, r, catalog)
+            and scoped_text(part["quote"], {"sheet": r.get("sheet")}, catalog, sheets) is not None
+            for r in catalog or ()
+        ):
+            raise Gap("Несколько подходящих подписей. Уточните источник", "ambiguous")
     if (
         structured
         and row.get("uniqueness", {}).get("book") is False

@@ -1,9 +1,9 @@
 """Check the inputs of one result, independently of other facts in the answer."""
 
-from .data_contract import make_ref, norm
+from .data_contract import Gap, make_ref, norm, phase_and_scenario
 from .period_scope import matches_period
 from .question_scope import waived_keys
-from .selection import matches_dimensions
+from .selection import matches_dimensions, matches_subject
 
 
 def source_ref(source):
@@ -66,6 +66,61 @@ def _complete_bindings(scope, scopes):
     }
 
 
+def same_source(a, b):
+    """Actual and forecast may share a timeline, different scenarios may not."""
+    return (
+        all(
+            a.get(k) == b.get(k)
+            for k in (
+                "job_id", "snapshot", "sheet", "row_key", "label", "label_path",
+                "report", "perimeter", "unit", "scale_factor",
+            )
+        )
+        and a["timeline"].get("axis_id") == b["timeline"].get("axis_id")
+        and phase_and_scenario(a)[1] == phase_and_scenario(b)[1]
+    )
+
+
+def complete_page(task, store, coverage, observed, window, requested):
+    """Only supplement unread keys of this window with certified same-turn points."""
+    if not coverage["bound"] or not coverage["dimensions"].get("axis_id"):
+        return coverage
+    peers = [
+        r for r in task.get("reads", [])
+        if all(r.get(k) == coverage[k] for k in ("forbidden_inputs", "excluded_outputs"))
+    ]
+    # A failed attempt on this page must stay a gap. Only supplement keys
+    # outside the actual request, including years in a stated interval.
+    unread = [p for p in window if p not in coverage["bound"] and p not in requested]
+    merged = _complete_bindings({**coverage, "unavailable": unread}, peers)
+    additions = merged["bound"].keys() - coverage["bound"].keys()
+    if not additions:
+        return coverage
+    current = []
+    saved = {}
+    for key, ref in merged["bound"].items():
+        item = store["obs"].get(ref)
+        if not item or item.get("turn") != task.get("turn") or not item.get("usable"):
+            return coverage
+        c = item["citation"]
+        if key not in additions:
+            current.append(c)
+            continue
+        if source_ref(c) != ref or not _same_series(coverage, c) or not matches_period(key, c):
+            return coverage
+        if any(matches_period(p, c) for p in requested):
+            return coverage
+        saved[key] = {**c, "source": {"sheet": c["sheet"], "cell": c["cell"]}}
+    if any(not same_source(current[0], c) for c in [*current, *saved.values()]):
+        raise Gap("Несовместимые источники или единицы страниц ряда", "ambiguous")
+    observed.update(saved)
+    return {
+        **coverage,
+        "bound": merged["bound"],
+        "unavailable": [p for p in coverage["unavailable"] if p not in additions],
+    }
+
+
 def obligations(task, parts, operands, sources):
     """A narrower retry cannot erase an earlier read of the same subject."""
     reads = [*task.get("prior_reads", []), *task.get("reads", [])]
@@ -88,7 +143,7 @@ def obligations(task, parts, operands, sources):
             continue
         goal = goals[i - 1]
         for c in sources:
-            if any(goal.get(k) and norm(goal[k]) != norm(c[k]) for k in ("sheet", "label")):
+            if not matches_subject(goal, c, scoped=task.get("scoped")):
                 continue
             if any(r["part"] == i and _same_series(r, c) for r in scopes):
                 continue

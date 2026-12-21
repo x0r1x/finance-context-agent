@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from .tools.coverage import missing_keys, obligations, source_ref
+from .tools.coverage import missing_keys, obligations, same_source, source_ref
 from .tools.data_contract import Gap, Subject, norm
 from .tools.period_scope import matches_period, split_restrictions
 from .tools.question_scope import guard_observation, names_sheet, sheet_pair, without_titles
 from .tools.scope_request import (
     check_distinct_requests,
+    named_subject,
     operations,
     ordered_roles,
     requests_matches,
@@ -19,6 +20,7 @@ from .tools.selection import (
     check_subject,
     local_question,
     matches_dimensions,
+    matches_subject,
     normalized_subject,
 )
 
@@ -102,6 +104,22 @@ def accept_task(task: dict, proposed: list[Subject] | None, question: str, *, sc
                         f"{field}: нужен явный запрет в цитате. Для отбора используйте select."
                     )
     if task.get("parts") and parts != task["parts"]:
+        # A newly proposed label can displace an ungrounded guess only when
+        # the original words independently name it. No other field can change.
+        if (
+            scoped
+            and not task.get("parent")
+            and len(task["parts"]) == len(parts)
+            and all(
+                old == new
+                or new.get("label")
+                and named_subject(old["quote"], new["label"])
+                and not named_subject(old["quote"], old.get("label"))
+                and new == {**old, "label": new["label"]}
+                for old, new in zip(task["parts"], parts, strict=True)
+            )
+        ):
+            return {**task, "parts": parts}
         if not task.get("parent") or task.get("reads") or len(task["parts"]) != len(parts):
             raise Gap("task_changed_during_turn")
         for old, part in zip(task["parts"], parts, strict=True):
@@ -113,7 +131,7 @@ def accept_task(task: dict, proposed: list[Subject] | None, question: str, *, sc
     return {**task, "parts": parts, "parent": task.get("parent") if resume else None}
 
 
-def subject_for(task, args, row, question, catalog) -> tuple[int, dict]:
+def subject_for(task, args, row, question, catalog, *, scoped=False) -> tuple[int, dict]:
     parts = task.get("parts") or [{"quote": question}]
     if args.part is None and len(parts) > 1:
         raise Gap("Для строки нужен номер части поручения")
@@ -123,9 +141,8 @@ def subject_for(task, args, row, question, catalog) -> tuple[int, dict]:
     part = dict(parts[index - 1])
     if not task.get("parts"):
         part["quote"] = local_question(question, row, catalog)
-    for key in ("sheet", "label"):
-        if part.get(key) and norm(part[key]) != norm(row.get(key)):
-            raise Gap("Источник не соответствует предмету поручения")
+    if not matches_subject(part, row, scoped=scoped):
+        raise Gap("Источник не соответствует предмету поручения")
     if task.get("parent") and task.get("parts"):
         answer = f"на листе «{task['sheet_answer']}»" if task.get("sheet_answer") else question
         part["quote"] = part["quote"].rstrip(".!? ") + " " + answer
@@ -145,10 +162,10 @@ def restricted(periods: list, source: dict) -> bool:
     return any(matches_period(p, source) for p in periods)
 
 
-def _subjects(task, question, source, catalog=()):
+def _subjects(task, question, source, catalog=(), *, scoped=False):
     parts = task.get("parts") or [{"quote": local_question(question, source, catalog)}]
     for index, part in enumerate(parts, 1):
-        if any(part.get(k) and norm(part[k]) != norm(source.get(k)) for k in ("sheet", "label")):
+        if not matches_subject(part, source, scoped=scoped):
             continue
         if task.get("parent"):
             reply = question
@@ -169,7 +186,7 @@ def _matches_input(source, part, catalog, sheets, scoped):
     # A mismatch rules out this part only, not an independent second part.
     try:
         subject = {**part, "quote": selection_subject(part["quote"])} if scoped else part
-        check_subject(subject, source, catalog, sheets=sheets)
+        check_subject(subject, source, catalog, sheets=sheets, scoped=scoped)
     except Gap:
         return False
     question = selection_source(part["quote"]) if scoped else part["quote"]
@@ -191,7 +208,7 @@ def check_inputs(task, question, refs, store, catalog, sheets, comparator, *, sc
                 # the exact left and right phrases, including the threshold address.
                 matches = {
                     index
-                    for index, part in _subjects(task, question, source, catalog)
+                    for index, part in _subjects(task, question, source, catalog, scoped=scoped)
                     if not restricted(part.get("forbidden_inputs", []), source)
                     and (
                         comparator
@@ -254,11 +271,35 @@ def _supporting_inputs(task, item, facts):
     return support
 
 
+def _check_sources(task, parts, facts):
+    """A previous calculation or page cannot stand in for the corrected subject."""
+    goals = task.get("parts") or [{"quote": task.get("question", "")}]
+    seen = {}
+    for answer in parts.parts:
+        for ref in answer.refs:
+            fact = facts[ref]
+            for index in fact.get("parts") or [fact.get("part")]:
+                if not index or index > len(goals):
+                    continue
+                goal = goals[index - 1]
+                pair = sheet_pair(goal["quote"])
+                for c in fact.get("citations", []):
+                    if not c.get("period_id"):
+                        continue
+                    if not matches_subject(goal, c, scoped=True):
+                        raise ValueError("source_no_longer_matches_task")
+                    key = index, c["sheet"] if pair else None
+                    if not same_source(seen.setdefault(key, c), c):
+                        raise ValueError("incompatible_series_sources")
+
+
 def check_answer(task, parts, facts) -> dict:
     """Bind each answer to its own question fragment and the actual selected inputs."""
     goals = task.get("parts") or []
     checked = dict(facts)
     independent = set()
+    if task.get("scoped"):
+        _check_sources(task, parts, facts)
     # A planner cannot erase an obligation by splitting only the final quotes.
     if len(parts.parts) > 1 and not any(item.missing for item in parts.parts):
         original = task.get("question") or " ".join(item.quote for item in parts.parts)
@@ -334,7 +375,9 @@ def check_answer(task, parts, facts) -> dict:
                         continue
                     eligible = [
                         part
-                        for i, part in _subjects(task, task.get("question", ""), source)
+                        for i, part in _subjects(
+                            task, task.get("question", ""), source, scoped=task.get("scoped")
+                        )
                         if (not indices or i in indices)
                         and (
                             task.get("parent")
@@ -377,6 +420,21 @@ def check_answer(task, parts, facts) -> dict:
                     dict.fromkeys(k for scope in scopes for k in missing_keys(scope, sources))
                 )
                 checked[ref] = {**fact, "partial": bool(missing), "missing_keys": missing}
+                # Pin one complete selection after displaying several pages.
+                # Preserve every original citation and its user-visible text.
+                if task.get("scoped") and not missing:
+                    for page in direct:
+                        complete = page.get("coverage") or {}
+                        if (
+                            page.get("part") == n
+                            and page.get("refs")
+                            and not complete.get("unavailable")
+                            and page.get("display_periods") == fact.get("display_periods")
+                            and complete.get("bound", {}).items()
+                            > fact["coverage"]["bound"].items()
+                        ):
+                            checked[ref].update(refs=page["refs"], coverage=complete)
+                            break
             if not goals:
                 continue
             if not n or n > len(goals):
