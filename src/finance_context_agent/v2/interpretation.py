@@ -171,3 +171,39 @@ def interpret(text: str, proposal: Interpretation | None) -> dict:
         "horizon": horizon,
         "unresolved": sorted(set(unresolved)),
     }
+
+
+def check_partition(question: str, requirements: list[dict]) -> None:
+    """A part boundary must not change a mention's role or detach a filter."""
+    whole = interpret(question, None)
+
+    def joined(key):
+        return [value for req in requirements for value in req[key]]
+
+    def edits(conditions):
+        # A phase of a horizon is local to its part. Several independent
+        # horizons need not have one shared phase in the unsplit request.
+        return [c for c in conditions if "quote" in c or c["action"] == "exclude"]
+
+    if (
+        edits(whole["conditions"]) != edits(joined("conditions"))
+        or set(whole["operations"]) != set(joined("operations"))
+        or "operation" in whole["unresolved"]
+        and "operation" not in joined("unresolved")
+        or any(whole[k] != joined(k) for k in ("forbidden_inputs", "excluded_outputs"))
+        or any(
+            whole[k] is not None and not any(r[k] == whole[k] for r in requirements)
+            for k in ("year_count", "precision")
+        )
+        or whole["operands"]
+        and not any(r["operands"] == whole["operands"] for r in requirements)
+        or whole["horizon"]
+        and not any(r["horizon"] for r in requirements)
+        or any(
+            not r["operations"]
+            and any(c["action"] == "exclude" for c in r["conditions"])
+            and not request._DISPLAY.search(norm(r["quote"]))
+            for r in requirements
+        )
+    ):
+        raise Gap("Сохраните действие и его условия в одной части поручения", "ambiguous")

@@ -3,7 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
-from finance_context_agent.v2.interpretation import Interpretation, interpret
+from finance_context_agent.v2.interpretation import Interpretation, check_partition, interpret
 from finance_context_agent.v2.tools.data_contract import Gap
 from finance_context_agent.v2.tools.scope_select import parameters
 
@@ -204,6 +204,44 @@ def test_binary_operands_retain_direction_independent_of_calendar_order():
     assert interpret(question, plan)["operands"] == ["2028", "2031"]
     with pytest.raises(Gap):
         interpret(question, proposal("sub", ("keep", "2028"), ("keep", "2031")))
+
+
+def partition(*quotes):
+    parts = [{"quote": q, **interpret(q, None)} for q in quotes]
+    check_partition(" ".join(quotes), parts)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("Исключи", "2025 год. Где минимум?"),
+        ("Исключи 2025 год.", "Где минимум?"),
+        ("Find the minimum. Leave", "2029 out."),
+        ("Покажи за 2030 –", "2034."),
+        ("Не используй", "2027. Дай максимум."),
+        ("Do not", "show 2045."),
+        ("Нужен не", "минимум, а максимум."),
+        ("Subtract 2027", "from 2024."),
+        ("Покажи выручку за пять", "лет."),
+        ("Round to two", "decimal places."),
+    ],
+)
+def test_partition_cannot_detach_a_condition(first, second):
+    with pytest.raises(Gap):
+        partition(first, second)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("Максимум за все фактические годы.", "Минимум за все прогнозные годы."),
+        ("Покажи выручку за 2027.", "Покажи прибыль за 2027."),
+        ("Минимум без 2028.", "Максимум за 2028."),
+        ("Find the lowest EBITDA over all years.", "If tied, list all years."),
+    ],
+)
+def test_partition_preserves_independent_parts(first, second):
+    partition(first, second)
 
 
 @pytest.mark.parametrize(
