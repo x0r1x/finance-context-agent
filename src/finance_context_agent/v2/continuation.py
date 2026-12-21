@@ -195,7 +195,10 @@ def _project(data, ref, question, requirement=None):
 def _save(memory, scope, question, requirement=None):
     """Persist a reversible selection; this does not create a calculation or evidence."""
     data = memory["data_v2"]
-    ref = make_ref("s", *data["identity"][3:5], scope)
+    # Both computed and projected scopes receive their binding after the
+    # handle is issued. Reuse that handle and its original selection proof.
+    key = {k: v for k, v in scope.items() if k != "binding"}
+    ref = make_ref("s", *data["identity"][3:5], key)
     if ref not in data["scopes"]:
         # A projected edit may have no calculation record of its own.
         scope = {**scope, "instruction": question}
