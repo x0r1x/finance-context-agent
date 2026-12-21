@@ -438,7 +438,9 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         if deferred and not recovery_query_matches(deferred, name, args):
             return resume_ask(deferred)
         try:
-            ctx.task = accept_task(ctx.task, getattr(args, "task", None), ctx.question)
+            ctx.task = accept_task(
+                ctx.task, getattr(args, "task", None), ctx.question, scoped=mode(s) == "scope"
+            )
         except ValueError as exc:
             return invalid(str(exc))
         if name == "finish":

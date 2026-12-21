@@ -5,10 +5,10 @@ from __future__ import annotations
 from .tools.coverage import missing_keys, obligations, source_ref
 from .tools.data_contract import Gap, Subject, norm
 from .tools.period_scope import matches_period, split_restrictions
-from .tools.question_scope import guard_observation, names_sheet, without_titles
+from .tools.question_scope import guard_observation, names_sheet, sheet_pair, without_titles
 from .tools.scope_request import operations, ordered_roles, requests_series
 from .tools.scope_select import selection_source, selection_subject
-from .tools.selection import check_subject, local_question, matches_dimensions
+from .tools.selection import check_subject, local_question, matches_dimensions, normalized_subject
 
 
 def initial_task(state, job: str) -> dict:
@@ -37,16 +37,21 @@ def initial_task(state, job: str) -> dict:
     return {"turn": state["turn_id"], "job": job, "question": state["question"], "reads": []}
 
 
-def accept_task(task: dict, proposed: list[Subject] | None, question: str) -> dict:
+def accept_task(task: dict, proposed: list[Subject] | None, question: str, *, scoped=False) -> dict:
     if not proposed:
         return task
     if task.get("reads") and not task.get("parts"):
         raise Gap("task_already_started")
     parts = [p.model_dump(exclude_none=True, exclude_defaults=True) for p in proposed]
-    if "".join(p.quote for p in proposed).strip() != question.strip():
+    resume = scoped and task.get("parent") and task.get("slot") == "sheet"
+    if "".join(p.quote for p in proposed).strip() != question.strip() and not (
+        resume and [p["quote"] for p in parts] == [p["quote"] for p in task["parts"]]
+    ):
         # Quotes may omit blanks at a part boundary, never words or punctuation.
         if " ".join(" ".join(p.quote for p in proposed).split()) != " ".join(question.split()):
             raise Gap("task_quotes_do_not_cover_question")
+    if scoped:
+        parts = [normalized_subject(p) for p in parts]
     if task.get("parts") and parts != task["parts"]:
         if not task.get("parent") or task.get("reads") or len(task["parts"]) != len(parts):
             raise Gap("task_changed_during_turn")
@@ -56,7 +61,7 @@ def accept_task(task: dict, proposed: list[Subject] | None, question: str) -> di
                     raise Gap("clarification_changed_existing_constraint")
                 part[field] = value
         return {**task, "parts": parts}
-    return {**task, "parts": parts, "parent": None}
+    return {**task, "parts": parts, "parent": task.get("parent") if resume else None}
 
 
 def subject_for(task, args, row, question, catalog) -> tuple[int, dict]:
@@ -191,6 +196,10 @@ def check_answer(task, parts, facts) -> dict:
     for item in parts.parts:
         support = _supporting_inputs(task, item, facts)
         direct = [facts[r] for r in item.refs if facts[r].get("direct_read")]
+        pair = sheet_pair(item.quote) if task.get("scoped") else ()
+        if pair and not item.missing:
+            if {norm(c["sheet"]) for f in direct for c in f["citations"]} != set(pair):
+                raise ValueError("missing_sheet")
         for ref in item.refs:
             fact = facts[ref]
             if not fact.get("direct_read"):
