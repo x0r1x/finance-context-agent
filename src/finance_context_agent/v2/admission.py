@@ -5,7 +5,6 @@ from typing import Literal
 
 from pydantic import Field
 
-from .clarification_reply import standalone_title
 from .continuation import check_continuation, confirmed_result
 from .interpretation import (
     Interpretation,
@@ -17,11 +16,13 @@ from .interpretation import (
     window_request,
 )
 from .part_revision import PeriodEdit, needs_part_edit, revise_period
+from .reply_observation import append_request as append_request
+from .reply_observation import replace_request as replace_request
 from .task import accept_task
-from .tools.data_contract import Args, Gap, Read, ReadTable, ScopedCompute, Subject, make_ref, norm
-from .tools.period_scope import _INPUT_BAN, _YEAR_KEY, matches_period, unresolved_input
+from .tools.data_contract import Args, Gap, Read, ReadTable, ScopedCompute, make_ref, norm
+from .tools.period_scope import _INPUT_BAN, matches_period, unresolved_input
 from .tools.question_scope import without_titles
-from .tools.scope_request import SAME_WINDOW, _canonical
+from .tools.scope_request import SAME_WINDOW
 from .tools.scope_select import _ROW_TITLE
 from .tools.selection import grounded_label
 
@@ -106,104 +107,6 @@ def _share_point(requirements):
                 explicit=source["explicit"],
                 date_count=source["date_count"],
             )
-
-
-def append_request(task, extra, rows):
-    """Add one independently provable observation to a confirmed single-source reply."""
-    if len(task["changed"]) != 1 or len(task["parts"]) >= 8:
-        raise Gap("ambiguous_extra_scope")
-    [target] = task["changed"]
-    previous = task["requirements"][target - 1]
-    subject = task["parts"][target - 1]
-    sheet = subject.get("sheet")
-    if not sheet or any(
-        subject.get(k) for k in ("phase", "scenario", "report", "perimeter", "basis", "interval")
-    ):
-        raise Gap("ambiguous_extra_scope")
-
-    # A proposed label must account for the complete subject, including modifiers.
-    # Only a single date or an explicit reference to the parent point may be shared.
-    entry = interpret(extra.quote, None)
-    text = re.sub(r"^(?:и |and )?(?:еще |также |also )?", "", norm(extra.quote))
-    request, same = re.subn(
-        r"\s+(?:(?:за |в )?тот же (?:год|период)|for (?:that|the same) (?:year|period))[.!?]*$",
-        "",
-        text,
-    )
-    if same and entry["conditions"]:
-        raise Gap("ambiguous_extra_scope")
-    title = standalone_title(request, additional=True)
-    label = _canonical(norm(extra.label))
-    if not title or _canonical(title) != label or re.search(r"\b(?:и|and)\b", norm(extra.label)):
-        raise Gap("unconfirmed_extra_subject")
-    for req in (previous, entry):
-        if any(
-            req.get(key)
-            for key in (
-                "operations",
-                "unresolved",
-                "blocked_input",
-                "forbidden_inputs",
-                "excluded_outputs",
-                "horizon",
-                "phase",
-                "basis",
-                "clarified",
-                "swap",
-                "open_criteria",
-            )
-        ):
-            raise Gap("ambiguous_extra_scope")
-    if not entry["conditions"]:
-        if entry["mentions_window"] and not same:
-            raise Gap("ambiguous_extra_scope")
-        # "The same year" now points to this task's part, never an unrelated
-        # calendar left in the previous turn's focus.
-        entry.pop("link", None)
-        entry.update(
-            shared_from=target,
-            **{k: previous[k] for k in ("conditions", "params", "explicit", "date_count")},
-        )
-    if len(entry["conditions"]) != 1:
-        raise Gap("ambiguous_extra_scope")
-    [point] = entry["conditions"]
-    if not (
-        point.get("implicit")
-        and point["action"] == "keep"
-        and point.get("unit") == "periods"
-        and len(point["value"]) == 1
-        and _YEAR_KEY.fullmatch(point["value"][0])
-    ):
-        raise Gap("ambiguous_extra_scope")
-    titles = {
-        r["label"] for r in rows if r["sheet"] == sheet and _canonical(norm(r["label"])) == label
-    }
-    if len(titles) > 1:
-        raise Gap("ambiguous_extra_subject")
-    number = len(task["parts"]) + 1
-    part = Subject(
-        quote=extra.quote,
-        label=next(iter(titles), extra.label),
-        sheet=sheet,
-        periods=point["value"],
-    )
-    start = task["question"].index(extra.quote)
-    entry.update(
-        part=number,
-        source_from=target,
-        quote=extra.quote,
-        sheet=sheet,
-        label=part.label,
-        origin={"turn": task["turn"], "start": start, "end": start + len(extra.quote)},
-    )
-    entry["revision"] = make_ref("req", task["job"], task["turn"], [task["parent"], entry])
-    return {
-        **task,
-        "parts": [*task["parts"], part.model_dump(exclude_none=True, exclude_defaults=True)],
-        "requirements": [*task["requirements"], entry],
-        "changed": [target, number],
-        "reply": {**task["reply"], "added": [number]},
-    }
 
 
 def _swap(ctx, task, entry, edit):
