@@ -50,7 +50,12 @@ from .scope_calendar import (
     published_window,
 )
 from .scope_request import all_years, annual_values, check_measure, undated_annual_series
-from .scope_select import check_selection_intent, selection_source, selection_subject
+from .scope_select import (
+    check_selection_intent,
+    requested_year_count,
+    selection_source,
+    selection_subject,
+)
 from .scoped_compute import ScopedCompute, calculate_scoped, save_scope
 from .selection import (
     annual_frequency,
@@ -748,7 +753,7 @@ async def _read(
             "phase": phase_and_scenario(o)[0],
             **{k: o[k] for k in ("report", "perimeter") if o.get(k)},
         }
-        display = requested_money_display(scoped_text(part["quote"], c) or "", c)
+        display = requested_money_display(scoped_text(part["quote"], c) or "", c, scoped=scoped)
         if display is False:
             missing.append(f"{text}: не подтверждены запрошенная валюта или масштаб")
             continue
@@ -792,9 +797,10 @@ async def _read(
                 "citations": [c],
             }
         )
+    count = requested_year_count(part["quote"]) if scoped else None
     if (
         scoped
-        and annual_values(part["quote"])
+        and (annual_values(part["quote"]) or count)
         and any(not annual_frequency(o, row_axes) for o in observed.values())
     ):
         raise Gap("Не подтверждена годовая частота выбранного ряда", "ambiguous")
@@ -803,7 +809,11 @@ async def _read(
     if (
         scoped
         and observed
-        and (all_years(part["quote"]) or independent and undated_annual_series(part["quote"]))
+        and (
+            all_years(part["quote"])
+            or count
+            or (independent and undated_annual_series(part["quote"]))
+        )
     ):
         published = published_window(expected, row_axes, observed, part["quote"])
         if not published:

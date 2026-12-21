@@ -6,7 +6,14 @@ from copy import deepcopy
 from .data_contract import Gap, make_ref, norm, phase_and_scenario
 from .period_scope import matches_period
 from .scope_request import all_years, horizon_phase, year_horizon
-from .scope_select import annual_key, expected_steps, filtered, parameters, select
+from .scope_select import (
+    annual_key,
+    expected_steps,
+    filtered,
+    parameters,
+    requested_year_count,
+    select,
+)
 
 
 def store_record(st, bucket, ref, record):
@@ -62,6 +69,15 @@ def horizon_keys(published, calendar, question):
     keys = filtered(published, calendar, horizon_phase(question))
     if year_horizon(question) and any(not annual_key(k, calendar[k]) for k in keys):
         raise Gap("Не подтверждена годовая частота выбранного ряда", "ambiguous")
+    if count := requested_year_count(question):
+        years = {annual_key(k, calendar[k]) for k in keys}
+        if (
+            len(keys) != count
+            or len(years) != count
+            or None in years
+            or int(max(years)) - int(min(years)) + 1 != count
+        ):
+            raise Gap("Уточните границы ряда. Не подтверждено запрошенное число лет", "ambiguous")
     return keys
 
 
@@ -79,7 +95,7 @@ def check_horizon_axis(row, axes, selected, question):
         or {a["id"] for a in available} != wanted
     ):
         raise Gap("Не подтверждён полный календарь выбранного ряда", "ambiguous")
-    annual = year_horizon(question)
+    annual = year_horizon(question) or requested_year_count(question)
     opposite = {"actual": "forecast", "forecast": "actual"}.get(horizon_phase(question))
     for axis in available:
         other_grain = annual and axis.get("grain") in ("month", "day", "quarter")
