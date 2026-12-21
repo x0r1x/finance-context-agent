@@ -165,6 +165,14 @@ async def _snapshot(parser, job):
     return summary, str(snap), axes.get("axes") or [], str(cat)
 
 
+async def confirm_publication(ctx):
+    """A previous observation must still belong to the checked publication at delivery."""
+    _, snap, _, cat = await _snapshot(ctx.parser, ctx.job_id)
+    identity = [ctx.client, ctx.user_id, ctx.thread_id, ctx.job_id, snap, cat]
+    if ctx.state.get("data_v2", {}).get("identity") != identity:
+        raise Gap("stale_followup", "unavailable")
+
+
 async def resume_prompt(ctx, task, state):
     """Called after checking the registry, before exposing the previous prompt or any refs."""
     owner = [ctx.client, ctx.user_id, ctx.thread_id, ctx.job_id]
@@ -466,6 +474,8 @@ def _axes(row, axes):
 
 
 def _sheet_chosen(question, sheet, task):
+    if correction := task.get("period_edit"):
+        return correction["anchor"]["sheet"] == sheet
     if task.get("reply"):
         return any(
             req.get("sheet") == sheet or names_sheet(req["quote"], sheet)
@@ -716,8 +726,10 @@ async def _read(
         choice = task["reply"]
         unique = _row_uniqueness(catalog, row)
         if unique["sheet"] and (
-            choice["slot"] == "sheet" and row["sheet"] == choice["value"]
-            or choice["slot"] == "row" and row["label"] == choice["value"]
+            choice["slot"] == "sheet"
+            and row["sheet"] == choice["value"]
+            or choice["slot"] == "row"
+            and row["label"] == choice["value"]
         ):
             row = {**row, "selectable": True, "uniqueness": unique}
     if not row["selectable"]:

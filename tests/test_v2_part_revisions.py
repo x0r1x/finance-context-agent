@@ -71,7 +71,8 @@ async def start(wire):
 
 @pytest.mark.parametrize("wire", ["native", "json"])
 @pytest.mark.parametrize(
-    "variant", ["valid", "stale", "other", "missing", "old_handle", "old_year", "negative"]
+    "variant",
+    ["valid", "stale", "other", "missing", "old_handle", "old_year", "negative", "republished"],
 )
 async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, variant):
     parser, saver, original, rows = await start(wire)
@@ -94,6 +95,9 @@ async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, 
     def submit(messages):
         reply = previous(messages)
         seen.append(reply)
+        if variant == "republished":
+            axes, _ = parser.get_axes.return_value
+            parser.get_axes.return_value = axes, "new_axes_after_reread"
         carried = reply.get("retained_facts", [])
         refs = list(reply.get("fact_refs", []))
         if variant == "old_handle":

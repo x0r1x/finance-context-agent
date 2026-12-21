@@ -131,9 +131,7 @@ def accept_task(task: dict, proposed: list[Subject] | None, question: str, *, sc
         if len(parts) != len(accepted):
             raise Gap("task_changed_during_turn")
         for old, new, req in zip(task["parts"], parts, accepted, strict=True):
-            if new["quote"] != old["quote"] and not (
-                len(parts) == 1 and new["quote"] == question
-            ):
+            if new["quote"] != old["quote"] and not (len(parts) == 1 and new["quote"] == question):
                 raise Gap("task_changed_during_turn")
             for key, value in new.items():
                 if key == "quote" or value == old.get(key):
@@ -142,8 +140,12 @@ def accept_task(task: dict, proposed: list[Subject] | None, question: str, *, sc
                     continue
                 if key == "sheet" and not old.get(key) and names_sheet(old["quote"], value):
                     continue
-                if key == "periods" and not old.get(key) and any(
-                    c["action"] == "keep" and c["value"] == value for c in req["conditions"]
+                if (
+                    key == "periods"
+                    and not old.get(key)
+                    and any(
+                        c["action"] == "keep" and c["value"] == value for c in req["conditions"]
+                    )
                 ):
                     continue
                 raise Gap("clarification_changed_existing_constraint")

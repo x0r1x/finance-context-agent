@@ -62,7 +62,7 @@ from finance_context_agent.v2.tools.analysis import (
     resume_analysis,
     resume_parked,
 )
-from finance_context_agent.v2.tools.data import resume_prompt
+from finance_context_agent.v2.tools.data import confirm_publication, resume_prompt
 from finance_context_agent.v2.tools.data_contract import Gap
 from finance_context_agent.v2.tools.scoped_compute import parameters
 from finance_context_agent.v2.verify import assert_explicit_period, check_meaning
@@ -629,7 +629,17 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                     preceding=s.get("preceding_prompt"),
                     seen_ids=ids,
                 )
-        except _UPSTREAM:
+                if (
+                    supported
+                    and mode(s) == "scope"
+                    and (
+                        ctx.task.get("reply_identity")
+                        or ctx.task.get("period_edit")
+                        or any(r.get("edit") for r in ctx.task.get("requirements", []))
+                    )
+                ):
+                    await confirm_publication(ctx)
+        except (Gap, *_UPSTREAM):
             return {**_end("verification_unavailable"), "budget": s["budget"] + 1}
         except (TypeError, ValueError, KeyError):
             supported = None
