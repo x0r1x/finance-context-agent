@@ -55,7 +55,7 @@ _COUNTS = {
 _COUNT = r"\d+|" + "|".join(_COUNTS)
 _EDGE = r"перв(?:ый|ые|ых|ого|ом|ую|ая|ой|ым|ыми)|последн\w*|first|last"
 _UNIT = (
-    r"лет|год(?:а|ы|у|ов|ах)?|квартал\w*|месяц\w*|период\w*|years?|quarters?|months?|periods?|"
+    r"лет|год(?:а|ы|у|ов|ах|ом)?|квартал\w*|месяц\w*|период\w*|years?|quarters?|months?|periods?|"
     r"прогноз(?:а|ов)?|forecasts?|гг?|yrs?"
 )
 # A position near a time unit is an obligation even if the narrower grammar

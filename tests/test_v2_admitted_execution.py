@@ -330,3 +330,29 @@ async def test_each_literal_row_needs_a_witness_even_in_one_part(wire, lose):
     assert result["satisfactory"] != lose, result
     if not lose:
         assert {c["label"] for c in result["citations"]} == set(names)
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("Покажи выручку за 2040 год", "и прибыль за предыдущий год."),
+        ("Покажи выручку за 2040 год", "и прибыль за следующий год."),
+        ("Покажи выручку за 2040 год", "и прибыль годом раньше."),
+        ("Покажи выручку за 2040 год", "и прибыль годом позже."),
+        ("Show revenue for 2040", "and profit for the previous year."),
+        ("Show revenue for 2040", "and profit for the next year."),
+    ],
+)
+def test_unbound_calendar_phrase_cannot_silently_inherit_another_date(first, second):
+    from finance_context_agent.v2.admission import admit
+    from finance_context_agent.v2.runtime import configured_tools
+    from tests.test_v2_task_scope import context
+
+    q = f"{first} {second}"
+    ctx = context(Regions(), q)
+    parts = [dict(quote=t, periods=["2040"]) for t in (first, second)]
+    args = dict(query=WEST["label"], task=parts)
+    schema, _ = configured_tools(scoped=True).specs["find_rows"]
+    a, b = admit(ctx, schema.model_validate(args))["requirements"]
+    assert a["explicit"]["years"] == ["2040"]
+    assert "shared_from" not in b and "selection" in b["unresolved"]

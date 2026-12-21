@@ -44,6 +44,11 @@ def _share_point(requirements):
         return
     for req in requirements:
         if req is not source:
+            # An independently qualified window cannot inherit a sibling's
+            # date merely because this version has no executable selector.
+            if req["mentions_window"]:
+                req["unresolved"] = ["selection"]
+                continue
             req.update(
                 shared_from=source["part"],
                 conditions=source["conditions"],

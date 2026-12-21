@@ -115,6 +115,7 @@ def _execution_fields(raw, visible, required, conditions, count, horizon):
         "matches": request.requests_matches(visible),
         "distinct": distinct,
         "date_count": len(re.findall(r"\b\d{4}\b", visible)),
+        "mentions_window": bool(re.search(rf"\b(?:{selection._UNIT})\b", visible)),
     }
 
 
