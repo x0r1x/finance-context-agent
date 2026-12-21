@@ -24,6 +24,7 @@ from finance_context_agent.v2.clarification import (
     recovery_query_matches,
     recovery_result_matches,
 )
+from finance_context_agent.v2.continuation import check_display, interrupted
 from finance_context_agent.v2.focus import (
     main_series,
     pin_scopes,
@@ -231,6 +232,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         system = SYSTEM
         if profile == "scope":
             focus["scopes"] = saved_scopes(mem)
+            if mem.get("pending_selection"):
+                focus["pending_selection"] = mem["pending_selection"]
             focus["parameters"] = parameters(s["question"])
             system += SCOPED
         if wire != "native":
@@ -429,8 +432,12 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             parts = Finish.model_validate(call["args"])
             try:
                 render(parts, s["question"], s["facts"])
-                checked = check_answer(ctx.task, parts, s["facts"])
+                checked = check_answer(
+                    {**ctx.task, "scoped": mode(s) == "scope"}, parts, s["facts"]
+                )
                 assert_explicit_period(parts, checked)
+                if mode(s) == "scope":
+                    check_display(ctx.state, s["question"], parts, checked, s["turn_id"])
                 scope = s.get("recovered_scope") or {}
                 if scope:
                     parts = keep_independent_parts(scope, parts, s["facts"])
@@ -519,7 +526,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             selected = [s["facts"][r] for p in parts.parts for r in p.refs]
             memory["main_series"] = main_series(memory, selected)
             if mode(s) == "scope":
-                memory["scope_focus"] = pin_scopes(memory, selected)
+                memory["scope_focus"] = pin_scopes(memory, selected, s["question"])
+                memory.pop("pending_selection", None)
         if tools.pin_findings is not None:
             refs = dict.fromkeys(r for p in parts.parts for r in p.refs)
             memory = tools.pin_findings(memory, [s["facts"][r] for r in refs])
@@ -780,11 +788,38 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         # latest utterance as authoritative; show the question that was actually asked separately.
         return {
             "question": answer["text"],
+            **selection_checkpoint(s),
             "turn_id": answer["turn_id"],
             "replay": answer.get("replay", {}),
             "clarification": "",
             "preceding_prompt": preceding_prompt(s),
             "outcome": "prepare",
+        }
+
+    def selection_checkpoint(s: State):
+        """Capture failed requests even if no valid tool call ever ran."""
+        memory = s.get("memory") or {}
+        if (
+            mode(s) != "scope"
+            or s.get("satisfactory")
+            or not s.get("question")
+            or not s.get("job_id")
+            or memory.get("active_job") != s["job_id"]
+            or "v2:book_not_available" in s.get("gaps", [])
+        ):
+            return {}
+        updated = interrupted(memory, s["question"])
+        pending = updated.get("pending_selection")
+        if not pending:
+            return {"memory": updated} if updated is not memory else {}
+        if pending.get("selected"):
+            years = ", ".join(pending["selected"])
+            hint = f"Подтвердите периоды для расчёта — {years}."
+        else:
+            hint = "Уточните показатель и периоды, которые нужно оставить."
+        return {
+            "memory": updated,
+            "draft": f"{s.get('draft', '')}\nНе завершён отбор «{pending['question']}». {hint}",
         }
 
     graph = StateGraph(State)
@@ -797,7 +832,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         ("ask_user", ask_user),
     ):
         graph.add_node(name, fn)
-    graph.add_node("check", lambda s: {})
+    graph.add_node("check", selection_checkpoint)
     graph.add_edge(START, "prepare")
     for node in ("prepare", "agent", "execute", "poll", "ask_user", "verify"):
         graph.add_conditional_edges(
