@@ -65,10 +65,23 @@ _YEAR_KEY = re.compile(r"(?:19|20)\d{2}")
 _QUARTER_KEY = re.compile(r"((?:19|20)\d{2})\s*[-/]?\s*[qк]\s*([1-4])", re.I)
 _ISO_KEY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _PERIOD_TOKEN = r"\b(\d{4}(?:[qк][1-4]|-\d\d-\d\d)?)\b"
+_INPUT_BAN = re.compile(
+    r"\b(?:не (?:используй\w*|включай\w* в расчет|читай(?:те)?|бери(?:те)?|учитывай(?:те)?)|"
+    r"(?:do not|don['’]t|never) (?:use|read|take))\b"
+)
 _RESTRICTIONS = {
-    "forbidden_inputs": r"\b(?:не используй\w*|не включай\w* в расчет|do not use)\s+",
+    "forbidden_inputs": _INPUT_BAN.pattern + r"\s+",
     "excluded_outputs": r"\b(?:не выводи\w*|не показывай\w*|do not show)\s+",
 }
+_SINGLE_INPUT = re.compile(
+    r"\s+" + _PERIOD_TOKEN + r"(?:\s+(?:год[ау]?|г|year|как вход))?\s*"
+    rf"(?=$|[.!?;]|,\s*(?:{'|'.join(_RESTRICTIONS.values())}))"
+)
+
+
+def unresolved_input(text: str) -> bool:
+    """Only a complete single-key clause has a proven input boundary."""
+    return any(not _SINGLE_INPUT.match(text, ban.end()) for ban in _INPUT_BAN.finditer(text))
 
 
 def split_restrictions(text):

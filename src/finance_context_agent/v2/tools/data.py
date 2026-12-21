@@ -11,12 +11,13 @@ from pydantic import ValidationError
 
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
-from finance_context_agent.v2.admission import Interpreted, admit
+from finance_context_agent.v2.admission import Interpreted, admit, input_blocked
 from finance_context_agent.v2.clarification_reply import (
     BOUND_SLOTS,
     apply_reply,
     check_prompt,
     new_subject,
+    standalone_title,
 )
 from finance_context_agent.v2.continuation import inherited_window_source, requirement_for
 from finance_context_agent.v2.task import accept_task, check_inputs, restricted, subject_for
@@ -40,7 +41,13 @@ from .data_contract import (
     scene,
     source_label,
 )
-from .period_scope import matches_period, quarter_keys, split_restrictions, verified_bases
+from .period_scope import (
+    _INPUT_BAN,
+    matches_period,
+    quarter_keys,
+    split_restrictions,
+    verified_bases,
+)
 from .question_scope import (
     implicit_sheet,
     names_sheet,
@@ -182,6 +189,16 @@ async def resume_prompt(ctx, task, state):
     """Called after checking the registry, before exposing the previous prompt or any refs."""
     owner = [ctx.client, ctx.user_id, ctx.thread_id, ctx.job_id]
     saved = check_prompt(task, owner)
+    if task["slot"] == "inputs":
+        # A bare date cannot replace a whole prohibition or authorize an old source.
+        # A restated request must pass normal admission from scratch.
+        question = task["question"]
+        text = without_titles(question)
+        ban = _INPUT_BAN.search(text)
+        if standalone_title(question) or (ban and re.search(r"[^\W\d_]", text[: ban.start()])):
+            fresh = {"turn": task["turn"], "job": ctx.job_id, "question": question, "reads": []}
+            return fresh, state
+        return task, state
     if not ctx.job_id:
         if any(saved[4:]):
             raise Gap("stale_clarification", "unavailable")
@@ -221,6 +238,8 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
         job = ctx.job_id
         if not job or job not in await ctx.registry.jobs(owner_key(ctx.client, ctx.user_id)):
             raise Gap("Нет доступной открытой книги", "unavailable")
+        if scoped and input_blocked(question, getattr(ctx, "task", None)):
+            raise Gap("Уточните, какие данные запрещено использовать", "ambiguous")
         proposed_ctx = ctx
         if scoped and getattr(ctx, "task", {}).get("open"):
             task, _ = await resume_prompt(ctx, ctx.task, ctx.state)
@@ -317,7 +336,16 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
                     scoped=scoped,
                 )
         if isinstance(model, Overview):
-            result = await _overview(ctx.parser, job, snap, model, summary, axes, catalog)
+            result = await _overview(
+                ctx.parser,
+                job,
+                snap,
+                model,
+                summary,
+                axes,
+                catalog,
+                sample=not _restricted_inputs(task, without_titles(question)),
+            )
         elif isinstance(model, Find):
             result = await _find(
                 ctx.parser, job, snap, model, st, axes, question, task, catalog, scoped=scoped
@@ -417,7 +445,17 @@ def _path(row):
     return [str(s) for s in row.get("label_path") or [] if isinstance(s, str) and s.strip()]
 
 
-async def _overview(parser, job, snap, args, summary, axes, rows):
+def _restricted_inputs(task, text):
+    """Discovery probes cannot filter a sample by the allowed calendar."""
+    if requirements := task.get("requirements"):
+        return any(req.get("forbidden_inputs") for req in requirements)
+    _, limits = split_restrictions(text)
+    return limits.get("forbidden_inputs") or any(
+        p.get("forbidden_inputs") for p in task.get("parts", [])
+    )
+
+
+async def _overview(parser, job, snap, args, summary, axes, rows, *, sample):
     from .overview import describe
 
     sections = {}
@@ -427,7 +465,8 @@ async def _overview(parser, job, snap, args, summary, axes, rows):
         if row.get("kind") == "abstract":
             continue
         sheet, path = row["sheet"], tuple(_path(row))
-        probes.setdefault(sheet, row)
+        if sample:
+            probes.setdefault(sheet, row)
         for axis_id in row.get("axis_ids") or []:
             linked.setdefault((sheet, axis_id), row["label"])
         section = sections.setdefault(
@@ -596,18 +635,11 @@ async def _find(parser, job, snap, args, st, axes, question, task, catalog, *, s
     selected = None
     if wanted:
         # Do not fetch unrestricted observations when some inputs are forbidden.
-        if requirements := task.get("requirements"):
-            restricted_inputs = any(req["forbidden_inputs"] for req in requirements)
-        else:
-            _, limits = split_restrictions(text)
-            restricted_inputs = limits.get("forbidden_inputs") or any(
-                p.get("forbidden_inputs") for p in task.get("parts", [])
-            )
         if (
             len(wanted) == 1
             and "unsupported" not in wanted
             and len(exact) <= 6
-            and not restricted_inputs
+            and not _restricted_inputs(task, text)
         ):
             for candidate in exact:
                 confirmed[candidate["row_key"]] = await probe_perimeter(

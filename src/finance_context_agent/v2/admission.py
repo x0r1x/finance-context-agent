@@ -18,9 +18,20 @@ from .interpretation import (
 from .part_revision import PeriodEdit, needs_part_edit, revise_period
 from .task import accept_task
 from .tools.data_contract import Args, Gap, Read, ReadTable, ScopedCompute, make_ref, norm
-from .tools.period_scope import matches_period
+from .tools.period_scope import _INPUT_BAN, matches_period, unresolved_input
 from .tools.question_scope import without_titles
 from .tools.scope_request import SAME_WINDOW
+from .tools.scope_select import _ROW_TITLE
+
+
+def input_blocked(question, task=None):
+    """Check the whole turn even before an action has supplied parts or a plan."""
+    if task and not task.get("open") and task.get("question") == question:
+        if accepted := task.get("requirements"):
+            return any(r.get("blocked_input") for r in accepted)
+    if not _INPUT_BAN.search(norm(question)):
+        return False
+    return unresolved_input(_ROW_TITLE.sub(" ", without_titles(question)))
 
 
 class SwapEdit(Args):

@@ -341,7 +341,7 @@ def interpret(
     visible = _mask(selection._ROW_TITLE, visible)
     required = set()
     unresolved = []
-    blocked_input = False
+    blocked_input = periods.unresolved_input(visible)
     _, limits = periods.split_restrictions(visible)
     for key, prefix in periods._RESTRICTIONS.items():
         role = "forbid" if key == "forbidden_inputs" else "hide"
@@ -355,12 +355,10 @@ def interpret(
                 if proposal:
                     raise Gap("Уточните запрет для каждого периода", "ambiguous")
                 unresolved.append("selection")
-                blocked_input |= role == "forbid"
             end = more.end() if more else m.end()
             required.add((role, m.start(), end))
             visible = visible[: m.start()] + " " * (end - m.start()) + visible[end:]
-    if re.search(periods._RESTRICTIONS["forbidden_inputs"], visible):
-        blocked_input = True
+    if blocked_input:
         unresolved.append("selection")
 
     swap = _exchanges_inputs(norm(text))

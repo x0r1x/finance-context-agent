@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
@@ -14,7 +15,7 @@ from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.pending_op import BOOK_READY, remove_book_build
 from finance_context_agent.v2 import replay
-from finance_context_agent.v2.admission import Interpreted, admit, check_completion
+from finance_context_agent.v2.admission import Interpreted, admit, check_completion, input_blocked
 from finance_context_agent.v2.argument_hints import argument_hint
 from finance_context_agent.v2.books import allowed, books
 from finance_context_agent.v2.clarification import (
@@ -28,7 +29,7 @@ from finance_context_agent.v2.clarification import (
     recovery_query_matches,
     recovery_result_matches,
 )
-from finance_context_agent.v2.clarification_reply import BOUND_SLOTS
+from finance_context_agent.v2.clarification_reply import BOUND_SLOTS, check_prompt
 from finance_context_agent.v2.continuation import check_display, interrupted, reconcile_reads
 from finance_context_agent.v2.focus import (
     main_series,
@@ -251,9 +252,25 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 raise Gap("stale_clarification", "unavailable")
             task = initial_task(s, ctx.job_id)
             subjects = task.get("parts", [])
+            if settings.v2_suspended and s["question"].strip():
+                return {**_end("engine_suspended"), "facts": {}, "transcript": [], "memory": mem}
+            if profile == "scope" and input_blocked(ctx.question):
+                # Even resuming an old choice would query the publication. Pause before
+                # that lookup, and before exposing saved handles or values to a planner.
+                if task.get("open"):
+                    check_prompt(task, [ctx.client, ctx.user_id, ctx.thread_id, ctx.job_id])
+                ctx.task = initial_task({**s, "preceding_prompt": {}}, ctx.job_id)
+                ctx.task = admit(replace(ctx, state={}), None)
+                return {
+                    **resume_ask({"slot": "inputs"}, ctx, state=mem),
+                    "facts": {},
+                    "transcript": [],
+                    "citations": [],
+                    "satisfactory": False,
+                }
             if profile == "scope" and task.get("open"):
                 task, mem = await resume_prompt(ctx, task, mem)
-                if task.get("open") and task["slot"] in BOUND_SLOTS:
+                if task.get("open") and task["slot"] in BOUND_SLOTS | {"inputs"}:
                     # No grounded answer. Do not let a planner choose a source or a date.
                     # The same owner and publication were checked above. Reissue the same
                     # options, keeping partial work private until a reply passes admission.
