@@ -537,16 +537,16 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             return invalid(str(exc))
         if name == "finish":
             parts = Finish.model_validate(call["args"])
-            if (
-                mode(s) == "scope"
-                and any(r.get("open_criteria") for r in ctx.task.get("requirements", []))
-                and (
-                    not any(p.missing for p in parts.parts) or not any(p.refs for p in parts.parts)
-                )
-            ):
-                # Neither a whole series nor an approved guess can select a period.
-                # An independently proven part with an explicit gap may still be useful.
-                return resume_ask({"slot": "method"}, ctx)
+            if mode(s) == "scope":
+                pending = [r for r in ctx.task.get("requirements", []) if r.get("open_criteria")]
+                # A failed lookup alone must not open a dialogue that captures the
+                # next request. Ask on a claim of completeness or an unproved goal.
+                if pending and (
+                    not any(p.missing for p in parts.parts)
+                    or not any(p.refs for p in parts.parts)
+                    and any(r.get("proposal") for r in pending)
+                ):
+                    return resume_ask({"slot": "method"}, ctx)
             try:
                 render(parts, s["question"], s["facts"])
                 checked = check_answer(
@@ -610,11 +610,20 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             return _end("engine_suspended")
         parts = Finish.model_validate(s["call"]["args"])
         version = s["call"].get("checked_version")
-        if version:
-            if version != _finish_version(s, ctx, s["call"]["args"], s["facts"]):
-                return _end("unverified_saved_task")
-        elif mode(s) == "scope" and any(f.get("scoped") for f in s["facts"].values()):
-            # A process may have stopped after an old finish but before verification.
+        if version and version != _finish_version(s, ctx, s["call"]["args"], s["facts"]):
+            return _end("unverified_saved_task")
+        requirements = ctx.task.get("requirements", [])
+        if (
+            mode(s) == "scope"
+            and (
+                not version
+                or not requirements
+                or any("operation_evidence" not in r for r in requirements)
+            )
+            and any(f.get("scoped") for f in s["facts"].values())
+        ):
+            # A valid old finish token only establishes that its contents are
+            # unchanged. Recheck the goals under the current admission contract.
             try:
                 ctx.task = admit(ctx, parts)
                 checked = check_answer(ctx.task, parts, s["facts"])
