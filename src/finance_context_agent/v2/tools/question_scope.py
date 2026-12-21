@@ -32,7 +32,7 @@ _PLURAL = r"\b(?:(?:(?:на|с|из) )?(?:листах|листов|вкладк
 _PAIR = re.compile(rf"{_PLURAL}{_TITLE}\s+(?:и|and)\s+{_TITLE}")
 _NEGATED_SHEET = re.compile(
     r"\b(?:не|кроме|без|вместо|исключ\w*|not|except|without|excluding|instead of)"
-    r"(?: (?:бери|используй\w*|данн\w*|use|take|data|the|on|from)){0,3}\s+$"
+    r"(?: (?:бер\w*|брат\w*|использ\w*|данн\w*|цифр\w*|use|take|data|figures|the|on|from)){0,3}\s+$"
 )
 _SCENES = {
     "actual": r"факт(?:ическ\w*)?|actual",
@@ -156,6 +156,16 @@ def check_exclusions(question, citations, exclusions):
     raise Gap("Исключение периодов не подтверждено условиями вопроса")
 
 
+def _unconfirmed_sheet(text, match):
+    """A name under negation or next to another choice cannot bind a single source."""
+    tail = text[match.end() :].lstrip(" ,:–—-")
+    return (
+        _NEGATED_SHEET.search(text[: match.start()])
+        or re.match(r"(?:не|not|don't|do not|исключ\w*|пропуст\w*|exclude|skip)\b", tail)
+        or re.match(r"""(?:или|либо|or)\b|(?:(?:и|and|а также)\s+)?[«"“„']""", tail)
+    )
+
+
 def sheet_pair(question: str) -> tuple[str, ...]:
     """Two explicitly coordinated titles, never a choice between alternatives."""
     text = norm(question)
@@ -163,11 +173,7 @@ def sheet_pair(question: str) -> tuple[str, ...]:
     if len(matches) != 1:
         return ()
     match = matches[0]
-    if (
-        match[1] == match[2]
-        or _NEGATED_SHEET.search(text[: match.start()])
-        or re.match(r"""\s*(?:,|и\b|или\b|and\b|or\b)\s*[«"“„']""", text[match.end() :])
-    ):
+    if match[1] == match[2] or _unconfirmed_sheet(text, match):
         return ()
     return match[1], match[2]
 
@@ -176,7 +182,7 @@ def names_sheet(question, sheet):
     text = norm(question)
     if re.search(_PLURAL, text):
         return norm(sheet) in sheet_pair(text)
-    if any(_NEGATED_SHEET.search(text[: m.start()]) for m in _SHEET.finditer(text)):
+    if any(_unconfirmed_sheet(text, m) for m in _SHEET.finditer(text)):
         return False
     return bool(
         re.search(rf"{_MARKER}{re.escape(norm(sheet))}(?![\w-])", text)
@@ -201,7 +207,7 @@ def scoped_text(question: str, row: dict, catalog=(), sheets=()) -> str | None:
             if sheet not in sheet_pair(text):
                 return None
             text = _PAIR.sub(" ", text)
-        if any(_NEGATED_SHEET.search(text[: m.start()]) for m in _SHEET.finditer(text)):
+        if any(_unconfirmed_sheet(text, m) for m in _SHEET.finditer(text)):
             return None
         titles = {norm(r.get("sheet")) for r in catalog or []}
         titles.update(norm(name) for name in sheets if isinstance(name, str))

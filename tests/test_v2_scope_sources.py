@@ -98,6 +98,9 @@ async def test_published_years_do_not_require_or_imply_full_year_intervals(wire,
     "q,grain",
     [
         ("Дай выручку с листа «Запад» за полный 2041 год.", "year"),
+        ("Годовая выручка на листе «Запад» за полный календарный 2041 год.", "year"),
+        ("Годовая выручка на листе «Запад» за 2041 год целиком.", "year"),
+        ('Annual revenue from sheet "Запад" for the full 2041 year.', "year"),
         ('Full-year revenue from sheet "Запад" in 2041.', "year"),
         ("Годовая выручка с листа «Запад» за 2041.", "quarter"),
         ("Годовая выручка с листа «Запад» за 2041.", "unknown"),
@@ -139,6 +142,12 @@ async def test_sheet_and_local_duplicates_have_different_causes(duplicate):
         "Выручка с листа «Восток».",
         "Выручка с листа «Запад-2».",
         "Выручка с листа «Запад» или с листа «Восток»?",
+        "Выручка с листа «Запад» или «Восток»?",
+        "Выручка с листа «Запад» и «Восток».",
+        "Выручка с листа «Запад» не нужна.",
+        "Выручка за 2041. Лист «Запад» не используй.",
+        'Revenue from the "Запад" sheet or "Восток"?',
+        'Show 2041 revenue. Do not take figures from the "Запад" tab.',
     ],
 )
 async def test_sheet_hints_cannot_choose_a_competitor_or_negated_source(q):

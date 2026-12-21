@@ -218,7 +218,7 @@ def check_answer(task, parts, facts) -> dict:
     for item in parts.parts:
         support = _supporting_inputs(task, item, facts)
         direct = [facts[r] for r in item.refs if facts[r].get("direct_read")]
-        pair = sheet_pair(item.quote) if task.get("scoped") else ()
+        pair = sheet_pair(item.quote)
         if pair and not item.missing:
             if {norm(c["sheet"]) for f in direct for c in f["citations"]} != set(pair):
                 raise ValueError("missing_sheet")
