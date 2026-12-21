@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from finance_context_agent.v2.admission import admit
+from finance_context_agent.v2.admission import admit, check_evidence
 from finance_context_agent.v2.interpretation import interpret
 from finance_context_agent.v2.tools import scope_request
 from finance_context_agent.v2.tools.data import ScopedFind, execute_data
@@ -74,6 +74,11 @@ def test_unknown_threshold_is_neither_a_calculation_nor_an_unconditional_display
         ("Максимум выручки в каком году был?", ["max"]),
         ("За 2023–2027 годы найди минимум показателя. В каком году он достигнут?", ["min"]),
         (
+            "Какой минимум денежных средств на конец периода за 2026–2028 годы? В каком году?",
+            ["min"],
+        ),
+        ("Какой минимум DSCR за 2026–2028 годы и когда?", ["min"]),
+        (
             "В каком году выручка была меньше всего за 2023–2027 годы, а где больше всего?",
             ["max", "min"],
         ),
@@ -89,6 +94,175 @@ def test_a_place_in_the_book_does_not_imply_a_period_selection():
     assert interpret("Где выручка была на нижней отметке за 2023–2027 годы?", None)["open_criteria"]
     assert interpret("Где Revenue просела меньше всего за 2023–2027 годы?", None)["open_criteria"]
     assert not interpret("Где в книге указана выручка?", None)["unresolved"]
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Какова выручка за 2024 и в каком году была на нижней отметке?",
+        "Покажи выручку за 2024. Когда она была на нижней отметке?",
+        "Show revenue for 2024. When did it bottom out?",
+        "За какой год выручка была на нижней отметке?",
+        "Назови год, в котором выручка была на нижней отметке за 2023–2027.",
+        "В каком году Revenue была самой низкой и на верхней отметке за 2023–2027?",
+        "В каком году выручка была самой низкой, а на верхней отметке за 2023–2027?",
+    ],
+)
+def test_single_point_cannot_discharge_an_independent_question(question):
+    req = interpret(question, None)
+    assert req["open_criteria"] and "operation" in req["unresolved"]
+
+
+@pytest.mark.parametrize(
+    "subject,base",
+    [
+        ("Рост выручки", "Выручка"),
+        ("Снижение выручки", "Выручка"),
+        ("Отклонение выручки от плана", "Выручка"),
+        ("Прирост Revenue", "Revenue"),
+        ("Revenue deviation", "Revenue"),
+    ],
+)
+def test_comparison_orders_the_whole_published_measure(subject, base):
+    q = f"В каком году {subject} был меньше всего за {WINDOW}?"
+    for plan in (None, proposal("min", ("operation", "меньше всего"), ("keep", WINDOW))):
+        req = interpret(q, plan)
+        assert req["operations"] == ["min"]
+        with pytest.raises(Gap, match="полную подпись"):
+            check_evidence(req, [{"label": base}])
+        check_evidence(req, [{"label": subject}])
+    explicit = interpret(f"Когда строка «{subject}» была больше всего за {WINDOW}?", None)
+    assert explicit["operations"] == ["max"]
+    check_evidence(explicit, [{"label": subject}])
+    with pytest.raises(Gap):
+        check_evidence(explicit, [{"label": base}])
+
+
+def test_follow_up_can_order_a_bound_measure_without_renaming_it():
+    req = interpret("Когда значение было меньше всего?", None)
+    assert req["operations"] == ["min"] and not req["level_subjects"]
+    check_evidence(req, [{"label": "Revenue"}])
+
+
+def test_a_part_cannot_detach_the_modifier_of_the_compared_measure():
+    quotes = ["Рост", "выручки был меньше всего за 2023–2027."]
+    ctx = context(Annual(), " ".join(quotes))
+    with pytest.raises(Gap, match="одной части"):
+        admit(ctx, ScopedFind(query="Выручка", task=[dict(quote=q) for q in quotes]))
+
+
+@pytest.mark.parametrize(
+    "question,rule",
+    [
+        (
+            "Найди максимум прибыли за 2023–2027 и минимум только за 2025–2027.",
+            ("keep", "только за 2025–2027"),
+        ),
+        (
+            "За 2023–2027 найди максимум прибыли и минимум только за 2025–2027.",
+            ("keep", "только за 2025–2027"),
+        ),
+        ("Найди минимум выручки за 2023–2027 и максимум без 2025.", ("exclude", "без 2025")),
+    ],
+)
+def test_different_windows_need_separate_proofs(question, rule):
+    plan = proposal(
+        "max", ("operation", "максимум"), ("operation", "минимум"), ("keep", WINDOW), rule
+    )
+    with pytest.raises(Gap, match="отдельные части"):
+        interpret(question, plan)
+    req = interpret(question, None)
+    assert "selection" in req["unresolved"]
+    with pytest.raises(Gap, match="unresolved_selection"):
+        check_evidence(req, [{"label": "Выручка"}])
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Найди минимум и максимум прибыли за 2023–2027 без 2025.",
+        "За 2023–2027 найди максимум и минимум прибыли без 2025.",
+    ],
+)
+def test_two_reductions_can_share_a_range_and_an_exclusion(q):
+    req = interpret(q, None)
+    assert req["operations"] == ["max", "min"] and not req["unresolved"]
+    assert [c["action"] for c in req["conditions"]] == ["keep", "exclude"]
+
+
+@pytest.mark.parametrize(
+    "first,second,goal",
+    [
+        (
+            "На сколько тысяч рублей выросла выручка с 2023 по 2027?",
+            "Где минимум прибыли за 2023–2027 годы?",
+            "min",
+        ),
+        (
+            "На сколько тыс. рублей выросла выручка с 2023 по 2027?",
+            "Где максимум прибыли за 2023–2027 годы?",
+            "max",
+        ),
+        (
+            "Разница выручки с 2023 по 2027.",
+            "Темп роста долга в процентах с 2020 по 2023.",
+            "pct_change",
+        ),
+        (
+            "By how many dollars did revenue grow from 2023 to 2027?",
+            "Find the highest profit over all years.",
+            "max",
+        ),
+    ],
+)
+def test_explicit_goal_cannot_suppress_a_difference_in_another_part(first, second, goal):
+    for parts in ([first, second], [second, first]):
+        ctx = context(Annual(), " ".join(parts))
+        query = ScopedFind(query="Revenue", task=[dict(quote=q) for q in parts])
+        reqs = admit(ctx, query)["requirements"]
+        a, b = (reqs[parts.index(q)] for q in (first, second))
+        assert a["operations"] == ["sub"] and a["operands"] == ["2027", "2023"]
+        assert b["operations"] == [goal]
+        assert not a["unresolved"] and not b["unresolved"]
+
+
+@pytest.mark.parametrize(
+    "first,second,link,other",
+    [
+        (
+            "Процентное изменение выручки с 2024 по 2025",
+            "Разница прибыли с 2024 по 2025",
+            "и",
+            "pct_change",
+        ),
+        (
+            "Percentage change of Revenue from 2024 to 2025",
+            "Difference in Profit from 2024 to 2025",
+            "and",
+            "pct_change",
+        ),
+        (
+            "Где выручка была меньше всего за 2024–2025",
+            "Как изменилась прибыль в рублях с 2024 по 2025",
+            "и",
+            "min",
+        ),
+    ],
+)
+def test_independent_dated_clauses_preserve_both_calculations(first, second, link, other):
+    for a, b in [(first, second), (second, first)]:
+        for parts in [[a + ",", b], [a, f"{link} {b}"], [a + ".", b]]:
+            ctx = context(Annual(), " ".join(parts))
+            task = [dict(quote=q) for q in parts]
+            reqs = admit(ctx, ScopedFind(query="Revenue", task=task))["requirements"]
+            expected = [other, "sub"] if a == first else ["sub", other]
+            assert [r["operations"] for r in reqs] == [[op] for op in expected]
+            assert not any(r["unresolved"] for r in reqs)
+            assert reqs[expected.index("sub")]["operands"] == ["2025", "2024"]
+            if other == "min":
+                req = reqs[expected.index("min")]
+                assert req["level_subjects"] == ["выручка"]
+                check_evidence(req, [{"label": "Выручка"}])
 
 
 @pytest.mark.parametrize(

@@ -22,6 +22,7 @@ from .tools.period_scope import _INPUT_BAN, matches_period, unresolved_input
 from .tools.question_scope import without_titles
 from .tools.scope_request import SAME_WINDOW
 from .tools.scope_select import _ROW_TITLE
+from .tools.selection import grounded_label
 
 
 def input_blocked(question, task=None):
@@ -319,6 +320,9 @@ def check_evidence(req, sources):
         raise Gap("unresolved_selection", "ambiguous")
     if req.get("titles") and any(norm(c.get("label")) not in req["titles"] for c in sources):
         raise Gap("Не подтверждено указанное название строки", "ambiguous")
+    for subject in req.get("level_subjects", []):
+        if any(not grounded_label(subject, label) for label in {c.get("label") for c in sources}):
+            raise Gap("Уточните полную подпись сравниваемого показателя", "ambiguous")
     for condition in req["conditions"]:
         if condition["action"] == "exclude" and condition.get("unit") == "periods":
             if any(matches_period(k, c) for k in condition["value"] for c in sources):
