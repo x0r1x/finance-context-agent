@@ -524,6 +524,36 @@ async def test_changing_periods_does_not_release_the_source(wire, change):
 
 
 @pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.parametrize("label", ["Same-store sales", "Same‑store sales"])
+async def test_hyphenated_book_label_does_not_inherit_a_calendar(wire, prior, label):
+    parser, saver = Window(), MemorySaver()
+    for item in parser.rows + parser.obs:
+        if item["label"] == parser.sales:
+            item["label"] = label
+    parser.rows.reverse()
+    if prior:
+        steps = [*read(wire, parser, parser.profit, YEARS[:2]), finish(wire, [])]
+        first = await send(
+            application(parser, Gateway(steps), saver, wire),
+            "Покажи операционную прибыль за 2030–2031 годы.",
+            "prior",
+        )
+        assert first["satisfactory"]
+    title = f"«{label}»" if wire == "json" else label
+    steps = [*read(wire, parser, label, YEARS[-2:]), finish(wire, [])]
+    answer = await send(
+        application(parser, Gateway(steps), saver, wire),
+        f"Покажи {title} за 2034–2035 годы.",
+        "current",
+    )
+    assert answer["satisfactory"], answer
+    assert {(c["label"], c["period_id"]) for c in answer["citations"]} == {
+        (label, year) for year in YEARS[-2:]
+    }
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
 @pytest.mark.parametrize(
     "english,russian",
     [

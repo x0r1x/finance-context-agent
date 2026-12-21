@@ -37,7 +37,10 @@ _SOURCE_LINK = re.compile(
     rf"\b(?:{_SAME_RU}|same)\s+(?:отчет\w*|источник\w*|лист\w*|валют\w*|сценари\w*|"
     r"периметр\w*|масштаб\w*|единиц\w*|report|source|sheet|currency|scenario|perimeter|scale|units?)\b"
 )
-SAME_REFERENCE = re.compile(rf"{SAME_WINDOW.pattern}|\b(?:{_SAME_RU}|оставш\w*|same)\b")
+# A hyphenated word in a workbook label is a single token, even without quotes.
+SAME_REFERENCE = re.compile(
+    rf"{SAME_WINDOW.pattern}|(?<![\w\u2010\u2011-])(?:{_SAME_RU}|оставш\w*|same)(?![\w\u2010\u2011-])"
+)
 
 
 def linked_dimension(text):
