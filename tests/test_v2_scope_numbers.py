@@ -136,6 +136,31 @@ async def test_duration_does_not_authorize_undo_or_a_shorter_saved_selection(par
     assert not (await send(app, q, "followup"))["satisfactory"]
 
 
+@pytest.mark.parametrize(
+    "q",
+    ["На тех же годах максимум с двумя знаками?", "Maximum for the same years with two decimals?"],
+)
+async def test_precision_is_not_a_component_of_a_saved_measure(q):
+    wire = "native"
+    done = finish(wire, [])
+    plan = [
+        *read(wire),
+        done,
+        reduce(wire, "min", exclude=True),
+        done,
+        reduce(wire, "max"),
+        done,
+        done,
+    ]
+    app = application(Annual(reverse=True), Gateway(plan), MemorySaver(), wire)
+    assert (await send(app, OPEN, "open"))["satisfactory"]
+    assert (await send(app, LOW, "filter"))["satisfactory"]
+    reply = await send(app, q, "formatted")
+    assert reply["satisfactory"], reply
+    assert "110,00 млн RUB" in reply["choices"][0]["message"]["content"]
+    assert {c["period_id"] for c in reply["citations"]} == {"2023", "2026", "2027"}
+
+
 async def test_refs_preserves_its_previous_display_without_an_explicit_money_target():
     q = f"Покажи {LABEL} за 2023–2027 годы, округли до двух знаков."
     answer, _ = await _answer(Annual(first="65.004"), q, profile="refs")

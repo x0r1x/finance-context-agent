@@ -4,7 +4,7 @@ import re
 
 from .tools.coverage import source_ref
 from .tools.data_contract import Gap, make_ref, norm
-from .tools.question_scope import _MODIFIER, names_sheet, without_titles
+from .tools.question_scope import _MODIFIER, display_precision, names_sheet, without_titles
 from .tools.scope_calendar import check_saved_selection, store_record
 from .tools.scope_request import (
     RESTORE_WINDOW,
@@ -286,6 +286,7 @@ def _result_modifier(marker, label):
 
 def _variant(text, previous, label, *, from_question=False):
     """Bind an elliptical inclusion/exclusion to the base of the earlier measure."""
+    _, text = display_precision(text)
     clauses = [
         m
         for m in _MODIFIER.finditer(selection_subject(text))
