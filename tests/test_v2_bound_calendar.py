@@ -9,6 +9,16 @@ from finance_context_agent.v2.admission import admit
 from finance_context_agent.v2.tools import scope_calendar, scope_select, scoped_compute
 from finance_context_agent.v2.tools.coverage import source_ref
 from finance_context_agent.v2.tools.data_contract import Gap, ScopedCompute
+from tests.test_v2_data import point
+from tests.test_v2_scope_dialogue import (
+    Annual,
+    Gateway,
+    MemorySaver,
+    action,
+    application,
+    previous,
+    send,
+)
 
 YEARS = [str(y) for y in range(2030, 2036)]
 REST = [YEARS[0], *YEARS[2:]]
@@ -304,3 +314,91 @@ def test_excluded_blank_from_another_report_cannot_certify_the_page():
     book[2]["2031"]["report"] = "group"
     with pytest.raises(Gap, match="Несовместимые"):
         read(book, task, ["2031"])
+
+
+def iso_book():
+    book = ledger(reversed_axis=True, tie=True)
+    for header in book[1][0]["periods"]:
+        year = header["period_key"]
+        key = header["end_date"]
+        header["period_key"] = key
+        book[2][key] = book[2][year]
+        book[2][year]["period_id"] = key
+    return book
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_iso_headers_use_one_key_across_pages_and_blank_retries(reverse):
+    book = iso_book()
+    task = accepted("Исключи только 2031 год. Где минимум?")
+    pages = [YEARS[::2], YEARS[1::2]]
+    if reverse:
+        pages.reverse()
+    for page in pages:
+        saved = read(book, task, page)
+    out = calculate(book, task, saved)
+    assert out["status"] == "ok"
+    assert out["data"]["coverage"]["used"] == [y + "-12-31" for y in REST]
+    assert out["data"]["periods"] == ["2032-12-31", "2035-12-31"]
+    book[2]["2032"].update(value_status="empty", value=None)
+    retry = read(book, task, ["2032" if reverse else "2032-12-31"])
+    out = calculate(book, task, retry)
+    assert out["status"] == "partial"
+    assert list(out["data"]["coverage"]["unknown"]) == ["2032-12-31"]
+
+
+@pytest.mark.parametrize("change", ["grain", "quarter", "header", "source"])
+def test_year_alias_requires_one_consistent_published_interval(change):
+    book = iso_book()
+    task = accepted("Minimum for all years?")
+    read(book, task, YEARS[::2])
+    axis = book[1][0]
+    if change == "grain":
+        axis["grain"] = "quarter"
+    elif change == "quarter":
+        axis["periods"][0]["start_date"] = "2035-10-01"
+    elif change == "source":
+        book[2]["2035"]["timeline"]["start_date"] = "2035-10-01"
+    else:
+        axis["periods"][-1]["flags"] = {"forecast": True}
+    with pytest.raises(Gap, match="календар"):
+        read(book, task, YEARS[1::2])
+
+
+@pytest.mark.parametrize("wire, reverse", [("native", False), ("json", True)])
+async def test_finish_all_years_from_both_pages_of_an_iso_axis(wire, reverse):
+    question = "Покажи выручку за все годы."
+    parser = Annual()
+    parser.rows[0]["label"] = "Выручка"
+    keys = [str(i) for i in range(2037, 2043)]
+    parser.obs = [
+        point(y + "-12-31", f"{col}15", str(i + 10))
+        | {
+            "label": "Выручка",
+            "timeline": {"start_date": y + "-01-01", "end_date": y + "-12-31", "axis_id": "fy"},
+        }
+        for i, (y, col) in enumerate(zip(keys, "TCWDBH", strict=True))
+    ]
+    pages = [keys[::2], keys[1::2]]
+    if reverse:
+        pages.reverse()
+    refs = []
+
+    def page(idx):
+        def request(messages):
+            if idx:
+                refs.extend(previous(messages)["fact_refs"])
+            args = {"rows": [{"sheet": "Баланс", "label": "Выручка"}], "periods": pages[idx]}
+            return action(wire, "read_table", args, f"page{idx}")
+
+        return request
+
+    def finish(messages):
+        refs.extend(previous(messages)["fact_refs"])
+        return action(wire, "finish", {"parts": [{"quote": question, "refs": refs}]}, "done")
+
+    app = application(parser, Gateway([page(0), page(1), finish]), MemorySaver(), wire)
+    answer = await send(app, question, "both")
+    assert answer["satisfactory"], answer["gaps"]
+    assert len(refs) == len(answer["citations"]) == len(keys)
+    assert {c["period_id"] for c in answer["citations"]} == {y + "-12-31" for y in keys}

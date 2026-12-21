@@ -175,7 +175,50 @@ def published_window(expected, row_axes, observed, question=None, *, requirement
     return horizon_keys(published, points, question, requirement=requirement)
 
 
-def _page_history(st, task, coverage, req, axis, published):
+def _physical_page(axis, headers, coverage, observed, requested, missing):
+    """Use the same published key on all pages, including a retry of a blank."""
+    aliases = {}
+    for year in set(coverage["expected"]) | observed.keys() | set(requested or ()):
+        if not re.fullmatch(r"\d{4}", year) or year in headers:
+            continue
+        candidates = [k for k, h in headers.items() if matches_period(year, h)]
+        source = observed.get(year)
+        if not candidates and (not source or source.get("period_id") == year):
+            continue
+        if (
+            len(candidates) != 1
+            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", candidates[0])
+            or axis.get("grain") in ("quarter", "month", "day")
+            or source
+            and (source.get("period_id") != candidates[0] or not matches_period(year, source))
+        ):
+            raise Gap("Не подтверждён годовой ключ календаря", "ambiguous")
+        aliases[year] = candidates[0]
+    if not aliases:
+        return coverage, observed, requested, missing
+
+    def physical(keys):
+        result = [aliases.get(k, k) for k in keys]
+        if len(set(result)) != len(set(keys)):
+            raise Gap("Повторный ключ календаря", "ambiguous")
+        return result
+
+    def rekey(mapping):
+        return dict(zip(physical(mapping), mapping.values(), strict=True))
+
+    coverage = {
+        **coverage,
+        **{k: physical(coverage[k]) for k in ("expected", "required", "unavailable")},
+        "bound": rekey(coverage["bound"]),
+    }
+    reasons = []
+    for reason in missing:
+        key, sep, message = reason.partition(":")
+        reasons.append(aliases.get(key, key) + sep + message)
+    return coverage, rekey(observed), physical(requested) if requested else requested, reasons
+
+
+def _page_history(st, task, coverage, req, axis, published, signature):
     """Only reads of this part, publication and calendar may supply earlier points."""
     reads, missing = [], set()
     for series in st.get("series", {}).values():
@@ -191,7 +234,7 @@ def _page_history(st, task, coverage, req, axis, published):
             )
         ):
             continue
-        if set(series["published"]) != set(published):
+        if set(series["published"]) != set(published) or binding.get("axis_signature") != signature:
             raise Gap("Изменился календарь страниц ряда", "ambiguous")
         reads.append(peer)
         missing.update(binding["missing"])
@@ -293,9 +336,17 @@ def save_scope(
     headers = {p["period_key"]: p for p in entries}
     if len(headers) != len(entries):
         return {}
-    expected = list(dict.fromkeys(coverage["expected"]))
     reqs = task.get("requirements")
     req = reqs[coverage["part"] - 1] if reqs else None
+    signature = None
+    if req and len(matching) == 1:
+        signature = make_ref(
+            "axis", job, snap, {"grain": matching[0].get("grain"), "headers": headers}
+        )
+        coverage, observed, requested, missing = _physical_page(
+            matching[0], headers, coverage, observed, requested, missing
+        )
+    expected = list(dict.fromkeys(coverage["expected"]))
     if task.get("parts"):
         fragment = task["parts"][coverage["part"] - 1]["quote"]
     else:
@@ -337,7 +388,9 @@ def save_scope(
     if requested and task.get("reads"):
         observed = dict(observed)
         if req:
-            reads, earlier_missing = _page_history(st, task, coverage, req, axis, published)
+            reads, earlier_missing = _page_history(
+                st, task, coverage, req, axis, published, signature
+            )
             task = {**task, "reads": reads}
         coverage = complete_page(task, st, coverage, observed, window, requested)
     calendar = {}
@@ -384,6 +437,7 @@ def save_scope(
     ref = make_ref("r", job, snap, record)
     if req:
         record["binding"] = _bind_page(record, req, full_axis, requested, earlier_missing)
+        record["binding"]["axis_signature"] = signature
     root = {"parent_ref": None, "series_ref": ref, "selected": window, "excluded": {}, "select": []}
     scope_ref = make_ref("s", job, snap, root)
     store_record(st, "series", ref, record)
