@@ -13,19 +13,17 @@ from .tools.scope_calendar import (
 )
 from .tools.scope_request import (
     RESTORE_WINDOW,
+    SAME_REFERENCE,
     SAME_WINDOW,
     all_years,
     check_measure,
+    linked_dimension,
     named_subject,
     operations,
 )
 from .tools.scope_select import annual_key, expected_steps, parameters, select, selection_subject
 from .tools.selection import check_subject
 
-# Short follow-ups can also refer to the subject without naming a window.
-_SAME = re.compile(
-    rf"{SAME_WINDOW.pattern}|\b(?:(?:т[еоау]|тех|том|тем|тот|той|эт\w*)\s+же|оставш\w*)\b"
-)
 _DATE = re.compile(r"\b\d{4}\b")
 _PREVIOUS = re.compile(
     r"\b(?:годом раньше|на год раньше|предыдущ\w* год\w*|(?:a|one) year earlier|previous year)\b"
@@ -363,7 +361,7 @@ _EXTREME_VALUE = re.compile(
 
 def _modifier_body(marker):
     clause = marker.string[marker.end() :].strip(" .?!")
-    if tail := _SAME.search(clause):
+    if tail := SAME_REFERENCE.search(clause):
         clause = re.sub(
             r"\s+(?:за|на|для|по|for|on|in|over)(?: the)?$", "", clause[: tail.start()].strip()
         )
@@ -474,11 +472,15 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
         question = requirement["quote"]
     text = without_titles(question)
     change = (requirement or {}).get("window_change")
-    same = _SAME.search(text) or change in {"points", "rule"}
+    link = requirement.get("link") if requirement else linked_dimension(text)
+    linked_source = link == "source"
+    same = link == "calendar" or change in {"points", "rule"}
     restore = _restore(text)
     active = memory.get("scope_focus", [])
     pending = memory.get("pending_selection")
     window = memory.get("requested_window")
+    if linked_source and not active and not (pending or {}).get("scope_ref"):
+        raise Gap("Уточните, с каким источником сравнить новые периоды", "ambiguous")
     if not active and not pending and not same and not window:
         return None
     dates = requirement["date_count"] if requirement else len(_DATE.findall(text))
@@ -487,7 +489,7 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     series = data["series"][proposed["series_ref"]]
     row = series["coverage"]
     named = named_subject(question, row["label"])
-    standalone = named and not same and not restore and not change
+    standalone = named and not (same or linked_source or restore or change)
     if standalone and (dates or all_requested):
         return None
     if pending and not restore:
@@ -532,12 +534,16 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     if (
         row["sheet"] != original["sheet"]
         and not explicit_sheet
-        and (change or inherited_window_source(memory, question, requirement))
+        and (linked_source or change or inherited_window_source(memory, question, requirement))
     ):
         raise Gap("Подтвердите смену листа для нового показателя", "ambiguous")
-    if not standalone and proposed != data["scopes"][base]:
-        # A dependent request may replace the calendar without naming the row.
-        # Compare the evidence regardless of whether the model proposed an edit.
+    # Before compute, a phase filter can omit observations of the same series.
+    # Compare every new source or date range now, and always check the final selection.
+    if (
+        not standalone
+        and proposed != data["scopes"][base]
+        and (final or switched or dates or linked_source or change)
+    ):
         previous = _source_dimensions(data, data["scopes"][base])
         if len(previous) != 1 or _source_dimensions(data, proposed) != previous:
             raise Gap("Уточните сценарий, отчёт, периметр и валюту нового ряда", "ambiguous")
@@ -756,16 +762,16 @@ def check_display(memory, question, parts, facts, turn, *, task=None):
             if fact.get("supporting_result") in part.refs:
                 continue
             key = fact.get("refs", {}).get("scope_ref")
+            req = _fact_requirement(task, fact)
             if not key:
                 if fact.get("coverage") and (
                     memory.get("pending_selection")
-                    or _SAME.search(without_titles(question))
-                    or (_fact_requirement(task, fact) or {}).get("window_change")
+                    or (req.get("link") if req else linked_dimension(without_titles(question)))
+                    or (req or {}).get("window_change")
                 ):
                     raise Gap("Не удалось подтвердить календарь отбора", "ambiguous")
                 continue
             scope = data["scopes"][key]
-            req = _fact_requirement(task, fact)
             if not _target(memory, scope, question, final=True, turn=turn, requirement=req):
                 continue
             points = set(_points(data, scope))

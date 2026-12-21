@@ -30,6 +30,19 @@ SAME_WINDOW = re.compile(
     rf"(?:same|those|these|remaining|selected) (?:\w+ )?"
     rf"(?:years?|periods?|{_WINDOW_EN}|months?|quarters?))\b"
 )
+# Coreference with a source is distinct from a request for the same calendar.
+_REFERENT = re.compile(r"\b(?:(?:т[еоау]|тех|том|тот|той|тому|теми?|того|эт\w*) же|same)\b")
+SAME_REFERENCE = re.compile(rf"{SAME_WINDOW.pattern}|{_REFERENT.pattern}|\bоставш\w*\b")
+
+
+def linked_dimension(text):
+    if SAME_WINDOW.search(text) or re.search(r"\bоставш\w*\b", text):
+        return "calendar"
+    if _REFERENT.search(text):
+        return "source"
+    return None
+
+
 RESTORE_WINDOW = re.compile(
     r"\b(?:отмен\w*|сним\w*|убер\w*)\s+(?:(?:последн|текущ)\w*\s+)?"
     r"(?:отбор\w*|фильтр\w*|исключени\w*)"

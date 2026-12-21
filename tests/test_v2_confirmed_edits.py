@@ -434,12 +434,21 @@ async def test_new_measure_does_not_grant_access_to_a_prohibited_point(wire, ope
         "implicit_years",
         "implicit_currency",
         "implicit_report",
+        "linked_years",
+        "linked_report",
+        "linked_currency",
+        "money_years",
+        "money_report",
+        "money_currency",
     ],
 )
 async def test_changing_periods_does_not_release_the_source(wire, change):
     english = wire == "json"
     parser, saver = LongerForecast(english), MemorySaver()
-    implicit = change.startswith("implicit_")
+    modifier = change.partition("_")[0]
+    implicit = modifier == "implicit"
+    if modifier in {"linked", "money"}:
+        change = "same_" + change.partition("_")[2]
     same = change.startswith("same_") or implicit
     change = change.removeprefix("same_").removeprefix("implicit_")
     label = parser.profit if same else "EBITDA"
@@ -474,6 +483,18 @@ async def test_changing_periods_does_not_release_the_source(wire, change):
 
     if same:
         q = q.replace("EBITDA", "operating profit" if english else "операционной прибыли")
+    if modifier == "linked":
+        q = (
+            "And the minimum operating profit for 2034–2035 under the same report?"
+            if english
+            else "А минимум операционной прибыли за 2034–2035 годы по тому же отчёту?"
+        )
+    if modifier == "money":
+        q = (
+            "Minimum operating profit for 2034–2035 in the same currency?"
+            if english
+            else "Минимум операционной прибыли за 2034–2035 годы в той же валюте?"
+        )
     if implicit:
         q = (
             "And the minimum for 2034–2035 under the same report?"

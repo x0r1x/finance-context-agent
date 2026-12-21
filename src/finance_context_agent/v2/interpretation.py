@@ -389,6 +389,8 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False, 
     if repeated_rule and request.SAME_WINDOW.search(visible):
         raise Gap("Уточните, повторить правило на новом ряду или взять прежние годы", "ambiguous")
     change = {}
+    if link := request.linked_dimension(visible):
+        change["link"] = link
     if prior:
         mode = "points"
         if repeated_rule:
@@ -397,7 +399,7 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False, 
             horizon or re.search(question._PERIOD, visible)
         ):
             mode = "new_periods"
-        change = {"window_change": mode, "named_measure": bool(_CARRY.search(visible))}
+        change.update(window_change=mode, named_measure=bool(_CARRY.search(visible)))
     return {
         **_execution_fields(text, visible, required, conditions, count, horizon),
         "titles": titles,
