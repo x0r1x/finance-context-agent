@@ -234,7 +234,10 @@ _SUBPERIOD = re.compile(
     r"june?|july?|aug(?:ust)?|"
     r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b"
 )
-_DURATION = re.compile(rf"\b(?:{_COUNT})[ -]+(?:{_PHASE} )?(?:{_UNIT})\b")
+_UNBOUND_COUNT = re.compile(
+    rf"\b(?:{_COUNT}|(?:[а-я]+надцат|двадцат|тридцат)[ьи]|"
+    r"(?:thir|four|fif|six|seven|eigh|nine)teen|twenty|thirty)\b"
+)
 _SHORT_DATE = re.compile(
     r"\b(?:fy\s*|(?:с|по|до|from|to|through) +)['’]?\d{2}\b|"
     r"(?<!\d)\d{1,2}[./-]\d{1,2}(?!\d)"
@@ -242,10 +245,14 @@ _SHORT_DATE = re.compile(
 
 
 def unresolved_window(text):
-    # Explicit keys and positional rules have independent checks.
+    # After binding dates, titles and ordinal selections, a remaining count
+    # may constrain the horizon regardless of word order or intervening words.
     remaining = re.sub(_PERIOD, " ", canonical_dates(selection_source(_ROW_TITLE.sub(" ", text))))
+    remaining = re.sub(r"\b\d+(?:[.,]\d+)?\s*%", " ", remaining)
     return (
-        _SUBPERIOD.search(remaining) or _DURATION.search(remaining) or _SHORT_DATE.search(remaining)
+        _SUBPERIOD.search(remaining)
+        or _UNBOUND_COUNT.search(remaining)
+        or _SHORT_DATE.search(remaining)
     )
 
 

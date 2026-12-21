@@ -8,6 +8,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from finance_context_agent.v2.task import accept_task
 from finance_context_agent.v2.tools.data import execute_data
 from finance_context_agent.v2.tools.data_contract import Gap, Subject
+from finance_context_agent.v2.tools.scope_select import check_selection_intent
 from tests.test_v2_engine import Gateway
 from tests.test_v2_scope_dialogue import action, application, finish, previous, send
 from tests.test_v2_scope_sources import EAST, WEST, YEARS, Regions
@@ -236,6 +237,12 @@ async def test_open_series_requires_the_axis_but_a_dated_series_uses_its_own_win
     "q",
     [
         "Покажи весь годовой ряд выручки с листа «Запад» за 5 лет.",
+        "Покажи весь годовой ряд выручки с листа «Запад» за 5 календарных лет.",
+        "Выручка на листе «Запад» за все годы. Годовых значений должно быть три.",
+        "Нужен весь ряд выручки с листа «Запад» за 5-летний период.",
+        "Минимум выручки за весь период из пяти финансовых лет на листе «Запад»?",
+        'Show the full annual series of revenue for five fiscal years on sheet "Запад".',
+        'Show revenue for all years on sheet "Запад". I need fifteen annual values.',
         'Show the complete annual series of revenue for five years on sheet "Запад".',
         "Выручка с листа «Запад» за все годы с 01.01.42 по 31.12.44.",
         'Show revenue for all years from FY42 to FY44 on sheet "Запад".',
@@ -243,10 +250,19 @@ async def test_open_series_requires_the_axis_but_a_dated_series_uses_its_own_win
         'Show March revenue for every year on sheet "Запад".',
     ],
 )
-async def test_annual_axis_cannot_prove_an_unresolved_window(q):
+@pytest.mark.parametrize("hint", [[], ["годовой ряд"]])
+async def test_annual_axis_cannot_prove_an_unresolved_window(q, hint):
     args = dict(rows=[WEST], periods=YEARS)
-    out = await execute_data("read_table", args, context(Regions(), q), scoped=True)
-    assert not out["facts"]
+    ctx = context(Regions(), q)
+    ctx.task = accept_task({}, [Subject(quote=q, periods=hint, **WEST)], q, scoped=True)
+    out = await execute_data("read_table", args, ctx, scoped=True)
+    assert out["status"] == "ambiguous" and not out["facts"]
+
+
+def test_bound_numbers_are_not_additional_horizon_lengths():
+    check_selection_intent("Покажи весь ряд показателя «Стадия 3» с листа «План 5» за 2041–2044.")
+    check_selection_intent('Show the full series of VAT 7.5% on sheet "Five".')
+    check_selection_intent("Покажи весь ряд выручки без первых двух прогнозных лет.")
 
 
 @pytest.mark.parametrize(
