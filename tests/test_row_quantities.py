@@ -281,6 +281,42 @@ def test_lowercase_three_letter_word_is_not_a_currency_request():
     assert not got.gap and got.unit == "млн. руб."
 
 
+@pytest.mark.parametrize("token", ["ICR", "NPV", "XYZ", "icr"])
+@pytest.mark.parametrize("question", ["Где DSCR ниже 1.2 {}?", "Где DSCR в {} ниже 1.2?"])
+@pytest.mark.parametrize("folded", [False, True])
+def test_three_letter_labels_do_not_set_ratio_units(token, question, folded):
+    points = [_item("2021", "1.1", "B4", scale=None, factor=None, kind="ratio", currency=None)]
+    raw = question.format(token)
+    got = prepare_row_quantities(
+        points, ["2021"], raw.casefold() if folded else raw, threshold="1.2",
+        raw_question=raw if folded else None,
+    )
+    assert got.gap is None and got.series == [("2021", "1.1")]
+    assert got.threshold == "1.2" and not got.unit
+
+
+@pytest.mark.parametrize("code", ["CAD", "chf", "GBP", "RUR"])
+def test_known_currency_still_conflicts_with_ratio(code):
+    points = [_item("2021", "1.1", "B4", scale=None, factor=None, kind="ratio", currency=None)]
+    got = prepare_row_quantities(points, ["2021"], f"Где ниже 1.2 {code}?", threshold="1.2")
+    assert got.gap == "condition_threshold_unit" and not got.series
+
+
+def test_label_after_separator_does_not_extend_a_unit():
+    got = prepare_row_quantities(
+        _money(), ["2021"], "Максимум в млн руб., ICR за 2021?", threshold=None,
+    )
+    assert got.gap is None and got.unit == "млн. руб."
+
+
+@pytest.mark.parametrize("caption", ["XYZ/кг", "abc ÷ кг", "XYZ per tonne"])
+def test_unknown_compound_unit_is_rejected_for_threshold_and_output(caption):
+    limit = prepare_row_quantities(_money(), ["2021"], f"Где ниже 2 {caption}?", threshold="2")
+    assert limit.gap == "condition_threshold_unit" and not limit.series
+    output = prepare_row_quantities(_money(), ["2021"], f"Максимум в {caption}?", threshold=None)
+    assert output.gap == "aggregate_not_computed:unit" and not output.series
+
+
 def test_case_is_restored_only_for_a_visible_formal_slot_not_a_masked_label():
     from finance_context_agent.parts import operator_text
 
@@ -341,7 +377,7 @@ async def test_unit_can_end_before_a_separate_question_argument(router, ending, 
     "в USD за баррель", "в USD и за баррель", "в USD и EUR",
     "в USD и в EUR", "в USD и миллионах долларов", "в UZS",
     "в UZS за тонну", "в XYZ/кг", "в тыс. USD, на кубометр", "в USD, per tonne",
-    "в USD, и за литр", "в USD, EUR",
+    "в USD, и за литр", "в USD, EUR", "в USD, XYZ/кг", "в XYZ, на кг",
 ])
 def test_coordinated_currencies_and_compound_dimensions_are_not_split_silently(ending):
     points = [_item("2021", "1700", "B4", scale="unit", factor=1, currency="USD")]

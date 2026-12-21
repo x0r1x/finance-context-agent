@@ -30,11 +30,12 @@ _MONEY = re.compile(
     r"(?P<usd>USD|\$|доллар(?:а|ов|ах)?)|(?P<eur>EUR|€|евро)|"
     r"(?P<gbp>GBP|£|фунт(?:а|ов|ах)?)|(?P<iso>[A-Z]{3}))(?!\w)\.?", re.I,
 )
-# Не принимаем любое трёхбуквенное слово за валюту (например, ICR).
+# Закрытый список распознаваемых кодов, включая рыночные обозначения CNH и BTC.
+# Сам по себе верхний регистр не доказывает валюту (например, ICR).
 _ISO = frozenset(
     "CHF JPY CNY CNH CAD AUD NZD SEK NOK DKK PLN CZK HUF RON BGN UAH KZT BYN AZN AMD "
     "INR IDR MYR THB VND PHP SGD HKD TWD KRW AED SAR QAR ILS EGP ZAR BRL MXN ARS CLP "
-    "ISK RSD XAU XAG".split()
+    "ISK RSD UZS XAU XAG BTC".split()
 )
 _RATE = re.compile(r"п\.\s*п\.?|%|[xх×](?!\w)|раз(?:а|ах|ов)?(?!\w)", re.I)
 _UPPER_CODE = re.compile(r"(?<!\w)[A-Z]{3}(?!\w)")
@@ -90,15 +91,29 @@ def _starts_other_argument(rest: str, sheets: frozenset[str]) -> bool:
     )
 
 
-def _iso_candidate(token: str) -> bool:
-    return _money_code(token) in _ISO or bool(_UPPER_CODE.fullmatch(token))
+def _currency(match: re.Match[str]) -> str:
+    if token := match.group("iso"):
+        code = _money_code(token)
+        if code not in _ISO:
+            logger.debug("row currency skipped reason=unknown_code")
+            return ""
+        return code
+    return (match.lastgroup or "").upper()
 
 
-def _starts_measure(rest: str) -> bool:
+def _has_denominator(match: re.Match[str], sheets: frozenset[str]) -> bool:
+    # У XYZ/кг есть знаменатель даже без известной валюты, а у «ICR за 2021» его нет.
+    tail = match.string[match.end():].lstrip()
+    if separator := _SOFT_SEPARATOR.match(tail):
+        tail = tail[separator.end():]
+    return bool(_MEASURE_LINK.match(tail) and not _starts_other_argument(tail, sheets))
+
+
+def _starts_measure(rest: str, sheets: frozenset[str]) -> bool:
     match = _MONEY.match(rest)
     return bool(
         _SCALE.match(rest) or _RATE.match(rest)
-        or (match and (not match.group("iso") or _iso_candidate(match.group("iso"))))
+        or (match and (_currency(match) or _has_denominator(match, sheets)))
     )
 
 
@@ -118,15 +133,15 @@ def _closed_caption_tail(text: str, sheets: frozenset[str]) -> bool:
         if _starts_other_argument(following, sheets):
             return True
         if marker := _DISPLAY.match(following):
-            return _starts_measure(following[marker.end():])
+            return _starts_measure(following[marker.end():], sheets)
         return (
             len(following.split(maxsplit=1)) == 2
-            and not _starts_measure(following)
+            and not _starts_measure(following, sheets)
             and not _MEASURE_LINK.match(following)
             and not _CALENDAR_ARGUMENT.match(following).end()
         )
     # Запятая/тире сами по себе не закрывают продолжение размерности или ещё одну единицу.
-    return bool(separator and not (_MEASURE_LINK.match(rest) or _starts_measure(rest)))
+    return bool(separator and not (_MEASURE_LINK.match(rest) or _starts_measure(rest, sheets)))
 
 
 def _caption(text: str, *, sheets: frozenset[str]) -> _Caption:
@@ -141,13 +156,12 @@ def _caption(text: str, *, sheets: frozenset[str]) -> _Caption:
     if match := _RATE.match(rest):
         token = match.group().casefold()
         rate = "percent" if token == "%" else "points" if token.startswith("п") else "multiple"
-    else:
-        match = _MONEY.match(rest)
-        if match and (not match.group("iso") or _iso_candidate(match.group("iso"))):
-            currency = (match.lastgroup or "").upper()
-            if currency == "ISO":
-                currency = _money_code(match.group("iso"))
-        else:
+    elif match := _MONEY.match(rest):
+        currency = _currency(match)
+        if not currency:
+            if _has_denominator(match, sheets):
+                logger.info("row caption rejected reason=unknown_compound_unit")
+                return _Caption(invalid=True)
             match = None
     # Валюта за физическую единицу и п.п. не сводятся к валюте и процентам.
     following = rest[match.end():] if match else rest
