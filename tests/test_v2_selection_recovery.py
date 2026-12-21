@@ -596,10 +596,13 @@ async def test_exact_read_can_precede_exploration(wire, failed, selected):
     ],
 )
 @pytest.mark.parametrize("origin", ["calendar", "selection"])
-async def test_both_origins_for_ordinal_after_phase(wire, question, origin):
+@pytest.mark.parametrize("periods", [None, YEARS, YEARS[:2] + YEARS[3:]])
+async def test_both_origins_for_ordinal_after_phase(wire, question, origin, periods):
     def proposal(messages):
         current = focus(messages)
         [ref] = current["scopes"]
+        if periods:
+            ref = previous(messages)["data"]["rows"][0]["refs"]
         [count] = current["parameters"]
         args = {
             "scope": ref["scope_ref"],
@@ -612,12 +615,15 @@ async def test_both_origins_for_ordinal_after_phase(wire, question, origin):
         return action(wire, "compute", args, "calculate")
 
     done = finish(wire, [])
-    model = Gateway([*read(wire), done, proposal, done])
+    fresh = [reread(wire, periods)[0]] if periods else []
+    model = Gateway([*read(wire), done, *fresh, proposal, done])
     app = application(Annual(reverse=True), model, MemorySaver(), wire)
     assert (await send(app, OPEN, "open"))["satisfactory"]
     result = await send(app, question, "edit")
-    assert result["satisfactory"] == (origin == "selection"), result
-    if origin == "selection":
+    # A fresh read can omit the actual year, but it must include the minimum in 2025.
+    accepted = origin == "selection" and (periods is None or YEARS[2] in periods)
+    assert result["satisfactory"] == accepted, result
+    if accepted:
         assert {c["period_id"] for c in result["citations"]} == set(YEARS[2:])
         assert "65 млн" in result["choices"][0]["message"]["content"]
     else:

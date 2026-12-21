@@ -348,6 +348,14 @@ def _target(memory, proposed, question, *, final, turn=None):
                 # The compute contract checks its explicit list or range independently.
                 return None
         target = _project(data, base, question)
+        if not final and not switched and target.get("parent_ref") == base:
+            # The read may have already omitted a phase the current edit removes.
+            # Compare retained inputs here and the exact executed scope at finish.
+            removed = set(data["scopes"][base]["selected"]) - set(target["selected"])
+            proposed = {
+                **proposed,
+                "selected": [k for k in proposed["selected"] if k not in removed],
+            }
     actual = _points(data, proposed)
     wanted = _points(data, target)
     matches = set(actual.values()) == set(wanted.values()) if switched else actual == wanted
