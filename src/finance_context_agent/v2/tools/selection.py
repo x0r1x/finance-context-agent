@@ -57,13 +57,13 @@ _RELATIVE_YEAR = re.compile(
 )
 
 
-def relative_years(keys, question):
+def relative_years(keys, question, *, requirement=None):
     """Only replace descriptions of positions already bound to the analyst's words."""
     if not keys or any(re.search(r"\d{3,}", k) for k in keys):
         return False
     phrases = {
         p["quote"]
-        for p in parameters(question).values()
+        for p in (requirement["params"] if requirement else parameters(question)).values()
         if p.get("position") and p["action"] and p["unit"] == "year"
     }
     return bool(phrases) and all(
@@ -75,18 +75,24 @@ def frequency_only(question):
     return annual_values(question) and not requested_basis(without_titles(question))
 
 
-def calendar_obligation(part, previous=None):
+def calendar_obligation(part, previous=None, *, requirement=None):
     """Keep concrete constraints, even in a request that says 'every year'."""
     keys = part.get("periods")
-    if not keys or not (
-        requests_horizon(part["quote"])
-        or undated_annual_series(part["quote"])
-        or requested_year_count(part["quote"])
-    ):
+    if not keys:
         return part
-    positive, _ = split_restrictions(without_titles(part["quote"]))
-    if re.search(r"\d{4}", positive) or unresolved_window(positive):
-        return part
+    if requirement:
+        if not requirement["plain_calendar"]:
+            return part
+    else:
+        if not (
+            requests_horizon(part["quote"])
+            or undated_annual_series(part["quote"])
+            or requested_year_count(part["quote"])
+        ):
+            return part
+        positive, _ = split_restrictions(without_titles(part["quote"]))
+        if re.search(r"\d{4}", positive) or unresolved_window(positive):
+            return part
     # A legacy planner can echo page keys after discovery. Only accept plain
     # years for a part that had no keys. Never rewrite an existing calendar.
     if all(map(horizon_description, keys)) or (
@@ -114,7 +120,7 @@ def matches_subject(part, row, *, scoped=False):
     )
 
 
-def normalized_subject(part, previous=None):
+def normalized_subject(part, previous=None, *, requirement=None):
     """Keep the quoted constraints authoritative across lookup, read and compute in scope."""
     part = dict(part)
     question = part["quote"]
@@ -124,18 +130,22 @@ def normalized_subject(part, previous=None):
     if norm(part.get("sheet")) in sheet_pair(question):
         # A single optional planner hint cannot represent both requested titles.
         part.pop("sheet")
-    if part.get("basis") == "full_year" and frequency_only(question):
+    if part.get("basis") == "full_year" and (
+        requirement["frequency_only"] if requirement else frequency_only(question)
+    ):
         part.pop("basis")
     # A position is not an FCB key. Replay it on the published calendar.
     # Never discard a mixed list containing an actual date or period key.
-    if relative_years(part.get("periods"), question):
+    if relative_years(part.get("periods"), question, requirement=requirement):
         part.pop("periods")
         if not re.search(
             r"\b(?:факт\w*|прогноз\w*|actuals?|forecasts?)\b",
-            selection_source(without_titles(question)),
+            without_titles(requirement["source"])
+            if requirement
+            else selection_source(without_titles(question)),
         ):
             part.pop("phase", None)
-    return calendar_obligation(part, previous)
+    return calendar_obligation(part, previous, requirement=requirement)
 
 
 def local_question(question, row, catalog):
@@ -426,16 +436,22 @@ def matches_dimensions(obs, request):
     return not request.get("basis") or request["basis"] in verified_bases(obs)
 
 
-def consistent(obs, row, part, axes):
+def consistent(obs, row, part, axes, *, requirement=None):
     return (
         axis_matches(obs, axes)
         and matches_dimensions(obs, part)
-        and guard_observation(part["quote"], {**obs, "sheet": row["sheet"]})
+        and guard_observation(
+            part["quote"], {**obs, "sheet": row["sheet"]}, requirement=requirement
+        )
     )
 
 
-def read_basis(part, row, args, structured):
+def read_basis(part, row, args, structured, *, requirement=None):
     # A direct user constraint is authoritative over a conflicting model proposal.
     # In a structured request the action cannot silently resolve an unspecified basis.
-    explicit = requested_basis(scoped_text(part["quote"], row) or "")
+    explicit = (
+        requirement["basis"]
+        if requirement
+        else requested_basis(scoped_text(part["quote"], row) or "")
+    )
     return explicit or part.get("basis") or (None if structured else args.basis)

@@ -65,6 +65,57 @@ def _mask(pattern, text):
     return pattern.sub(lambda m: " " * len(m[0]), text)
 
 
+def _execution_fields(raw, visible, required, conditions, count, horizon):
+    """Compile lexical constraints while their roles and original offsets are known."""
+    source, positive = norm(raw), visible
+    for role, start, end in required:
+        if role in {"exclude", "forbid", "hide"}:
+            blank = " " * (end - start)
+            source = source[:start] + blank + source[end:]
+            positive = positive[:start] + blank + positive[end:]
+    spans, dates = periods.date_constraints(positive)
+    years = sorted(set(re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", positive)))
+    annual = request.annual_values(visible)
+    undated = request.undated_annual_series(visible)
+    basis = periods.requested_basis(visible)
+    try:
+        request.check_distinct_requests(visible)
+        distinct = True
+    except Gap:
+        distinct = False
+    # Negative parts are checked together with the complete operation request.
+    # A second deliverable needs independent evidence of a series.
+    try:
+        series = request.requests_series(visible, duration=count is not None)
+    except Gap:
+        series = True
+    return {
+        "source": selection.selection_source(source),
+        "subject": selection.selection_subject(raw),
+        "explicit": {
+            "years": years,
+            "quarters": sorted(periods.quarter_keys(positive)),
+            "spans": [list(span) for span in sorted(spans)],
+            "dates": sorted(dates),
+        },
+        "params": selection.condition_parameters(conditions),
+        "all_years": request.all_years(visible),
+        "annual_values": annual,
+        "year_horizon": request.year_horizon(visible),
+        "phase": request.horizon_phase(visible),
+        "undated_annual_series": undated,
+        "basis": basis,
+        "frequency_only": annual and not basis,
+        "plain_calendar": bool(horizon or undated or count)
+        and not re.search(r"\d{4}", visible)
+        and not selection.unresolved_window(visible),
+        "series": series,
+        "matches": request.requests_matches(visible),
+        "distinct": distinct,
+        "date_count": len(re.findall(r"\b\d{4}\b", visible)),
+    }
+
+
 def names_published_measure(text, label):
     """A term like 'average' must be in the requested, published title itself."""
 
@@ -225,6 +276,7 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False) 
             raise
         unresolved.append("selection")
     return {
+        **_execution_fields(text, visible, required, conditions, count, horizon),
         "measure_pending": measure,
         "operations": sorted(ops),
         "operands": operands,

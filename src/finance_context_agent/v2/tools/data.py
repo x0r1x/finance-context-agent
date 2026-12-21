@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
 from finance_context_agent.v2.admission import Interpreted, admit
-from finance_context_agent.v2.continuation import inherited_window_source
+from finance_context_agent.v2.continuation import inherited_window_source, requirement_for
 from finance_context_agent.v2.focus import check_continuation
 from finance_context_agent.v2.task import accept_task, check_inputs, restricted, subject_for
 
@@ -50,6 +50,7 @@ from .scope_calendar import (
     check_horizon_axis,
     confirmed_window,
     display_selection,
+    needs_calendar,
     published_window,
 )
 from .scope_request import all_years, annual_values, check_measure, undated_annual_series
@@ -220,7 +221,7 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
         ):
             # Local to this tool call. Never treat a planner's hint as a sheet
             # choice or append the previous sheet name to the analyst's quote.
-            source = inherited_window_source(state, question)
+            source = inherited_window_source(state, question, requirement_for(task))
             if (
                 source
                 and scoped_text(question, source, catalog, summary.get("sheets") or ()) is not None
@@ -285,7 +286,13 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
             )
         elif isinstance(model, ScopedCompute):
             if not model.interpretation or not model.interpretation.base_scope:
-                check_continuation(state, model.scope, question, turn=task["turn"])
+                check_continuation(
+                    state,
+                    model.scope,
+                    question,
+                    turn=task["turn"],
+                    requirement=requirement_for(task),
+                )
             result = calculate_scoped(
                 model,
                 st,
@@ -527,10 +534,13 @@ async def _find(parser, job, snap, args, st, axes, question, task, catalog, *, s
     selected = None
     if wanted:
         # Do not fetch unrestricted observations when some inputs are forbidden.
-        _, limits = split_restrictions(text)
-        restricted_inputs = limits.get("forbidden_inputs") or any(
-            p.get("forbidden_inputs") for p in task.get("parts", [])
-        )
+        if requirements := task.get("requirements"):
+            restricted_inputs = any(req["forbidden_inputs"] for req in requirements)
+        else:
+            _, limits = split_restrictions(text)
+            restricted_inputs = limits.get("forbidden_inputs") or any(
+                p.get("forbidden_inputs") for p in task.get("parts", [])
+            )
         if (
             len(wanted) == 1
             and "unsupported" not in wanted
@@ -666,10 +676,19 @@ async def _read(
         raise Gap("Строка не была однозначно выбрана", "ambiguous")
     task = resolve_reply(task, question, row, catalog or [])
     index, part = subject_for(task, args, row, question, catalog or [], scoped=scoped)
-    if scoped:
+    req = requirement_for(task, index) if scoped else None
+    if req and "selection" in req["unresolved"]:
+        raise Gap("unresolved_selection", "ambiguous")
+    if scoped and not req:
         check_selection_intent(part["quote"], binary=True)
     structured = bool(task.get("parts"))
-    subject = {**part, "quote": selection_subject(part["quote"])} if scoped else part
+    same_text = req and req["quote"] == part["quote"]
+    subject = part
+    if scoped:
+        subject = {
+            **part,
+            "quote": req["subject"] if same_text else selection_subject(part["quote"]),
+        }
     check_subject(
         subject,
         row,
@@ -681,9 +700,11 @@ async def _read(
     )
     if scoped:
         check_measure(subject["quote"], row["label"], catalog or ())
-        if args.basis == "full_year" and frequency_only(part["quote"]):
+        if args.basis == "full_year" and (
+            req["frequency_only"] if req else frequency_only(part["quote"])
+        ):
             args = args.model_copy(update={"basis": None})
-    part["basis"] = read_basis(part, row, args, structured)
+    part["basis"] = read_basis(part, row, args, structured, requirement=req)
     periods = list(dict.fromkeys(args.periods))
     declared = part.get("periods")
     if not structured and norm(part["quote"]) != norm(question):
@@ -694,7 +715,7 @@ async def _read(
         # can ask for a subset of those keys.
         declared = sorted(quarter_keys(part["quote"]))
     row_axes = _axes(row, axes)
-    if scoped and relative_years(periods, part["quote"]):
+    if scoped and relative_years(periods, part["quote"], requirement=req):
         if len(row_axes) != 1:
             raise Gap("Для относительных периодов нужна одна ось календаря", "ambiguous")
         keys = [p.get("period_key") for p in row_axes[0].get("periods", [])]
@@ -702,8 +723,16 @@ async def _read(
             raise Gap("Передайте опубликованные ключи периодов из find_rows", "ambiguous")
         periods = keys
     expected = declared or periods
-    forbidden = part.get("forbidden_inputs", [])
-    outputs = part.get("excluded_outputs", [])
+    forbidden = list(
+        dict.fromkeys(
+            [*part.get("forbidden_inputs", []), *(req["forbidden_inputs"] if req else [])]
+        )
+    )
+    outputs = list(
+        dict.fromkeys(
+            [*part.get("excluded_outputs", []), *(req["excluded_outputs"] if req else [])]
+        )
+    )
     banned = {
         p
         for p in expected
@@ -718,7 +747,7 @@ async def _read(
     for text in periods:
         # Request all evidenced aliases, including possible competitors. The
         # actual observation must independently confirm its own key and dates.
-        if restricted(forbidden, {"period_id": text}):
+        if text in banned or restricted(forbidden, {"period_id": text}):
             continue
         candidates = [p for a in row_axes for p in a.get("periods", []) if matches_period(text, p)]
         if (
@@ -746,7 +775,13 @@ async def _read(
     facts, observations, missing, states = [], [], [], []
     covered = {}
     observed = {}
-    exempt = waived_keys(scoped_text(part["quote"], row) or "")
+    if req:
+        exempt = {*forbidden, *outputs}
+        for condition in req["conditions"]:
+            if condition["action"] == "exclude" and condition.get("unit") == "periods":
+                exempt.update(condition["value"])
+    else:
+        exempt = waived_keys(scoped_text(part["quote"], row) or "")
     optional = {p for p in expected if p.upper() in exempt}
     for p in expected:
         aliases = [
@@ -765,7 +800,9 @@ async def _read(
     filters = {**proposed, "basis": None}
     # Both a structured task and the read action come from the planner. In
     # scoped mode neither can make a second published scenario disappear.
-    constraints = {"quote": selection_source(part["quote"])} if scoped else part
+    constraints = part
+    if scoped:
+        constraints = {"quote": req["source"] if same_text else selection_source(part["quote"])}
     for text, keys in local.items():
         options = [
             o
@@ -775,7 +812,7 @@ async def _read(
             and matches_period(text, o)
             and restricted(expected, o)
             and not restricted(forbidden, o)
-            and consistent(o, row, constraints, row_axes)
+            and consistent(o, row, constraints, row_axes, requirement=req)
             and (scoped or structured or matches_dimensions(o, {**filters, "interval": None}))
         ]
         if len(options) != 1:
@@ -870,31 +907,32 @@ async def _read(
                 "citations": [c],
             }
         )
-    count = requested_year_count(part["quote"]) if scoped else None
+    count = req["year_count"] if req else requested_year_count(part["quote"]) if scoped else None
     if (
         scoped
-        and (annual_values(part["quote"]) or count)
+        and ((req["annual_values"] if req else annual_values(part["quote"])) or count)
         and any(not annual_frequency(o, row_axes) for o in observed.values())
     ):
         raise Gap("Не подтверждена годовая частота выбранного ряда", "ambiguous")
     # A new undated series needs complete coverage. Its frequency alone
     # cannot reset a previously confirmed selection in a continuation.
-    if (
-        scoped
-        and observed
-        and (
-            all_years(part["quote"])
-            or count
-            or (independent and undated_annual_series(part["quote"]))
+    full = scoped and (
+        (req["all_years"] if req else all_years(part["quote"]))
+        or count
+        or (
+            independent
+            and (req["undated_annual_series"] if req else undated_annual_series(part["quote"]))
         )
-    ):
-        published = published_window(expected, row_axes, observed, part["quote"])
+    )
+    if observed and (full or needs_calendar(req, independent=independent)):
+        published = published_window(expected, row_axes, observed, part["quote"], requirement=req)
         if not published:
             raise Gap("Не подтверждён полный календарь выбранного ряда", "ambiguous")
         # published_window established one axis among the observed points.
         axis_id = next(iter(observed.values()))["timeline"]["axis_id"]
-        check_horizon_axis(row, row_axes, axis_id, part["quote"])
-        expected = published
+        check_horizon_axis(row, row_axes, axis_id, part["quote"], requirement=req)
+        if full:
+            expected = published
     coverage = {
         "part": index,
         "row_key": row["row_key"],
@@ -944,21 +982,33 @@ async def _read(
             task,
             missing=[*missing, *gaps.values()],
             requested=local,
+            independent=independent,
         )
         if refs := saved.get("refs"):
-            coverage = st["series"][refs["series_ref"]]["coverage"]
+            series = st["series"][refs["series_ref"]]
+            coverage = series["coverage"]
             covered = coverage["bound"]
+            if series.get("binding"):
+                # Reconcile this page's diagnostic with the full accepted selection.
+                # An unread required point survives. An excluded blank is irrelevant.
+                unknown = set(coverage["unavailable"])
+                missing = [m for m in missing if m.split(":", 1)[0] in unknown]
+                for key in unknown:
+                    if key not in local:
+                        gaps[key] = f"{key}: точка поручения не прочитана"
     for entry in observations:
         st["obs"][entry["ref"]]["coverage"] = coverage
     for fact in facts:
         fact["coverage"] = coverage
+        if req:
+            fact["revision"] = req["revision"]
         fact["missing_keys"] = [p for p in coverage["required"] if p not in covered]
     missing.extend(gaps[p] for p in coverage["unavailable"] if p in gaps)
     if not local:
         missing.append("В запросе нет разрешённых периодов этой части поручения")
     status = ("partial" if facts else "ambiguous" if ambiguous else "missing") if missing else "ok"
     if scoped:
-        refs, keys = display_selection(st, saved, part["quote"])
+        refs, keys = display_selection(st, saved, part["quote"], requirement=req)
         for fact in facts:
             if refs:
                 fact["refs"] = refs

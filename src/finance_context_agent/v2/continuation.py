@@ -41,6 +41,22 @@ def _restore(text):
     return requested
 
 
+def requirement_for(task, part=None):
+    """Do not implicitly choose the first of several independent instructions."""
+    entries = (task or {}).get("requirements", [])
+    if not entries or part is None and len(entries) != 1:
+        return None
+    index = part or 1
+    if not 1 <= index <= len(entries):
+        raise Gap("unknown_interpretation_part")
+    return entries[index - 1]
+
+
+def _fact_requirement(task, fact):
+    parts = (fact or {}).get("parts") or [(fact or {}).get("part")]
+    return requirement_for(task, parts[0] if len(parts) == 1 else None)
+
+
 def _basis(memory, ref, *, restore=False):
     data = memory.get("data_v2", {})
     scope = data.get("scopes", {}).get(ref)
@@ -59,6 +75,9 @@ def _basis(memory, ref, *, restore=False):
             if entry["scope_ref"] != ref:
                 continue
             result = data.get("results", {}).get(entry.get("result_ref"), {})
+            if (result or series).get("binding"):
+                # The stored binding was checked against the calendar above.
+                continue
             if scope["parent_ref"] and result.get("proposal", {}).get("scope") != ref:
                 continue  # Creation was checked against the parent above.
             fragment = result.get("fragment", series["quote"])
@@ -68,26 +87,28 @@ def _basis(memory, ref, *, restore=False):
     return series["coverage"]
 
 
-def _project(data, ref, question):
+def _project(data, ref, question, requirement=None):
     """Apply the original instruction once. Never guess between different origins."""
     base = data["scopes"][ref]
     calendar = data["series"][base["series_ref"]]["calendar"]
-    plans = [expected_steps(question)]
+    plans = [expected_steps(question, requirement=requirement)]
     if not plans[0]:
         return base
-    other = expected_steps(question, origin="selection")
+    other = expected_steps(question, origin="selection", requirement=requirement)
     if other != plans[0]:
         plans.append(other)
     candidates, errors = [], []
     for plan in plans:
         try:
-            candidates.append((plan, *select(base, calendar, plan, question)))
+            candidates.append(
+                (plan, *select(base, calendar, plan, question, requirement=requirement))
+            )
         except Gap as error:
             errors.append(error)
     if not candidates:
         # A repeated request can already be satisfied by the parent's selection.
         try:
-            select(base, calendar, [], question)
+            select(base, calendar, [], question, requirement=requirement)
         except Gap:
             raise errors[0] from None
         return base
@@ -106,7 +127,7 @@ def _project(data, ref, question):
     }
 
 
-def _save(memory, scope, question):
+def _save(memory, scope, question, requirement=None):
     """Persist a reversible selection; this does not create a calculation or evidence."""
     data = memory["data_v2"]
     ref = make_ref("s", *data["identity"][3:5], scope)
@@ -114,6 +135,8 @@ def _save(memory, scope, question):
         # A projected edit may have no calculation record of its own.
         scope = {**scope, "instruction": question}
         ref = make_ref("s", *data["identity"][3:5], scope)
+        if requirement is not None:
+            scope["binding"] = {"conditions": requirement["conditions"]}
         data = {**data, "scopes": dict(data["scopes"])}
         store_record(data, "scopes", ref, scope)
         memory["data_v2"] = data
@@ -124,7 +147,7 @@ def _save(memory, scope, question):
     }
 
 
-def interrupted(memory, question):
+def interrupted(memory, question, *, task=None):
     """Never replace a pending change with the text of an unsuccessful follow-up."""
     prior = memory.get("pending_selection")
     text = without_titles(question)
@@ -137,16 +160,22 @@ def interrupted(memory, question):
         return memory
     if prior and prior["question"] == question:
         return memory
-    replacement = all_years(question) and bool(active)
+    req = requirement_for(task)
+    if not req and (task or {}).get("requirements"):
+        # A single saved window cannot represent unrelated parts.
+        return memory
+    all_requested = req["all_years"] if req else all_years(question)
+    replacement = all_requested and bool(active)
     try:
-        steps = expected_steps(question)
+        steps = expected_steps(question, requirement=req)
         if not steps and not replacement:
             return memory
         # A comparison's endpoints never replace the window of the next reduction.
-        params = parameters(question)
+        params = req["params"] if req else parameters(question)
         if len(steps) == 1 and (key := steps[0].get("keep", {}).get("periods")):
             if params[key].get("implicit"):
-                if len(question) > 2048 or operations(question) & {"sub", "pct_change"}:
+                ops = set(req["operations"]) if req else operations(question)
+                if len(question) > 2048 or ops & {"sub", "pct_change"}:
                     return memory
                 if not active:
                     if prior:
@@ -163,7 +192,9 @@ def interrupted(memory, question):
             original = _basis(memory, active[0]["scope_ref"])
             check_measure(question, original["label"])
             check_subject(
-                {"quote": selection_subject(question)}, original, list(data["rows"].values())
+                {"quote": req["subject"] if req else selection_subject(question)},
+                original,
+                list(data["rows"].values()),
             )
         window = memory.get("requested_window")
         if window or prior and not prior.get("scope_ref"):
@@ -181,10 +212,10 @@ def interrupted(memory, question):
                 _basis(memory, parent)
                 base = parent
             root = data["scopes"][base]
-            if all_years(question):
+            if all_requested:
                 _full_series(data["series"][root["series_ref"]], root)
-        scope = _project(data, base, question)
-        pending.update(_save(updated, scope, question), selected=scope["selected"])
+        scope = _project(data, base, question, req)
+        pending.update(_save(updated, scope, question, req), selected=scope["selected"])
     except Gap as error:
         pending["reason"] = error.reason
     return updated
@@ -221,7 +252,7 @@ def _points(data, scope):
     return points
 
 
-def inherited_window_source(memory, question):
+def inherited_window_source(memory, question, requirement=None):
     """Only one confirmed, still valid scope can supply a continuation's source."""
     active = memory.get("scope_focus", [])
     if len(active) != 1 or memory.get("pending_selection") or memory.get("requested_window"):
@@ -230,9 +261,11 @@ def inherited_window_source(memory, question):
     text = without_titles(question)
     try:
         if _restore(text):
-            if not all_years(question):
+            if not (requirement["all_years"] if requirement else all_years(question)):
                 return None
-        elif not SAME_WINDOW.search(text) or _DATE.search(text):
+        elif not SAME_WINDOW.search(text) or (
+            requirement["date_count"] if requirement else _DATE.search(text)
+        ):
             return None
         row = _basis(memory, ref)
         data = memory["data_v2"]
@@ -353,7 +386,7 @@ def _previous_year(data, base, proposed):
     return proposed
 
 
-def _target(memory, proposed, question, *, final, turn=None):
+def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     """Return the selection a dependent answer must use, independent of read handles."""
     text = without_titles(question)
     same = _SAME.search(text)
@@ -363,12 +396,14 @@ def _target(memory, proposed, question, *, final, turn=None):
     window = memory.get("requested_window")
     if not active and not pending and not same and not window:
         return None
+    dates = requirement["date_count"] if requirement else len(_DATE.findall(text))
+    all_requested = requirement["all_years"] if requirement else all_years(text)
     data = memory["data_v2"]
     series = data["series"][proposed["series_ref"]]
     row = series["coverage"]
     named = named_subject(question, row["label"])
     standalone = named and not same and not restore
-    if standalone and (_DATE.search(text) or all_years(text)):
+    if standalone and (dates or all_requested):
         return None
     if pending and not restore:
         if not pending.get("scope_ref"):
@@ -404,7 +439,7 @@ def _target(memory, proposed, question, *, final, turn=None):
     if (
         row["sheet"] != original["sheet"]
         and not explicit_sheet
-        and inherited_window_source(memory, question)
+        and inherited_window_source(memory, question, requirement)
     ):
         raise Gap("Подтвердите смену листа для нового показателя", "ambiguous")
     sheet_change = explicit_sheet and row["label"] == original["label"]
@@ -413,10 +448,10 @@ def _target(memory, proposed, question, *, final, turn=None):
     implicit = (
         not switched
         and not restore
-        and not _DATE.search(text)
+        and not dates
         and _MODIFIER.search(text)
-        and not parameters(text)
-        and operations(text) & {"min", "max"}
+        and not (requirement["params"] if requirement else parameters(text))
+        and (set(requirement["operations"]) if requirement else operations(text)) & {"min", "max"}
     )
     variant = (same or implicit) and _variant(text, original["label"], row["label"])
     if switched and not (named or sheet_change or variant):
@@ -430,11 +465,11 @@ def _target(memory, proposed, question, *, final, turn=None):
     if not restore and _PREVIOUS.search(text):
         return _previous_year(data, data["scopes"][base], proposed)
     if switched and not sheet_change and not same and not restore:
-        if not _DATE.search(text) and not expected_steps(text):
+        if not dates and not expected_steps(text, requirement=requirement):
             return _full_series(series, proposed)
         return None
     if restore:
-        if all_years(text):
+        if all_requested:
             # Restoring the entire horizon is stronger than undoing one edit.
             return _full_series(series, proposed)
         if not pending:
@@ -445,16 +480,18 @@ def _target(memory, proposed, question, *, final, turn=None):
         target = data["scopes"][base]
     else:
         # A new window or a point question is not a reduction on the old window.
-        endpoints = len(_DATE.findall(text)) == 2 and operations(text) & {"sub", "pct_change"}
-        if not same and (all_years(text) or endpoints):
+        endpoints = dates == 2 and (
+            set(requirement["operations"]) if requirement else operations(text)
+        ) & {"sub", "pct_change"}
+        if not same and (all_requested or endpoints):
             return None
-        if not same and _DATE.search(text):
-            steps = expected_steps(text)
+        if not same and dates:
+            steps = expected_steps(text, requirement=requirement)
             if not steps or len(steps) == 1 and "periods" in steps[0].get("keep", {}):
                 # A named replacement window may include previously excluded years.
                 # The compute contract checks its explicit list or range independently.
                 return None
-        target = _project(data, base, question)
+        target = _project(data, base, question, requirement)
         if not final and not switched and target.get("parent_ref") == base:
             # The read may have already omitted a phase the current edit removes.
             # Compare retained inputs here and the exact executed scope at finish.
@@ -476,15 +513,16 @@ def _target(memory, proposed, question, *, final, turn=None):
     return proposed if switched else target
 
 
-def check_continuation(memory, proposed, question, *, turn=None):
+def check_continuation(memory, proposed, question, *, turn=None, requirement=None):
     scope = memory.get("data_v2", {}).get("scopes", {}).get(proposed)
     if scope:
-        _target(memory, scope, question, final=False, turn=turn)
+        _target(memory, scope, question, final=False, turn=turn, requirement=requirement)
 
 
 def _transferred_points(memory, question, task):
     """Locate one fresh read of the new row over exactly the confirmed periods."""
-    source = inherited_window_source(memory, question)
+    req = requirement_for(task)
+    source = inherited_window_source(memory, question, req)
     if not source:
         return set(), set()
     data, reads = memory["data_v2"], task["reads"]
@@ -500,7 +538,7 @@ def _transferred_points(memory, question, task):
             continue
         proposed = {"series_ref": ref, "selected": series["window"]}
         try:
-            if _target(memory, proposed, question, final=True, turn=task["turn"]):
+            if _target(memory, proposed, question, final=True, turn=task["turn"], requirement=req):
                 matches.add(frozenset(_points(data, proposed)))
         except Gap:
             continue
@@ -521,13 +559,14 @@ def reconcile_reads(memory, question, task):
     """An extra page cannot undo verified exclusions, regardless of read order."""
     reads = task.get("reads", [])
     goals = task.get("parts") or []
+    req = requirement_for(task)
     if (
         len(reads) < 2
         or len(goals) > 1
         or task.get("parent")
         or any(p.get("periods") for p in goals)
-        or _DATE.search(question)
-        or all_years(question)
+        or (req["date_count"] if req else _DATE.search(question))
+        or (req["all_years"] if req else all_years(question))
         or RESTORE_WINDOW.search(norm(question))
     ):
         return task
@@ -574,7 +613,7 @@ def reconcile_reads(memory, question, task):
     return {**task, "reads": updated}
 
 
-def check_display(memory, question, parts, facts, turn):
+def check_display(memory, question, parts, facts, turn, *, task=None):
     """Only displayed inputs can satisfy a selection. Extra navigation remains unrestricted."""
     data = memory.get("data_v2", {})
     for part in parts.parts:
@@ -591,7 +630,8 @@ def check_display(memory, question, parts, facts, turn):
                     raise Gap("Не удалось подтвердить календарь отбора", "ambiguous")
                 continue
             scope = data["scopes"][key]
-            if not _target(memory, scope, question, final=True, turn=turn):
+            req = _fact_requirement(task, fact)
+            if not _target(memory, scope, question, final=True, turn=turn, requirement=req):
                 continue
             points = set(_points(data, scope))
             used = {source_ref(c) for c in fact["citations"]}
@@ -604,8 +644,9 @@ def check_display(memory, question, parts, facts, turn):
                 raise Gap("Показаны не все выбранные периоды", "ambiguous")
 
 
-def confirmed_refs(memory, refs, question):
+def confirmed_refs(memory, refs, question, *, task=None, fact=None):
     """An equivalent read must not erase the reversible parent of an earlier filter."""
     scope = memory["data_v2"]["scopes"][refs["scope_ref"]]
-    target = _target(memory, scope, question, final=True)
-    return _save(memory, target, question) if target and target != scope else refs
+    req = _fact_requirement(task, fact)
+    target = _target(memory, scope, question, final=True, requirement=req)
+    return _save(memory, target, question, req) if target and target != scope else refs

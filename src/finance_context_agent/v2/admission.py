@@ -47,7 +47,6 @@ def admit(ctx, action):
             _check_base(ctx, proposal.base_scope)
             if isinstance(action, ScopedCompute) and proposal.base_scope != action.scope:
                 raise Gap("wrong_interpretation_scope")
-            check_continuation(ctx.state, proposal.base_scope, question, turn=task.get("turn"))
     saved = task.get("requirements", [])
     if (
         task.get("job", ctx.job_id) != ctx.job_id
@@ -80,6 +79,14 @@ def admit(ctx, action):
             entry = saved[number - 1]
             if entry["quote"] != text or (proposal_ref and proposal_ref != entry.get("proposal")):
                 raise Gap("interpretation_changed_during_turn")
+            if "explicit" not in entry:
+                # Pre-binding checkpoints have no execution fields. Only upgrade
+                # if every existing constraint is still provable from its source.
+                restored = interpret(text, proposed)
+                for key, value in restored.items():
+                    if key in entry and key != "grounds" and entry[key] != value:
+                        raise Gap("unverified_saved_task", "ambiguous")
+                entry = {**restored, **entry}
         else:
             spec = interpret(text, proposed)
             entry = {**spec, "part": number, "quote": text}
@@ -94,6 +101,14 @@ def admit(ctx, action):
         requirements.append(entry)
     if not saved and len(parts) > 1 and not task.get("parent"):
         check_partition(question, requirements)
+    if proposal and proposal.base_scope:
+        check_continuation(
+            ctx.state,
+            proposal.base_scope,
+            question,
+            turn=task.get("turn"),
+            requirement=requirements[proposal.part - 1],
+        )
     return {**task, "scoped": True, "requirements": requirements}
 
 

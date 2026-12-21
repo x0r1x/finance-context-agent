@@ -467,10 +467,12 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 checked = check_answer(
                     {**ctx.task, "scoped": mode(s) == "scope"}, parts, s["facts"]
                 )
-                assert_explicit_period(parts, checked)
+                assert_explicit_period(parts, checked, task=ctx.task)
                 if mode(s) == "scope":
                     check_completion(ctx.task, parts, checked)
-                    check_display(ctx.state, s["question"], parts, checked, s["turn_id"])
+                    check_display(
+                        ctx.state, s["question"], parts, checked, s["turn_id"], task=ctx.task
+                    )
                 scope = s.get("recovered_scope") or {}
                 if scope:
                     parts = keep_independent_parts(scope, parts, s["facts"])
@@ -517,13 +519,20 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         parts = Finish.model_validate(s["call"]["args"])
         if (
             mode(s) == "scope"
-            and not ctx.task.get("requirements")
+            and (
+                not ctx.task.get("requirements")
+                or any("explicit" not in r for r in ctx.task["requirements"])
+            )
             and any(f.get("scoped") for f in s["facts"].values())
         ):
             # A process may have stopped after an old finish but before verification.
             try:
                 ctx.task = admit(ctx, parts)
-                check_completion(ctx.task, parts, s["facts"])
+                checked = check_answer(ctx.task, parts, s["facts"])
+                assert_explicit_period(parts, checked, task=ctx.task)
+                check_completion(ctx.task, parts, checked)
+                check_display(ctx.state, s["question"], parts, checked, s["turn_id"], task=ctx.task)
+                s = {**s, "facts": checked}
             except ValueError:
                 return _end("unverified_saved_task")
         limit = settings.v2_research_calls if ctx.state.get("fas_v2") else settings.v2_model_calls
@@ -572,7 +581,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             selected = [s["facts"][r] for p in parts.parts for r in p.refs]
             memory["main_series"] = main_series(memory, selected)
             if mode(s) == "scope":
-                if pinned := pin_scopes(memory, selected, s["question"]):
+                if pinned := pin_scopes(memory, selected, s["question"], task=ctx.task):
                     memory["scope_focus"] = pinned
                     memory.pop("pending_selection", None)
                     memory.pop("requested_window", None)
@@ -882,7 +891,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             or "v2:book_not_available" in s.get("gaps", [])
         ):
             return {}
-        updated = interrupted(memory, s["question"])
+        updated = interrupted(memory, s["question"], task=s.get("task"))
         pending = updated.get("pending_selection")
         if not pending:
             return {"memory": updated} if updated is not memory else {}

@@ -262,25 +262,32 @@ def scoped_text(question: str, row: dict, catalog=(), sheets=()) -> str | None:
     return re.sub(r"\bфактическ\w*\s+(?:строк\w*|ячейк\w*|подпис\w*)\b", "", text)
 
 
-def guard_observation(question: str, citation: dict) -> bool:
+def guard_observation(question: str, citation: dict, *, requirement=None) -> bool:
     """A fragment can constrain an observed dimension, never establish it."""
     text = scoped_text(question, citation)
     if text is None:
         return False
-    calendar_text, _ = split_restrictions(_EXPLICIT.sub(" ", text))
-    quarters = quarter_keys(calendar_text)
-    spans, dates = date_constraints(calendar_text)
+    if requirement is not None:
+        explicit = requirement["explicit"]
+        quarters = explicit["quarters"]
+        spans = [tuple(pair) for pair in explicit["spans"]]
+        dates = explicit["dates"]
+        years = explicit["years"]
+    else:
+        calendar_text, _ = split_restrictions(_EXPLICIT.sub(" ", text))
+        quarters = quarter_keys(calendar_text)
+        spans, dates = date_constraints(calendar_text)
+        years = set(re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", calendar_text))
     if spans and not dates and source_interval(citation) not in spans:
         return False
-    if re.search(r"\b(?:19|20)\d{2}\b", calendar_text) and not re.search(
-        r"(?:19|20)\d{2}", str(citation.get("period_id") or "")
-    ):
+    if (
+        years if requirement else re.search(r"\b(?:19|20)\d{2}\b", calendar_text)
+    ) and not re.search(r"(?:19|20)\d{2}", str(citation.get("period_id") or "")):
         return False
     if not re.search(
         r"предыдущ|прошл|сравн|измен|относительно|разниц|раздел|previous|compar|change|versus",
         text,
     ):
-        years = set(re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", calendar_text))
         if len(years) == 1 and next(iter(years)) not in str(citation.get("period_id")):
             return False
         if len(quarters) == 1 and not matches_period(next(iter(quarters)), citation):
@@ -313,7 +320,7 @@ def guard_observation(question: str, citation: dict) -> bool:
     wanted = requested_perimeters(text)
     if wanted and wanted != {observed_perimeter(citation.get("perimeter"))}:
         return False
-    basis = requested_basis(text)
+    basis = requirement["basis"] if requirement is not None else requested_basis(text)
     return not basis or basis in verified_bases(citation)
 
 

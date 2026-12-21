@@ -154,12 +154,12 @@ def requests_series(question, *, duration=False):
         for clause in re.split(r",|\b(?:и|and)\b", sentence):
             if (
                 _DISPLAY.search(clause)
-                and not operations(clause)
                 and (
                     duration
                     or requests_horizon(clause)
                     or len(set(re.findall(_PERIOD, sentence))) > 1
                 )
+                and not operations(clause)
             ):
                 return True
     for hit in _SERIES.finditer(text):

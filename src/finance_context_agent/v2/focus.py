@@ -75,7 +75,7 @@ def main_series(memory, selected):
     return scopes[:8]
 
 
-def pin_scopes(memory, selected, question):
+def pin_scopes(memory, selected, question, *, task=None):
     """Return new confirmed handles only for an actual change of the main selection."""
     data = memory.get("data_v2", {})
     scopes = data.get("scopes", {})
@@ -90,7 +90,7 @@ def pin_scopes(memory, selected, question):
             continue
         if key in current:
             continue
-        pinned = confirmed_refs(memory, refs, question)
+        pinned = confirmed_refs(memory, refs, question, task=task, fact=fact)
         if (
             not refs.get("result_ref")
             and not pinned.get("parent_ref")
