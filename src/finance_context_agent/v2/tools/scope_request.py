@@ -85,7 +85,11 @@ def requests_series(question):
         if requests_matches(sentence):
             continue
         for clause in re.split(r",|\b(?:и|and)\b", sentence):
-            if _DISPLAY.search(clause) and all_years(clause) and not operations(clause):
+            if (
+                _DISPLAY.search(clause)
+                and not operations(clause)
+                and (all_years(clause) or len(set(re.findall(_PERIOD, sentence))) > 1)
+            ):
                 return True
     for hit in _SERIES.finditer(text):
         prefix = re.split(r"[.!?;,]", text[: hit.start()])[-1]
@@ -226,7 +230,7 @@ def operations(question):
 def check_distinct_requests(question):
     """Repeated actions in separate clauses need separately scoped proofs."""
     seen = set()
-    for clause in re.split(r"[.!?;]|\b(?:и|and)\b", without_titles(question)):
+    for clause in re.split(r"[.!?;,]|\b(?:и|and)\b", without_titles(question)):
         requested = operations(clause)
         if seen & requested:
             raise Gap("Укажите отдельную часть ответа для каждого расчёта", "ambiguous")

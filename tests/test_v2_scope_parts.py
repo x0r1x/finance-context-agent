@@ -41,6 +41,8 @@ from tests.test_v2_scoped_compute import run, snapshot
         ("Покажи весь ряд EBITDA и найди максимум.", "2024", False),
         ("Show the entire EBITDA series and the maximum.", "2024", False),
         ("Покажи значения EBITDA за каждый год и найди максимум.", "2024", False),
+        ("Покажи значения EBITDA за 2023–2027 годы и найди максимум.", "2024", False),
+        ("Show EBITDA for 2023–2027 and give the maximum.", "2024", False),
         ("Show EBITDA for each year and give the maximum.", "2024", False),
         ("Найди максимум EBITDA без субсидий. Перечисли значения за все годы.", "2024", False),
         (
@@ -80,6 +82,27 @@ async def test_only_a_winning_point_supports_the_calculation(wire, question, sho
         assert {c["cell"] for c in answer["citations"]} == set(parser.cells.values())
         for year in YEARS if shown == "all" else [shown]:
             assert parser.cells[year] in answer["choices"][0]["message"]["content"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_one_extremum_cannot_answer_two_phase_specific_questions(wire):
+    quotes = ["Максимум EBITDA за все фактические годы.", "Максимум EBITDA за все прогнозные годы."]
+    args = {"rows": [{"label": LABEL, "sheet": "Баланс"}], "periods": YEARS}
+
+    def calc(messages):
+        refs = previous(messages)["data"]["rows"][0]["refs"]
+        call = {"scope": refs["scope_ref"], "expr": {"max": refs["series_ref"]}}
+        return action(wire, "compute", call, "calc")
+
+    def reuse(messages):
+        refs = previous(messages).get("fact_refs", [])
+        items = [dict(quote=s, refs=refs, missing=not refs) for s in quotes]
+        return action(wire, "finish", dict(parts=items), "split")
+
+    done = finish(wire, [])
+    model = Gateway([action(wire, "read_table", args, "read"), calc, reuse, done, done])
+    app = application(Annual(first=65), model, MemorySaver(), wire)
+    assert not (await send(app, " ".join(quotes), "two"))["satisfactory"]
 
 
 @pytest.mark.parametrize("wire", ["native", "json"])

@@ -213,16 +213,19 @@ def check_saved_selection(st, ref):
         series = st["series"][scope["series_ref"]]
         # An older edit might have retained only explicit years. Check the
         # question that created it even when its recorded steps lack a count.
-        fragment = scope.get("instruction") or next(
-            (
-                r["fragment"]
-                for r in st.get("results", {}).values()
-                if r.get("scope_ref") == ref and r["proposal"]["scope"] == parent_ref
-            ),
-            series["quote"],
-        )
-        steps = [*scope["select"], *expected_steps(fragment)]
-        if any("from" in rule for step in steps for rule in step.values()):
+        # Distinct requests can share the same execution and handle. A valid
+        # earlier creation cannot vouch for a later edit that lost a qualifier.
+        fragments = {
+            r["fragment"]
+            for r in st.get("results", {}).values()
+            if r.get("scope_ref") == ref and r["proposal"]["scope"] == parent_ref
+        }
+        if scope.get("instruction"):
+            fragments.add(scope["instruction"])
+        for fragment in sorted(fragments or {series["quote"]}):
+            steps = [*scope["select"], *expected_steps(fragment)]
+            if not any("from" in rule for step in steps for rule in step.values()):
+                continue
             keys, removed, params = select(parent, series["calendar"], scope["select"], fragment)
             if (keys, removed, params) != (
                 scope["selected"],

@@ -30,10 +30,7 @@ _NAME = rf"(?:{_TITLE}|([\w.-]+))"
 _SHEET = re.compile(rf"{_MARKER}{_NAME}|\b(?:on|from) (?:the )?{_NAME}\s+(?:sheet|worksheet|tab)\b")
 _PLURAL = r"\b(?:(?:(?:на|с|из) )?(?:листах|листов|вкладках|вкладок)|(?:sheets|worksheets|tabs))\s+"
 _PAIR = re.compile(rf"{_PLURAL}{_TITLE}\s+(?:и|and)\s+{_TITLE}")
-_NEGATED_SHEET = re.compile(
-    r"\b(?:не|кроме|без|вместо|исключ\w*|not|except|without|excluding|instead of)"
-    r"(?: (?:бер\w*|брат\w*|использ\w*|данн\w*|цифр\w*|use|take|data|figures|the|on|from)){0,3}\s+$"
-)
+_NEGATED_SHEET = re.compile(r"\b(?:не|not|don't|вместо|исключая|except|excluding|instead of)\b")
 _SCENES = {
     "actual": r"факт(?:ическ\w*)?|actual",
     "forecast": r"прогноз\w*|forecast",
@@ -158,10 +155,14 @@ def check_exclusions(question, citations, exclusions):
 
 def _unconfirmed_sheet(text, match):
     """A name under negation or next to another choice cannot bind a single source."""
+    before = re.split(r"[.!?;,]", text[: match.start()])[-1]
     tail = text[match.end() :].lstrip(" ,:–—-")
+    after = re.split(r"[.!?;,]", tail)[0]
     return (
-        _NEGATED_SHEET.search(text[: match.start()])
-        or re.match(r"(?:не|not|don't|do not|исключ\w*|пропуст\w*|exclude|skip)\b", tail)
+        _NEGATED_SHEET.search(before)
+        or _NEGATED_SHEET.search(after)
+        or re.search(r"\b(?:кроме|без|исключ\w*|without)\s+(?:данных\s+|data\s+)?$", before)
+        or re.match(r"(?:исключ\w*|пропуст\w*|exclude|skip)\b", tail)
         or re.match(r"""(?:или|либо|or)\b|(?:(?:и|and|а также)\s+)?[«"“„']""", tail)
     )
 

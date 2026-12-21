@@ -8,7 +8,7 @@ from finance_context_agent.v2.focus import previous_focus, source_scope
 from finance_context_agent.v2.tools.data_contract import Gap, norm
 from finance_context_agent.v2.tools.period_scope import matches_period, verified_bases
 from finance_context_agent.v2.tools.period_scope import requested_basis as _requested_basis
-from finance_context_agent.v2.tools.question_scope import without_titles
+from finance_context_agent.v2.tools.question_scope import scoped_text, without_titles
 from finance_context_agent.v2.tools.scope_request import operations
 
 _QUESTIONS = {
@@ -34,7 +34,11 @@ def choice_refs(question, query, rows):
     token = re.compile(r"(?<!\w)" + re.escape(term) + r"(?!\w)")
     if not token.search(without_titles(question)):
         return []
-    return [r["ref"] for r in rows if token.search(norm(r.get("label")))]
+    return [
+        r["ref"]
+        for r in rows
+        if token.search(norm(r.get("label"))) and scoped_text(question, r, rows) is not None
+    ]
 
 
 def _lookup_options(ctx, state, field):

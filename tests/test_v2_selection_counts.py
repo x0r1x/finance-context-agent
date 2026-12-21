@@ -159,11 +159,15 @@ def test_old_unfiltered_result_cannot_become_a_confirmed_window(window):
         check_continuation(memory, refs["scope_ref"], "А максимум?")
 
 
-def test_old_edit_with_one_valid_exclusion_can_have_lost_another_condition():
+@pytest.mark.parametrize("previous", [True, False])
+def test_old_edit_with_one_valid_exclusion_can_have_lost_another_condition(previous):
     st, root, *_ = snapshot()
     q = "Исключи 2027. Минимум?"
     refs = run(st, root, q, expected_steps(q))["data"]["refs"]
-    st["results"][refs["result_ref"]]["fragment"] = "Оставь первые два периода, исключи 2027."
+    result = st["results"][refs["result_ref"]]
+    if previous:
+        st["results"]["same_scope"] = result = result.copy()
+    result["fragment"] = "Оставь первые два периода, исключи 2027."
     with pytest.raises(Gap):
         check_saved_selection(st, refs["scope_ref"])
 

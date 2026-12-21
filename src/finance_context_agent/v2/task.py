@@ -225,6 +225,22 @@ def check_answer(task, parts, facts) -> dict:
     goals = task.get("parts") or []
     checked = dict(facts)
     independent = set()
+    # A planner cannot erase an obligation by splitting only the final quotes.
+    if len(parts.parts) > 1 and not any(item.missing for item in parts.parts):
+        original = task.get("question") or " ".join(item.quote for item in parts.parts)
+        if task.get("scoped") and len(goals) <= 1:
+            check_distinct_requests(original)
+        pair = sheet_pair(original)
+        if pair:
+            shown = {
+                norm(c["sheet"])
+                for item in parts.parts
+                for r in item.refs
+                if facts[r].get("direct_read")
+                for c in facts[r]["citations"]
+            }
+            if shown != set(pair):
+                raise ValueError("missing_sheet")
     for item in parts.parts:
         support = _supporting_inputs(task, item, facts)
         direct = [facts[r] for r in item.refs if facts[r].get("direct_read")]

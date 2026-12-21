@@ -100,6 +100,9 @@ async def test_published_years_do_not_require_or_imply_full_year_intervals(wire,
         ("Дай выручку с листа «Запад» за полный 2041 год.", "year"),
         ("Годовая выручка на листе «Запад» за полный календарный 2041 год.", "year"),
         ("Годовая выручка на листе «Запад» за 2041 год целиком.", "year"),
+        ("Годовая выручка на листе «Запад» за полный 2041 г.", "year"),
+        ("Годовая выручка на листе «Запад» за 2041 г. целиком.", "year"),
+        ('Annual revenue on sheet "Запад" for the entire 2041 calendar year.', "year"),
         ('Annual revenue from sheet "Запад" for the full 2041 year.', "year"),
         ('Full-year revenue from sheet "Запад" in 2041.', "year"),
         ("Годовая выручка с листа «Запад» за 2041.", "quarter"),
@@ -148,6 +151,8 @@ async def test_sheet_and_local_duplicates_have_different_causes(duplicate):
         "Выручка за 2041. Лист «Запад» не используй.",
         'Revenue from the "Запад" sheet or "Восток"?',
         'Show 2041 revenue. Do not take figures from the "Запад" tab.',
+        'Show 2041 revenue. Do not use values from the "Запад" tab.',
+        "Выручка за 2041. Данные с листа «Запад» в расчёт не бери.",
     ],
 )
 async def test_sheet_hints_cannot_choose_a_competitor_or_negated_source(q):
@@ -215,11 +220,20 @@ async def test_two_explicit_sources_with_equal_numbers_need_two_witnesses(wire, 
 
 
 @pytest.mark.parametrize("wire", ["native", "json"])
-async def test_refs_cannot_confirm_a_pair_from_a_single_sheet_without_task(wire):
-    q = "Покажи выручку за 2043 на листах «Запад» и «Восток»."
+@pytest.mark.parametrize("profile", ["refs", "scope"])
+@pytest.mark.parametrize("split", [False, True])
+async def test_single_sheet_cannot_cover_a_pair_by_splitting_finish(wire, profile, split):
+    quotes = ["Покажи выручку за 2043 на листах «Запад»", "и «Восток»."]
+    q = " ".join(quotes)
     read = action(wire, "read_table", dict(rows=[WEST], periods=["2043"]), "read")
+
+    def attempt(messages):
+        refs = previous(messages).get("fact_refs", [])
+        items = [dict(quote=s, refs=refs, missing=not refs) for s in (quotes if split else [q])]
+        return action(wire, "finish", dict(parts=items), "split")
+
     done = finish(wire, [])
-    app = application(Regions(), Gateway([read, done, done, done]), MemorySaver(), wire, "refs")
+    app = application(Regions(), Gateway([read, attempt, done, done]), MemorySaver(), wire, profile)
     assert not (await send(app, q, "only-one"))["satisfactory"]
 
 
