@@ -411,8 +411,51 @@ _ONLY_SCALE = re.compile(
 )
 
 
-def money_request(question):
+_DISPLAY_CURRENCIES = (
+    *_CURR,
+    ("RUB", r"ro?ubles?"),
+    ("USD", r"(?:us )?dollars?"),
+    ("EUR", r"euros?|€"),
+)
+_DISPLAY_SCALE = _SCALE + r"|thousands|millions|billions"
+_DISPLAY_UNIT = "|".join(form for _, form in _DISPLAY_CURRENCIES)
+_MONEY_OUTPUT = re.compile(
+    rf"\b(?:в|in)\s+(?:({_DISPLAY_SCALE})(?!\w)(?:\s+(?:of\s+)?({_DISPLAY_UNIT})(?!\w))?"
+    rf"|({_DISPLAY_UNIT})(?!\w))"
+)
+
+
+def _display_target(text):
+    """A scale may stand alone, but never drop an unknown trailing currency."""
+    targets = set()
+    if re.search(
+        r"\b(?:в|in)\s+(?:[$£¥]|(?!(?:the|all|one|two|may|rub|usd|eur)\b)[a-z]{3}\b"
+        r"|(?:юан\w*|фунт\w*|франк\w*|иен\w*|yuan|pounds?|francs?|yen)\b)",
+        text,
+    ):
+        return False
+    for m in _MONEY_OUTPUT.finditer(text):
+        scale, unit = norm(m[1]), m[2] or m[3]
+        tail = text[m.end() :]
+        if not unit and re.match(
+            r"\s+(?!(?:за|по|на|с|со|и|до|for|over|on|to|with|and)\b)[\w$€₽£¥]", tail
+        ):
+            return False
+        if re.match(rf"\s*/|\s+(?:или|or|либо|{_DISPLAY_SCALE})\b", tail):
+            return False
+        code = next(
+            (c for c, pattern in _DISPLAY_CURRENCIES if unit and re.fullmatch(pattern, unit)), None
+        )
+        targets.add((code, scale))
+    if len(targets) > 1:
+        return False
+    return targets.pop() if targets else None
+
+
+def money_request(question, *, scoped=False):
     text = without_titles(question)
+    if scoped:
+        return _display_target(text)
     targets = {
         (code, norm(m[1]))
         for m in _OUTPUT.finditer(text)
@@ -483,7 +526,7 @@ def display_precision(text, *, scoped=True):
 
 
 def format_money(question, amount, dimension, *, source_factor=None):
-    target = money_request(question)
+    target = money_request(question, scoped=source_factor is not None)
     t = without_titles(question)
     places, _ = display_precision(t, scoped=source_factor is not None)
     if target is None:
@@ -514,7 +557,7 @@ def format_money(question, amount, dimension, *, source_factor=None):
 
 
 def requested_money_display(question, citation, *, scoped=False):
-    if money_request(question) is None and (
+    if money_request(question, scoped=scoped) is None and (
         not scoped or display_precision(without_titles(question))[0] is None
     ):
         return None
