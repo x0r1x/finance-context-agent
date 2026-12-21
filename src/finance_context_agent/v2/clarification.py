@@ -4,11 +4,7 @@ from __future__ import annotations
 
 import re
 
-from finance_context_agent.v2.clarification_reply import (
-    open_prompt,
-    ordinal_mentions,
-    standalone_title,
-)
+from finance_context_agent.v2.clarification_reply import open_prompt
 from finance_context_agent.v2.focus import previous_focus, source_scope
 from finance_context_agent.v2.tools.data_contract import Gap, norm
 from finance_context_agent.v2.tools.period_scope import matches_period, verified_bases
@@ -17,7 +13,7 @@ from finance_context_agent.v2.tools.question_scope import (
     scoped_text,
     without_titles,
 )
-from finance_context_agent.v2.tools.scope_request import _concepts, operations
+from finance_context_agent.v2.tools.scope_request import _DISPLAY, _VALUE_QUESTION, operations
 from finance_context_agent.v2.tools.selection import SOURCE_SLOTS, source_choice
 
 _QUESTIONS = {
@@ -140,15 +136,13 @@ def orphaned_choice(question, options):
         or any(source_choice(slot, text) for slot in SOURCE_SLOTS)
     ):
         return True
-    # A new task needs a subject of its own. A quoted option, a location
-    # or a year cannot provide it. Ignore numbers inside sheet names.
+    # A bare option may occur inside a longer answer. The caller separately
+    # requires a named, published subject, in any position in the question.
     visible = without_titles(text)
-    subject = standalone_title(visible)
-    if subject and not ordinal_mentions(subject):
-        return False
-    for title in sorted(titles, key=len, reverse=True):
-        visible = visible.replace(title, " ")
-    return not _concepts(visible)
+    refers_to_menu = any(t and t in visible for t in titles)
+    return refers_to_menu and not (
+        _DISPLAY.search(visible) or _VALUE_QUESTION.search(visible) or _PERIOD_KEY.search(visible)
+    )
 
 
 def last_direct_cell(s, mem, job):

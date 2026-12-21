@@ -58,7 +58,8 @@ def linked_dimension(text):
 
 
 RESTORE_POINT = re.compile(
-    r"\b(?:верни(?:те)?|восстанови(?:те)?|(?:добавь|включи)(?:те)? обратно|restore|bring)\b"
+    r"\b(?:верни(?:те)?|(?:восстанови(?:те)?|restore)(?=\s+\d{4})|"
+    r"(?:добавь|включи)(?:те)? обратно|bring)\b"
 )
 RESTORE_WINDOW = re.compile(
     r"\b(?:отмен\w*|сним\w*|убер\w*)\s+(?:(?:последн|текущ)\w*\s+)?"
@@ -140,6 +141,9 @@ def horizon_description(key):
     )
 
 
+_VALUE_QUESTION = re.compile(
+    r"\b(?:каков[аоы]?|какие|сколько(?: состав\w*)?|what(?: is| was| are| were)?|how much)\b"
+)
 _DISPLAY = re.compile(
     r"\b(?:покажи\w*|выведи\w*|перечисли\w*|дай\w*|нуж[ен]\w*|представь\w*|show|display|list|give|return)\b"
 )
@@ -351,7 +355,7 @@ def independent_point(text, label, year):
         return False
     body = prefix[: qualifier.start()] + " " + suffix
     body = _canonical(body).replace(_canonical(norm(label)), " ", 1)
-    body = re.sub(r"\b(?:только|only)\b", " ", _DISPLAY.sub(" ", body))
+    body = re.sub(r"\b(?:только|only)\b", " ", _DISPLAY.sub(" ", _VALUE_QUESTION.sub(" ", body)))
     return not extremum_remainder(body).strip(' .,!?«»"')
 
 

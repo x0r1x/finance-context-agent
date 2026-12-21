@@ -217,7 +217,7 @@ def _save(memory, scope, question, requirement=None):
     }
 
 
-def _ambiguous_reentry(memory, text, requirement):
+def _ambiguous_reentry(memory, text, requirement, *, label=None):
     """An excluded year mentioned on its own need not be the whole new window."""
     active = memory.get("scope_focus", [])
     if len(active) != 1 or not requirement:
@@ -236,7 +236,7 @@ def _ambiguous_reentry(memory, text, requirement):
     [year] = point["value"]
     if not any(annual_key(k, calendar[k]) == year for k in scope.get("excluded", [])):
         return False
-    label = data["series"][scope["series_ref"]]["coverage"]["label"]
+    label = label or data["series"][scope["series_ref"]]["coverage"]["label"]
     return not independent_point(text, label, year)
 
 
@@ -534,8 +534,6 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     active = memory.get("scope_focus", [])
     pending = memory.get("pending_selection")
     window = memory.get("requested_window")
-    if _ambiguous_reentry(memory, text, requirement):
-        raise Gap("Вернуть год в выборку или считать только за этот год?", "ambiguous")
     if year and (pending or window or len(active) != 1):
         raise Gap("Уточните, в какую выборку вернуть год", "ambiguous")
     if linked_source and not active and not (pending or {}).get("scope_ref"):
@@ -547,6 +545,8 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     data = memory["data_v2"]
     series = data["series"][proposed["series_ref"]]
     row = series["coverage"]
+    if _ambiguous_reentry(memory, text, requirement, label=row["label"]):
+        raise Gap("Вернуть год в выборку или считать только за этот год?", "ambiguous")
     named = named_subject(question, row["label"])
     standalone = named and not (same or linked_source or restore or change)
     if standalone and (dates or all_requested):

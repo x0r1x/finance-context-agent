@@ -124,3 +124,19 @@ async def test_undo_requires_exact_parent_after_restart(wire, question, parent, 
     if valid:
         assert {i["period_id"] for i in restored["citations"]} == set(YEARS)
         assert {i["period_id"] for i in results[-1]["data"]["inputs"]} == set(YEARS)
+
+
+@pytest.mark.parametrize(
+    "text,label,expected",
+    [
+        ("Сколько составила EBITDA без субсидий за 2025 год?", "EBITDA без субсидий", True),
+        ("Покажи выручку за 2025 год.", "Выручка", True),
+        ("За 2025 год покажи выручку.", "Выручка", True),
+        ("Включи в выборку данные за 2025 год. Какой теперь минимум?", "Выручка", False),
+        ("Снова учти данные за 2025 год. Какой теперь минимум?", "Выручка", False),
+    ],
+)
+def test_a_point_request_has_to_account_for_the_whole_instruction(text, label, expected):
+    from finance_context_agent.v2.tools.scope_request import independent_point
+
+    assert independent_point(text.casefold(), label, "2025") is expected

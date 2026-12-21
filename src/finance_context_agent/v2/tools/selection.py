@@ -38,6 +38,7 @@ from .scope_request import (
     _OVER,
     _SERIES,
     _TO,
+    _VALUE_QUESTION,
     _WINDOW_EN,
     SAME_WINDOW,
     _canonical,
@@ -181,9 +182,6 @@ def _mentioned(text, title):
 _SECTION = re.compile(rf"\b(?:раздел[ае]?|section)\s+(?:{_TITLE})?|{_TITLE}\s+section\b")
 
 
-_VALUE_QUESTION = re.compile(
-    r"\b(?:каков[аоы]?|какие|сколько(?: состав\w*)?|what(?: is| was| are| were)?|how much)\b"
-)
 _QUESTION = re.compile(rf"{_VALUE_QUESTION.pattern}|\b(?:сравни(?:те)?|compare)\b")
 _DATE_LINK = re.compile(rf"(?:{_BASE.pattern}|{_TO.pattern})(?=\s+{_PERIOD})")
 _IMPLICIT_SUBJECT = re.compile(

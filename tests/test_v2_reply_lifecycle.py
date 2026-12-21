@@ -347,3 +347,10 @@ def test_new_request_after_cancel_may_name_a_sheet_with_a_number():
     assert not orphaned_choice(
         "Покажи выручку за 2043 год на листе «Филиал 2».", ["Группа", "Магазин"]
     )
+
+
+def test_post_cancel_check_preserves_a_new_subject_after_the_date():
+    from finance_context_agent.v2.clarification import orphaned_choice
+
+    prompt = "За 2043 год покажи запасы готовой продукции."
+    assert not orphaned_choice(prompt, ["Запасы сырья", "Запасы готовой продукции"])
