@@ -2636,9 +2636,9 @@ async def test_two_cells_of_one_row_request_observations_once() -> None:
     snap = await _turn(_graph(parser, ScriptedModel()), "На что влияет EBITDA?")
     assert [call["row_key"] for call in parser.observation_calls] == ["ocf"]
     call = parser.observation_calls[0]
-    assert call["precedent_depth"] == 0
+    assert call["precedent_depth"] == 1
     assert call["period_ids"] == []
-    assert call["limit"] == 8
+    assert call["limit"] == 24
     text = snap.values["draft"]
     assert text.index("Y2") < text.index("Y1")
     assert "тыс." in text

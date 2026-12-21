@@ -200,3 +200,13 @@ async def test_a_section_places_its_own_row_and_keeps_the_other_subject() -> Non
     assert parser.trace_calls == [], snap.values["draft"]
     assert "Optional prepayment" in snap.values["user_question"]
     assert "Fees" in snap.values["user_question"]
+
+
+async def test_dependent_rows_are_read_with_their_inputs_and_whole_series() -> None:
+    # Строки «на что влияет» читаются с входами формулы: иначе столбец sources пуст.
+    parser = _book()
+    await _ask(_off(parser), f"На что влияет {LABEL} на листе Model?")
+    reads = [c for c in parser.observation_calls if c.get("row_key") == "Model|37|Model!r1"]
+    assert reads and all(call["precedent_depth"] >= 1 for call in reads)
+    # Ряд годовой модели на 12 лет не обрезается до 8 периодов.
+    assert all(call["limit"] >= 12 for call in reads)
