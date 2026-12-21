@@ -17,6 +17,7 @@ from .scope_request import (
     horizon_phase,
     operations,
     ordered_roles,
+    requests_matches,
 )
 from .scope_select import annual_key, interval, parameters, select, selection_subject
 
@@ -100,6 +101,32 @@ def _evaluate(op, values, dimension, question, citations):
     return show(result), dimension[1], display or f"{show(result)} {dimension[1]}", hits
 
 
+def _task_fragment(task, question, series, op):
+    goals = task.get("parts") or []
+    if len(goals) < 2:
+        if goals and task.get("parent"):
+            question = goals[0]["quote"] + " " + question
+        return 1, question
+    coverage = series["coverage"]
+    candidates = {
+        i: goal["quote"]
+        for i, goal in enumerate(goals, 1)
+        if all(
+            not goal.get(k) or norm(goal[k]) == norm(coverage.get(k)) for k in ("label", "sheet")
+        )
+    }
+    requested = {i for i, g in enumerate(goals, 1) if op in operations(g["quote"])}
+    if requested or operations(question):
+        candidates = {i: q for i, q in candidates.items() if i in requested}
+    # A part number from an earlier turn is not evidence for this assignment.
+    origin = coverage["part"]
+    if coverage in task.get("reads", []) and candidates.get(origin) == series["quote"]:
+        return origin, series["quote"]
+    if len(candidates) != 1:
+        raise Gap("Нужно однозначно подтвердить часть поручения", "ambiguous")
+    return candidates.popitem()
+
+
 def calculate_scoped(
     model: ScopedCompute,
     st,
@@ -119,22 +146,7 @@ def calculate_scoped(
     parent, series = _resolve(st, model.scope, job, snap)
     check_saved_selection(st, model.scope)
     calendar = series["calendar"]
-    fragment = question
-    goals = task.get("parts") or []
-    if task.get("parent") and len(goals) == 1:
-        fragment = goals[0]["quote"] + " " + question
-    if len(goals) > 1:
-        candidates = [
-            g
-            for g in goals
-            if all(
-                not g.get(k) or norm(g[k]) == norm(series["coverage"].get(k))
-                for k in ("label", "sheet")
-            )
-        ]
-        if len(candidates) != 1:
-            raise Gap("Нужно однозначно подтвердить часть поручения", "ambiguous")
-        fragment = candidates[0]["quote"]
+    part, fragment = _task_fragment(task, question, series, op)
     requested = operations(fragment)
     if requested and op not in requested:
         raise Gap("Операция не соответствует вопросу")
@@ -191,8 +203,8 @@ def calculate_scoped(
         raise Gap("Не подтверждена годовая частота выбранного ряда", "ambiguous")
     pair = ordered_roles(fragment, op, citations) if op in _ROLES else []
     _align(citations, calendar, [k for k in chosen if calendar[k]["ref"] in refs])
-    parts = sorted(set.intersection(*(set(o["parts"]) for o in operands)))
-    if not parts:
+    parts = [part]
+    if any(part not in o["parts"] for o in operands):
         raise Gap("У входов нет общей части поручения")
     excluded = [calendar[k]["ref"] or unbound_exclusion(series["coverage"], k) for k in removed]
     unknown = {k: calendar[k]["reason"] for k in chosen if not calendar[k]["ref"]}
@@ -297,6 +309,7 @@ def calculate_scoped(
         "citations": citations,
         "reduction": True,
         "input_count": len(inputs),
+        "extrema_refs": [refs[i] for i in hits],
         "excluded": excluded,
         # Only period exclusions checked against the user's selection can waive
         # an endpoint of a named window. Unused binary operands never qualify.
@@ -304,6 +317,17 @@ def calculate_scoped(
         "missing_keys": list(unknown),
         "inputs": inputs,
     }
+    # One extremum can also enumerate its ties. Keep the two obligations
+    # distinct, and require the very same inputs to satisfy both subjects.
+    goals = task.get("parts") or []
+    if (
+        hits
+        and part < len(goals)
+        and requests_matches(goals[part]["quote"])
+        and all(part + 1 in o["parts"] for o in operands)
+        and set(goals[part].get("periods", [])) <= set(used)
+    ):
+        fact["matches_part"] = part + 1
     store_record(st, "scopes", scope_ref, scope)
     store_record(st, "results", result_ref, record)
     return reply(status, data, facts=[fact], missing=[f"{k}: {v}" for k, v in unknown.items()])

@@ -44,6 +44,8 @@ def main_series(memory, selected):
     previous = memory.get("main_series", [])
     current = {}
     for fact in selected:
+        if fact.get("supporting_result"):
+            continue
         if coverage := fact.get("coverage"):
             scope = current.setdefault(canonical(coverage), {**coverage, "points": []})
             for c in fact.get("citations", []):
@@ -80,6 +82,8 @@ def pin_scopes(memory, selected, question):
     previous = memory.get("scope_focus", [])
     current = {}
     for fact in selected:
+        if fact.get("supporting_result"):
+            continue
         refs = fact.get("refs") or {}
         key = refs.get("scope_ref")
         if key not in scopes or fact.get("partial"):

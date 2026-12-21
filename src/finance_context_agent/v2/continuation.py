@@ -457,6 +457,8 @@ def check_display(memory, question, parts, facts, turn):
         direct = {}
         for ref in part.refs:
             fact = facts[ref]
+            if fact.get("supporting_result") in part.refs:
+                continue
             key = fact.get("refs", {}).get("scope_ref")
             if not key:
                 if fact.get("coverage") and (

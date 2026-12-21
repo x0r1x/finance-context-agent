@@ -6,7 +6,7 @@ from .tools.coverage import missing_keys, obligations, source_ref
 from .tools.data_contract import Gap, Subject, norm
 from .tools.period_scope import matches_period, split_restrictions
 from .tools.question_scope import guard_observation, names_sheet, sheet_pair, without_titles
-from .tools.scope_request import operations, ordered_roles, requests_series
+from .tools.scope_request import operations, ordered_roles, requests_matches, requests_series
 from .tools.scope_select import check_selection_coverage, selection_source, selection_subject
 from .tools.selection import check_subject, local_question, matches_dimensions, normalized_subject
 
@@ -54,6 +54,13 @@ def accept_task(task: dict, proposed: list[Subject] | None, question: str, *, sc
         if len(parts) > 1 and not resume:
             check_selection_coverage(question, [p["quote"] for p in parts])
         parts = [normalized_subject(p) for p in parts]
+        for part in parts:
+            _, limits = split_restrictions(without_titles(part["quote"]))
+            for field in ("forbidden_inputs", "excluded_outputs"):
+                if {key.upper() for key in part.get(field, [])} - set(limits.get(field, [])):
+                    raise Gap(
+                        f"{field}: нужен явный запрет в цитате. Для отбора используйте select."
+                    )
     if task.get("parts") and parts != task["parts"]:
         if not task.get("parent") or task.get("reads") or len(task["parts"]) != len(parts):
             raise Gap("task_changed_during_turn")
@@ -159,13 +166,13 @@ def check_inputs(task, question, refs, store, catalog, sheets, comparator, *, sc
 
 
 def _supporting_inputs(task, item, facts):
-    """Only exact citations of a proved pair may accompany it as supporting facts."""
+    """Only exact operands or winning cells may accompany a proved result."""
     if not item.refs:
-        return set()
+        return {}
     proofs = [facts[r] for r in item.refs]
     scoped = task.get("scoped", any(f.get("scoped") or f.get("requirement") for f in proofs))
     if not scoped:
-        return set()
+        return {}
     question = item.quote
     if task.get("parent") and len(task.get("parts", [])) == 1:
         question = task["parts"][0]["quote"] + " " + question
@@ -173,12 +180,24 @@ def _supporting_inputs(task, item, facts):
     supplied = {p["operation"] for p in proofs if p.get("requirement")}
     if requested and (supplied - requested or (requested - supplied and not item.missing)):
         raise ValueError("unverified_operation")
+    if (
+        requests_matches(question)
+        and not item.missing
+        and not any(proof.get("extrema_refs") for proof in proofs)
+    ):
+        raise ValueError("repeat_extremum_for_matching_periods")
     series = requests_series(question)
     displayed = {source_ref(c) for p in proofs if p.get("direct_read") for c in p["citations"]}
     if series and not item.missing and not displayed:
         raise ValueError("requested_series_not_displayed")
-    support = set()
-    for proof in proofs:
+    support = {}
+    for ref, proof in zip(item.refs, proofs, strict=True):
+        if proof.get("extrema_refs") and not proof.get("missing_keys"):
+            if series and not item.missing:
+                if not set(map(source_ref, proof["citations"])) <= displayed:
+                    raise ValueError("requested_series_missing_inputs")
+            if not series:
+                support.update(dict.fromkeys(proof["extrema_refs"], ref))
         if proof.get("requirement", {}).get("basis") == "ordered_pair":
             order = ordered_roles(question, proof["operation"], proof["citations"])
             if order != proof["requirement"]["periods"]:
@@ -187,7 +206,7 @@ def _supporting_inputs(task, item, facts):
             if series and not item.missing and not pair <= displayed:
                 raise ValueError("requested_series_missing_inputs")
             if not series:
-                support.update(pair)
+                support.update(dict.fromkeys(pair, ref))
     return support
 
 
@@ -195,6 +214,7 @@ def check_answer(task, parts, facts) -> dict:
     """Bind each answer to its own question fragment and the actual selected inputs."""
     goals = task.get("parts") or []
     checked = dict(facts)
+    independent = set()
     for item in parts.parts:
         support = _supporting_inputs(task, item, facts)
         direct = [facts[r] for r in item.refs if facts[r].get("direct_read")]
@@ -240,7 +260,14 @@ def check_answer(task, parts, facts) -> dict:
                             "missing_keys": list(dict.fromkeys(missing)),
                         }
                 if len(goals) > 1 and indices and not task.get("parent"):
-                    if not any(norm(item.quote) == norm(goals[i - 1]["quote"]) for i in indices):
+                    quotes = {norm(goals[i - 1]["quote"]) for i in indices}
+                    if linked := fact.get("matches_part"):
+                        main = goals[linked - 2]["quote"]
+                        tail = goals[linked - 1]["quote"]
+                        quotes.add(norm(main + " " + tail))
+                        if any(norm(p.quote) == norm(main) and ref in p.refs for p in parts.parts):
+                            quotes.add(norm(tail))
+                    if norm(item.quote) not in quotes:
                         raise ValueError("wrong_task_part")
                 for source in fact.get("citations", []):
                     if not source.get("period_id"):
@@ -253,6 +280,7 @@ def check_answer(task, parts, facts) -> dict:
                             task.get("parent")
                             or len(goals) <= 1
                             or norm(item.quote) == norm(part["quote"])
+                            or fact.get("matches_part")
                         )
                     ]
                     if eligible and all(
@@ -264,9 +292,19 @@ def check_answer(task, parts, facts) -> dict:
                         raise ValueError("excluded_output")
                 continue
             n = fact.get("part")
-            if support and all(source_ref(c) in support for c in fact["citations"]):
-                checked[ref] = {**fact, "partial": False, "missing_keys": []}
+            witness = None
+            if support and len(fact["citations"]) == 1 and ref not in independent:
+                witness = support.get(source_ref(fact["citations"][0]))
+            if witness and n in facts[witness]["parts"]:
+                checked[ref] = {
+                    **fact,
+                    "partial": False,
+                    "missing_keys": [],
+                }
+                if facts[witness].get("extrema_refs"):
+                    checked[ref]["supporting_result"] = witness
             elif fact.get("coverage"):
+                independent.add(ref)
                 sources = [c for f in direct if f.get("part") == n for c in f["citations"]]
                 if "display_periods" in fact:
                     keys = fact["display_periods"]
@@ -289,7 +327,11 @@ def check_answer(task, parts, facts) -> dict:
                     seen = {facts[r].get("part") for r in item.refs}
                     if not item.missing and not all(i in seen for i in range(1, len(goals) + 1)):
                         raise ValueError("missing_resumed_part")
-                elif norm(item.quote) != norm(goal["quote"]):
+                elif norm(item.quote) != norm(goal["quote"]) and not (
+                    checked[ref].get("supporting_result") == witness
+                    and witness
+                    and facts[witness].get("matches_part")
+                ):
                     raise ValueError("wrong_task_part")
             if any(restricted(goal.get("excluded_outputs", []), c) for c in fact["citations"]):
                 raise ValueError("excluded_output")

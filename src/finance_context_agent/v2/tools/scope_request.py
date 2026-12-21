@@ -18,7 +18,10 @@ _ALL = re.compile(
 
 
 def all_years(question):
-    return bool(_ALL.search(without_titles(question)))
+    return any(
+        _ALL.search(sentence) and not requests_matches(sentence)
+        for sentence in re.split(r"[.!?;]", without_titles(question))
+    )
 
 
 def horizon_phase(question):
@@ -47,13 +50,42 @@ _OVER = re.compile(
     r"(?:the\s+)?(?:(?:весь|всю|entire|whole|full)\s+)?$"
 )
 
+# Accept only a display instruction referring to the same result. An extra
+# condition, named measure or period is a separate obligation.
+_TIE_CONDITION = re.compile(
+    r"если (?:(?:сумм\w*|значени\w*|результат\w*|он[аио]?) )?(?:повторя\w*|повторит\w*|совпад\w*)"
+    r"|при (?:совпадении|равенстве)(?: значений| сумм)?"
+    r"|if (?:(?:(?:the )?(?:amount|value|result|it) )?(?:is )?(?:tied|repeats)"
+    r"|there (?:is a tie|are ties))|in case of (?:a tie|ties)"
+)
+_LIST_MATCHES = re.compile(
+    r"\b(?:покажи\w*|выведи\w*|укажи\w*|перечисли\w*|назови\w*|show|display|list|give|return)"
+    r"\s+(?:все|оба|all|both)(?:\s+(?:такие|эти|совпавшие|matching|tied|the))?\s+"
+    r"(?:годы|периоды|совпадения|years|periods|matches|ties)\b"
+)
+
+
+def requests_matches(clause):
+    """A result annotation, with no independent measure, calendar or operation."""
+    text = norm(clause).strip(" .?!;")
+    listing = _LIST_MATCHES.search(text)
+    if not listing:
+        return False
+    condition = (text[: listing.start()] + text[listing.end() :]).strip(" ,—-")
+    if condition:
+        return bool(_TIE_CONDITION.fullmatch(condition))
+    return bool(re.search(r"совпадения|совпавшие|matching|matches|tied|ties", text))
+
 
 def requests_series(question):
     """An explicit display is a second deliverable. 'Across the series' is a scope."""
     text = without_titles(question)
-    for clause in re.split(r"[.!?;,]|\b(?:и|and)\b", text):
-        if _DISPLAY.search(clause) and all_years(clause) and not operations(clause):
-            return True
+    for sentence in re.split(r"[.!?;]", text):
+        if requests_matches(sentence):
+            continue
+        for clause in re.split(r",|\b(?:и|and)\b", sentence):
+            if _DISPLAY.search(clause) and all_years(clause) and not operations(clause):
+                return True
     for hit in _SERIES.finditer(text):
         prefix = re.split(r"[.!?;,]", text[: hit.start()])[-1]
         if _OVER.search(prefix):
