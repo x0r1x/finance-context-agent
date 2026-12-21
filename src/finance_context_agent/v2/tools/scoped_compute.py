@@ -166,7 +166,7 @@ def calculate_scoped(
                 raise Gap(
                     "Отбор не совпадает с календарём ряда. Проверьте начало отсчёта", "ambiguous"
                 )
-            if set(required_keys) - set(chosen) and any(
+            if initial and set(required_keys) - set(chosen) and any(
                 "from" in rule for step in expected for rule in step.values()
             ):
                 raise Gap("Для позиционного отбора прочитайте все выбранные периоды", "partial")

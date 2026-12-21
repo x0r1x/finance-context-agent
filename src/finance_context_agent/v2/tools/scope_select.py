@@ -63,6 +63,7 @@ _UNIT = (
 _POSITION = re.compile(
     rf"\b(?:{_EDGE}|половин\w*|half)\b"
     rf"(?=(?:[\s\-–—/]+\w+(?:[.,]\s*\d+)?){{0,5}}\s+(?:{_UNIT}|кв|мес|qtrs?)\b)"
+    rf"|\b(?:{_EDGE})\b(?=\s+(?:{_COUNT})\b)"
     rf"|\b(?:втор\w*|трет\w*|четверт\w*|second|third|fourth)\s+(?:(?:{_PHASE})\s+)?(?:{_UNIT})\b"
 )
 _MORE = re.compile(rf"\b(?:и|а также|или|and|or|plus)\s+(?:the )?(?:{_EDGE})\b")
@@ -169,7 +170,9 @@ def _ordinals(text):
     """Bind whole phrases. Never promote a partial match to a default of one."""
     text = _ROW_TITLE.sub(lambda m: " " * len(m[0]), text)
     matches = {m.start("edge"): m for m in _ORDINAL.finditer(text)}
-    if any(cue.start() not in matches for cue in _POSITION.finditer(text)):
+    cues = {cue.start() for cue in _POSITION.finditer(text)}
+    cues.update(m.start(1) for m in re.finditer(rf"\b(?:{_COUNT})\s+({_EDGE})\b", text))
+    if cues - matches.keys():
         raise Gap("Уточните число, фазу и единицу отбора периодов", "ambiguous")
     if matches and _MORE.search(text):
         raise Gap("Укажите полный список периодов для нескольких границ", "ambiguous")
@@ -185,7 +188,12 @@ def _ordinals(text):
             match["before"]
             and match["after"]
             or _EXTRA.search(head)
-            or re.match(rf"\s+(?:(?:или|либо|or)\s+)?(?!\d{{4}}\b)(?:{_COUNT})\b", tail)
+            or re.match(rf"[\s,(–—-]+(?:или|либо|or|(?!(?:\d{{4}})\b)(?:{_COUNT}))\b", tail)
+            or re.match(
+                r"\s+(?:(?:по|из|среди|для|in|of|among)\s+(?:the )?)?"
+                r"(?:прогноз\w*|факт\w*|forecasts?|actuals?)\b",
+                tail,
+            )
             or match["phase"]
             and match["trailing"]
             or _WINDOW.match(tail)
