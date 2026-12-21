@@ -282,12 +282,33 @@ def test_omitting_proposal_cannot_discard_a_threshold_from_a_difference(text):
         "Не вычисляй изменение выручки в рублях с 2023 по 2027.",
         "Do not calculate the change in revenue in rubles from 2023 to 2027.",
         "Не считай, на сколько рублей выросла выручка с 2023 по 2027.",
+        "Не вычисляй разность выручки в рублях с 2023 по 2027.",
+        "Do not calculate the difference in revenue in rubles from 2023 to 2027.",
+        "Не вычисляй процентное изменение выручки с 2023 по 2027.",
+        "Do not calculate percentage change in revenue from 2023 to 2027.",
+        "Не вычисляй минимум за все годы.",
+        "Do not calculate the maximum for all years.",
     ],
 )
-def test_no_implicit_monetary_difference_under_negation(text):
+def test_negation_governs_explicit_and_implicit_operations(text):
     assert interpret(text, None)["operations"] == []
     with pytest.raises(Gap):
         interpret(text, proposal("sub"))
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Найди минимум за все годы. Не округляй результат.", "min"),
+        ("Find the maximum, not the minimum for all years.", "max"),
+        ("Не вычисляй минимум. Найди максимум за все годы.", "max"),
+        ("Calculate the change in revenue in rubles from 2023 to 2027. Do not round.", "sub"),
+    ],
+)
+def test_negation_is_local_to_the_instruction(text, expected):
+    intent = interpret(text, None)
+    assert intent["operations"] == [expected]
+    assert not intent["unresolved"]
 
 
 def test_change_uses_the_same_display_unit_as_the_accepted_request():

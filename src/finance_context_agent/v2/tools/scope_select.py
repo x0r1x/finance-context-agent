@@ -7,7 +7,7 @@ from datetime import date
 from .data_contract import Gap, make_ref, norm
 from .period_scope import canonical_dates, verified_bases
 from .question_scope import _PERIOD, display_precision, without_titles
-from .scope_request import annual_series, horizon_phase, operations, requests_horizon
+from .scope_request import NEGATION, annual_series, horizon_phase, operations, requests_horizon
 
 _DROP = (
     r"исключ(?:и(?:в|ть|те)?|ая)|уб(?:ери\w*|рав|рать)|пропуст\w*|отброс\w*|"
@@ -97,9 +97,8 @@ _RANGE = re.compile(
 )
 _Q = r"(?:\d{4}\s*[-/]?\s*)?[qк][1-4](?:\s+\d{4})?"
 _QUARTER_RANGE = re.compile(rf"\b{_Q}\s*(?:[–—-]|по|до|to|through)\s*{_Q}\b")
-_NEGATION = re.compile(r"\b(?:не|not|don['’]t|never)\b")
-_NEGATED = re.compile(_NEGATION.pattern + r"(?:\s+\w+){0,3}\s+$")
-_NEGATED_AFTER = re.compile(r"\s*[,–—-]?\s*" + _NEGATION.pattern + r"\s+")
+_NEGATED = re.compile(NEGATION.pattern + r"(?:\s+\w+){0,3}\s+$")
+_NEGATED_AFTER = re.compile(r"\s*[,–—-]?\s*" + NEGATION.pattern + r"\s+")
 _WINDOW = re.compile(
     r"\s+(?:внутри окна|в (?:выборке|окне)|из выборки|(?:in|within) the (?:window|selection))\b\s*"
 )

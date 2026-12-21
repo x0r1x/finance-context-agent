@@ -36,19 +36,24 @@ _BINARY = {"sub", "pct_change"}
 
 def _requested_operations(visible):
     ops = request.operations(visible)
-    if re.search(r"\b(?:экстремум(?:ы|ов|ам|ами|ах)|extrema)\b", visible):
-        ops.update(("min", "max"))
-    if not ops and (
+    implied = []
+    for m in re.finditer(r"\b(?:экстремум(?:ы|ов|ам|ами|ах)|extrema)\b", visible):
+        implied.extend((("min", m), ("max", m)))
+    if not ops and not implied:
         # The subject parser also consumes the auxiliary "did". It is not a
         # request for a difference, even next to a named currency and two dates.
-        any(m[0] not in {"did", "how did"} for m in _CHANGE_VERB.finditer(visible))
-        and not selection._NEGATION.search(visible)
-        and question.money_request(visible, scoped=True)
-        and len(re.findall(question._PERIOD, visible)) == 2
-        or re.search(r"\b(?:уменьшаем\w*|minuend)\b", visible)
-        and re.search(r"\b(?:вычитаем\w*|subtrahend)\b", visible)
-    ):
-        ops.add("sub")
+        if (
+            question.money_request(visible, scoped=True)
+            and len(re.findall(question._PERIOD, visible)) == 2
+        ):
+            implied.extend(
+                ("sub", m) for m in _CHANGE_VERB.finditer(visible) if m[0] not in {"did", "how did"}
+            )
+        left = re.search(r"\b(?:уменьшаем\w*|minuend)\b", visible)
+        right = re.search(r"\b(?:вычитаем\w*|subtrahend)\b", visible)
+        if left and right:
+            implied.extend((("sub", left), ("sub", right)))
+    ops.update(request.signed_operations(visible, implied))
     if ops & _BINARY and any(
         re.search(rf"(?<!\w)(?:{pattern})(?!\w)", visible) for pattern in question._OP.values()
     ):

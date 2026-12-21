@@ -3,7 +3,7 @@
 import re
 
 from .data_contract import Gap, norm
-from .period_scope import matches_period
+from .period_scope import matches_period, split_restrictions
 from .question_scope import _MODIFIER, _PERIOD, without_titles
 
 _PHASE = r"прогноз\w*|факт(?:ическ\w*|а)?|forecast|actual"
@@ -295,19 +295,29 @@ _BASE = re.compile(
 )
 
 
-def operations(question):
-    """Only explicit operations are binding. 'Change' alone leaves its unit open."""
-    text = without_titles(question)
+NEGATION = re.compile(r"\b(?:не|not|don['’]t|never)\b")
+_CLAUSE_BREAK = re.compile(r"[.!?;]|\b(?:а|but)\b")
+
+
+def signed_operations(text, mentions):
+    """Negation governs the local request, not a later independent instruction."""
     found, negative = set(), set()
-    for op, pattern in _OP.items():
-        for m in pattern.finditer(text):
-            negated = re.search(r"\b(?:не|not|вместо|rather than)\s+$", text[: m.start()])
-            (negative if negated else found).add(op)
-    if _DIFFERENCE.search(text) and "pct_change" not in found:
-        found.add("sub")
+    for op, match in mentions:
+        prefix = _CLAUSE_BREAK.split(text[: match.start()])[-1]
+        negated = NEGATION.search(prefix) or re.search(r"\b(?:вместо|rather than)\s+$", prefix)
+        (negative if negated else found).add(op)
     if negative and (not found or negative & found):
         raise Gap("Уточните требуемую операцию", "ambiguous")
     return found
+
+
+def operations(question):
+    """Only explicit operations are binding. 'Change' alone leaves its unit open."""
+    text, _ = split_restrictions(without_titles(question))
+    mentions = [(op, m) for op, pattern in _OP.items() for m in pattern.finditer(text)]
+    if not any(op == "pct_change" for op, _ in mentions):
+        mentions.extend(("sub", m) for m in _DIFFERENCE.finditer(text))
+    return signed_operations(text, mentions)
 
 
 def check_distinct_requests(question):
