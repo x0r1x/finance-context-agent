@@ -10,7 +10,7 @@ async def allowed(ctx: ToolContext) -> list[str]:
     return await ctx.registry.jobs(owner_key(ctx.client, ctx.user_id))
 
 
-async def books(ctx: ToolContext, name: str, args: dict) -> dict:
+async def books(ctx: ToolContext, name: str, args: dict, *, scoped: bool = False) -> dict:
     jobs = await allowed(ctx)
     if name == "list_books":
         selected = jobs[:20]
@@ -26,7 +26,10 @@ async def books(ctx: ToolContext, name: str, args: dict) -> dict:
             )[:256]
             key = token("book_", ctx.client, ctx.user_id, job)
             grants[key] = job
-            entries.append({"book_ref": key, "name": display})
+            entry = {"book_ref": key, "name": display}
+            if scoped and job == ctx.job_id:
+                entry["selected"] = True
+            entries.append(entry)
         partial = len(selected) < len(jobs)
         note = "Доступные книги: " + (", ".join(x["name"] for x in entries) or "нет") + "."
         return {

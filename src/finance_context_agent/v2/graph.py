@@ -33,7 +33,7 @@ from finance_context_agent.v2.focus import (
     saved_scopes,
 )
 from finance_context_agent.v2.pending import has_unfinished_analysis
-from finance_context_agent.v2.prompts import SCOPED, SYSTEM
+from finance_context_agent.v2.prompts import SCOPED, SELECTED_BOOK_SYSTEM, SYSTEM
 from finance_context_agent.v2.protocol import (
     complete,
     decode,
@@ -231,6 +231,9 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             focus["instructions"] = "Use list_books if the user refers to a workbook."
         system = SYSTEM
         if profile == "scope":
+            if ctx.job_id:
+                focus["instructions"] = "Книга уже выбрана. Доступ подтверждён на начало хода."
+                system = SELECTED_BOOK_SYSTEM
             focus["scopes"] = saved_scopes(mem)
             if mem.get("pending_selection"):
                 focus["pending_selection"] = mem["pending_selection"]
@@ -550,7 +553,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             return invalid("already_executed_use_returned_references")
         try:
             if name in ("list_books", "open_book"):
-                out = await books(ctx, name, args.model_dump())
+                out = await books(ctx, name, args.model_dump(), scoped=mode(s) == "scope")
             elif not ctx.job_id:
                 out = {"status": "missing", "missing": ["open_a_book_first"]}
             else:
