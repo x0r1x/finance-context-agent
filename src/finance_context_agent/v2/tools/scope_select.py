@@ -245,7 +245,20 @@ _SHORT_DATE = re.compile(
 _YEARS = re.compile(
     rf"\b(?:за|из|for|over|of|during)\s+(?P<n>(?!\d{{4}}\b)(?:{_COUNT}))\s+(?:лет|года?|years?)\b"
 )
-_DURATION = re.compile(rf"\b(?!\d{{4}}\b)(?:{_COUNT})\b(?:\s+\w+){{0,2}}\s+(?:лет|года?|years?)\b")
+_DURATION = re.compile(
+    rf"(?!\d{{4}}\b){_UNBOUND_COUNT.pattern}(?:\s+\w+){{0,2}}[\s–—-]+"
+    r"(?:лет|летн\w*|год(?:а|ов|ы)?|years?)\b"
+)
+# In a stated duration the unit may be elided in the next clause ("except
+# the first"). An unbound edit must not turn into an unchanged full series.
+_DETACHED_POSITION = re.compile(
+    rf"\b(?:{_EDGE}|втор\w*|трет\w*|четверт\w*|пят(?:ого|ый|ом|ому)|половин\w*|"
+    r"second|third|fourth|fifth|half)\b"
+)
+_WINDOW_EDIT = re.compile(
+    rf"\b(?:{_DROP}|кроме|за исключением|except|"
+    r"не учитыва\w*|не бери\w*|не используй\w*|не показыва\w*|ignore|disregard)\b"
+)
 
 
 def _duration(match):
@@ -265,6 +278,8 @@ def unresolved_window(text):
     # may constrain the horizon regardless of word order or intervening words.
     remaining = selection_source(_ROW_TITLE.sub(" ", text))
     _, remaining = display_precision(remaining)
+    if _DETACHED_POSITION.search(remaining):
+        return True
     if match := _YEARS.search(remaining):
         # A duration alone cannot identify a subset, combine two constraints,
         # or override a dated, negated or filtered selection.
@@ -272,6 +287,7 @@ def unresolved_window(text):
             not 1 <= _duration(match) <= 32
             or _NEGATED.search(remaining[: match.start()])
             or _ORDINAL.search(text)
+            or _WINDOW_EDIT.search(remaining)
             or re.search(_PERIOD, remaining)
             or _PHASE_ONLY.search(remaining)
             or _BEFORE.search(remaining[: match.start()])

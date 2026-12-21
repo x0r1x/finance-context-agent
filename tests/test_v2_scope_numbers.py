@@ -141,3 +141,83 @@ async def test_refs_preserves_its_previous_display_without_an_explicit_money_tar
     answer, _ = await _answer(Annual(first="65.004"), q, profile="refs")
     assert answer["satisfactory"], answer
     assert "65.004 млн RUB" in answer["choices"][0]["message"]["content"]
+
+
+@pytest.mark.parametrize(
+    "question,compute",
+    [
+        (
+            f"Покажи весь годовой ряд {LABEL} за пять лет, кроме первого, округли до двух знаков.",
+            False,
+        ),
+        (
+            f"Найди минимум {LABEL} за пять лет, исключи первый из расчёта "
+            "и округли до двух знаков.",
+            True,
+        ),
+        (f"Найди минимум {LABEL} за пять лет. Первый не учитывай. Округли до двух знаков.", True),
+        (f"Show {LABEL} for five years except the last, round to two decimals.", False),
+        (
+            f"Find the minimum {LABEL} over five years, excluding the first, "
+            "round to two decimals.",
+            True,
+        ),
+        (
+            f"Покажи весь годовой ряд {LABEL} за пять лет без второго, округли до двух знаков.",
+            False,
+        ),
+    ],
+)
+async def test_implicit_period_edits_cannot_return_the_whole_duration(question, compute):
+    answer, _ = await _answer(Annual(first="44.526", reverse=True), question, compute=compute)
+    assert not answer["satisfactory"]
+
+
+@pytest.mark.parametrize("compute", [False, True])
+@pytest.mark.parametrize(
+    "target,expected",
+    [
+        ("в тыс.", "44526,00 тыс. RUB"),
+        ("in thousands of RUB", "44526,00 тыс. RUB"),
+        ("in millions of rubles", "44,53 млн RUB"),
+        ("in millions of USD", None),
+        ("в тысячах долларов", None),
+        ("in thousands of CHF", None),
+        ("в тыс. юаней", None),
+        ("in GBP", None),
+        ("в тыс. или в млн", None),
+    ],
+)
+async def test_duration_preserves_currency_and_scale(target, expected, compute):
+    if target.startswith("in "):
+        command = "Find the minimum" if compute else "Show the full annual series of"
+        q = f"{command} {LABEL} for five years {target}, round to two decimals."
+    else:
+        command = "Найди минимум" if compute else "Покажи весь годовой ряд"
+        q = f"{command} {LABEL} за пять лет {target}, округли до двух знаков."
+    parser = Annual(first="44.526", reverse=compute)
+    answer, _ = await _answer(parser, q, compute=compute)
+    if expected is None:
+        assert not answer["satisfactory"]
+    else:
+        assert answer["satisfactory"], answer
+        assert expected in answer["choices"][0]["message"]["content"]
+        assert {c["cell"]: c["value"] for c in answer["citations"]}[
+            parser.cells[YEARS[0]]
+        ] == "44.526"
+
+
+@pytest.mark.parametrize(
+    "duration",
+    [
+        "за тринадцать лет",
+        "за 6-летний период",
+        "за шесть предыдущих годов",
+        "for thirteen years",
+        "for a six-year period",
+    ],
+)
+async def test_unresolved_durations_do_not_default_to_the_available_amounts(duration):
+    q = f"Найди минимум {LABEL} {duration}, округли до двух знаков."
+    answer, _ = await _answer(Annual(), q, compute=True)
+    assert not answer["satisfactory"]
