@@ -7,7 +7,7 @@ from datetime import date
 from .data_contract import Gap, make_ref, norm
 from .period_scope import canonical_dates, verified_bases
 from .question_scope import _PERIOD, without_titles
-from .scope_request import all_years, annual_series, horizon_phase, operations
+from .scope_request import annual_series, horizon_phase, operations, requests_horizon
 
 _DROP = (
     r"исключ(?:и(?:в|ть|те)?|ая)|уб(?:ери\w*|рав|рать)|пропуст\w*|отброс\w*|"
@@ -259,7 +259,7 @@ def unresolved_window(text):
 def check_selection_intent(question, *, binary=False):
     """Don't reinterpret a negated instruction as a positive phase predicate."""
     text = without_titles(question)
-    if (all_years(text) or annual_series(text)) and unresolved_window(text):
+    if (requests_horizon(text) or annual_series(text)) and unresolved_window(text):
         raise Gap("Уточните полный перечень требуемых периодов", "ambiguous")
     if _QUARTER_RANGE.search(text):
         raise Gap("Диапазон кварталов требует явного списка всех ключей", "ambiguous")

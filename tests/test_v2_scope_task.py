@@ -242,6 +242,8 @@ async def test_open_series_requires_the_axis_but_a_dated_series_uses_its_own_win
     [
         "А минимум годового ряда по текущей выборке?",
         "What is the minimum of the annual series within the current selection?",
+        "А минимум полного годового ряда по текущей выборке?",
+        "What is the minimum of the complete annual series within the current selection?",
     ],
 )
 async def test_annual_frequency_cannot_reset_a_confirmed_window(wire, source, q):
@@ -276,6 +278,35 @@ async def test_annual_frequency_cannot_reset_a_confirmed_window(wire, source, q)
         assert not answer["citations"]
 
 
+@pytest.mark.parametrize("keys", [YEARS[:2], YEARS])
+@pytest.mark.parametrize(
+    "wire,q,whole",
+    [
+        ("native", "Покажи весь годовой ряд в рамках текущего отбора.", False),
+        ("native", "Покажи полный годовой ряд в рамках той же выборки.", False),
+        ("json", "Show the complete annual series within the current selection.", False),
+        ("native", "Покажи полный годовой ряд.", True),
+        ("json", "Clear the current filter and show the complete annual series.", True),
+    ],
+)
+async def test_display_covers_the_whole_requested_set(wire, q, whole, keys):
+    parser = Regions()
+    parser.rows = [r for r in parser.rows if r["sheet"] == WEST["sheet"]]
+    plan = []
+    for name, periods in [("first", YEARS[:2]), ("next", keys)]:
+        args = dict(rows=[WEST], periods=periods)
+        plan.extend([action(wire, "read_table", args, name), finish(wire, [])])
+    app = application(
+        parser, Gateway([*plan, finish(wire, []), finish(wire, [])]), MemorySaver(), wire
+    )
+    first = "Дай выручку на листе «Запад» за 2041–2042."
+    assert (await send(app, first, "start"))["satisfactory"]
+    answer = await send(app, q, "show")
+    assert answer["satisfactory"] == (whole == (keys == YEARS))
+    if answer["satisfactory"]:
+        assert {c["period_id"] for c in answer["citations"]} == set(keys)
+
+
 @pytest.mark.parametrize(
     "q",
     [
@@ -291,6 +322,7 @@ async def test_annual_frequency_cannot_reset_a_confirmed_window(wire, source, q)
         'Show revenue for all years from FY42 to FY44 on sheet "Запад".',
         "Покажи выручку с листа «Запад» на 30.06 каждого года.",
         'Show March revenue for every year on sheet "Запад".',
+        'Show Q2 revenue for all years in the current selection on sheet "Запад".',
     ],
 )
 @pytest.mark.parametrize("hint", [[], ["годовой ряд"]])

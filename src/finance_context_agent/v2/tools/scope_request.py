@@ -19,6 +19,23 @@ _ALL = re.compile(
 
 
 _ANNUAL_SERIES = re.compile(r"\b(?:годов(?:ой|ого|ом) ряд[ае]?|(?:annual|yearly) series)\b")
+_WINDOW = r"выборк\w*|отбор\w*|фильтр\w*|окн\w*|набор\w*"
+_WINDOW_EN = r"selection|filter|window|range|set"
+SAME_WINDOW = re.compile(
+    rf"\b(?:текущ\w* (?:{_WINDOW})|(?:current|this) (?:{_WINDOW_EN})|"
+    rf"(?:эт\w*|прежн\w*|выбранн\w*|оставш\w*|(?:т[еоау]|тех|том|тем|тот|той) же) "
+    rf"(?:год\w*|лет|период\w*|{_WINDOW})|"
+    rf"(?:same|those|these|remaining|selected) (?:\w+ )?"
+    rf"(?:years?|periods?|{_WINDOW_EN}|months?|quarters?))\b"
+)
+RESTORE_WINDOW = re.compile(
+    r"\b(?:отмен\w*|сним\w*|убер\w*)\s+(?:(?:последн|текущ)\w*\s+)?"
+    r"(?:отбор\w*|фильтр\w*|исключени\w*)"
+    r"|\b(?:верн\w*|восстанов\w*)\s+(?:все\s+|исходн\w*\s+|прежн\w*\s+)?"
+    r"(?:год\w*|период\w*|выборк\w*|как было)"
+    r"|\b(?:undo|restore|(?:remove|cancel|clear) (?:the )?(?:current )?"
+    r"(?:filter|selection|exclusion))\b"
+)
 
 
 def annual_series(text):
@@ -32,8 +49,8 @@ def undated_annual_series(question):
     )
 
 
-def all_years(question):
-    """Only an explicit full horizon can replace a previously selected window."""
+def requests_horizon(question):
+    """The entire requested set may itself be a selection."""
     text = without_titles(question)
     complete = re.search(rf"\b(?:полн(?:ый|ого|ом)|complete) {_ANNUAL_SERIES.pattern}", text)
     if complete and undated_annual_series(question):
@@ -42,6 +59,14 @@ def all_years(question):
         _ALL.search(sentence) and not requests_matches(sentence)
         for sentence in re.split(r"[.!?;]", text)
     )
+
+
+def all_years(question):
+    """Only an explicit full horizon can replace a previously selected window."""
+    text = without_titles(question)
+    if SAME_WINDOW.search(text) and not RESTORE_WINDOW.search(text):
+        return False
+    return requests_horizon(question)
 
 
 def year_horizon(question):
@@ -127,7 +152,7 @@ def requests_series(question):
             if (
                 _DISPLAY.search(clause)
                 and not operations(clause)
-                and (all_years(clause) or len(set(re.findall(_PERIOD, sentence))) > 1)
+                and (requests_horizon(clause) or len(set(re.findall(_PERIOD, sentence))) > 1)
             ):
                 return True
     for hit in _SERIES.finditer(text):

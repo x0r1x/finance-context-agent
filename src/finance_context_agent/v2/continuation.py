@@ -6,21 +6,20 @@ from .tools.coverage import source_ref
 from .tools.data_contract import Gap, make_ref, norm
 from .tools.question_scope import _MODIFIER, names_sheet, without_titles
 from .tools.scope_calendar import check_saved_selection, store_record
-from .tools.scope_request import all_years, check_measure, named_subject, operations
+from .tools.scope_request import (
+    RESTORE_WINDOW,
+    SAME_WINDOW,
+    all_years,
+    check_measure,
+    named_subject,
+    operations,
+)
 from .tools.scope_select import annual_key, expected_steps, parameters, select, selection_subject
 from .tools.selection import check_subject
 
-_RESTORE = re.compile(
-    r"\b(?:отмен\w*|сним\w*|убер\w*)\s+(?:последн\w*\s+)?(?:отбор\w*|фильтр\w*|исключени\w*)"
-    r"|\b(?:верн\w*|восстанов\w*)\s+(?:все\s+|исходн\w*\s+|прежн\w*\s+)?"
-    r"(?:год\w*|период\w*|выборк\w*|как было)"
-    r"|\b(?:undo|restore|(?:remove|cancel|clear) (?:the )?(?:filter|selection|exclusion))\b"
-)
+# Short follow-ups can also refer to the subject without naming a window.
 _SAME = re.compile(
-    r"\b(?:(?:т[еоау]|тех|том|тем|тот|той|эт\w*)\s+же|оставш\w*|"
-    r"(?:эт\w*|прежн\w*|выбранн\w*)\s+(?:год\w*|лет|период\w*|окн\w*|выборк\w*)|"
-    r"(?:same|those|these|remaining|selected)\s+(?:\w+\s+)?"
-    r"(?:years?|periods?|window|selection|range|months?|quarters?))\b"
+    rf"{SAME_WINDOW.pattern}|\b(?:(?:т[еоау]|тех|том|тем|тот|той|эт\w*)\s+же|оставш\w*)\b"
 )
 _DATE = re.compile(r"\b\d{4}\b")
 _PREVIOUS = re.compile(
@@ -29,7 +28,7 @@ _PREVIOUS = re.compile(
 
 
 def _restore(text):
-    match = _RESTORE.search(text)
+    match = RESTORE_WINDOW.search(text)
     if match and re.search(r"\b(?:не|not|don't)\s+$", text[: match.start()]):
         raise Gap("Уточните, нужно ли отменить отбор", "ambiguous")
     return bool(match)
@@ -405,7 +404,7 @@ def reconcile_reads(memory, question, task):
         or any(p.get("periods") for p in goals)
         or _DATE.search(question)
         or all_years(question)
-        or _RESTORE.search(norm(question))
+        or RESTORE_WINDOW.search(norm(question))
     ):
         return task
     pending = memory.get("pending_selection")
