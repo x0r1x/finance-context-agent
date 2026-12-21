@@ -14,7 +14,12 @@ from .tools.scope_request import (
     requests_matches,
     requests_series,
 )
-from .tools.scope_select import check_selection_coverage, selection_source, selection_subject
+from .tools.scope_select import (
+    check_selection_coverage,
+    requested_year_count,
+    selection_source,
+    selection_subject,
+)
 from .tools.selection import (
     calendar_obligation,
     check_subject,
@@ -245,7 +250,9 @@ def _supporting_inputs(task, item, facts):
         and not any(proof.get("extrema_refs") for proof in proofs)
     ):
         raise ValueError("repeat_extremum_for_matching_periods")
-    series = requests_series(question)
+    series = requests_series(question) or (
+        not requested and requested_year_count(question) is not None
+    )
     displayed = {source_ref(c) for p in proofs if p.get("direct_read") for c in p["citations"]}
     if series and not item.missing and not displayed:
         raise ValueError("requested_series_not_displayed")
@@ -274,6 +281,11 @@ def _supporting_inputs(task, item, facts):
 def _check_sources(task, parts, facts):
     """A previous calculation or page cannot stand in for the corrected subject."""
     goals = task.get("parts") or [{"quote": task.get("question", "")}]
+    # One unstructured table may display several independently certified rows.
+    # Keep those rows separate. This does not apply to combining different pages
+    # or to calculations, even if they cite the same table.
+    reads = {facts[r].get("table_read") for answer in parts.parts for r in answer.refs}
+    one_table = not task.get("parts") and len(reads) == 1 and None not in reads
     seen = {}
     for answer in parts.parts:
         for ref in answer.refs:
@@ -288,7 +300,7 @@ def _check_sources(task, parts, facts):
                         continue
                     if not matches_subject(goal, c, scoped=True):
                         raise ValueError("source_no_longer_matches_task")
-                    key = index, c["sheet"] if pair else None
+                    key = index, c["sheet"] if pair else None, c["row_key"] if one_table else None
                     if not same_source(seen.setdefault(key, c), c):
                         raise ValueError("incompatible_series_sources")
 

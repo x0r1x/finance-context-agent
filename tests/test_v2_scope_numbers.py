@@ -161,6 +161,15 @@ async def test_precision_is_not_a_component_of_a_saved_measure(q):
     assert {c["period_id"] for c in reply["citations"]} == {"2023", "2026", "2027"}
 
 
+@pytest.mark.parametrize(
+    "q",
+    [f"Покажи {LABEL} за пять лет, округли до двух знаков.", f"Show {LABEL} for five years."],
+)
+async def test_minimum_cannot_replace_a_duration_read(q):
+    result, _ = await _answer(Annual(reverse=True), q, compute=True)
+    assert not result["satisfactory"]
+
+
 async def test_refs_preserves_its_previous_display_without_an_explicit_money_target():
     q = f"Покажи {LABEL} за 2023–2027 годы, округли до двух знаков."
     answer, _ = await _answer(Annual(first="65.004"), q, profile="refs")

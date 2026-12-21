@@ -136,3 +136,27 @@ async def test_row_handle_from_another_report_cannot_redirect_read():
     args = dict(row_ref=row["ref"], periods=WINDOW)
     rejected = await execute_data("read_series", args, ctx, scoped=True)
     assert not rejected["facts"]
+
+
+@pytest.mark.parametrize("wire", ["json", "native"])
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_independent_rows_of_one_table_keep_their_own_source(wire, mixed):
+    parser = Reports()
+    labels = {"west": "Остаток на начало", "west-gross": "Остаток на конец"}
+    parser.rows = [r for r in parser.rows if r["row_key"] in labels]
+    parser.obs = [o for o in parser.obs if o["row_key"] in labels]
+    for row in parser.rows + parser.obs:
+        row["label"] = labels[row["row_key"]]
+    if mixed:
+        for point in parser.obs:
+            if point["row_key"] == "west" and point["period_id"] == "2043":
+                point["perimeter"] = "group"
+    q = "Покажи Остаток на начало, Остаток на конец за 2042 и 2043."
+    rows = [dict(sheet="Запад", label=title) for title in labels.values()]
+    lookup = action(wire, "read_table", dict(rows=rows, periods=WINDOW), "table")
+    done = finish(wire, [])
+    app = application(parser, Gateway([lookup, done, done, done]), MemorySaver(), wire)
+    answer = await send(app, q, "read")
+    assert answer["satisfactory"] is not mixed, answer
+    if not mixed:
+        assert {c["cell"] for c in answer["citations"]} == {"K18", "L18", "K29", "L29"}

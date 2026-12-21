@@ -390,6 +390,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 **f,
                 "partial": partial,
                 "direct_read": action in {"read_series", "read_table"},
+                **({"table_read": key} if action == "read_table" else {}),
             }
             ids.append(fid)
         data = {
