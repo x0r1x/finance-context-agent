@@ -7,7 +7,7 @@ from .tools.data_contract import Gap, Subject, norm
 from .tools.period_scope import matches_period, split_restrictions
 from .tools.question_scope import guard_observation, names_sheet, sheet_pair, without_titles
 from .tools.scope_request import operations, ordered_roles, requests_series
-from .tools.scope_select import selection_source, selection_subject
+from .tools.scope_select import check_selection_coverage, selection_source, selection_subject
 from .tools.selection import check_subject, local_question, matches_dimensions, normalized_subject
 
 
@@ -51,6 +51,8 @@ def accept_task(task: dict, proposed: list[Subject] | None, question: str, *, sc
         if " ".join(" ".join(p.quote for p in proposed).split()) != " ".join(question.split()):
             raise Gap("task_quotes_do_not_cover_question")
     if scoped:
+        if len(parts) > 1 and not resume:
+            check_selection_coverage(question, [p["quote"] for p in parts])
         parts = [normalized_subject(p) for p in parts]
     if task.get("parts") and parts != task["parts"]:
         if not task.get("parent") or task.get("reads") or len(task["parts"]) != len(parts):

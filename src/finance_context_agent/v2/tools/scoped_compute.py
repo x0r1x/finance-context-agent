@@ -8,7 +8,7 @@ from .compute import _kind
 from .coverage import missing_keys, obligations, source_ref, unbound_exclusion
 from .data_contract import Gap, ScopedCompute, make_ref, norm, reply, show, source_label
 from .question_scope import format_money
-from .scope_calendar import calendar_selection, horizon_keys, store_record
+from .scope_calendar import calendar_selection, check_saved_selection, horizon_keys, store_record
 from .scope_calendar import save_scope as save_scope
 from .scope_request import (
     all_years,
@@ -117,6 +117,7 @@ def calculate_scoped(
     proposal = model.model_dump(by_alias=True, exclude_none=True)
     [(op, arg)] = proposal["expr"].items()
     parent, series = _resolve(st, model.scope, job, snap)
+    check_saved_selection(st, model.scope)
     calendar = series["calendar"]
     fragment = question
     goals = task.get("parts") or []
@@ -147,12 +148,16 @@ def calculate_scoped(
         steps = [{"keep": {"phase": phase}}]
     chosen, removed, params = select(parent, calendar, steps, fragment, binary=op in _ROLES)
     if op not in _ROLES and (initial or full_axis):
-        _, required_keys = calendar_selection(series, fragment)
+        expected, required_keys = calendar_selection(series, fragment)
         if required_keys is not None:
             if set(chosen) - set(required_keys):
                 raise Gap(
                     "Отбор не совпадает с календарём ряда. Проверьте начало отсчёта", "ambiguous"
                 )
+            if set(required_keys) - set(chosen) and any(
+                "from" in rule for step in expected for rule in step.values()
+            ):
+                raise Gap("Для позиционного отбора прочитайте все выбранные периоды", "partial")
             full_axis, target = True, required_keys
     scope = parent
     scope_ref = model.scope
