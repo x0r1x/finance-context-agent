@@ -436,13 +436,18 @@ def matches_dimensions(obs, request):
     return not request.get("basis") or request["basis"] in verified_bases(obs)
 
 
+def source_matches(question, source, requirement):
+    return guard_observation(question, source, requirement=requirement) and all(
+        guard_observation(qualifier, source)
+        for qualifier in (requirement or {}).get("qualifiers", [])
+    )
+
+
 def consistent(obs, row, part, axes, *, requirement=None):
     return (
         axis_matches(obs, axes)
         and matches_dimensions(obs, part)
-        and guard_observation(
-            part["quote"], {**obs, "sheet": row["sheet"]}, requirement=requirement
-        )
+        and source_matches(part["quote"], {**obs, "sheet": row["sheet"]}, requirement)
     )
 
 

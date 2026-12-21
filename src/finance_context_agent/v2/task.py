@@ -6,7 +6,7 @@ from .tools.arithmetic import extreme
 from .tools.coverage import _same_series, missing_keys, obligations, same_source, source_ref
 from .tools.data_contract import Gap, Subject, dec, norm
 from .tools.period_scope import matches_period, split_restrictions
-from .tools.question_scope import guard_observation, names_sheet, sheet_pair, without_titles
+from .tools.question_scope import names_sheet, sheet_pair, without_titles
 from .tools.scope_calendar import OPERAND_ROLES
 from .tools.scope_request import (
     check_distinct_requests,
@@ -30,6 +30,7 @@ from .tools.selection import (
     matches_dimensions,
     matches_subject,
     normalized_subject,
+    source_matches,
 )
 
 
@@ -284,7 +285,7 @@ def _matches_input(source, part, catalog, sheets, scoped, requirement):
     return (
         matches_dimensions(source, part)
         and (not part.get("periods") or restricted(part["periods"], source))
-        and guard_observation(question, source, requirement=requirement)
+        and source_matches(question, source, requirement)
     )
 
 

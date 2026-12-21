@@ -276,3 +276,95 @@ async def test_a_shared_sheet_fills_both_goals_but_one_extremum_cannot(
         assert reply["satisfactory"], reply
         assert {c["sheet"] for c in reply["citations"]} == {selected}
         assert {c["cell"] for c in reply["citations"]} == {"B18", "C18", "D18", "E18"}
+
+
+@pytest.mark.parametrize("year", ["2041", "2043"])
+async def test_phase_reply_cannot_be_dropped_while_restoring_the_original_question(
+    english, wire, year
+):
+    parser, saver = Locations(english, distinct=True), MemorySaver()
+    q = f"Show revenue for {year}." if english else f"Покажи выручку за {year}."
+    answer = "Forecast." if english else "Прогноз."
+    table = {"rows": [{"sheet": parser.first, "label": parser.title}], "periods": [year]}
+    model = Gateway(
+        [
+            ask(wire, "phase", "?"),
+            action(wire, "read_table", table, "read"),
+            finish(wire, []),
+            report_gap(wire, answer),
+        ]
+    )
+    app = application(parser, model, saver, wire)
+    question(await send(app, q, "phase"))
+    result = await send(app, answer, "forecast")
+    if year == "2041":
+        assert_incomplete(result)
+        assert not result["citations"]
+    else:
+        assert result["satisfactory"] and result["citations"][0]["phase"] == "forecast"
+
+
+@pytest.mark.parametrize("wrong", ["duplicate", "negation", "extra_date", "changed_task"])
+async def test_a_choice_does_not_authorize_extra_changes_or_the_first_duplicate(
+    wire, english, wrong
+):
+    parser, saver = Locations(english), MemorySaver()
+    if wrong == "duplicate":
+        parser.rows.append({**parser.rows[1], "row_key": "duplicate"})
+    result = await pause(parser, saver, wire, english=english)
+    answer = parser.second
+    row = {"sheet": answer, "label": parser.title}
+    args = {"rows": [row], "periods": ["2043"]}
+    if wrong == "negation":
+        answer = "Not the second one." if english else "Не второй."
+    if wrong == "extra_date":
+        answer += " for 2042" if english else " за 2042"
+    if wrong == "changed_task":
+        args["task"] = [{"quote": result["question"], **row, "periods": ["2042"]}]
+    model = Gateway(
+        [action(wire, "read_table", args, "read"), finish(wire, []), report_gap(wire, answer)]
+    )
+    output = await send(application(parser, model, saver, wire), answer, "choice")
+    assert_incomplete(output)
+    assert not output["citations"] and not parser.lookups
+
+
+async def test_a_new_independently_named_measure_can_start_a_different_request(wire, english):
+    parser, saver = Locations(english, distinct=True), MemorySaver()
+    q = "Show revenue for 2041." if english else "Покажи выручку за 2041 год."
+    prompt = ask(wire, "sheet", "?")
+    first = application(parser, Gateway([prompt]), saver, wire)
+    question(await send(first, q, "prompt"))
+    answer = "Show EBITDA for 2043." if english else "Покажи EBITDA за 2043."
+    args = {"rows": [{"sheet": parser.second, "label": "EBITDA"}], "periods": ["2043"]}
+    model = Gateway([action(wire, "read_table", args, "read"), finish(wire, [])])
+    result = await send(application(parser, model, saver, wire), answer, "independent")
+    assert result["satisfactory"] and result["citations"][0]["cell"] == "K18"
+    assert not state(saver)["task"].get("parent")
+    assert json.loads(model.history[0][1]["content"])["pending_subjects"] == []
+
+
+async def test_ordinal_row_reply_binds_the_exact_label_not_the_catalog_rank(wire, english):
+    parser, saver = Locations(english), MemorySaver()
+    labels = (
+        ["EBITDA excluding grants", "EBITDA including grants"]
+        if english
+        else ["EBITDA без субсидий", "EBITDA с субсидиями"]
+    )
+    for item in [*parser.rows, *parser.obs]:
+        item["label"] = labels[item["row_key"] == "west"]
+        item.get("source", item)["sheet"] = parser.first
+    q = "Show EBITDA for 2043." if english else "Покажи EBITDA за 2043 год."
+    find = action(wire, "find_rows", {"query": "EBITDA"}, "find")
+    model = Gateway([find, ask(wire, "row", "?")])
+    first = application(parser, model, saver, wire)
+    question(await send(first, q, "subject"))
+    assert state(saver)["task"]["open"]["options"] == labels
+    parser.rows.reverse()
+    answer = "Second row." if english else "Вторую строку."
+    args = {"rows": [{"sheet": parser.first, "label": labels[1]}], "periods": ["2043"]}
+    model = Gateway([action(wire, "read_table", args, "read"), finish(wire, [])])
+    result = await send(application(parser, model, saver, wire), answer, "choice")
+    assert result["satisfactory"], (result, previous(model.history[-1]))
+    assert result["citations"][0]["label"] == labels[1]
+    assert result["citations"][0]["cell"] == "K18"

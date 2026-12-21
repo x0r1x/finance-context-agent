@@ -27,7 +27,10 @@ def _targets(requirements, slot):
 
 def _prompt_id(task, fields):
     return make_ref(
-        "pause", task["job"], fields["turn"], [fields, task["parts"], task["requirements"]]
+        "pause",
+        task["job"],
+        fields["turn"],
+        [fields, task["parts"], task["requirements"], task.get("choice_refs", [])],
     )
 
 
@@ -208,6 +211,15 @@ def apply_reply(task, identity, rows):
             req[field] = part[field] = value
 
         updated = _revise(task, numbers, slot, value, answer, turn, choose)
+    elif slot in {"phase", "scenario", "basis", "perimeter", "report"} and numbers:
+        # Keep independently stated source restrictions separate from the prior
+        # subject. As on an original request, each observation must satisfy them.
+        value = answer
+
+        def qualify(req, part):
+            req["qualifiers"] = [*req.get("qualifiers", []), answer]
+
+        updated = _revise(task, numbers, slot, value, answer, turn, qualify)
     else:
         return task
     updated.pop("open")
