@@ -15,7 +15,13 @@ from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.pending_op import BOOK_READY, remove_book_build
 from finance_context_agent.v2 import replay
-from finance_context_agent.v2.admission import Interpreted, admit, check_completion, input_blocked
+from finance_context_agent.v2.admission import (
+    Interpreted,
+    admit,
+    check_completion,
+    input_blocked,
+    unsafe_inputs,
+)
 from finance_context_agent.v2.argument_hints import argument_hint
 from finance_context_agent.v2.books import allowed, books
 from finance_context_agent.v2.clarification import (
@@ -626,6 +632,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         if settings.v2_suspended:
             return _end("engine_suspended")
         parts = Finish.model_validate(s["call"]["args"])
+        if mode(s) == "scope" and unsafe_inputs(ctx.task.get("requirements", [])):
+            return _end("unverified_saved_task")
         version = s["call"].get("checked_version")
         if version:
             if version != _finish_version(s, ctx, s["call"]["args"], s["facts"]):

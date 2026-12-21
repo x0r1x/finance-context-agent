@@ -524,7 +524,7 @@ def interpret(
         "operations": sorted(ops),
         "operation_evidence": [m._asdict() for m in mentions],
         **({"open_criteria": criteria} if criteria else {}),
-        **({"blocked_input": True} if blocked_input else {}),
+        "blocked_input": blocked_input,
         **({"swap": True} if swap else {}),
         **change,
         "operands": operands,
