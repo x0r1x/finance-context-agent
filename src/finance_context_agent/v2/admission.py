@@ -190,6 +190,7 @@ def append_request(task, extra, rows):
     start = task["question"].index(extra.quote)
     entry.update(
         part=number,
+        source_from=target,
         quote=extra.quote,
         sheet=sheet,
         label=part.label,

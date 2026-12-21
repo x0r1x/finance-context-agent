@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .tools.arithmetic import extreme
 from .tools.coverage import _same_series, missing_keys, obligations, same_source, source_ref
-from .tools.data_contract import Gap, Subject, dec, norm
+from .tools.data_contract import Gap, Subject, dec, norm, phase_and_scenario
 from .tools.period_scope import matches_period, split_restrictions
 from .tools.question_scope import names_sheet, sheet_pair, without_titles
 from .tools.scope_calendar import OPERAND_ROLES
@@ -479,6 +479,25 @@ def _check_calculation(req, fact):
         raise ValueError("unverified_extremum_matches")
 
 
+def _check_shared_source(req, source, seen):
+    """An added row can change the measure and year, not the reporting context."""
+    target = req.get("source_from")
+    if not target:
+        return
+    parent = seen.get((target, None, None))
+    if (
+        not parent
+        or any(
+            parent.get(key) != source.get(key)
+            for key in ("job_id", "snapshot", "sheet", "report", "perimeter")
+        )
+        or phase_and_scenario(parent) != phase_and_scenario(source)
+        or norm((parent.get("unit") or {}).get("currency"))
+        != norm((source.get("unit") or {}).get("currency"))
+    ):
+        raise ValueError("different_source_after_reply")
+
+
 def _check_sources(task, parts, facts):
     """A previous calculation or page cannot stand in for the corrected subject."""
     goals = task.get("parts") or [{"quote": task.get("question", "")}]
@@ -515,6 +534,7 @@ def _check_sources(task, parts, facts):
                         raise ValueError("different_source_after_correction")
                 if fact.get("direct_read"):
                     _check_read(req, fact)
+                    _check_shared_source(req, fact["citations"][0], seen)
                 else:
                     _check_calculation(req, fact)
                 limits = req["forbidden_inputs"] + req["excluded_outputs"]

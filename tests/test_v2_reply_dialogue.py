@@ -38,6 +38,24 @@ def table(wire, parser, *, extra=None, year="2043", call="read"):
     return action(wire, "read_table", {"rows": rows, "periods": [year]}, call)
 
 
+def add_metric(parser, title):
+    parser.rows.insert(0, dict(parser.rows[1], label=title, row_key="earnings", axis_ids=["eb"]))
+    parser.obs.extend(
+        [
+            dict(
+                o,
+                label=title,
+                value="87",
+                row_key="earnings",
+                source=dict(o["source"], cell=o["source"]["cell"][0] + "90"),
+                timeline=dict(o["timeline"], axis_id="eb"),
+            )
+            for o in parser.obs
+            if o["row_key"] == "west"
+        ]
+    )
+
+
 @pytest.mark.parametrize(
     "answer,choice,period",
     [
@@ -86,21 +104,7 @@ async def test_two_independent_observations_on_one_confirmed_sheet(
     wire, title, request_label, template
 ):
     parser, saver = Locations(), MemorySaver()
-    parser.rows.insert(0, dict(parser.rows[1], label=title, row_key="earnings", axis_ids=["eb"]))
-    parser.obs.extend(
-        [
-            dict(
-                o,
-                label=title,
-                value="87",
-                row_key="earnings",
-                source=dict(o["source"], cell=o["source"]["cell"][0] + "90"),
-                timeline=dict(o["timeline"], axis_id="eb"),
-            )
-            for o in parser.obs
-            if o["row_key"] == "west"
-        ]
-    )
+    add_metric(parser, title)
     original = await pause(parser, saver, wire)
     extra = template.format(request_label)
     q = f"{parser.second}. {extra}"
@@ -215,3 +219,39 @@ async def test_a_choice_cannot_turn_a_replacement_or_conflict_into_an_addition(w
     result = await send(application(parser, model, saver, wire), f"Второй. {extra}", "reply")
     assert result["awaiting_user"] and not parser.lookups and not result["citations"]
     assert state(saver)["task"]["requirements"] == original["task"]["requirements"]
+
+
+@pytest.mark.parametrize(
+    "field,first,other",
+    [
+        ("scenario", "base", "stress"),
+        ("report", "МСФО", "РСБУ"),
+        ("perimeter", "group", "company"),
+        ("phase", "forecast", "actual"),
+    ],
+)
+async def test_added_row_requires_the_same_reporting_context(wire, field, first, other):
+    parser, saver = Locations(), MemorySaver()
+    add_metric(parser, "Прибыль")
+    for obs in parser.obs:
+        value = other if obs["row_key"] == "earnings" else first
+        if field == "phase":
+            obs["scenario"] = value
+            obs["timeline"]["flags"] = {value: True}
+        else:
+            obs[field] = value
+    parser.obs.reverse()
+    await pause(parser, saver, wire)
+    extra = "Ещё покажи прибыль за тот же год."
+    q = f"Второй. {extra}"
+    model = Gateway(
+        [
+            proposal(wire, "Второй", additional=dict(quote=extra, label="прибыль")),
+            table(wire, parser, extra="Прибыль"),
+            finish(wire, []),
+            action(wire, "finish", {"parts": [{"quote": q, "missing": True}]}, "gap"),
+        ]
+    )
+    result = await send(application(parser, model, saver, wire), q, "reply")
+    assert not result["satisfactory"] and not result["citations"]
+    assert json.loads(model.history[3][-1]["content"])["code"] == "different_source_after_reply"

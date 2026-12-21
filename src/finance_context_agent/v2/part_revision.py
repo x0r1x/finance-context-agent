@@ -268,7 +268,9 @@ def retained_facts(task, memory, records):
     keep = {
         r["part"]: r
         for r in task.get("requirements", [])
-        if r["part"] not in changed and r.get("shared_from") not in changed
+        if r["part"] not in changed
+        and r.get("shared_from") not in changed
+        and r.get("source_from") not in changed
     }
     data = memory.get("data_v2", {})
     return {
