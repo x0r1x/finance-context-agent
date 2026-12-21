@@ -154,10 +154,29 @@ _ORDINALS = (
 )
 
 
-def _choice(answer, slot, options, rows):
+def _choice(answer, slot, options, rows, *, question=None):
     """Ordinals index the presentation. Literal answers must name one visible title."""
     field = "sheet" if slot == "sheet" else "label"
     titles = {r[field] for r in rows}
+    if question is not None and question != answer:
+        start = question.index(answer)
+        end = start + len(answer)
+        # Preserve quotation marks even if the planner cited just their contents.
+        if start and re.fullmatch(_TITLE, question[start - 1 : end + 1]):
+            answer = question[start - 1 : end + 1]
+        else:
+            # A prefix like "Sheet" can belong to the actual name. A fragment
+            # inside that name cannot independently select a different option.
+            source = norm(question)
+            fragment = norm(answer).rstrip(" .!?")
+            offset = len(norm(question[:end])) - len(norm(answer))
+            for title in titles:
+                name = norm(title)
+                if len(name) <= len(fragment) or fragment not in name or name not in source:
+                    continue
+                for hit in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", source):
+                    if hit.start() <= offset and offset + len(fragment) <= hit.end():
+                        return None
     text = norm(answer).rstrip(" .!?")
     ordinal = text.removeprefix("the ").removesuffix(" one")
     for noun in ("лист", "sheet") if slot == "sheet" else ("строка", "строку", "row"):
@@ -167,7 +186,10 @@ def _choice(answer, slot, options, rows):
         number = int(ordinal)
     if number is not None:
         if 1 <= number <= len(options) and options[number - 1] in titles:
-            return options[number - 1]
+            selected = options[number - 1]
+            if any(t != selected and norm(t) in {ordinal, text} for t in titles):
+                return None
+            return selected
         return None
     quoted = re.fullmatch(_TITLE, text)
     literal = quoted[1] if quoted else text
@@ -175,7 +197,8 @@ def _choice(answer, slot, options, rows):
         title
         for title in titles
         if norm(title) == literal
-        or slot == "sheet"
+        or not quoted
+        and slot == "sheet"
         and names_sheet(answer, title)
         and (rest := scoped_text(answer, {"sheet": title}, sheets=titles)) is not None
         and not rest.strip(" .!?")
@@ -255,7 +278,7 @@ def apply_reply(task, identity, rows, *, quote=None):
             return task
         value = updated["parts"][numbers[0] - 1]["periods"][0]
     elif slot in {"sheet", "row"} and numbers:
-        value = _choice(answer, slot, opened["options"], rows)
+        value = _choice(answer, slot, opened["options"], rows, question=task["question"])
         if value is None:
             return task
         if slot == "row" and len(numbers) != 1:

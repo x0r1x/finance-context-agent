@@ -11,6 +11,7 @@ from .tools.question_scope import _TITLE
 from .tools.scope_request import NEGATION
 
 _ORDINAL_WORDS = {word for group in _ORDINALS for word in group}
+_JOIN = r"(?:и |and )?(?:еще|также|also|и|and)"
 
 
 class Additional(Args):
@@ -75,11 +76,18 @@ def _check_spans(text, slot, proposal):
         _check_extra(extra.quote)
         a, b = _span(text, extra.quote)
         if a >= end and not _frame(text[b:]):
-            right = re.sub(r"\b(?:и |and )?(?:еще|также|also|и|and)$", "", _frame(text[end:a]))
+            # A sheet or year attached to the new request cannot answer
+            # the old one. Require a separate clause or an explicit addition.
+            right, joined = re.subn(rf"\b{_JOIN}$", "", _frame(text[end:a]))
+            if not (
+                joined
+                or re.search(r"[.;!?]", text[end - 1 : a])
+                or re.match(rf"{_JOIN}\b", norm(extra.quote))
+            ):
+                raise Gap("ambiguous_reply", "ambiguous")
         elif b <= start and not _frame(text[:a]):
             left = text[b:start]
-            # A trailing number or title can still belong to the new label.
-            if not _frame(left) and not re.search(r"[,.;!?]", text[b - 1 : start]):
+            if not re.search(r"[.;!?]", text[b - 1 : start]):
                 raise Gap("ambiguous_reply", "ambiguous")
         else:
             raise Gap("unconfirmed_reply_fragment", "ambiguous")
@@ -95,8 +103,8 @@ def _check_spans(text, slot, proposal):
         right = ""
 
     markers = {
-        "sheet": ("(?:на )?листе?|(?:on )?(?:the )?sheet", "лист|sheet"),
-        "row": ("строку|(?:the )?row", "строку|строка|row"),
+        "sheet": ("(?:на )?листе?|(?:on )?(?:the )?sheet|the", "лист|sheet"),
+        "row": ("строку|(?:the )?row|the", "строку|строка|row"),
         "period": ("за|в|на|for|on", "год|году|year"),
     }
     before, after = markers[slot]

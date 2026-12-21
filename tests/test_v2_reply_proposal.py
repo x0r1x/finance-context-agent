@@ -5,7 +5,7 @@ from copy import deepcopy
 import pytest
 from pydantic import ValidationError
 
-from finance_context_agent.v2.clarification_reply import open_prompt
+from finance_context_agent.v2.clarification_reply import apply_reply, open_prompt
 from finance_context_agent.v2.interpretation import interpret
 from finance_context_agent.v2.reply_proposal import ReplyProposal, confirm_reply
 from finance_context_agent.v2.tools.data_contract import Gap, make_ref
@@ -78,6 +78,91 @@ def test_without_list_only_unique_full_title_can_resolve_the_choice():
         resolve(pending("Второй, пожалуйста.", options=[]), "Второй")
     with pytest.raises(Gap):
         resolve(pending("Второй, пожалуйста."), "Второй", rows=ROWS[1:])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "slot,titles,answer",
+    [
+        ("sheet", ["Лист 2", "Лист 3"], "Лист 2, пожалуйста."),
+        ("sheet", ["Sheet 2", "Sheet 3"], "Please use Sheet 2."),
+        ("row", ["Row 2", "Row 3"], "Please use Row 2."),
+        ("row", ["Строку 2", "Строку 3"], "Строку 2, пожалуйста."),
+    ],
+)
+def test_a_number_inside_a_catalogue_title_is_not_an_ordinal(slot, titles, answer, reverse):
+    rows = [{"sheet" if slot == "sheet" else "label": title} for title in titles]
+    if reverse:
+        rows.reverse()
+    task = pending(answer, slot=slot, options=titles)
+    with pytest.raises(Gap):
+        resolve(task, "2", rows=rows)
+    assert resolve(task, titles[0], rows=rows)["reply"]["value"] == titles[0]
+    direct = pending(titles[0], slot=slot, options=titles)
+    assert apply_reply(direct, IDENTITY, rows)["reply"]["value"] == titles[0]
+
+
+@pytest.mark.parametrize("title", ["Второй", "Second", "2"])
+def test_an_ordinal_and_a_literal_title_must_agree_unless_quoted(title):
+    titles = [title, "Другой лист"]
+    rows = [{"sheet": t} for t in titles]
+    direct = pending(title, options=titles)
+    assert apply_reply(direct, IDENTITY, rows).get("open")
+    with pytest.raises(Gap):
+        resolve(pending(f"{title}, пожалуйста.", options=titles), title, rows=rows)
+    task = pending(f"«{title}», пожалуйста.", options=titles)
+    for quote in (title, f"«{title}»"):
+        reply = resolve(task, quote, rows=rows)["reply"]
+        assert reply["value"] == title
+        assert task["question"][reply["start"] : reply["end"]] == quote
+    same = pending(f"{title}, пожалуйста.", options=titles[::-1])
+    assert resolve(same, title, rows=rows)["reply"]["value"] == title
+
+
+def test_a_sheet_marker_can_be_part_of_the_title():
+    titles = ["Лист Город", "Город"]
+    rows = [{"sheet": t} for t in titles]
+    with pytest.raises(Gap):
+        resolve(pending("Лист Город, пожалуйста.", options=titles), "Город", rows=rows)
+    for answer, title in [
+        ("«Лист Город», пожалуйста.", titles[0]),
+        ("Лист «Город», пожалуйста.", titles[1]),
+        ("Город, пожалуйста.", titles[1]),
+    ]:
+        task = pending(answer, options=titles)
+        assert resolve(task, title, rows=rows)["reply"]["value"] == title
+    ordinary = pending("Please use the second sheet.", options=["Sheet 2", "Sheet 3"])
+    rows = [{"sheet": "Sheet 3"}, {"sheet": "Sheet 2"}]
+    assert resolve(ordinary, "second", rows=rows)["reply"]["value"] == "Sheet 3"
+
+
+@pytest.mark.parametrize(
+    "slot,answer,choice",
+    [
+        ("sheet", "Покажи прибыль на листе «Город».", "Город"),
+        ("sheet", "На листе «Город» покажи прибыль.", "Город"),
+        ("period", "Покажи прибыль за 2044.", "2044"),
+        ("period", "За 2044 год покажи прибыль.", "2044"),
+    ],
+)
+def test_a_dimension_of_the_new_request_does_not_answer_the_old_one(slot, answer, choice):
+    task = pending(answer, slot=slot, options=[], original="Покажи EBITDA.")
+    request = "Покажи прибыль" if answer.startswith("Покажи") else "покажи прибыль."
+    with pytest.raises(Gap):
+        resolve(task, choice, additional=dict(quote=request, label="Прибыль"))
+
+
+def test_period_and_choice_cannot_be_extracted_from_one_title():
+    titles = ["Лист 2", "Лист 3"]
+    rows = [{"sheet": t} for t in titles]
+    task = pending("Лист 2, но уже за 2044 год.", options=titles)
+    with pytest.raises(Gap):
+        resolve(task, "2", period="2044", rows=rows)
+    result = resolve(task, "Лист 2", period="2044", rows=rows)
+    assert result["parts"][0]["sheet"] == "Лист 2"
+    assert result["parts"][0]["periods"] == ["2044"]
+    with pytest.raises(Gap):
+        resolve(pending("План 2031, пожалуйста."), "План", period="2031")
 
 
 def test_row_and_period_slots_reuse_their_own_checks():
