@@ -324,6 +324,15 @@ def save_scope(
     )
     if len(window) > 32:
         raise Gap("Область ответа длиннее 32 ключей", "partial")
+    if req and not coverage["bound"]:
+        # An observed blank still has an axis. Keep any declared dimensions
+        # so a page with no usable numbers cannot erase them.
+        dimensions = dict(coverage["dimensions"])
+        dimensions.setdefault("axis_id", axis)
+        scenarios = {phase_and_scenario(o)[1] for o in observed.values()}
+        if len(scenarios) == 1 and None not in scenarios:
+            dimensions.setdefault("scenario", scenarios.pop())
+        coverage = {**coverage, "dimensions": dimensions}
     earlier_missing = set()
     if requested and task.get("reads"):
         observed = dict(observed)

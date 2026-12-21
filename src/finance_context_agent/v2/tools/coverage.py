@@ -94,7 +94,16 @@ def same_source(a, b):
 
 def complete_page(task, store, coverage, observed, window, requested):
     """Only supplement unread keys of this window with certified same-turn points."""
-    if not coverage["bound"] or not coverage["dimensions"].get("axis_id"):
+    if not coverage["dimensions"].get("axis_id"):
+        return coverage
+    # A certified blank can be the only member of the final page, even when
+    # excluded. A failed lookup or a missing cache cannot witness a source.
+    if not coverage["bound"] and not (
+        task.get("requirements")
+        and observed
+        and set(observed) == set(requested)
+        and all(o.get("value_status") == "empty" for o in observed.values())
+    ):
         return coverage
     peers = [
         r
@@ -123,7 +132,21 @@ def complete_page(task, store, coverage, observed, window, requested):
         if any(matches_period(p, c) for p in requested):
             return coverage
         saved[key] = {**c, "source": {"sheet": c["sheet"], "cell": c["cell"]}}
-    if any(not same_source(current[0], c) for c in [*current, *saved.values()]):
+    sources = [*current, *saved.values()]
+    if not current:
+        # The catalogue path is fixed by the row within this publication.
+        # Use only metadata of the blank observation, never its value.
+        for obs in observed.values():
+            sources.append(
+                {
+                    "job_id": store["identity"][3],
+                    "snapshot": coverage["snapshot"],
+                    "label_path": sources[0].get("label_path"),
+                    **obs,
+                    "sheet": (obs.get("source") or {}).get("sheet"),
+                }
+            )
+    if any(not same_source(sources[0], c) for c in sources):
         raise Gap("Несовместимые источники или единицы страниц ряда", "ambiguous")
     observed.update(saved)
     return {

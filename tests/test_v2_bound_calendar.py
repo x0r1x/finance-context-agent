@@ -79,7 +79,7 @@ def read(book, task, requested):
         "required": requested,
         "unavailable": [k for k in requested if k not in bound],
         "bound": bound,
-        "dimensions": {"axis_id": "axis"},
+        "dimensions": {"axis_id": "axis", "scenario": "base"} if bound else {},
         "forbidden_inputs": req["forbidden_inputs"],
         "excluded_outputs": req["excluded_outputs"],
     }
@@ -245,3 +245,62 @@ def test_an_old_handle_remains_subject_to_the_new_binding():
     altered["selected"].remove("2034")
     with pytest.raises(Gap):
         scope_calendar.check_saved_selection(book[0], out["data"]["refs"]["scope_ref"])
+
+
+@pytest.mark.parametrize("first_blank", [False, True])
+def test_page_with_only_an_excluded_blank_can_come_last(first_blank):
+    book = ledger(empty=["2031"])
+    task = accepted("Исключи 2031 год. Где минимум?")
+    pages = [["2031"], REST] if first_blank else [REST, ["2031"]]
+    for page in pages:
+        saved = read(book, task, page)
+    out = calculate(book, task, saved)
+    assert out["status"] == "ok"
+    assert out["data"]["coverage"]["used"] == REST
+    assert out["data"]["periods"] == ["2032"]
+
+
+@pytest.mark.parametrize("failure", ["blank", "missing_cache", "missing_source", "axis"])
+def test_a_failed_retry_cannot_recover_its_target_from_the_previous_page(failure):
+    book = ledger()
+    task = accepted("Где минимум за все годы?")
+    read(book, task, YEARS)
+    point = book[2]["2031"]
+    point.update(value=None, value_status="empty")
+    if failure == "missing_cache":
+        point["value_status"] = "missing_cache"
+    if failure == "axis":
+        point["timeline"]["axis_id"] = "other"
+    if failure == "missing_source":
+        point["timeline"].pop("axis_id")
+    if failure in {"axis", "missing_source"}:
+        assert not scope_calendar.save_scope(
+            book[0],
+            "b",
+            "snap",
+            task["reads"][0],
+            book[1],
+            {"2031": point},
+            "Где минимум за все годы?",
+            task,
+            requested=["2031"],
+            independent=True,
+        )
+        return
+    saved = read(book, task, ["2031"])
+    if failure == "missing_cache":
+        with pytest.raises(Gap, match="Нет чисел"):
+            calculate(book, task, saved)
+    else:
+        out = calculate(book, task, saved)
+        assert out["status"] == "partial"
+        assert list(out["data"]["coverage"]["unknown"]) == ["2031"]
+
+
+def test_excluded_blank_from_another_report_cannot_certify_the_page():
+    book = ledger(empty=["2031"])
+    task = accepted("Исключи 2031 год. Где минимум?")
+    read(book, task, REST)
+    book[2]["2031"]["report"] = "group"
+    with pytest.raises(Gap, match="Несовместимые"):
+        read(book, task, ["2031"])
