@@ -194,6 +194,42 @@ def test_different_windows_need_separate_proofs(question, rule):
 
 
 @pytest.mark.parametrize(
+    "q, first, second",
+    [
+        ("Найди максимум выручки. Для минимума используй 2024–2026.", "максимум", "минимума"),
+        ("Минимум EBITDA, а максимум рассчитай за 2024–2026.", "Минимум", "максимум"),
+        ("Найди минимум EBITDA за 2024–2026. Отдельно максимум.", "минимум", "максимум"),
+        ("Find maximum revenue. Use 2024–2026 for the minimum.", "maximum", "minimum"),
+    ],
+)
+def test_a_local_range_cannot_silently_restrict_another_goal(q, first, second):
+    quotes = [("operation", first), ("operation", second), ("keep", "2024–2026")]
+    quotes.sort(key=lambda item: q.index(item[1]))
+    with pytest.raises(Gap, match="отдельные части"):
+        interpret(
+            q, proposal("max" if first.casefold().startswith(("макс", "max")) else "min", *quotes)
+        )
+    req = interpret(q, None)
+    assert "selection" in req["unresolved"]
+    with pytest.raises(Gap, match="unresolved_selection"):
+        check_evidence(req, [{"label": "EBITDA"}])
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Найди минимум и максимум выручки за 2024–2026.",
+        "Когда выручка была меньше всего, а когда больше всего за 2024–2026?",
+        "В каком году выручка была самой высокой за 2024–2026, а в каком самой низкой?",
+    ],
+)
+def test_coordinated_extrema_can_share_one_implicit_calendar(q):
+    req = interpret(q, None)
+    assert req["operations"] == ["max", "min"] and not req["unresolved"]
+    assert [c["value"] for c in req["conditions"]] == [["2024", "2025", "2026"]]
+
+
+@pytest.mark.parametrize(
     "q",
     [
         "Найди минимум и максимум прибыли за 2023–2027 без 2025.",

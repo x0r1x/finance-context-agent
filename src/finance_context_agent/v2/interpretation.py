@@ -211,6 +211,27 @@ def _level_subjects(raw, mentions):
     return subjects
 
 
+def _shared_calendar(text, extrema, conditions):
+    """One part has one calendar. A range local to a different request cannot supply it."""
+    if not conditions or all(
+        not request._JOIN.sub("", text[a.end : b.start]).strip(" ,") for a, b in pairwise(extrema)
+    ):
+        return True
+    # A repeated question word can coordinate the two extrema of one series
+    # ("когда … меньше всего, а когда больше всего за …").
+    if len(conditions) != 1 or not conditions[0].get("implicit") or len(extrema) != 2:
+        return False
+    first, second = extrema
+    bridge = text[first.end : second.start]
+    if not _PERIOD_CHOICE.search(text, 0, first.start) or re.search(r"[.!?;]", bridge):
+        return False
+    return any(
+        not bridge[m.end() :].strip()
+        for marker in (_PERIOD_CHOICE, _ELLIPSIS)
+        for m in marker.finditer(bridge)
+    )
+
+
 def _mask(pattern, text):
     return pattern.sub(lambda m: " " * len(m[0]), text)
 
@@ -506,18 +527,10 @@ def interpret(
                 if role in {"keep", "exclude"}
             }
             common = {("keep", 0), ("exclude", len(extrema))}
-            # A filter can apply to a coordinated pair of operations. Once
-            # the first operation has its own object or sentence, its local
-            # filter must not change the other reduction's inputs.
-            paired = all(
-                not request._JOIN.sub("", visible[a.end : b.start]).strip(" ,")
-                for a, b in pairwise(extrema)
-            )
             if (
                 len({pos for _, pos in windows}) > 1
                 and windows != common
-                or not paired
-                and any(not c.get("implicit") for c in conditions)
+                or not _shared_calendar(visible, extrema, conditions)
             ):
                 raise Gap("Для разных условий отбора нужны отдельные части", "ambiguous")
         remaining = visible
