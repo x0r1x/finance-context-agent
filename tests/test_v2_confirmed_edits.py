@@ -521,3 +521,87 @@ async def test_changing_periods_does_not_release_the_source(wire, change):
     if change == "years":
         assert {c["period_id"] for c in answer["citations"]} == {"2034", "2035"}
         assert ("11" if same else "210") in answer["choices"][0]["message"]["content"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("explicit_source", [False, True])
+@pytest.mark.parametrize("keep_old", [False, True])
+async def test_retaining_the_source_does_not_cancel_a_component_change(
+    wire, explicit_source, keep_old
+):
+    from tests.test_v2_scope_dialogue import YEARS as periods
+    from tests.test_v2_selection_recovery import TwoMeasures, reread
+
+    en = wire == "json"
+    old, new = (
+        ("Wholesale price without VAT", "Wholesale price with VAT")
+        if en
+        else ("Оптовая цена без НДС", "Оптовая цена с НДС")
+    )
+    parser, saver = TwoMeasures(label=new), MemorySaver()
+    parser.rows[0]["label"], parser.rows[1]["label"] = old, new
+    for rows, label in ((parser.obs, old), (parser.revenue, new)):
+        for cell in rows:
+            cell.update(label=label, report="IFRS" if en else "МСФО")
+    if en:
+        parser.rows.reverse()
+    q = f"Show {old} for 2023–2027." if en else f"Покажи {old} за 2023–2027 годы."
+    other = "Now the same, but with VAT." if en else "Теперь то же, но с НДС."
+    if explicit_source:
+        other = "Under the same report, but with VAT." if en else "По тому же отчёту, но с НДС."
+    proposed = old if keep_old else new
+    done = finish(wire, [])
+    gw = Gateway(
+        [reread(wire, periods, old)[0], done, reread(wire, periods, proposed)[0]] + [done] * 5
+    )
+    app = application(parser, gw, saver, wire)
+    assert (await send(app, q, "first"))["satisfactory"]
+    result = await send(app, other, "second")
+    assert result["satisfactory"] != keep_old
+    assert {c["label"] for c in result["citations"]} == (set() if keep_old else {new})
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("omit_needed", [False, True])
+async def test_same_report_checks_only_the_eligible_forecast_points(wire, omit_needed):
+    from tests.test_v2_scope_dialogue import OPEN, Annual
+    from tests.test_v2_scope_dialogue import YEARS as periods
+    from tests.test_v2_scope_dialogue import read as read_all
+    from tests.test_v2_selection_recovery import reread
+
+    parser = Annual(reverse=wire == "json")
+    for cell in parser.obs:
+        cell["report"] = "IFRS"
+    q = (
+        "Under the same report keep forecast and exclude the first year. Where is the minimum?"
+        if wire == "json"
+        else "По тому же отчёту оставь прогноз и убери первый год. Где минимум?"
+    )
+
+    def propose(messages):
+        rows = (previous(messages).get("data") or {}).get("rows", [])
+        if not rows or not rows[0].get("refs"):
+            return finish(wire, [])(messages)
+        refs = rows[0]["refs"]
+        [count] = focus(messages)["parameters"]
+        steps = [
+            {"keep": {"phase": "forecast"}},
+            {"exclude": {"first": count, "from": "selection", "by": "year"}},
+        ]
+        return action(
+            wire,
+            "compute",
+            dict(scope=refs["scope_ref"], expr=dict(min=refs["series_ref"]), select=steps),
+            "min",
+        )
+
+    keys = periods[:2] + periods[3:] if omit_needed else periods
+    done = finish(wire, [])
+    gw = Gateway([*read_all(wire), done, reread(wire, keys)[0], propose] + [done] * 5)
+    app = application(parser, gw, MemorySaver(), wire)
+    assert (await send(app, OPEN, "open"))["satisfactory"]
+    result = await send(app, q, "change")
+    assert result["satisfactory"] != omit_needed
+    assert {c["period_id"] for c in result["citations"]} == (
+        set() if omit_needed else set(periods[2:])
+    )

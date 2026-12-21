@@ -363,7 +363,9 @@ def _modifier_body(marker):
     clause = marker.string[marker.end() :].strip(" .?!")
     if tail := SAME_REFERENCE.search(clause):
         clause = re.sub(
-            r"\s+(?:за|на|для|по|for|on|in|over)(?: the)?$", "", clause[: tail.start()].strip()
+            r"\s+(?:за|на|для|по|for|on|in|over|under)(?: the)?$",
+            "",
+            clause[: tail.start()].strip(),
         )
     return clause
 
@@ -455,8 +457,16 @@ def _previous_year(data, base, proposed):
     return proposed
 
 
-def _source_dimensions(data, scope):
+def _source_dimensions(data, scope, *, before_selection=False):
     """Non-temporal dimensions survive both a different row and a new date range."""
+    if before_selection:
+        # A calendar may still include keys removed by an accepted phase filter.
+        # Only usable observations can be operands. The final check is strict.
+        calendar = data["series"][scope["series_ref"]]["calendar"]
+        visible = [
+            k for k in scope["selected"] if data["obs"].get(calendar[k]["ref"], {}).get("usable")
+        ]
+        scope = {**scope, "selected": visible}
     dimensions = set()
     for ref, (_, _, scenario, report, perimeter) in _points(data, scope).items():
         unit = data["obs"][ref]["citation"].get("unit") or {}
@@ -537,15 +547,10 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
         and (linked_source or change or inherited_window_source(memory, question, requirement))
     ):
         raise Gap("Подтвердите смену листа для нового показателя", "ambiguous")
-    # Before compute, a phase filter can omit observations of the same series.
-    # Compare every new source or date range now, and always check the final selection.
-    if (
-        not standalone
-        and proposed != data["scopes"][base]
-        and (final or switched or dates or linked_source or change)
-    ):
+    if not standalone and proposed != data["scopes"][base]:
         previous = _source_dimensions(data, data["scopes"][base])
-        if len(previous) != 1 or _source_dimensions(data, proposed) != previous:
+        current = _source_dimensions(data, proposed, before_selection=not final)
+        if len(previous) != 1 or current != previous:
             raise Gap("Уточните сценарий, отчёт, периметр и валюту нового ряда", "ambiguous")
     sheet_change = explicit_sheet and row["label"] == original["label"]
     # Even an elliptical «А максимум?» can carry a component qualifier.
@@ -559,7 +564,7 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
         and (set(requirement["operations"]) if requirement else operations(text)) & {"min", "max"}
     )
     variant = (
-        (same or implicit)
+        (same or linked_source or implicit)
         and _MODIFIER.search(text)
         and _variant(text, original["label"], row["label"])
     )
