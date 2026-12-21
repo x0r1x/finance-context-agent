@@ -82,8 +82,18 @@ def interpret(text: str, proposal: Interpretation | None) -> dict:
     for key, prefix in periods._RESTRICTIONS.items():
         role = "forbid" if key == "forbidden_inputs" else "hide"
         restriction = re.compile(prefix + periods._PERIOD_TOKEN)
-        required.update((role, *m.span()) for m in restriction.finditer(visible))
-        visible = _mask(restriction, visible)
+        for m in restriction.finditer(visible):
+            # split_restrictions currently proves a single key per prohibition.
+            more = selection._RANGE.match(visible, m.start(1)) or selection._LIST.match(
+                visible, m.start(1)
+            )
+            if more:
+                if proposal:
+                    raise Gap("Уточните запрет для каждого периода", "ambiguous")
+                unresolved.append("selection")
+            end = more.end() if more else m.end()
+            required.add((role, m.start(), end))
+            visible = visible[: m.start()] + " " * (end - m.start()) + visible[end:]
 
     try:
         ops = request.operations(visible)

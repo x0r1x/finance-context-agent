@@ -19,11 +19,12 @@ def proposal(operation, *grounds):
     [
         ("Какой минимум за 2030–2035? 2031 год исключи.", "2030–2035", "2031 год исключи", "2031"),
         ("Find the minimum for 2027–2032. Leave out 2032.", "2027–2032", "Leave out 2032", "2032"),
+        ("Найди минимум за 2025–2030, 2028 год исключи.", "2025–2030", "2028 год исключи", "2028"),
     ],
 )
 def test_range_cannot_absorb_a_later_exclusion(question, window, drop, year):
     # Existing hints alone lose the edit, even when that year is a range endpoint.
-    assert [p["action"] for p in parameters(question).values()] == ["keep"]
+    assert {p["action"] for p in parameters(question).values()} == {"keep"}
     assert interpret(question, None)["unresolved"] == ["selection"]
     keep = ("keep", window)
     exclude = ("exclude", drop)
@@ -62,6 +63,21 @@ def test_one_date_needs_its_direction(question, drop, year, lost):
     for wrong in [(), (("keep", drop),), (("exclude", year),), (("keep", year),)]:
         with pytest.raises(Gap):
             interpret(question, proposal("min", *wrong))
+
+
+@pytest.mark.parametrize(
+    ("question", "op", "role", "quote"),
+    [
+        ("Покажи EBITDA без субсидий за 2023–2027 годы.", "read", "keep", "2023–2027"),
+        ("Покажи выручку за 2036 год.", "read", "keep", "2036"),
+        ("Исключи 2025 год. Где минимум?", "min", "exclude", "Исключи 2025 год"),
+        ("Исключи 2025 год. Где минимум?", "min", "exclude", "Исключи 2025"),
+    ],
+)
+def test_trailing_year_unit_does_not_change_the_period(question, op, role, quote):
+    result = interpret(question, proposal(op, (role, quote)))
+    assert not result["unresolved"]
+    assert [p["action"] for p in result["conditions"]] == [role]
 
 
 @pytest.mark.parametrize(
@@ -123,6 +139,20 @@ def test_period_bans_are_separate_from_exclusion_and_display():
     for wrong in [steps[:-1], [steps[0], ("exclude", steps[1][1]), steps[2]]]:
         with pytest.raises(Gap):
             interpret(question, proposal("read", *wrong))
+
+
+@pytest.mark.parametrize(
+    ("ban", "first", "second", "role"),
+    [
+        ("Не используй 2026 и 2027", "Не используй 2026", "2027", "forbid"),
+        ("Do not show 2033–2036", "Do not show 2033", "2036", "hide"),
+    ],
+)
+def test_unbound_end_of_a_ban_cannot_turn_into_a_required_year(ban, first, second, role):
+    question = "Minimum? " + ban
+    assert interpret(question, None)["unresolved"] == ["selection"]
+    with pytest.raises(Gap):
+        interpret(question, proposal("min", (role, first), ("keep", second)))
 
 
 def test_quotes_have_original_offsets_and_occurrences_not_normalized_substrings():

@@ -97,6 +97,7 @@ _RANGE = re.compile(
 _Q = r"(?:\d{4}\s*[-/]?\s*)?[qк][1-4](?:\s+\d{4})?"
 _QUARTER_RANGE = re.compile(rf"\b{_Q}\s*(?:[–—-]|по|до|to|through)\s*{_Q}\b")
 _NEGATED = re.compile(r"\b(?:не|not|don['’]t|never)(?:\s+\w+){0,3}\s+$")
+_NEGATED_AFTER = re.compile(r"\s*[,–—-]?\s*(?:не|not|don['’]t|never)\s+")
 _WINDOW = re.compile(
     r"\s+(?:внутри окна|в (?:выборке|окне)|из выборки|(?:in|within) the (?:window|selection))\b\s*"
 )
@@ -118,11 +119,20 @@ def _count(match):
     return _COUNTS[token]
 
 
+def _suffix(tail):
+    suffix = _AFTER.match(tail)
+    if suffix and re.match(
+        rf"\s+(?:the )?(?:(?:{_COUNT})\s+)?(?:{_PERIOD}|{_PHASE}|{_EDGE})", tail[suffix.end() :]
+    ):
+        return None  # e.g. "keep the last three years, exclude 2024"
+    return suffix
+
+
 def _ordinal_action(text, match, tail):
     """Anchor the action to this group. A count by itself proves neither polarity."""
     head = text[: match.start()]
     prefix = _BEFORE.search(head)
-    suffix = _AFTER.match(tail)
+    suffix = _suffix(tail)
     within = _WITHIN.search(head)
     if not prefix and within:
         # A temporal preposition may follow the object of an explicit
@@ -144,10 +154,6 @@ def _ordinal_action(text, match, tail):
                 continue
             prefix = cue
             break
-    if suffix and re.match(
-        rf"\s+(?:the )?(?:(?:{_COUNT})\s+)?(?:{_PERIOD}|{_PHASE}|{_EDGE})", tail[suffix.end() :]
-    ):
-        suffix = None  # e.g. "keep the last three years, exclude 2024"
     actions = {"exclude" if m["exclude"] else "keep" for m in (prefix, suffix) if m}
     if not actions and within:
         return "keep"
@@ -182,7 +188,7 @@ def _ordinals(text):
         if anchor := _MODEL.match(tail) or _WINDOW.match(tail):
             origin = {"origin": "calendar" if anchor.re is _MODEL else "selection"}
             tail = " " + tail[anchor.end() :]
-        if _NEGATED.search(head) or re.match(r"\s*[,–—-]?\s*(?:не|not|don['’]t|never)\s+", tail):
+        if _NEGATED.search(head) or _NEGATED_AFTER.match(tail):
             raise Gap("Уточните, какие периоды оставить при отрицании", "ambiguous")
         if (
             match["before"]
@@ -393,7 +399,9 @@ def _ordered_conditions(text, *, include_points=False):
                     "action": "exclude" if match["exclude"] else "keep",
                 },
             )
-    for match in _LIST.finditer(text):
+    # The endpoint in "2025–2030, 2028 ..." cannot start a second list.
+    lists = _RANGE.sub(lambda m: " " * len(m[0]), text) if include_points else text
+    for match in _LIST.finditer(lists):
         if any(m.start() <= match.start() < m.end() for m in explicit):
             continue
         add(
@@ -487,21 +495,17 @@ def selection_evidence(text):
         head, tail = text[:start], text[end:]
         if origin := _WINDOW.match(tail) or _MODEL.match(tail):
             end += len(origin[0].rstrip())
-        elif unit := _UNIT_AFTER.match(tail):
-            end += unit.end()
+        # An optional trailing year unit is needed only to reach a verb after it.
+        unit = _UNIT_AFTER.match(tail) if p["unit"] == "periods" else None
+        after = end + (unit.end() if unit else 0)
         prefix = _BEFORE.search(head)
-        suffix = _AFTER.match(text[end:])
-        if suffix and re.match(
-            rf"\s+(?:the )?(?:(?:{_COUNT})\s+)?(?:{_PERIOD}|{_PHASE}|{_EDGE})",
-            text[end + suffix.end() :],
-        ):
-            suffix = None
-        if re.match(r"\s*[,–—-]?\s*(?:не|not|don['’]t|never)\s+", text[end:]):
+        suffix = _suffix(text[after:])
+        if _NEGATED_AFTER.match(text[after:]):
             raise Gap("Уточните отбор при отрицании", "ambiguous")
         if prefix:
             start = prefix.start()
         if suffix:
-            end += suffix.end()
+            end = after + suffix.end()
         if not p["action"]:
             raise Gap("Уточните направление отбора", "ambiguous")
         if p["unit"] == "periods":
@@ -509,10 +513,10 @@ def selection_evidence(text):
             if leave:
                 start = leave.start()
                 if not leave["out"]:
-                    out = re.match(r"\s+out\b", text[end:])
+                    out = re.match(r"\s+out\b", text[after:])
                     if not out:
                         raise Gap("Уточните направление отбора", "ambiguous")
-                    end += out.end()
+                    end = after + out.end()
             if leave or suffix and suffix["exclude"]:
                 if prefix and prefix["keep"] and not leave:
                     raise Gap("Противоречивые условия отбора", "ambiguous")
