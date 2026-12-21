@@ -28,7 +28,10 @@ _MARKER = (
 _TITLE = r"""[«"“„']([^»"“”']+)[»"“”']"""
 _NAME = rf"(?:{_TITLE}|([\w.-]+))"
 _SHEET = re.compile(rf"{_MARKER}{_NAME}|\b(?:on|from) (?:the )?{_NAME}\s+(?:sheet|worksheet|tab)\b")
-_PLURAL = r"\b(?:(?:(?:на|с|из) )?(?:листах|листов|вкладках|вкладок)|(?:sheets|worksheets|tabs))\s+"
+_PLURAL = (
+    r"\b(?:(?:(?:на|с|из) )?(?:листах|листов|вкладках|вкладок)|"
+    r"(?:(?:on|from) (?:the )?)?(?:sheets|worksheets|tabs))\s+"
+)
 _PAIR = re.compile(rf"{_PLURAL}{_TITLE}\s+(?:и|and)\s+{_TITLE}")
 _NEGATED_SHEET = re.compile(r"\b(?:не|not|don't|вместо|instead of)\b")
 _SCENES = {

@@ -160,19 +160,27 @@ def _mentioned(text, title):
 _SECTION = re.compile(rf"\b(?:раздел[ае]?|section)\s+(?:{_TITLE})?|{_TITLE}\s+section\b")
 
 
-def _bare_measure(text, label, *, replacing=False):
-    """The noun in 'cost of sales' cannot authorize the unqualified sales row."""
-    noun = _CONCEPT.fullmatch(label)
-    if not noun or not (replacing or uses_synonym(text, noun)):
+_QUESTION = re.compile(
+    r"\b(?:каков[аоы]?|сколько(?: состав\w*)?|сравни(?:те)?|"
+    r"what(?: is| was| are| were)?|how much|compare)\b"
+)
+
+
+def _complete_measure(text, label, *, replacing=False):
+    """Match the entire requested measure, including modifiers around a compound title."""
+    if not replacing and not any(uses_synonym(text, noun) for noun in _CONCEPT.finditer(label)):
         return True
-    head = next((m for m in _CONCEPT.finditer(text) if m.lastgroup == noun.lastgroup), None)
+    title = _canonical(label)
+    span = re.compile(r"(?<!\w)" + re.escape(title) + r"(?!\w)")
+    original = _canonical(norm(text))
+    head = span.search(original)
     if not head:
-        return True
+        return False
     # A component can be named after the date or another condition. Keep
     # calendar exclusions subject to the same checks as adjacent modifiers.
     if any(
-        qualifier_conflict(f"{label} {text[m.start() :]}", label)
-        for m in _MODIFIER.finditer(text, head.end())
+        qualifier_conflict(f"{title} {original[m.start() :]}", title)
+        for m in _MODIFIER.finditer(original, head.end())
     ):
         return False
     # Remove intervening dates without losing modifiers on either side.
@@ -186,6 +194,7 @@ def _bare_measure(text, label, *, replacing=False):
         _PERIMETER,
         SAME_WINDOW,
         _DISPLAY,
+        _QUESTION,
         _SERIES,
         *_OP.values(),
     ):
@@ -195,10 +204,17 @@ def _bare_measure(text, label, *, replacing=False):
         " | ",
         text,
     )
+    matched = False
     for phrase in re.split(r"[|,.;!?]|\b(?:и|and)\b", text):
-        if not any(m.lastgroup == noun.lastgroup for m in _CONCEPT.finditer(phrase)):
+        remainder, count = span.subn(" ", _canonical(norm(phrase)))
+        if not count:
             continue
-        words = re.findall(r"\w+", _CONCEPT.sub(" ", phrase))
+        matched = True
+        if re.search(r"\bhow much\b", original):
+            remainder = re.sub(
+                r"\b(?:do|did) (?:we|they|you) (?:earn|generate|receive)\b", " ", remainder
+            )
+        words = re.findall(r"\w+", remainder)
         if any(
             word not in {"с", "от", "the"}
             and not _OVER.fullmatch(word + " ")
@@ -206,11 +222,11 @@ def _bare_measure(text, label, *, replacing=False):
             for word in words
         ):
             return False
-    return True
+    return matched
 
 
 def grounded_label(question, label):
-    return named_subject(question, label) and _bare_measure(
+    return named_subject(question, label) and _complete_measure(
         selection_source(without_titles(question)), norm(label), replacing=True
     )
 
@@ -269,7 +285,7 @@ def check_subject(
         raise Gap("Подпись противоречит условию вопроса", "missing")
     if scoped and _CONCEPT.search(label := norm(row.get("label"))):
         title = _canonical(label)
-        if not _bare_measure(text, label):
+        if not _complete_measure(text, label):
             raise Gap("Уточните полную подпись запрошенного показателя", "ambiguous")
         # "Sales excluding tax" cannot turn into just "Revenue". Neither a
         # query nor an alternative can pick between two synonymous titles.

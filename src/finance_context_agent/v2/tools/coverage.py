@@ -12,9 +12,12 @@ def source_ref(source):
 
 def unbound_exclusion(scope, key):
     """A proven calendar exclusion can precede the publication of a cell value."""
-    return make_ref("excluded", scope["row_key"], scope["snapshot"], {
-        "sheet":scope["sheet"], "dimensions":scope.get("dimensions"),"period":key
-    })
+    return make_ref(
+        "excluded",
+        scope["row_key"],
+        scope["snapshot"],
+        {"sheet": scope["sheet"], "dimensions": scope.get("dimensions"), "period": key},
+    )
 
 
 def _same_series(scope, source):
@@ -42,7 +45,7 @@ def missing_keys(scope, sources, excluded=()):
             if ref not in matching and ref not in excluded:
                 missing.append(key)
         elif not any(matches_period(key, c) for c in matching.values()) and (
-            not excluded or unbound_exclusion(scope,key) not in excluded
+            not excluded or unbound_exclusion(scope, key) not in excluded
         ):
             missing.append(key)
     return missing
@@ -72,8 +75,16 @@ def same_source(a, b):
         all(
             a.get(k) == b.get(k)
             for k in (
-                "job_id", "snapshot", "sheet", "row_key", "label", "label_path",
-                "report", "perimeter", "unit", "scale_factor",
+                "job_id",
+                "snapshot",
+                "sheet",
+                "row_key",
+                "label",
+                "label_path",
+                "report",
+                "perimeter",
+                "unit",
+                "scale_factor",
             )
         )
         and a["timeline"].get("axis_id") == b["timeline"].get("axis_id")
@@ -86,7 +97,8 @@ def complete_page(task, store, coverage, observed, window, requested):
     if not coverage["bound"] or not coverage["dimensions"].get("axis_id"):
         return coverage
     peers = [
-        r for r in task.get("reads", [])
+        r
+        for r in task.get("reads", [])
         if all(r.get(k) == coverage[k] for k in ("forbidden_inputs", "excluded_outputs"))
     ]
     # A failed attempt on this page must stay a gap. Only supplement keys

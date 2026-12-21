@@ -258,6 +258,8 @@ async def test_alias_keeps_refs_strict():
     "query,allowed",
     [
         ("Покажи продажи за 2043 год", True),
+        ("Сколько составили продажи за 2043 год", True),
+        ("Каковы продажи за 2043 год", True),
         ("Покажи розничные продажи за 2043 год", False),
         ("Покажи продажи в розницу за 2043 год", False),
         ("Покажи продажи за 2043 год в розницу", False),
@@ -266,6 +268,8 @@ async def test_alias_keeps_refs_strict():
         ("Покажи рентабельность продаж за 2043 год", False),
         ("Найди минимум себестоимости продаж за все годы", False),
         ("Show sales in 2043", True),
+        ("What were sales in 2043", True),
+        ("How much revenue did we earn in 2043", True),
         ("Show retail sales in 2043", False),
         ("Show sales in 2043 excluding taxes", False),
         ("Minimum cost of sales for all years", False),
@@ -314,6 +318,39 @@ async def test_alias_requires_the_whole_analyst_measure(mode, query, allowed):
         assert (c["label"], c["cell"], c["value"]) == ("Выручка", "K18", "15")
     else:
         assert not answer["citations"] and not parser.lookups
+
+
+@pytest.mark.parametrize(
+    "label,ask,allowed",
+    [
+        ("Операционная прибыль", "операционную прибыль", True),
+        ("Операционная прибыль", "долю операционной прибыли", False),
+        ("Розничные продажи", "себестоимость розничных продаж", False),
+        ("Себестоимость розничных продаж", "себестоимость розничных продаж", True),
+        ("Net revenue", "net revenue growth", False),
+        ("Retail sales", "cost of retail sales", False),
+        ("Retail sales", "retail sales", True),
+        ("Cost of retail sales", "cost of retail sales", True),
+    ],
+)
+async def test_replacement_must_match_the_whole_compound_title(label, ask, allowed):
+    parser = Regions()
+    for entry in parser.rows + parser.obs:
+        entry["label"] = label if entry["row_key"] == "west" else "Тарифы"
+    q = f"Show {ask} in 2043." if ask.isascii() else f"Покажи {ask} за 2043 год."
+    lookup = dict(query="Тарифы", task=[dict(quote=q, label="Тарифы")])
+    row = dict(sheet=WEST["sheet"], label=label)
+    args = dict(rows=[row], periods=["2043"], task=[dict(quote=q, label=label)])
+    done = finish("native", [])
+    plan = [
+        action("native", "find_rows", lookup, "find"),
+        action("native", "read_table", args, "read"),
+        done,
+        done,
+    ]
+    answer = await send(application(parser, Gateway(plan), MemorySaver(), "native"), q, "measure")
+    assert answer["satisfactory"] is allowed, answer
+    assert [c["label"] for c in answer["citations"]] == ([label] if allowed else [])
 
 
 @pytest.mark.parametrize("measure", ["выручку нетто", "выручку от экспорта"])
