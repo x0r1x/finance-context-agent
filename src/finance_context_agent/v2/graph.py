@@ -14,6 +14,7 @@ from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.pending_op import BOOK_READY, remove_book_build
 from finance_context_agent.v2 import replay
+from finance_context_agent.v2.argument_hints import argument_hint
 from finance_context_agent.v2.books import allowed, books
 from finance_context_agent.v2.clarification import (
     inspect_before_asking,
@@ -406,11 +407,12 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         call = s["call"]
         name = call["name"]
 
-        def invalid(code):
+        def invalid(code, **details):
+            result = {"status": "invalid", "code": code, **details}
             return retry(
                 s,
                 code,
-                [*s["transcript"], *exchange(call, {"status": "invalid", "code": code}, wire)],
+                [*s["transcript"], *exchange(call, result, wire)],
             )
 
         deferred = s.get("deferred_ask") or {}
@@ -425,8 +427,13 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             return invalid("unknown_action")
         try:
             args = tools.specs[name][0].model_validate(call["args"], strict=True)
-        except ValidationError:
-            return resume_ask(deferred) if deferred else invalid("arguments_do_not_match_schema")
+        except ValidationError as exc:
+            if deferred:
+                return resume_ask(deferred)
+            details = {}
+            if mode(s) == "scope":
+                details = argument_hint(name, call["args"], schemas["scope"], exc)
+            return invalid("arguments_do_not_match_schema", **details)
         if deferred and not recovery_query_matches(deferred, name, args):
             return resume_ask(deferred)
         try:
