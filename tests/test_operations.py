@@ -19,6 +19,7 @@ from finance_context_agent.operations import (
     OP_FIRST,
     OP_RATIO,
     OP_SHARE,
+    change_outcome,
     detect_operations,
     range_ends,
 )
@@ -988,3 +989,56 @@ async def test_a_missing_numbered_row_is_a_gap():
     draft = snap.values["draft"]
     assert "100" in draft and "77" not in draft and "«Транш 2412»" in draft, draft
     assert snap.values["gaps"] == ["rows_not_shown:Транш 2412"] and not snap.values["satisfactory"]
+
+
+def test_two_cells_of_one_year_are_not_the_ends_of_a_range():
+    # Две ячейки одного года - не «с 2022 по 2024»: изменение вышло бы ложным нулём.
+    series = [("2022", Decimal(10)), ("2022", Decimal(10))]
+    assert range_ends("На сколько вырос с 2022 по 2024", ["change"], series) == []
+
+
+def test_a_year_with_two_values_gives_no_steps_through_it(caplog):
+    series = {"m": [("2022", Decimal(10)), ("2023", Decimal(20)), ("2023", Decimal(90)),
+                    ("2024", Decimal(100))]}
+    out = change_outcome("На сколько вырос m с 2022 по 2024?", ["change"], ["m"], series, {}, str)
+    # Какое из двух значений 2023 верное, код не знает: шагов через 2023 нет, причина в логе.
+    assert "По годам" not in out.text
+    assert "operation range steps skipped reason=duplicate_period" in caplog.text
+
+
+def test_steps_asked_through_a_year_with_two_values_are_a_gap():
+    series = {"m": [("2022", Decimal(10)), ("2023", Decimal(20)), ("2023", Decimal(90)),
+                    ("2024", Decimal(100))]}
+    out = change_outcome(
+        "На сколько вырос m за каждый год с 2022 по 2024?", ["change"], ["m"], series, {}, str,
+    )
+    # Шаги спрошены прямо: отказ виден в тексте и в gaps, а не только в логе.
+    assert "operation_steps:duplicate_period" in out.gaps
+    assert "два разных значения" in out.text
+
+
+@pytest.mark.parametrize(("series", "expected"), [
+    ([("2024", Decimal(100)), ("2022", Decimal(10))],
+     [("2022", Decimal(10)), ("2024", Decimal(100))]),
+    # Пустое и число одного года не сравниваются, оба дубля остаются в исходном ряду.
+    ([("2022", None), ("2022", Decimal(10)), ("2024", Decimal(100))],
+     [("2022", None), ("2022", Decimal(10)), ("2024", Decimal(100))]),
+])
+def test_the_ends_of_a_range_come_in_year_order_whatever_the_values(series, expected):
+    assert range_ends("На сколько вырос m с 2022 по 2024?", ["change"], series) == expected
+
+
+@pytest.mark.parametrize("last", ["2023", "2024"])
+def test_two_range_ends_give_only_the_total_in_either_order(last, caplog):
+    question = f"На сколько вырос m с 2022 по {last}?"
+    series = [("2022", Decimal(10)), (last, Decimal(100))]
+    with caplog.at_level(logging.INFO, logger="finance_context_agent.operations"):
+        ordered = change_outcome(question, [OP_CHANGE], ["m"], {"m": series}, {}, str)
+        backward = change_outcome(question, [OP_CHANGE], ["m"], {"m": series[::-1]}, {}, str)
+
+    # Для соседних лет шаг повторил бы итог, для несоседних появился бы пропуск.
+    assert backward.text == ordered.text
+    assert f"с 2022 по {last} изменение +90" in ordered.text
+    assert "По годам" not in ordered.text
+    assert backward.gaps == ordered.gaps == []
+    assert "operation range steps skipped reason=no_reduction" in caplog.text
