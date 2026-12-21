@@ -235,7 +235,8 @@ async def test_row_value_and_formula_are_independently_reported(
 
     assert "1000" in snap.values["draft"]
     assert (expected_formula in snap.values["draft"]) is with_formula
-    assert ("row_formula_unconfirmed" in snap.values["gaps"]) is not with_formula
+    missing = "row_formula_missing:Traffic Evolution за 2015" in snap.values["gaps"]
+    assert missing is not with_formula
     assert snap.values["satisfactory"] is with_formula
 
 

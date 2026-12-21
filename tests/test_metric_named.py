@@ -428,12 +428,15 @@ async def test_a_dropped_metric_reaches_the_answer_as_not_named(
         .push_route("compare", metric="dscr")
         .push_answers(_named(0.1))
     )
-    model = ScriptedModel().push_text("Revenue").push_text("Выручка: 100.")
+    model = ScriptedModel().push_text("Revenue").push_text("Revenue")
     graph = _graph(ranker, model=model, fas=_fas(), parser=_revenue_book())
     snap = await _ask(graph, "Сравни выручку за 2028 и 2029")
     assert "router path=metric reason=not_named" in _lines_of(caplog)
-    text = "Сравнение не сделал: показатель в вопросе не назван, назовите его."
-    assert text in snap.values["draft"]
+    # Вид ответа по ряду спрашивает меню; что сравнения не было, говорит ответ после него.
+    assert snap.values["ask"]["slot"] == "row_aspect"
+    snap = await _reply(graph, "1")
+    assert "Сравнение не сделал: назовите показатель и два периода." in snap.values["draft"]
+    assert "then_unanswered:compare" in snap.values["gaps"]
 
 
 async def test_the_answer_after_a_menu_says_the_comparison_was_not_made() -> None:

@@ -319,11 +319,6 @@ class Settings(BaseSettings):
         # Потолок рассчитан на RANKER_TIMEOUT_SEC=60 и растёт вместе с ним: CLM бывает медленной.
         return max(min(50.0, self.ranker_timeout_sec), self.ranker_timeout_sec * 5 / 6)
 
-    def row_agreement_timeout(self) -> float:
-        """Малое меню CLM: одно решение."""
-        # Потолок рассчитан на RANKER_TIMEOUT_SEC=60 и растёт вместе с ним: CLM бывает медленной.
-        return max(min(20.0, self.ranker_timeout_sec), self.ranker_timeout_sec / 3)
-
     def compare_books_limit(self, *, catalog_cold: bool = True, router_steps: int = 2) -> int:
         """Действующий лимит других книг: наибольшее n до ``compare_books_max``, при котором
         худший случай короче блокировки чата. 0 — сравнение книг выключено."""
@@ -371,6 +366,11 @@ class Settings(BaseSettings):
             + self.fas_wait_sec
             + self.parser_timeout_sec
         )
+
+    def row_agreement_timeout(self) -> float:
+        """Малое меню CLM: одно решение или пакет на 2–3 места."""
+        # Потолок рассчитан на RANKER_TIMEOUT_SEC=60 и растёт вместе с ним: CLM бывает медленной.
+        return max(min(20.0, self.ranker_timeout_sec), self.ranker_timeout_sec / 3)
 
     def periods_worst(self, phrases: int, parts: int) -> float:
         """Добавка за периоды словами (фаза 6в, шаги 3–5), секунды.

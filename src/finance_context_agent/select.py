@@ -214,6 +214,10 @@ def rows_for_phrase(
 
         current = vocabulary(phrase)
         combined = vocabulary(f"{phrase} {confirmed_subject}") if confirmed_subject else current
+        by_word = [
+            (word, vocabulary(word))
+            for word in _candidate_words(f"{phrase} {confirmed_subject}")
+        ]
         matches = []
         for row in rows:
             if not isinstance(row, dict) or row.get("hidden") is True or not _value_row(row):
@@ -228,6 +232,11 @@ def rows_for_phrase(
             if confirmed_subject and not any(_form_hit(w, *current) for w in checked):
                 continue
             hits = sum(_form_hit(w, *combined) for w in checked)
+            if candidate_mode == "all":
+                # Одно слово вопроса подтверждает одно слово подписи: «про» не даёт двух
+                # совпадений у «Продажи продукта».
+                sources = {q for w in checked for q, voc in by_word if _form_hit(w, *voc)}
+                hits = min(hits, len(sources))
             required = len(checked) if candidate_mode == "complete" else min(2, len(checked))
             if checked and hits >= required:
                 matches.append(row)

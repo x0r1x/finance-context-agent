@@ -25,7 +25,8 @@ async def test_unique_year_axis_is_not_evidence_of_reporting_perimeter(
     state = (await _turn(graph, f"Чему равна операционная прибыль {subject} за 2023?")).values
     assert (state.get("ask") or {}).get("kind") == "row_place"
     assert not state["satisfactory"] and not state["citations"]
-    assert parser.observation_calls == []
+    # Числа есть только в пунктах меню, у каждого места свои: ответом ни одно не стало.
+    assert not state["draft"] and not state["evidence"]
 
 
 @pytest.mark.parametrize("router", [False, True])
@@ -46,4 +47,5 @@ async def test_quarters_of_one_report_do_not_answer_for_the_other(router, revers
     )).values
     assert (state.get("ask") or {}).get("kind") == "row_place", state["draft"]
     assert not state["satisfactory"] and not state["citations"]
-    assert parser.observation_calls == []
+    # Числа есть только в пунктах меню, у каждого места свои: ответом ни одно не стало.
+    assert not state["draft"] and not state["evidence"]

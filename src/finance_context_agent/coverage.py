@@ -86,16 +86,16 @@ GAP_KINDS: dict[str, str] = {
         operation_units_differ row_units_unproven metric_units_unproven
         operation_value_missing operation_zero_base operation_periods_cut
         operation_first_condition operation_first_unverified operation_base_unclear
-        operation_roles_unverified operation_kind_unconfirmed"""),
+        operation_roles_unverified operation_kind_unconfirmed aggregate_operation_unresolved"""),
     **_kinds(WHAT_PERIOD, """
         period_absent period_all period_anchor_none period_axes_none period_axes_unavailable
         period_exclusion_not_applied period_form_unrecognized period_month_absent
         period_offset_out_of_axis period_offset_truncated period_quarter_absent
         period_range_invalid period_reference_empty period_reference_unresolved
         period_year_absent period_year_missing row_period_miss row_period_absent
-        period_century_unresolved condition_periods_missing
+        period_century_unresolved condition_periods_missing period_quarter_count_invalid
         row_window_axes_unavailable row_window_incomplete
-        aggregate_periods_missing no_period"""),
+        aggregate_periods_missing aggregate_window_incomplete no_period"""),
     **_kinds(
         WHAT_SHEET,
         "sheet_absent row_sheet_miss scenario_sheet_absent named_source_without_value "
@@ -107,7 +107,7 @@ GAP_KINDS: dict[str, str] = {
         part_slot_ambiguous part_time_budget row_place_unanswered second_not_taken rows_read_failed
         rows_catalog_failed compare_rows"""),
     **_kinds(SUBJECT, """
-        row_empty row_value_uncached
+        row_empty row_value_uncached aggregate_source_unconfirmed
         row_window_candidates row_window_unconfirmed row_window_read_failed
         row_window_value_absent row_window_not_numeric
         input_value_missing input_value_ambiguous input_values_incomplete
@@ -123,7 +123,8 @@ GAP_KINDS: dict[str, str] = {
         why_findings_failed why_influence why_period_without_trace missing_trace_cells trace
         trace_chain trace_incomplete link_absent link_metric link_unresolved link_unverified
         report_not_ready not_found not_owner not_ready not_loaded no_book no_cells no_payload
-        brief_failed book_not_in_registry compare_failed compare_blocked input_absent
+        brief_failed book_unavailable book_not_in_registry
+        compare_failed compare_blocked input_absent
         aggregate_empty aggregate_extremum_missing aggregate_not_computed
         aggregate_not_for_aspect aggregate_rows_missing aspect_empty condition_ambiguous
         condition_direction condition_empty condition_threshold_axes condition_threshold_book

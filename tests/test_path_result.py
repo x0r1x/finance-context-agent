@@ -252,7 +252,7 @@ async def test_the_tools_node_stamps_the_steps() -> None:
         .push_tools([{"name": "list_books", "arguments": {}}])
         .push_text("Есть a.xlsx.")
     )
-    steps = _tool_steps(await _run(_graph(parser, model), "Какие книги есть?", job=None))
+    steps = _tool_steps(await _run(_graph(parser, model), "Какие книги есть?"))
     assert steps["list_books"]["numbers"] == "rendered"
     assert "reads_book" not in steps["list_books"]
 

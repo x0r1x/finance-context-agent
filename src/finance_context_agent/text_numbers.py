@@ -82,6 +82,18 @@ def scale_factor_is_unit(factor: Any) -> bool:
     return factor in (None, 1) or fold_decimal(factor) == "1"
 
 
+def without_binary_tail(value: Any) -> Any:
+    """Excel хранит и показывает 15 значащих цифр: 0.19500000000000001 в файле - это 0.195."""
+    text = str(value).strip()
+    if not re.fullmatch(r"-?\d+\.\d+(?:[eE][+-]?\d+)?", text):
+        return value
+    number = Decimal(text)
+    if len(number.as_tuple().digits) <= 15:
+        return value
+    short = f"{number:.15g}"
+    return value if "e" in short else short.rstrip("0").rstrip(".") if "." in short else short
+
+
 def fold_decimal(value: Any) -> str | None:
     if value is None:
         return None

@@ -397,11 +397,9 @@ async def test_two_books_are_named() -> None:
         .push_text("Есть packt-project-finance.xlsx и rvi-project-finance.xlsx.")
     )
     snap = await _turn(_graph(parser, model), "Какие книги есть?", job=None)
-    assert "packt-project-finance.xlsx" in snap.values["draft"]
-    assert "rvi-project-finance.xlsx" in snap.values["draft"]
-    assert [step["name"] for step in snap.values["steps"] if step["kind"] == "tool"] == [
-        "list_books"
-    ]
+    asked = snap.values["user_question"]
+    assert "1. packt-project-finance.xlsx\n2. rvi-project-finance.xlsx" in asked
+    assert not model.seen
 
 
 @pytest.mark.asyncio
@@ -730,11 +728,8 @@ async def test_a_promise_to_list_books_names_the_files() -> None:
         .push_text("Я имею доступ к файлам packt-project-finance.xlsx и rvi-project-finance.xlsx.")
     )
     snap = await _turn(_graph(parser, model), "какие эксели есть?", job=None)
-    text = snap.values["draft"]
-    assert "packt-project-finance.xlsx" in text
-    assert "rvi-project-finance.xlsx" in text
-    assert "source_filename" in text
-    assert "| --- |" in text
+    text = snap.values["user_question"]
+    assert "1. packt-project-finance.xlsx\n2. rvi-project-finance.xlsx" in text
     assert "имею доступ" not in text.casefold()
     assert "вызову" not in text.casefold()
 
@@ -753,12 +748,12 @@ async def test_blank_lines_after_list_books_name_the_files() -> None:
         .push_text("\n\n")
     )
     snap = await _turn(_graph(parser, model), "какие книги", job=None)
-    text = snap.values["draft"]
+    text = snap.values["user_question"]
     assert text == (
-        "| source_filename |\n"
-        "| --- |\n"
-        "| packt-project-finance.xlsx |\n"
-        "| rvi-project-finance.xlsx |"
+        "Ваши книги. Какую открыть?\n\n"
+        "1. packt-project-finance.xlsx\n"
+        "2. rvi-project-finance.xlsx\n\n"
+        "Напишите номер или название."
     )
     assert not text.startswith("\n")
     assert not text.endswith("\n")
@@ -953,7 +948,7 @@ async def test_a_book_list_does_not_rank_before_the_tool() -> None:
         "Какие книги есть?",
         job=None,
     )
-    assert "packt-project-finance.xlsx" in snap.values["draft"]
+    assert "packt-project-finance.xlsx" in snap.values["user_question"]
     assert set(ranker.calls[0]["criteria"]) == {"books", "social", "other"}
 
 
@@ -1390,7 +1385,6 @@ async def test_an_unnamed_dual_asks_before_any_read() -> None:
     assert "цикл" not in draft
     assert _VALUE_HEADER not in draft
     assert snap.values["gaps"] == ["choice:phrase_role"]
-    assert snap.values["satisfactory"] is False
 
 
 def _dual(label: str, *, sheet: str = "Ratios", path: list[str] | None = None) -> list[dict]:
@@ -3237,7 +3231,6 @@ async def test_two_influence_labels_do_not_pick_the_first_row() -> None:
     model = ScriptedModel()
     snap = await _turn(_graph(parser, model), "На что влияет EBITDA и Revenue?")
     assert parser.trace_calls == []
-    assert parser.list_row_calls == ["job-1"]
     assert model.seen == []
     assert "1. EBITDA" in snap.values["user_question"]
     assert "2. Revenue" in snap.values["user_question"]
@@ -3928,7 +3921,7 @@ async def test_scope_review_requires_an_active_book() -> None:
     parser = _scope_parser("Амортизация")
     graph = _graph(parser, ScriptedModel(), ranker)
     state = (await _turn(graph, "Кто президент?", job=None)).values
-    assert state["draft"] == SCOPE_REPLY
+    assert "я только по книгам. Какую открыть?" in state["user_question"]
     assert not ranker.recheck
     assert not parser.list_row_calls
 

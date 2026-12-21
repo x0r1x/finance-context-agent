@@ -278,6 +278,7 @@ async def test_real_ranker_wire_reports_only_book_evidence_for_stored_ratio():
             options = descriptor["criteria"]
             key = {
                 "pick": "books",
+                "check_asked": "other",
                 "series_operation": "value",
                 "series_output": "stored_ratio",
             }.get(name)
@@ -295,7 +296,7 @@ async def test_real_ranker_wire_reports_only_book_evidence_for_stored_ratio():
                               "PLX план за 2031?")).values
     assert answer["satisfactory"]
     slots = [next(iter(body["questions"])) for body in bodies]
-    assert slots == ["pick", "series_operation", "variant_0", "series_output"]
+    assert slots == ["check_asked", "pick", "series_operation", "variant_0", "series_output"]
     evidence = bodies[-1]["state"]
     assert "PLX план" in evidence and "Метка единицы FCB: ratio" in evidence
     assert "D4" not in evidence and "2 раз" not in evidence and "expected" not in evidence
@@ -411,3 +412,16 @@ async def test_metric_scope_is_resolved_before_coefficient_variant(router, rever
     assert answer["satisfactory"]
     assert {c["cell"] for c in answer["citations"]} == {"D4"}
     assert ranker.scope_calls == 1
+
+
+async def test_a_threshold_question_is_not_asked_what_it_wants():
+    """«В какие годы ниже 3 с 2031 по 2032» - отбор лет, а не «значение или минимум»."""
+    class Unsure(Choices):
+        async def choose_many(self, text, questions):
+            assert "series_operation" not in questions
+            return await super().choose_many(text, questions)
+
+    draft = (await _turn(
+        _graph(_book(), ScriptedModel(), Unsure()), "В какие годы PLX план ниже 3 с 2031 по 2032?",
+    )).values["draft"]
+    assert "PLX план ниже 3: 2031 — 2.00; 2032 — 2.00" in draft, draft

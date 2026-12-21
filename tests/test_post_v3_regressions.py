@@ -1,8 +1,10 @@
 """Проверки незакрытых классов пилота на других каталогах."""
 import pytest
+from langgraph.types import Command
 
 from finance_context_agent.clients.ranker import Choice
 from finance_context_agent.settings import Settings
+from finance_context_agent.turn import run_config
 from tests.fakes import ScriptedModel, catalog_row
 from tests.test_coefficient_rows import Choices, _book
 from tests.test_graph import _graph, _turn
@@ -64,7 +66,12 @@ async def test_mixed_family_clm_resolves_definition_not_representation(router, r
         assert not any(n.startswith("variant_") for c in ranker.clm_menus for n in c)
     elif mode == "none":
         assert not answer["citations"]
-        assert "PLX план" in answer["draft"] and "PLX резерв" in answer["draft"]
-        assert "сценари" in answer["draft"] and "Сценарий 4" not in answer["draft"]
+        asked = answer["user_question"]
+        assert "PLX план" in asked and "PLX резерв" in asked
+        assert "сценари" in asked and "Сценарий 4" not in asked
+        await g.ainvoke(Command(resume="PLX план"), run_config("thread-1"), durability="sync")
+        answer = (await g.aget_state(run_config("thread-1"))).values
+        assert {c["cell"] for c in answer["citations"]} == {"D4"}
+        assert answer["satisfactory"] is True
     else:
         assert not answer["citations"] and ("variant_0",) in ranker.clm_menus

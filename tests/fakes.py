@@ -651,6 +651,21 @@ class FakeRanker:
             # Existing scripted routing tests model a confirmed continuation with no explicit
             # change. Dedicated reference tests supply yes/no/unclear/transport explicitly.
             return {name: Choice("no", {"no": 0.99, "yes": 0.01}) for name in questions}
+        quiet = {
+            "book_formula": "value", "prior_subject": "own", "named_row": "unclear",
+            "book_open": "data", "row_wanted": getattr(self, "row_wanted", "show"),
+            "own_limit": getattr(self, "own_limit", "none"), "limit_change": "limit",
+            "limit_named": "limit",
+            "check_asked": "check" if hasattr(self, "reconcile") else "other",
+            "reconcile": getattr(self, "reconcile", "other"),
+            "enough": getattr(self, "enough", "other"),
+            "extremum_kind": "unclear",
+        }
+        if len(questions) == 1 and (slot := next(iter(questions))) in quiet and not (
+            self._queue and isinstance(self._queue[0], dict) and slot in self._queue[0]
+        ):
+            # Тест эти вопросы не задал: спрашивают число, предмет свой. Очередь не тронута.
+            return {slot: Choice(quiet[slot], {quiet[slot]: 0.99})}
         if (
             questions and all(name.isdigit() for name in questions)
             and "нужны те же, что в прошлом запросе" in questions["0"][0]

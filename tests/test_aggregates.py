@@ -223,7 +223,13 @@ def test_the_aggregate_text_passes_the_number_check() -> None:
 
 def test_condition_returns_hits_with_values_and_the_checked_range() -> None:
     out = condition_outcome("DSCR", OP_LT, "1.2", YEARS, _round)
-    assert "2027 — 1.05" in out.text and "2029 — 1.05" in out.text and "2028" not in out.text
+    held, rest = out.text.split("\n\n")
+    assert "2027 — 1.05" in held and "2029 — 1.05" in held and "2028" not in held
+    assert rest == "Не ниже 1.2: 2026 — 1.50; 2028 — 1.31; 2030 — 2.00."
+    at_limit = condition_outcome(
+        "DSCR", OP_GT, "1", [("A", "1"), ("B", "2")], _round, words=("Хватает", "Не хватает")
+    )
+    assert "хватает" not in at_limit.text.casefold()
     none = condition_outcome("DSCR", OP_LT, "1", YEARS, _round)
     assert "таких периодов нет" in none.text and "2026, 2027, 2028, 2029, 2030" in none.text
 
@@ -242,6 +248,39 @@ def test_condition_periods_without_value_are_named_apart() -> None:
     out = condition_outcome("DSCR", OP_LT, "1.2", series, _round, {"2027": " (нет входа)"})
     assert "Без значения: 2027 (нет входа)" in out.text
     assert out.gaps == ["condition_periods_missing:2027"]
+
+
+@pytest.mark.parametrize("op", [OP_LT, OP_GE])
+def test_zero_only_condition_keeps_missing_periods_separate(op: str) -> None:
+    series = [("2026", "0"), ("2027", None), ("2028", "0.00"), ("2029", None)]
+    out = condition_outcome(
+        "DSCR", op, "1", series, _round, {"2027": " (нет входа)"},
+        words=("Не хватает", "Хватает"),
+    )
+    assert "во всех периодах с данными ноль (2026, 2028), вывода нет" in out.text
+    assert out.text.count("Без значения: 2027 (нет входа), 2029.") == 1
+    assert out.gaps == ["condition_empty", "condition_periods_missing:2027,2029"]
+    assert out.hits == [] and out.checked == 2 and not out.calculations
+    assert out.literals == ["2026", "2028", "2027", "2029"]
+
+
+@pytest.mark.parametrize("limits", [None, {"2026": "1"}])
+def test_condition_keeps_missing_periods_even_without_numbers(limits) -> None:
+    out = condition_outcome("X", OP_LT, "1", [("2026", None)], _round, limits=limits)
+    assert "Без значения: 2026." in out.text
+    assert out.gaps == ["condition_empty", "condition_periods_missing:2026"]
+
+
+@pytest.mark.parametrize(("threshold", "limits", "gap"), [
+    ("?", None, "condition_threshold_invalid"),
+    ("", {}, "condition_threshold_axes"),
+])
+def test_threshold_error_keeps_missing_observations_separate(threshold, limits, gap) -> None:
+    out = condition_outcome(
+        "X", OP_LT, threshold, [("2026", "2"), ("2027", None)], _round, limits=limits,
+    )
+    assert "Без значения: 2027." in out.text and "2027" in out.literals
+    assert out.gaps == [gap, "condition_periods_missing:2027"]
 
 
 def test_condition_numbers_pass_the_number_check() -> None:

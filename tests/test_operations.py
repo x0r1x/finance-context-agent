@@ -180,45 +180,8 @@ async def test_an_empty_value_is_named_not_computed():
     assert snap.values["gaps"] == ["operation_value_missing:2023"]
 
 
-def _three_years(middle="90"):
-    return _book(
-        [_row("m", "Маржа по сегменту B")],
-        {"m": _obs("m", [("2022", "100"), ("2023", middle), ("2024", "130")])},
-    )
 
 
-@pytest.mark.parametrize("words", [
-    "выросла Маржа по сегменту B с 2022 по 2024", "выросла Маржа по сегменту B за 2022-2024",
-    "росла Маржа по сегменту B год за годом с 2022 по 2024",
-    "росла Маржа по сегменту B за каждый год с 2022 по 2024",
-])
-async def test_a_named_range_gives_the_whole_change_and_every_year(words):
-    """Итог и шаги названы рядом: вопрос о каждом годе не получает один общий процент."""
-    snap, ranker = await _ask(_three_years(), f"На сколько процентов {words}?")
-    draft = snap.values["draft"]
-    assert snap.values["satisfactory"] and not snap.values["gaps"], draft
-    total, steps = draft.split("По годам:")
-    assert "с 2022 по 2024 изменение в процентах +30.00%" in total
-    assert "с 2022 по 2023 изменение в процентах -10.00%" in steps
-    assert "с 2023 по 2024 изменение в процентах +44.44%" in steps
-
-
-async def test_listed_years_are_not_a_range():
-    snap, _ = await _ask(
-        _three_years(), "На сколько выросла Маржа по сегменту B в 2022, 2023 и 2024?",
-    )
-    assert snap.values["gaps"] == ["operation_periods:3"]
-
-
-@pytest.mark.parametrize(("words", "whole"), [("", True), ("за каждый год ", False)])
-async def test_an_empty_year_inside_the_range_is_a_gap_only_for_the_steps(words, whole):
-    snap, _ = await _ask(
-        _three_years(""),
-        f"На сколько процентов выросла Маржа по сегменту B {words}с 2022 по 2024?",
-    )
-    draft = snap.values["draft"]
-    assert "+30.00%" in draft and "нет значения за 2023" in draft, draft
-    assert ("operation_value_missing:2023" not in snap.values["gaps"]) is whole
 
 
 async def test_two_yearly_steps_are_not_the_change_between_the_named_years():
@@ -230,11 +193,6 @@ async def test_two_yearly_steps_are_not_the_change_between_the_named_years():
         parser, "На сколько процентов росла Маржа по сегменту B в 2023 и в 2024 год к году?",
     )
     assert "+30.00%" not in snap.values["draft"] and snap.values["gaps"]
-
-
-def test_a_repeated_first_year_is_not_both_ends_of_a_range():
-    series = [("2022", Decimal(1)), ("2022", Decimal(1)), ("2023", Decimal(2))]
-    assert range_ends("На сколько вырос с 2022 по 2024", ["change"], series) == series
 
 
 async def test_a_named_section_narrows_the_second_row_too():
@@ -282,116 +240,10 @@ async def test_a_second_row_named_in_another_case_is_not_lost(verdict, both):
     assert "100" in snap.values["draft"] and "55" not in snap.values["draft"]
 
 
-async def test_a_silent_model_is_asked_once_and_unproved_rows_are_named_not_shown(caplog):
-    parser = _book(
-        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка"), _row("k", "Выручка")],
-        {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")]),
-         "k": _obs("k", [("2022", "55")])},
-    )
-    ranker = _ranker().fail()
-    ranker.push("values", VALUES)
-    with caplog.at_level(logging.WARNING):
-        snap = await _turn(
-            _graph(parser, ScriptedModel(), ranker),
-            "Покажи Маржа по сегменту B, складскую наценку и выручку в 2022",
-        )
-    draft = snap.values["draft"]
-    assert "100" in draft and "77" not in draft and "55" not in draft
-    assert "«Складская наценка»" in draft and "«Выручка»" in draft
-    assert not snap.values["satisfactory"]
-    assert sum("also_named" in (call.get("questions") or {}) for call in ranker.calls) <= 1
-    assert "row also named undecided=2 kept=no no_model=True" in caplog.text
-    assert ranker.unused() == []
-
-
 @pytest.mark.parametrize("asked", ["Транш 2412", "транш 2412"])
 def test_a_number_in_a_label_is_a_name_not_an_ending(asked):
     rows = [_row("m", "Маржа"), _row("t", "Транш 2411")]
     assert rows_in_other_case(f"Маржа и {asked} за 2022", rows, rows[:1]) == []
-
-
-@pytest.mark.parametrize("question", [
-    "Сравни Маржа по сегменту B и складскую наценка за 2022",
-    "Складскую наценка и Маржа по сегменту B за 2022",
-    "Маржа по сегменту B и складскую наценка сети до скидок за 2022",
-])
-@pytest.mark.parametrize("verdict", ["yes", None, "no"])
-async def test_a_short_label_inside_a_longer_one_is_not_the_answer(question, verdict):
-    """«Наценка» дословно стоит внутри «складскую наценка»: короткая строка её не подменяет."""
-    parser = _book(
-        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка"), _row("k", "Наценка")],
-        {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")]),
-         "k": _obs("k", [("2022", "999")])},
-    )
-    ranker = _ranker()
-    if verdict:
-        ranker.push_answers({"also_named": (verdict, {verdict: 0.95})})
-    else:
-        ranker.fail()
-    ranker.push("values", VALUES)
-    snap = await _turn(_graph(parser, ScriptedModel(), ranker), question)
-    draft = snap.values["draft"]
-    assert "100" in draft
-    assert ("999" in draft) is (verdict == "no"), draft
-    assert ("77" in draft) is (verdict == "yes"), draft
-    assert snap.values["satisfactory"] is (verdict is not None)
-
-
-async def test_a_confirmed_row_survives_next_to_two_exact_ones():
-    parser = _book(
-        [_row("m", "Маржа по сегменту B"), _row("k", "Выручка"), _row("n", "Складская наценка")],
-        {"m": _obs("m", [("2022", "100")]), "k": _obs("k", [("2022", "55")]),
-         "n": _obs("n", [("2022", "77")])},
-    )
-    ranker = _ranker().push_answers({"also_named": ("yes", {"yes": 0.95})})
-    ranker.push("values", VALUES)
-    snap = await _turn(
-        _graph(parser, ScriptedModel(), ranker),
-        "Покажи Маржа по сегменту B, Выручка и складскую наценку за 2022",
-    )
-    assert all(number in snap.values["draft"] for number in ("100", "55", "77"))
-    assert snap.values["satisfactory"], snap.values["gaps"]
-
-
-@pytest.mark.parametrize("verdict", [None, "unsure"])
-async def test_the_only_row_is_not_answered_with_a_shorter_label(verdict):
-    parser = _book([_row("n", "Складская наценка"), _row("k", "Наценка")],
-                   {"n": _obs("n", [("2022", "77")]), "k": _obs("k", [("2022", "999")])})
-    ranker = _ranker()
-    if verdict:
-        ranker.push_answers({"also_named": ("yes", {"yes": 0.5, "no": 0.49})})
-    else:
-        ranker.fail()
-    model = ScriptedModel().push_text("нет")
-    snap = await _turn(_graph(parser, model, ranker), "Покажи складскую наценка за 2022")
-    text = f"{snap.values['draft']} {snap.values.get('user_question')}"
-    assert "999" not in text and not snap.values["satisfactory"], text
-
-
-async def test_a_short_label_named_on_its_own_stays_next_to_the_longer_one():
-    rows = [_row("n", "Складская наценка"), _row("k", "Наценка")]
-    assert rows_inside("Наценка и складскую наценка", rows[1:], "Складская наценка") == []
-    assert rows_inside("Покажи складскую наценка", rows[1:], "Складская наценка") == rows[1:]
-
-
-@pytest.mark.parametrize(("question", "absent"), [
-    ("Сравни Маржа и Транш 2412 за 2024", ["Транш 2412"]),
-    ("Сравни Маржа и по траншу 2412 за 2024", ["Транш 2412"]),
-    ("Сравни Маржа и Транш 2411 за 2024", []), ("Маржа и транш за 2024", []),
-    ("Маржа за 3 квартал 2024", []), ("Маржа и Транш 2024", []),
-])
-def test_a_numbered_name_missing_from_the_book_is_noticed(question, absent):
-    rows = [_row("m", "Маржа"), _row("t", "Транш 2411"), _row("q", "Итог за 1 квартал")]
-    assert numbers_absent(question, rows) == absent
-
-
-async def test_a_missing_numbered_row_is_a_gap():
-    parser = _book([_row("m", "Маржа по сегменту B"), _row("t", "Транш 2411")],
-                   {"m": _obs("m", [("2022", "100")]), "t": _obs("t", [("2022", "77")])})
-    snap, _ = await _ask(parser, "Сравни Маржа по сегменту B и Транш 2412 за 2022")
-    draft = snap.values["draft"]
-    assert "100" in draft and "77" not in draft and "«Транш 2412»" in draft, draft
-    assert snap.values["gaps"] == ["rows_not_shown:Транш 2412"] and not snap.values["satisfactory"]
 
 
 async def test_a_list_marker_does_not_make_the_same_label_a_second_row():
@@ -439,7 +291,11 @@ async def test_a_noun_form_over_two_periods_is_a_change_and_over_many_is_a_plain
         [_row("m", "Маржа по сегменту B")],
         {"m": _obs("m", [("2022", "1"), ("2023", "2"), ("2024", "3")])},
     )
-    snap, _ = await _ask(parser, "Динамика Маржа по сегменту B за 2022-2024")
+    # Трёх периодов для изменения мало: ряд или изменение решает CLM («просто значения»).
+    ranker = _ranker(("values", VALUES)).push_answers({"operation": ("none", {"none": 0.95})})
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker), "Динамика Маржа по сегменту B за 2022-2024",
+    )
     assert not snap.values["gaps"] and "| 2024 |" in snap.values["draft"]
 
 
@@ -980,3 +836,155 @@ async def test_a_book_threshold_does_not_hide_a_row_after_it():
         "Покажи Маржа по сегменту B за 2022, где она выше порога, и складскую наценку",
     )
     assert any("also_named" in call.get("questions", {}) for call in ranker.calls)
+
+
+def _three_years(middle="90"):
+    return _book(
+        [_row("m", "Маржа по сегменту B")],
+        {"m": _obs("m", [("2022", "100"), ("2023", middle), ("2024", "130")])},
+    )
+
+
+@pytest.mark.parametrize("words", [
+    "выросла Маржа по сегменту B с 2022 по 2024", "выросла Маржа по сегменту B за 2022-2024",
+    "росла Маржа по сегменту B год за годом с 2022 по 2024",
+    "росла Маржа по сегменту B за каждый год с 2022 по 2024",
+])
+async def test_a_named_range_gives_the_whole_change_and_every_year(words):
+    """Итог и шаги названы рядом: вопрос о каждом годе не получает один общий процент."""
+    snap, ranker = await _ask(_three_years(), f"На сколько процентов {words}?")
+    draft = snap.values["draft"]
+    assert snap.values["satisfactory"] and not snap.values["gaps"], draft
+    total, steps = draft.split("По годам:")
+    assert "с 2022 по 2024 изменение в процентах +30.00%" in total
+    assert "с 2022 по 2023 изменение в процентах -10.00%" in steps
+    assert "с 2023 по 2024 изменение в процентах +44.44%" in steps
+
+
+async def test_listed_years_are_not_a_range():
+    snap, _ = await _ask(
+        _three_years(), "На сколько выросла Маржа по сегменту B в 2022, 2023 и 2024?",
+    )
+    assert snap.values["gaps"] == ["operation_periods:3"]
+
+
+@pytest.mark.parametrize(("words", "whole"), [("", True), ("за каждый год ", False)])
+async def test_an_empty_year_inside_the_range_is_a_gap_only_for_the_steps(words, whole):
+    snap, _ = await _ask(
+        _three_years(""),
+        f"На сколько процентов выросла Маржа по сегменту B {words}с 2022 по 2024?",
+    )
+    draft = snap.values["draft"]
+    assert "+30.00%" in draft and "нет значения за 2023" in draft, draft
+    assert ("operation_value_missing:2023" not in snap.values["gaps"]) is whole
+
+
+def test_a_repeated_first_year_is_not_both_ends_of_a_range():
+    series = [("2022", Decimal(1)), ("2022", Decimal(1)), ("2023", Decimal(2))]
+    assert range_ends("На сколько вырос с 2022 по 2024", ["change"], series) == series
+
+
+async def test_a_silent_model_is_asked_once_and_unproved_rows_are_named_not_shown(caplog):
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка"), _row("k", "Выручка")],
+        {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")]),
+         "k": _obs("k", [("2022", "55")])},
+    )
+    ranker = _ranker().fail()
+    ranker.push("values", VALUES)
+    with caplog.at_level(logging.WARNING):
+        snap = await _turn(
+            _graph(parser, ScriptedModel(), ranker),
+            "Покажи Маржа по сегменту B, складскую наценку и выручку в 2022",
+        )
+    draft = snap.values["draft"]
+    assert "100" in draft and "77" not in draft and "55" not in draft
+    assert "«Складская наценка»" in draft and "«Выручка»" in draft
+    assert not snap.values["satisfactory"]
+    assert sum("also_named" in (call.get("questions") or {}) for call in ranker.calls) <= 1
+    assert "row also named undecided=2 kept=no no_model=True" in caplog.text
+    assert ranker.unused() == []
+
+
+@pytest.mark.parametrize("question", [
+    "Сравни Маржа по сегменту B и складскую наценка за 2022",
+    "Складскую наценка и Маржа по сегменту B за 2022",
+    "Маржа по сегменту B и складскую наценка сети до скидок за 2022",
+])
+@pytest.mark.parametrize("verdict", ["yes", None, "no"])
+async def test_a_short_label_inside_a_longer_one_is_not_the_answer(question, verdict):
+    """«Наценка» дословно стоит внутри «складскую наценка»: короткая строка её не подменяет."""
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("n", "Складская наценка"), _row("k", "Наценка")],
+        {"m": _obs("m", [("2022", "100")]), "n": _obs("n", [("2022", "77")]),
+         "k": _obs("k", [("2022", "999")])},
+    )
+    ranker = _ranker()
+    if verdict:
+        ranker.push_answers({"also_named": (verdict, {verdict: 0.95})})
+    else:
+        ranker.fail()
+    ranker.push("values", VALUES)
+    snap = await _turn(_graph(parser, ScriptedModel(), ranker), question)
+    draft = snap.values["draft"]
+    assert "100" in draft
+    assert ("999" in draft) is (verdict == "no"), draft
+    assert ("77" in draft) is (verdict == "yes"), draft
+    assert snap.values["satisfactory"] is (verdict is not None)
+
+
+async def test_a_confirmed_row_survives_next_to_two_exact_ones():
+    parser = _book(
+        [_row("m", "Маржа по сегменту B"), _row("k", "Выручка"), _row("n", "Складская наценка")],
+        {"m": _obs("m", [("2022", "100")]), "k": _obs("k", [("2022", "55")]),
+         "n": _obs("n", [("2022", "77")])},
+    )
+    ranker = _ranker().push_answers({"also_named": ("yes", {"yes": 0.95})})
+    ranker.push("values", VALUES)
+    snap = await _turn(
+        _graph(parser, ScriptedModel(), ranker),
+        "Покажи Маржа по сегменту B, Выручка и складскую наценку за 2022",
+    )
+    assert all(number in snap.values["draft"] for number in ("100", "55", "77"))
+    assert snap.values["satisfactory"], snap.values["gaps"]
+
+
+@pytest.mark.parametrize("verdict", [None, "unsure"])
+async def test_the_only_row_is_not_answered_with_a_shorter_label(verdict):
+    parser = _book([_row("n", "Складская наценка"), _row("k", "Наценка")],
+                   {"n": _obs("n", [("2022", "77")]), "k": _obs("k", [("2022", "999")])})
+    ranker = _ranker()
+    if verdict:
+        ranker.push_answers({"also_named": ("yes", {"yes": 0.5, "no": 0.49})})
+    else:
+        ranker.fail()
+    model = ScriptedModel().push_text("нет")
+    snap = await _turn(_graph(parser, model, ranker), "Покажи складскую наценка за 2022")
+    text = f"{snap.values['draft']} {snap.values.get('user_question')}"
+    assert "999" not in text and not snap.values["satisfactory"], text
+
+
+async def test_a_short_label_named_on_its_own_stays_next_to_the_longer_one():
+    rows = [_row("n", "Складская наценка"), _row("k", "Наценка")]
+    assert rows_inside("Наценка и складскую наценка", rows[1:], "Складская наценка") == []
+    assert rows_inside("Покажи складскую наценка", rows[1:], "Складская наценка") == rows[1:]
+
+
+@pytest.mark.parametrize(("question", "absent"), [
+    ("Сравни Маржа и Транш 2412 за 2024", ["Транш 2412"]),
+    ("Сравни Маржа и по траншу 2412 за 2024", ["Транш 2412"]),
+    ("Сравни Маржа и Транш 2411 за 2024", []), ("Маржа и транш за 2024", []),
+    ("Маржа за 3 квартал 2024", []), ("Маржа и Транш 2024", []),
+])
+def test_a_numbered_name_missing_from_the_book_is_noticed(question, absent):
+    rows = [_row("m", "Маржа"), _row("t", "Транш 2411"), _row("q", "Итог за 1 квартал")]
+    assert numbers_absent(question, rows) == absent
+
+
+async def test_a_missing_numbered_row_is_a_gap():
+    parser = _book([_row("m", "Маржа по сегменту B"), _row("t", "Транш 2411")],
+                   {"m": _obs("m", [("2022", "100")]), "t": _obs("t", [("2022", "77")])})
+    snap, _ = await _ask(parser, "Сравни Маржа по сегменту B и Транш 2412 за 2022")
+    draft = snap.values["draft"]
+    assert "100" in draft and "77" not in draft and "«Транш 2412»" in draft, draft
+    assert snap.values["gaps"] == ["rows_not_shown:Транш 2412"] and not snap.values["satisfactory"]

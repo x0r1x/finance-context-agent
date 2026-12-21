@@ -5,14 +5,17 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter
+from decimal import Decimal
 from typing import Any
 
+from finance_context_agent.calculate import calculate
 from finance_context_agent.text_numbers import (
     NUMBER,
     SCALE_WORDS,
     fold_decimal,
     scale_display,
     scale_factor_is_unit,
+    without_binary_tail,
 )
 
 logger = logging.getLogger(__name__)
@@ -135,6 +138,14 @@ def ground_reply(
         citations.extend(_citation_from(item) for item in supporting_observations)
     # Подписи, которые код вписал в текст сам, числами без источника не считаются: вырезаем целиком.
     unsourced = NUMBER.findall(_without_labels(draft, shown_labels or []))
+    if unsourced and not citations and not stray:
+        # Ответ о формуле значения не показывает: источник - ячейка, чья формула в тексте.
+        citations = [
+            _citation_from(item) for item in observations
+            if (formula := formula_text_of(item))
+            and re.search(rf"(?<![\w.]){re.escape(formula)}(?![\w.])", text)
+        ]
+        logger.info("citation from shown formulas cells=%d", len(citations))
     if unsourced and not citations:
         gaps.append("citation:none")
     return {
@@ -288,6 +299,307 @@ def formula_text_of(item: Any) -> str:
         return ""
     text = formula.get("text")
     return text if isinstance(text, str) else ""
+
+
+_QUOTED_SHEET = r"'(?:[^']|'')+'!|[^\W\d][\w.]*!"
+_FORMULA_REF = re.compile(
+    rf"(?P<sheet>{_QUOTED_SHEET})?(?P<c1>\$?[A-Z]{{1,3}})(?P<r1>\$?\d+)"
+    r"(?::(?P<c2>\$?[A-Z]{1,3})(?P<r2>\$?\d+))?(?![\w(])"
+)
+_TYPED = "typed"
+
+
+def _column(name: str) -> int:
+    number = 0
+    for letter in name.lstrip("$"):
+        number = number * 26 + ord(letter) - ord("A") + 1
+    return number
+
+
+def _formula_shape(text: str, cell: str) -> str:
+    """Формула без сдвига вдоль строки: у протянутой формулы вид один во всех столбцах.
+
+    shortcut: на чужом листе столбец не сверяется (год там бывает четырьмя кварталами), только
+    строка и ширина диапазона; сверять, когда парсер отдаст период каждой ссылки.
+    """
+    own = _FORMULA_REF.fullmatch(cell.rpartition("!")[2].replace("$", ""))
+    at = _column(own["c1"]) if own else 0
+
+    def ref(match: re.Match[str]) -> str:
+        first, last = match["c1"], match["c2"] or match["c1"]
+        width = _column(last) - _column(first)
+        if first.startswith("$"):
+            place = first
+        else:
+            place = "" if match["sheet"] else f"[{_column(first) - at}]"
+        return f"{match['sheet'] or ''}{place}R{match['r1']}:{match['r2'] or match['r1']}+{width}"
+
+    return _FORMULA_REF.sub(ref, re.sub(r"\s+", "", text)).replace("++", "+")
+
+
+_SUMMED = re.compile(r"\bSUM\(([\ue000-\uf8ff])\)", re.IGNORECASE)
+_WRITTEN = re.compile(r"(?<![\w.$])\d+(?:\.\d+)?%?(?![\w.])")
+# Слагаемое целиком: множитель, степень и процент вкладом в сумму не измеряются.
+_ADDED_INTEGER = r"(?:(?<=[+\-(])|^){}(?=[+\-)]|$)"
+_RANGE_LABELS = 6
+_INPUT_MARK = rf"{_SUMMED.pattern}|[\ue000-\uf8ff]"
+# До стольких ссылок формула в числах показывает адреса и все периоды, длиннее - один период.
+_SHORT_FORMULA = 2
+
+
+def _references(item: dict[str, Any]) -> tuple[str, list[tuple[str, list[dict[str, Any]]]]]:
+    """Формула, где каждая ссылка - один знак, и для каждого знака её адрес и входы из парсера."""
+    home = str((item.get("source") or {}).get("sheet") or "")
+    inputs: list[tuple[str, int, int, dict[str, Any]]] = []
+    for node in direct_precedents((item.get("formula") or {}).get("precedents") or []):
+        at = _FORMULA_REF.fullmatch(str(node.get("cell") or "").rpartition("!")[2])
+        if at is None or at["c2"] or not node.get("label"):
+            continue
+        row = int(at["r1"].lstrip("$"))
+        sheet = str(node.get("row_key") or "").partition(f"|{row}|")[0] or home
+        inputs.append((sheet, row, _column(at["c1"]), {**node, "sheet": sheet, "row": row}))
+    found: list[tuple[str, list[dict[str, Any]]]] = []
+
+    def mark(match: re.Match[str]) -> str:
+        sheet = (match["sheet"] or "").removesuffix("!").strip("'").replace("''", "'") or home
+        rows = [int(match[name].lstrip("$")) for name in ("r1", "r2") if match[name]]
+        columns = [_column(match[name]) for name in ("c1", "c2") if match[name]]
+        found.append((match[0], [
+            node for place, row, column, node in inputs
+            if place == sheet and rows[0] <= row <= rows[-1]
+            and columns[0] <= column <= columns[-1]
+        ]))
+        return chr(0xE000 + len(found) - 1)
+
+    return re.sub(r"\s+", "", _FORMULA_REF.sub(mark, formula_body(formula_text_of(item)))), found
+
+
+def _formula_words(item: dict[str, Any]) -> tuple[str, list[str], list[str]]:
+    """Формула с подписями строк вместо адресов, сами подписи и числа, вписанные в неё.
+
+    Ссылка, вход которой парсер не назвал, остаётся адресом; не названа ни одна - слов нет.
+    """
+    body, found = _references(item)
+    nodes = [node for _, inputs in found for node in inputs]
+    if not nodes or '"' in body:
+        logger.info("formula words skipped reason=%s", "has_text" if nodes else "no_labels")
+        return "", [], []
+    places: dict[str, set[tuple[str, int]]] = {}
+
+    def name(node: dict[str, Any]) -> str:
+        return " ".join(str(node["label"]).split()).lstrip("-–— ").rstrip(": ")
+
+    for node in nodes:
+        places.setdefault(name(node), set()).add((node["sheet"], node["row"]))
+    labels = list(places)
+    # Одноимённая строка другого листа: без места вышло бы «Амортизация» = «Амортизация».
+    source = item.get("source") or {}
+    own = _FORMULA_REF.fullmatch(str(source.get("cell") or "").rpartition("!")[2])
+    if own is not None and item.get("label") and name(item) in places:
+        places[name(item)].add((str(source.get("sheet") or ""), int(own["r1"].lstrip("$"))))
+
+    def label(node: dict[str, Any]) -> str:
+        same = len(places[name(node)]) > 1
+        return f"«{name(node)}»" + (f" ({node['sheet']}, строка {node['row']})" if same else "")
+
+    words = []
+    for address, inputs in found:
+        rows = list(dict.fromkeys(label(node) for node in inputs))
+        if not rows:
+            words.append(address)
+        elif len(rows) > _RANGE_LABELS:
+            words.append(f"{len(rows)} строк от {rows[0]} до {rows[-1]}")
+        else:
+            period = str(inputs[0].get("period_id") or "")
+            other = ":" not in address and period not in ("", str(item.get("period_id")))
+            words.append(", ".join(rows) + (f" за {period}" if other else ""))
+    text = _SUMMED.sub(r"сумма \1", body.replace("++", "+"))
+    text = re.sub(r"([+\-*/])", r" \1 ", text).replace("( - ", "(-").replace("*", "×").strip()
+    for number, word in enumerate(words):
+        text = text.replace(chr(0xE000 + number), word)
+    # Единица в «1 + рост» - часть действия, а не вписанная сумма.
+    return text, labels, [number for number in _WRITTEN.findall(body) if number != "1"]
+
+
+def _expression(item: dict[str, Any]) -> tuple[str, dict[str, dict[str, Any]], str]:
+    """Формула для счёта: имена вместо ссылок, входы по именам и исходная запись со знаками."""
+    body, found = _references(item)
+    cells: dict[str, dict[str, Any]] = {}
+
+    def value(match: re.Match[str]) -> str:
+        address, inputs = found[ord(match[0][-1 if len(match[0]) == 1 else -2]) - 0xE000]
+        if len(match[0]) == 1 and ":" in address:
+            return match[0]
+        names = [f"c{len(cells) + at}" for at in range(len(inputs))]
+        cells.update(zip(names, inputs, strict=True))
+        # Пустую ячейку парсер среди входов не отдаёт; ошибку поймает сверка со значением книги.
+        return f"({'+'.join(names) or '0'})"
+
+    return re.sub(_INPUT_MARK, value, body, flags=re.IGNORECASE), cells, body
+
+
+def _reproduces(text: str, cells: dict[str, dict[str, Any]], item: dict[str, Any]) -> bool:
+    """Счёт по входам дал то же число, что лежит в книге."""
+    own, book = calculate(text, cells), fold_decimal(item.get("value"))
+    return own["ok"] and book is not None and abs(
+        Decimal(own["result"]) - Decimal(book)
+    ) <= abs(Decimal(book)) * Decimal("1e-6")
+
+
+def _in_numbers(item: dict[str, Any]) -> str:
+    """Та же формула со значениями входов: «Y5 (19.5%) - 1% = 18.5%». Пусто, если не сошлась."""
+    text, cells, body = _expression(item)
+    _, found = _references(item)
+    # «Ячейка - 1%»: сама ячейка тоже доля, её показываем в процентах.
+    share = bool(re.search(r"[+\-]\d+(?:\.\d+)?%", body))
+    counted = re.sub(r"(\d+(?:\.\d+)?)%", r"(\1/100)", text)
+    if not cells or not _reproduces(counted, cells, item):
+        logger.info(
+            "formula in numbers skipped reason=%s period=%s",
+            "not_reproduced" if cells else "no_inputs", item.get("period_id"),
+        )
+        return ""
+
+    def face(number: Any) -> str:
+        value = Decimal(str(number))
+        return f"{plain_number(value * 100)}%" if share else plain_number(value)
+
+    def shown(match: re.Match[str]) -> str:
+        address, inputs = found[ord(match[0][-1 if len(match[0]) == 1 else -2]) - 0xE000]
+        total = sum(
+            (Decimal(fold_decimal(node.get("value")) or 0) for node in inputs), Decimal(0)
+        )
+        number = face(total)
+        if len(found) <= _SHORT_FORMULA and ":" not in address:
+            return f"{address} ({number})"
+        return f"({number})" if total < 0 else number
+
+    typed = re.sub(r"(?<![\w.$])\d{5,}(?![\w.])", lambda m: plain_number(m[0]), body)
+    line = re.sub(_INPUT_MARK, shown, typed.replace("++", "+"), flags=re.IGNORECASE)
+    line = re.sub(r"(?<=[\w)%])([+\-*/])(?=[\w($'])", r" \1 ", line).replace("*", "×")
+    return f"{line} = {face(fold_decimal(item.get('value')))}"
+
+
+def _without_number(item: dict[str, Any], number: str) -> str:
+    """Значение ячейки без вписанного слагаемого; пусто, если формула не воспроизвела книгу."""
+    text, cells, _ = _expression(item)
+    less, count = re.subn(_ADDED_INTEGER.format(re.escape(number)), "0", text)
+    if not count or not _reproduces(text, cells, item):
+        logger.info(
+            "typed number effect skipped reason=%s period=%s",
+            "not_a_term" if not count else "not_reproduced", item.get("period_id"),
+        )
+        return ""
+    result = calculate(less, cells)
+    if not result["ok"]:
+        logger.info("typed number effect skipped reason=without_number")
+        return ""
+    book = str(fold_decimal(item.get("value")))
+    return f"{item['period_id']} - {_brief(result['result'])} вместо {_brief(book)}"
+
+
+def _brief(number: str) -> str:
+    """Целое как есть, дробное - два знака, малое - с тремя значащими цифрами."""
+    value = Decimal(number)
+    if value == value.to_integral_value():
+        return f"{value:.0f}"
+    return f"{value:.{max(2, 2 - value.adjusted())}f}"
+
+
+def plain_number(number: Any) -> str:
+    """Число для чтения: разряды через пробел, без хвоста двоичной дроби."""
+    text = f"{Decimal(_brief(str(number))):,f}".replace(",", " ")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _way_notes(
+    run: list[dict[str, Any]], previous: list[dict[str, Any]] | None
+) -> list[str]:
+    """Пояснения к одному способу расчёта: словами, чем отличается, что даёт вписанное число."""
+    words, labels, numbers = _formula_words(run[0])
+    if not words:
+        return []
+    when = f" (за {run[0]['period_id']})" if len(run) > 1 else ""
+    notes = [f"Словами{when}: {words}"]
+    short = len(_references(run[0])[1]) <= _SHORT_FORMULA
+    sums = [
+        f"{item['period_id']}: {line}" for item in (run if short else run[:1])
+        if (line := _in_numbers(item))
+    ]
+    if sums:
+        notes.append(f"Числами: {'; '.join(sums)}")
+    _, old_labels, old_numbers = _formula_words(previous[0]) if previous else ("", [], [])
+    if not old_labels:
+        return notes
+    typed = list(dict.fromkeys(n for n in numbers if n not in old_numbers))
+    added = [f"«{name}»" for name in labels if name not in old_labels]
+    added += [f"вписанное число {n}" for n in typed]
+    gone = [f"«{name}»" for name in old_labels if name not in labels]
+    gone += [f"число {n}" for n in dict.fromkeys(old_numbers) if n not in numbers]
+    changed = [
+        f"{verb} {', '.join(names)}"
+        for verb, names in (("убрано", gone), ("добавлено", added)) if names
+    ]
+    notes.append(
+        "Отличие от предыдущей: "
+        + ("; ".join(changed) or "строки те же, другие ячейки или действия")
+    )
+    for number in typed:
+        effects = [effect for item in run if (effect := _without_number(item, number))]
+        if effects:
+            notes.append(f"Без вписанного {number} было бы: {'; '.join(effects)}")
+    return notes
+
+
+def formula_regimes(observations: list[dict[str, Any]]) -> str:
+    """Где вдоль строки меняется способ расчёта: введённые числа, затем одна формула, затем другая.
+
+    Одна строка на непрерывный участок. Пустые ячейки не участвуют, один период сравнивать не с чем.
+    """
+    rows: dict[str, list[dict[str, Any]]] = {}
+    for item in observations:
+        if item.get("value") not in (None, "") and item.get("period_id") and item.get("row_key"):
+            rows.setdefault(str(item["row_key"]), []).append(item)
+    blocks = []
+    for items in rows.values():
+        items = sorted(
+            {str(i["period_id"]): i for i in items}.values(), key=lambda i: str(i["period_id"])
+        )
+        runs: list[tuple[str, list[dict[str, Any]]]] = []
+        for item in items:
+            text = formula_text_of(item)
+            cell = str((item.get("source") or {}).get("cell") or "")
+            shape = _formula_shape(text, cell) if text else _TYPED
+            if runs and runs[-1][0] == shape:
+                runs[-1][1].append(item)
+            else:
+                runs.append((shape, [item]))
+        if len(items) < 2 or all(shape == _TYPED for shape, _ in runs):
+            continue
+        label = " ".join(str(items[0].get("label") or "").split())
+        if len(runs) == 1:
+            blocks.append("\n".join([
+                f"«{label}»: формула одна за весь ряд, сдвигаются только столбцы.",
+                *_way_notes(items, None),
+            ]))
+            continue
+        lines = []
+        for number, (shape, run) in enumerate(runs):
+            first, last = str(run[0]["period_id"]), str(run[-1]["period_id"])
+            span = first if first == last else f"{first}-{last}"
+            same = " (одна на все эти периоды)" if len(run) > 1 else ""
+            lines.append(
+                # Парсер помечает введённое число сам; без пометки говорим только, что формулы нет.
+                (f"- {span}: введённые числа, формулы нет" if all(
+                    isinstance(item.get("formula"), dict) for item in run
+                ) else f"- {span}: формулы нет") if shape == _TYPED
+                else f"- {span}: формула {formula_text_of(run[0])}{same}"
+            )
+            if shape != _TYPED:
+                before = runs[number - 1][1] if number and runs[number - 1][0] != _TYPED else None
+                lines += [f"  - {note}" for note in _way_notes(run, before)]
+        blocks.append(f"Способ расчёта «{label}» меняется по периодам:\n" + "\n".join(lines))
+    return "\n\n".join(blocks)
 
 
 def _numbers(
@@ -534,6 +846,8 @@ def _allow(allowed: set[str], raw: Any) -> None:
     normalized = fold_decimal(raw)
     if normalized is not None:
         allowed.add(normalized)
+        # В таблице то же число стоит без хвоста двоичной дроби.
+        allowed.add(str(fold_decimal(without_binary_tail(raw))))
     if isinstance(raw, str) and raw.strip():
         allowed.add(raw.strip())
 

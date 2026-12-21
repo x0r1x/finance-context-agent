@@ -338,6 +338,11 @@ _TOKEN = r"[\w'’/.\-]*"
 _CALENDAR_YEAR_AT = re.compile(rf"(?<!\d){YEAR}(?!\d)")
 
 
+def subannual_grain_named(text: str) -> bool:
+    """Маркер квартала или полугодия в положительной части просит не годовое зерно."""
+    return any(match.lastgroup in {"quarter", "half"} for match in _MARKER.finditer(text))
+
+
 def unrecognized_year_marker(text: str) -> str:
     """Вид маркера (``quarter`` / ``half`` / ``year_end``) рядом с годом, который грамматика не
     разобрала; пусто — такого нет. ``text`` — вопрос, из которого уже убраны разобранные
@@ -348,7 +353,7 @@ def unrecognized_year_marker(text: str) -> str:
         glued = text[year.start() - left : year.end() + right]
         before = text[: year.start() - left].rstrip(" \t([«\"")
         after = text[year.end() + right :].lstrip(" \t)]»\"")
-        if re.fullmatch(rf"{YEAR}(?:-?q[1-4]|-\d{{2}})", glued, re.IGNORECASE):
+        if re.fullmatch(rf"{YEAR}(?:-?q[1-4]|-\d{{2}})", glued.rstrip("."), re.IGNORECASE):
             continue  # ключ периода («2023Q3», «2023-03»): его разбирает PERIOD_TOKEN
         near = [glued, re.search(rf"{_TOKEN}$", before)[0], re.match(_TOKEN, after)[0]]  # type: ignore[index]
         if re.search(r"конц?[ае]|окончани", before[-24:], re.IGNORECASE):
@@ -546,16 +551,26 @@ def exclusion_spans(text: str) -> list[tuple[int, int]]:
 
 # Привязка исключения делается к уже подтверждённому годовому окну.
 # Именованное ограничение на показатель («без дофинансирования») не год.
+_EXCLUDE_YEAR_PREFIX = rf"(?:{_EXCLUSION_WORDS.pattern}|(?<!\w)(?:без|не)(?!\w))\s+"
+_EXCLUDE_YEAR_ENDING = r"(?:\s+(?:год\w*|г\.(?!\w)))?"
+_EXCLUDE_ORDINAL = r"(?P<ordinal>[\w-]+(?:\s+и\s+[\w-]+)*)\s+(?:год\w*|лет)(?!\w)"
 # Список берётся целиком («кроме 2032 и первого года»): часть списка, которую не разобрали,
 # делает исключение неприменимым, а не теряется.
+_EXCLUDE_LIST_YEAR = rf"{YEAR}(?![\w/-]|\.\d)"
 _ANNUAL_EXCLUSION = re.compile(
-    rf"(?:{_EXCLUSION_WORDS.pattern}|(?<!\w)(?:без|не)(?!\w))\s+"
-    rf"(?:(?P<ordinal>[\w-]+(?:\s*(?:,|\s+и)\s+[\w-]+)*)\s+(?:год\w*|лет)(?!\w)"
-    rf"|(?P<year>{YEAR}(?![\w/.-])(?:\s*(?:,|\s+и)\s+{YEAR}(?![\w/.-]))*)"
-    rf"(?:\s+(?:год\w*|г\.(?!\w)))?)",
+    rf"{_EXCLUDE_YEAR_PREFIX}(?:(?P<ordinal>[\w-]+(?:\s*(?:,|\s+и)\s+[\w-]+)*)\s+(?:год\w*|лет)(?!\w)"
+    rf"|(?P<year>{_EXCLUDE_LIST_YEAR}(?:\s*(?:,|\s+и)\s+{_EXCLUDE_LIST_YEAR})*){_EXCLUDE_YEAR_ENDING})",
     re.IGNORECASE,
 )
-
+_EXCLUDE_YEAR_ITEM = (
+    rf"(?:{YEAR_RANGE_WORDS.pattern}|{YEAR_RANGE.pattern}|{_EXCLUDE_LIST_YEAR})"
+)
+# Тот же оператор исключения; перечень полных лет не становится положительной частью запроса.
+_ANNUAL_EXCLUSION_GROUPS = re.compile(
+    rf"{_EXCLUDE_YEAR_PREFIX}(?:(?P<year>{_EXCLUDE_YEAR_ITEM}"
+    rf"(?:{_QUARTER_SEP}{_EXCLUDE_YEAR_ITEM})*){_EXCLUDE_YEAR_ENDING}|{_EXCLUDE_ORDINAL})",
+    re.IGNORECASE,
+)
 # Исключение периода, которое точные формы выше не взяли («без первых двух лет», «не включая Q3»):
 # предлог между ними значит, что исключают не период («без субсидий за 2021»).
 # Год после существительного («без НДС 2023») - год показателя, после прилагательного - исключённый.
@@ -566,26 +581,45 @@ _EXCLUSION_LEFT = re.compile(
     rf"|(?:[\w-]+(?:[ыои]й|[ое]го|[ыи]х)\s+)?(?:{YEAR}|[QH][1-4]))(?!\w)",
     re.IGNORECASE,
 )
+_EXCLUDE_YEAR_TAIL = re.compile(
+    rf"\s*(?:по\s+{YEAR}|[-–—]\s*{YEAR}|{_QUARTER_SEP}(?:{YEAR}|{_QUARTER_ORDINAL}"
+    rf"\s+(?:квартал\w*|полугоди\w*)))",
+    re.IGNORECASE,
+)
 
 
-def annual_exclusion_scope(text: str) -> tuple[str, tuple[str, ...], bool]:
-    """Положительные даты, исключения на годовой оси и конфликт с более мелким зерном."""
+def annual_exclusion_scope(
+    text: str, *, grouped_years: bool = False,
+) -> tuple[str, tuple[str, ...], bool]:
+    """Положительные даты, годовые исключения и неразрешимая или более мелкая часть."""
     masked = _period_input(text)
     for quote in re.finditer(r'"[^"]*"|«[^»]*»', masked):
         masked = _blanked(masked, *quote.span())
     conflict = bool(exclusion_spans(masked))
     positive = text
     selectors = []
-    for match in list(_ANNUAL_EXCLUSION.finditer(masked)):
+    pattern = _ANNUAL_EXCLUSION_GROUPS if grouped_years else _ANNUAL_EXCLUSION
+    for match in list(pattern.finditer(masked)):
         positive = _blanked(positive, *match.span())
-        listed = match["year"] or match["ordinal"]
-        selectors.extend(re.split(r"\s*,\s*|\s+и\s+", listed.casefold()))
-        # «Кроме 2032 и первого» без слова «год»: хвост списка не разобран - не применяем молча.
-        if match["year"] and re.match(
+        if match["year"]:
+            if grouped_years:
+                _, invalid = year_ranges(match["year"])
+                conflict |= bool(
+                    invalid
+                    or re.search(r"(?<!\w)или(?!\w)", match["year"], re.IGNORECASE)
+                    or _EXCLUDE_YEAR_TAIL.match(masked, match.end())
+                )
+                selectors.extend(item["year"] for item in calendar_years_in_question(match["year"]))
+            else:
+                selectors.extend(re.split(r"\s*,\s*|\s+и\s+", match["year"].casefold()))
+        else:
+            selectors.extend(re.split(r"\s*,\s*|\s+и\s+", match["ordinal"].casefold()))
+        # «Кроме 2032 и первого», «кроме 2022 года и первого»: хвост не разобран - не применяем.
+        if not grouped_years and re.match(
             r"\s*(?:,|\s+и)\s+[\w-]+(?:ого|его|ый|ий|ой)(?!\w)", masked[match.end():],
             re.IGNORECASE,
         ):
-            _logger.warning("annual exclusion tail unparsed")
+            _logger.warning("annual exclusion skipped reason=unparsed_tail")
             conflict = True
         masked = _blanked(masked, *match.span())
     conflict |= bool(_EXCLUSION_LEFT.search(masked))
@@ -1028,7 +1062,7 @@ def period_spans(folded: str) -> list[tuple[str, int, int]]:
 
 
 
-# Статическое сопоставление задаёт базу через управление имени сравнения.
+_YEAR_UNIT = r"(?:год(?:а|у|е|ом|ы|ов)?|гг?\.?)"
 _COMPARISON_NOUN = r"(?:сравнени|сопоставлени)"
 _COMPARISON_LINK = (
     rf"(?:по\s+{_COMPARISON_NOUN}ю|в\s+{_COMPARISON_NOUN}и)\s+со?"

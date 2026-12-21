@@ -88,10 +88,17 @@ def families(rows: list[dict[str, Any]], tokens: set[str]) -> dict[str, list[Var
             result.setdefault(family, []).append(
                 Variant(row, " / ".join(path), family == name)
             )
+    # Строка с этим именем измерена в деньгах или штуках: показатель - не коэффициент, даже если
+    # у других строк того же имени единица не указана.
+    measured = {
+        _fold_code(" ".join(str(row.get("label") or "").split()))
+        for row in rows if _value_row(row) and dimensional_row(row)
+    }
     # Один акроним сам по себе не доказывает наличие семейства вариантов.
     return {
         family: members for family, members in result.items()
-        if sum(item.named for item in members) > 1 or any(not item.named for item in members)
+        if _fold_code(family) not in measured
+        and (sum(item.named for item in members) > 1 or any(not item.named for item in members))
     }
 
 

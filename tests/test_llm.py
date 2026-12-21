@@ -4,6 +4,7 @@ import logging
 import httpx
 import pytest
 
+from finance_context_agent.clients import llm
 from finance_context_agent.clients.llm import ModelError, OpenAIChat, chat_completions_url
 
 
@@ -158,3 +159,34 @@ async def test_http_error_is_a_model_error() -> None:
         await chat.complete(messages=[])
     assert caught.value.status == 500
     await chat.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "failures", "calls"),
+    [
+        (httpx.ConnectError, 2, 3),  # сеть моргнула: ответ всё же пришёл
+        (httpx.ConnectError, 9, 3),  # сети нет: ошибка после всех попыток
+        (httpx.ReadError, 9, 1),  # запрос уже ушёл: повторять нельзя
+    ],
+)
+async def test_only_a_failed_connection_is_retried(
+    error: type[httpx.TransportError], failures: int, calls: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(llm, "_CONNECT_PAUSES", (0, 0))
+    seen = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal seen
+        seen += 1
+        if seen <= failures:
+            raise error("no route", request=request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ок"}}]})
+
+    chat = _chat(handler)
+    if failures < calls:
+        assert (await chat.complete(messages=[]))["content"] == "ок"
+    else:
+        with pytest.raises(ModelError):
+            await chat.complete(messages=[])
+    assert seen == calls

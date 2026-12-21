@@ -452,7 +452,7 @@ async def test_a_confident_metric_does_not_call_the_row_turn() -> None:
     parser = _book()
     fas = _fas(_analysis([_ratio("2015", 1.5)]))
     snap = await _turn(_graph(fas, _ranker(), ScriptedModel(), parser), "Какой DSCR?")
-    assert parser.list_row_calls == []
+    assert parser.observation_calls == []
     assert "| 2015 |" in snap.values["draft"]
 
 

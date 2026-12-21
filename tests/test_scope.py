@@ -66,3 +66,15 @@ async def test_a_topic_choice_outside_the_closed_menu_is_not_trusted() -> None:
     assert await classify_scope(
         ranker, "Выведи значение M17", "budget.xlsx", "", margins=_MARGINS,
     ) is ScopeChoice.UNDECIDED
+
+
+async def test_a_huge_previous_answer_does_not_overflow_the_topic_request() -> None:
+    """Предел CLM - 32 768 токенов: после таблицы на тысячи строк следующий вопрос падал."""
+    from finance_context_agent.scope import PRIOR_CHARS
+
+    prior = "Начало ответа. " + "| 1 | 2 |\n" * 50_000
+    state = topic_query("А за 2019?", "Книга.xlsx", prior)
+    assert len(state) < PRIOR_CHARS + 200
+    assert state.startswith("А за 2019?\nОткрыта книга Книга.xlsx.")
+    assert "Начало ответа." in state
+    assert topic_query("А за 2019?", "", "Короткий.").endswith("Прошлый ответ: Короткий.")

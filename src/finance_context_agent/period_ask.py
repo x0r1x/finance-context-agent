@@ -18,6 +18,9 @@ from typing import Any
 import httpx
 
 from finance_context_agent.aggregates import (
+    KIND_ARGMIN,
+    KIND_MAX,
+    KIND_MIN,
     KIND_SUM,
     SOURCE_BOOK,
     Condition,
@@ -36,6 +39,7 @@ from finance_context_agent.anchors import (
     axis_grain,
     axis_keys,
     build_anchors,
+    expand_calendar_quarter_count,
     grain_problem,
     menu_text,
     month_hits,
@@ -55,6 +59,7 @@ from finance_context_agent.parts import blank_spans, operator_text
 from finance_context_agent.periods import (
     RANGE_YEARS_CAP,
     Canonical,
+    annual_exclusion_scope,
     blank_end_of_year,
     blank_excluded,
     blank_quarter_lists,
@@ -65,6 +70,7 @@ from finance_context_agent.periods import (
     normalize_quarter_lists,
     period_mentions,
     period_spans,
+    subannual_grain_named,
     unrecognized_year_marker,
     year_keys,
     year_ranges,
@@ -112,6 +118,29 @@ def period_question(question: str, labels: Iterable[str] = ()) -> str:
     """Для разбора периода исключаем имена файлов и листов, подписи и числовые пороги условий."""
     text = _masked_period_question(without_sheet_names(question), labels)
     return normalize_quarter_lists(blank_end_of_year(blank_excluded(text)))[0]
+
+
+def row_year_exclusions(
+    question: str, labels: Iterable[str] = (),
+) -> tuple[str, tuple[str, ...], bool]:
+    """Рабочий запрос периода без отрицательных дат, не меняет вопрос об операции."""
+    canon, masked = _canonical_question(without_sheet_names(question), labels)
+    text, excluded, conflict = annual_exclusion_scope(masked, grouped_years=True)
+    return (canon.restore(text), excluded, conflict) if excluded else (question, (), conflict)
+
+
+def extremum_window(question: str, labels: Iterable[str] = ()) -> str:
+    """Область слота по формальным ключам, не доказательство источника или длительности."""
+    positive, _, _ = row_year_exclusions(question, labels)
+    expanded, valid = expand_calendar_quarter_count(operator_text(positive, labels))
+    if not valid:
+        return "period_quarter_count_invalid"
+    text = period_question(expanded)
+    years, invalid = year_ranges(text)
+    if subannual_grain_named(text):
+        return "quarter"
+    years.extend(key for key, _, _ in period_spans(text) if _YEAR_TOKEN.fullmatch(key))
+    return "year" if not invalid and len(set(years)) > 1 else ""
 
 
 def sides_question(question: str, labels: Iterable[str] = ()) -> str:
@@ -442,12 +471,18 @@ class AskPlan:
     book_phrase: str = ""
     limits: dict[str, str] | None = None
     limit_label: str = ""
+    # «Хватает ли»: слова вывода для периодов, где условие выполнено и где нет.
+    words: tuple[str, str] = ("", "")
+    # Порога в вопросе не было: что взял агент и как назвать свой. Идёт сразу после вывода.
+    limit_note: str = ""
 
     def __bool__(self) -> bool:
         return bool(self.aggregates or self.condition or self.operations or self.reply)
 
 
-def plan_ask(question: str, labels: Iterable[str] = (), operation: str = "") -> AskPlan:
+def plan_ask(
+    question: str, labels: Iterable[str] = (), operation: str = "", *, extremum: str = "",
+) -> AskPlan:
     """Агрегат и условие вопроса; не хватает порога, направления или единиц — уточнение.
 
     ``labels`` — подписи предметов (показатель, строка): слова агрегата и условия ищутся вне
@@ -455,6 +490,16 @@ def plan_ask(question: str, labels: Iterable[str] = (), operation: str = "") -> 
     """
     question = operator_text(question, labels)
     plan = AskPlan(aggregates=detect_aggregates(question), operations=detect_operations(question))
+    if extremum:
+        # Решение меню закрывает только вид экстремума, не ограничения и не прочие части.
+        compatible = {extremum, KIND_MIN if extremum == KIND_ARGMIN else KIND_MAX}
+        if (set(plan.aggregates) - compatible or plan.operations or detect_conditions(question)):
+            logger.info("row aggregate rejected reason=compound_or_conflict")
+            plan.reply = "Не смог однозначно связать экстремум с прочими условиями вопроса."
+            plan.gaps = ["aggregate_operation_unresolved"]
+            return plan
+        logger.info("row aggregate confirmed kind=%s", extremum)
+        plan.aggregates = [extremum]
     model = operation
     if model and question.strip() and not plan.operations and not plan.aggregates:
         # Операцию назвал CLM роутера, слов нет (``parts.model_operation``): вид — аргумент.
@@ -463,7 +508,7 @@ def plan_ask(question: str, labels: Iterable[str] = (), operation: str = "") -> 
         elif model in MODEL_KINDS:
             plan.operations = [MODEL_KINDS[model]]
         logger.info("operation from model kind=%s", model)
-    if which_without_extremum(question) and not period_phrases(question):
+    if not extremum and which_without_extremum(question) and not period_phrases(question):
         logger.info("aggregate asked reason=extremum_missing")
         plan.reply = (
             "Спрошен период («в каком году…»), а какое значение искать — наибольшее или "
@@ -573,6 +618,7 @@ def answer_ask(
             condition_outcome(
                 subject, cond.op, cond.threshold or "", series, rounded, reasons,
                 source=cond.source, unit=unit, limits=plan.limits, limit_label=plan.limit_label,
+                words=plan.words,
             )
         )
     if OP_FIRST in plan.operations and pieces and plan.condition is not None:

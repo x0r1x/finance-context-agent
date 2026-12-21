@@ -284,15 +284,20 @@ def _row_parser(axes: list[dict[str, Any]], values: dict[str, str]) -> FakeParse
     from tests.fakes import catalog_row, observation
 
     parser = FakeParser()
-    row = catalog_row("capex", "Capital expenditure", kind="fact")
-    row["axis_ids"] = ["DCF!r4"]
+    axis = next(axis for axis in axes if axis["id"] == "DCF!r4")
+    row = catalog_row("capex", "Capital expenditure", kind="fact", sheet=axis["sheet"])
+    row["axis_ids"] = [axis["id"]]
     row["disposition"] = None
     parser.rows["job-1"] = [row]
     parser.axes = axes
-    parser.observations[("job-1", "capex")] = [
+    items = [
         observation("capex", period, value, f"C{index}", label="Capital expenditure")
         for index, (period, value) in enumerate(values.items(), start=1)
     ]
+    for item in items:
+        item["source"]["sheet"] = axis["sheet"]
+        item["timeline"] = {"axis_id": axis["id"]}
+    parser.observations[("job-1", "capex")] = items
     return parser
 
 

@@ -113,16 +113,36 @@ _RANK_JUDGEMENT = re.compile(
 )
 
 
+# В паре полей результата существительное «сумма» обозначает величину, а не действие.
+# Границы нужны, чтобы отдельное «посчитай сумму» не исчезло вместе с таким полем.
+_PERIOD_FIELD = r"(?:(?:год|квартал|месяц|период)(?:а|у|е|ом|ы|ов|ам|ами|ах|и|ев)?|лет)"
+_AMOUNT_FIELD = r"сумм(?:а|у|ы|е|ой|ою)"
+_FIELD_JOIN = r"(?:\s*,\s*(?:и\s+)?|\s+и\s+)"
+_PERIOD_AMOUNT = re.compile(
+    rf"(?<!\w)(?:{_PERIOD_FIELD}{_FIELD_JOIN}{_AMOUNT_FIELD}|"
+    rf"{_AMOUNT_FIELD}{_FIELD_JOIN}{_PERIOD_FIELD})(?!\w)", re.IGNORECASE,
+)
+
+
+def period_amount_projection(question: str) -> bool:
+    """Запрошены период и величина в одном перечне полей, а не вид операции."""
+    return bool(_PERIOD_AMOUNT.search(question))
+
+
 def aggregate_mentions(question: str) -> list[AggregateMention]:
     """Слова агрегата по порядку текста; «в каком году» + минимум/максимум — период экстремума."""
     found: list[AggregateMention] = []
+    projections = [match.span() for match in _PERIOD_AMOUNT.finditer(question)]
     for kind, pattern in _AGGREGATE_WORDS.items():
         for match in pattern.finditer(question):
+            if kind == KIND_SUM and any(a <= match.start() < b for a, b in projections):
+                logger.info("aggregate mention skipped reason=amount_projection")
+                continue
             found.append(AggregateMention(kind, match.start(), match.end()))
     for kind, pattern in _RANK_PERIOD.items():
         found.extend(AggregateMention(kind, m.start(), m.end()) for m in pattern.finditer(question))
     found.sort(key=lambda item: item.start)
-    if _WHICH.search(question):
+    if projections or _WHICH.search(question):
         found = [
             AggregateMention(
                 KIND_ARGMIN if item.kind == KIND_MIN else KIND_ARGMAX, item.start, item.end
@@ -546,6 +566,22 @@ def _holds(op: str, number: Decimal, limit: Decimal) -> bool:
     return number >= limit
 
 
+_REST_SHOWN = 12
+
+
+def _finish_condition(
+    out: Outcome, missing: list[str], reasons: dict[str, str], unit: str = "",
+) -> Outcome:
+    """Пропуски ряда указываем и при досрочном завершении проверки."""
+    out.text = "\n".join(
+        part for part in [out.text, _missing_line(missing, reasons), _unit_line(unit)] if part
+    ).strip()
+    if missing:
+        out.literals.extend(missing)
+        out.gaps.append("condition_periods_missing:" + ",".join(missing))
+    return out
+
+
 def condition_outcome(
     subject: str,
     op: str,
@@ -558,6 +594,7 @@ def condition_outcome(
     unit: str = "",
     limits: dict[str, str] | None = None,
     limit_label: str = "",
+    words: tuple[str, str] = ("", ""),
 ) -> Outcome:
     """Периоды ряда, где ``значение op порог``, с их значениями; «таких нет» с проверенным
     диапазоном; периоды без значения названы отдельно. Строгость — по оператору.
@@ -579,19 +616,21 @@ def condition_outcome(
         logger.warning("condition skipped reason=threshold_not_a_number op=%s", op)
         out.text = f"{subject}: порог «{threshold}» не число, сравнить нельзя."
         out.gaps = ["condition_threshold_invalid"]
-        return out
+        return _finish_condition(out, missing, reasons)
     if not values:
         logger.info(
             "condition done op=%s threshold_source=%s hits=0 checked=0", op, source
         )
         out.text = (
-            f"{subject}: проверить условие «{threshold_text(op, threshold)}» нечем, значений нет. "
-            + _missing_line(missing, reasons)
-        ).strip()
+            f"{subject}: проверить условие «{threshold_text(op, threshold)}» нечем, значений нет."
+        )
         out.gaps = ["condition_empty"]
-        out.literals = [threshold, *missing]
-        return out
+        out.literals = [threshold]
+        return _finish_condition(out, missing, reasons)
     hits = [(p, full) for p, number, full in values if _holds(op, number, limit)]
+    if op == OP_GT and any(number == limit for _p, number, _f in values):
+        # Ровно на пороге денег хватает, а «выше» не выполнено: слова вывода были бы неверны.
+        words = ("", "")
     periods = [p for p, _n, _f in values]
     low = min(values, key=lambda item: item[1])[2]
     high = max(values, key=lambda item: item[1])[2]
@@ -607,26 +646,59 @@ def condition_outcome(
     head = f"{subject} {threshold_text(op, threshold)}"
     if limit_label:
         head += f" (порог — «{limit_label}» из книги)"
+    rest = [(p, full) for p, number, full in values if not _holds(op, number, limit)]
+    # «Хватает ли»: ноль - ни то ни другое, платежей или денег в этом периоде могло ещё не быть.
+    zeros = [p for p, number, _f in values if not number] if words[0] and limit else []
+    if zeros and len(zeros) == len(values):
+        logger.info("condition skipped reason=all_zero op=%s checked=%d", op, len(values))
+        out.hits, out.gaps = [], ["condition_empty"]
+        where = "во всех периодах с данными" if missing else "во всех периодах"
+        out.text = (
+            f"{subject}: {where} ноль ({_span(zeros)}), вывода нет. "
+            "В расчёте нет денег или нет платежей."
+        )
+        out.literals = [*zeros]
+        return _finish_condition(out, missing, reasons)
+    if zeros:
+        out.hits = [p for p in out.hits if p not in zeros]
+        hits = [item for item in hits if item[0] not in zeros]
+        rest = [item for item in rest if item[0] not in zeros]
     if hits:
         body = "; ".join(f"{p} — {rounded(full)}" for p, full in hits)
-        text = f"{head}: {body} (проверено {len(values)}; {span})."
+        checked = f"проверено {len(values)}; {span}"
+        text = (
+            f"**{words[0]}:** {body} ({head}; {checked})." if words[0]
+            else f"{head}: {body} ({checked})."
+        )
+        if 0 < len(rest) <= _REST_SHOWN:
+            # Вывод по каждому периоду: где условие не выполнено, тоже видно без таблицы.
+            other = f"**{words[1]}:**" if words[1] else f"Не {threshold_text(op, threshold)}:"
+            text += f"\n\n{other} " + "; ".join(f"{p} — {rounded(v)}" for p, v in rest) + "."
+            for _p, full in rest:
+                out.calculations.extend(_record(full, rounded))
+        elif not rest and words[1]:
+            text += f"\n\n**{words[1]}:** таких периодов нет."
         for _p, full in hits:
             out.calculations.extend(_record(full, rounded))
     else:
+        where = "там, где есть значения" if missing or zeros else "во всех периодах"
+        lead = f"**{words[1]} {where}.** " if words[1] else ""
         text = (
-            f"{head}: таких периодов нет (проверено {len(values)}: {_span(periods)}; {span})."
+            f"{lead}{head}: таких периодов нет "
+            f"(проверено {len(values)}: {_span(periods)}; {span})."
+        )
+    if zeros:
+        text += (
+            f"\n\n**Ноль, вывода нет:** {_span(zeros)}. "
+            "В расчёте тогда нет денег или ещё нет платежей."
         )
     out.calculations.extend([*_record(low, rounded), *_record(high, rounded)])
-    out.literals = [threshold, str(len(hits)), str(len(values)), *periods, *missing]
-    out.text = "\n".join(
-        part for part in [text, _missing_line(missing, reasons), _unit_line(unit)] if part
-    ).strip()
-    if missing:
-        out.gaps.append("condition_periods_missing:" + ",".join(missing))
+    out.literals = [threshold, str(len(hits)), str(len(values)), *periods]
+    out.text = text
     out.calculations.append(
         {"ok": True, "result": str(len(hits)), "literals": [threshold], "compare": op}
     )
-    return out
+    return _finish_condition(out, missing, reasons, unit)
 
 
 def _digits(text: str) -> list[str]:
@@ -649,13 +721,10 @@ def _condition_by_series(
     out = Outcome()
     if not values:
         logger.info("condition done op=%s threshold_source=book_series hits=0 checked=0", op)
-        out.text = (
-            f"{subject}: проверить условие нечем, значений нет. "
-            + _missing_line(missing, reasons)
-        ).strip()
+        out.text = f"{subject}: проверить условие нечем, значений нет."
         out.gaps = ["condition_empty"]
-        out.literals = [label, *missing]
-        return out
+        out.literals = [label]
+        return _finish_condition(out, missing, reasons)
     uncovered = [p for p, _n, _f in values if _decimal(limits.get(p)) is None]
     if uncovered:
         logger.warning(
@@ -668,7 +737,7 @@ def _condition_by_series(
         )
         out.gaps = ["condition_threshold_axes"]
         out.literals = [label, *uncovered, *NUMBER.findall(label)]
-        return out
+        return _finish_condition(out, missing, reasons)
     hits = [
         (p, full, str(limits[p]))
         for p, number, full in values
@@ -691,13 +760,9 @@ def _condition_by_series(
         text = f"{head}: таких периодов нет (проверено {len(values)}: {_span(periods)})."
     out.hits = [p for p, _full, _limit in hits]
     out.checked = len(values)
-    out.literals = [str(len(hits)), str(len(values)), *periods, *missing, *_digits(label)]
-    out.text = "\n".join(
-        part for part in [text, _missing_line(missing, reasons), _unit_line(unit)] if part
-    ).strip()
-    if missing:
-        out.gaps.append("condition_periods_missing:" + ",".join(missing))
+    out.literals = [str(len(hits)), str(len(values)), *periods, *_digits(label)]
+    out.text = text
     out.calculations.append(
         {"ok": True, "result": str(len(hits)), "literals": [], "compare": op}
     )
-    return out
+    return _finish_condition(out, missing, reasons, unit)

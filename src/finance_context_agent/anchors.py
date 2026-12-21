@@ -22,7 +22,7 @@ from typing import Any
 
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.ranker import MAX_OPTIONS, Margins, decide_margin
-from finance_context_agent.periods import MONTH_NAMES, YEAR
+from finance_context_agent.periods import MONTH_NAMES, PERIOD_TOKEN, YEAR, canonicalize
 from finance_context_agent.select import without_file_names
 
 logger = logging.getLogger(__name__)
@@ -361,7 +361,7 @@ _COUNTS = {
 }
 _COUNT_RE = re.compile(
     rf"(?<!\w)(?P<side>последни\w+|перв\w+(?=\s+(?:\d+|{_NUM_WORDS})\s)|за|first|last)?\s*"
-    rf"(?P<n>{_COUNT_NUM}|{_NUM_WORDS})\s+{_NOUN}(?!\w)",
+    rf"(?P<n>{_COUNT_NUM}|{_NUM_WORDS})\s+(?P<grain>{_NOUN})(?!\w)",
     re.IGNORECASE,
 )
 _ORDINAL_RE = re.compile(
@@ -405,6 +405,38 @@ def parse_offset(question: str) -> Offset | None:
                      "first" if side.startswith(("перв", "first")) else "",
             )
     return None
+
+
+def expand_calendar_quarter_count(question: str) -> tuple[str, bool]:
+    """Доли явно указанного года. Относительные периоды по-прежнему решаются по оси."""
+    parts: list[str] = []
+    cursor = 0
+    for match in _COUNT_RE.finditer(question):
+        if not match["grain"].casefold().startswith("квартал"):
+            continue
+        offset = parse_offset(match.group())
+        if not offset or not offset.side or not offset.count:
+            continue
+        tail = question[match.end():]
+        gap = len(tail) - len(tail.lstrip())
+        if not gap:
+            continue
+        suffix = canonicalize(tail)
+        year = PERIOD_TOKEN.match(suffix.text, gap)
+        if year is None or not re.fullmatch(YEAR, year.group()):
+            continue
+        if not 1 <= offset.count <= 4:
+            logger.info("period quarter count rejected count=%d", offset.count)
+            return question, False
+        _, end = suffix.origin(gap, year.end())
+        first = 5 - offset.count if offset.side == "last" else 1
+        keys = [f"{year.group()}Q{n}" for n in range(first, first + offset.count)]
+        parts.extend((question[cursor:match.start()], ", ".join(keys)))
+        cursor = match.end() + end
+    if not cursor:
+        return question, True
+    logger.info("period quarter count bound segments=%d", len(parts) // 2)
+    return "".join((*parts, question[cursor:])), True
 
 
 def apply_offset(anchor: Anchor, keys: list[str], offset: Offset | None) -> list[str]:
