@@ -30,6 +30,7 @@ from finance_context_agent.v2.clarification import (
     keep_independent_parts,
     last_direct_cell,
     named_scope,
+    orphaned_choice,
     paused_task,
     recovery_finish_matches,
     recovery_query_matches,
@@ -63,7 +64,7 @@ from finance_context_agent.v2.protocol import (
 )
 from finance_context_agent.v2.reply_resolution import ACCEPTED, propose_reply
 from finance_context_agent.v2.runtime import Finish, ToolContext, canonical, configured_tools, token
-from finance_context_agent.v2.session import preceding_prompt
+from finance_context_agent.v2.session import cancel_prompt, preceding_prompt
 from finance_context_agent.v2.state import State
 from finance_context_agent.v2.task import accept_task, after_read, check_answer, initial_task
 from finance_context_agent.v2.tools.analysis import (
@@ -224,18 +225,50 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         initial_ids = []
         initial_budget = 0
 
-        async def propose(pending):
+        def usage():
+            return {
+                "budget": initial_budget,
+                "call_ids": initial_ids,
+                "repairs": max(0, initial_budget - 1),
+            }
+
+        def cleared_prompt(memory):
+            return {
+                **usage(),
+                "task": {},
+                "preceding_prompt": {},
+                "memory": memory,
+                "facts": {},
+                "steps": [],
+                "transcript": [],
+                "seen": [],
+                "call": {},
+                "last_direct_cell": None,
+                "deferred_ask": {},
+                "recovered_scope": {},
+                "user_question": "",
+            }
+
+        async def propose(pending, *, error=None):
             nonlocal initial_budget
-            # Reserve the same budget and deadline as an ordinary action. Never retry
-            # an invalid interpretation as a planner action on the workbook.
+            # Reserve a read, finish and verification even after repairing a quote.
             limit = settings.v2_research_calls if mem.get("fas_v2") else settings.v2_model_calls
-            if limit < 4 or not ctx.question.strip() or settings.v2_suspended:
+            deadline = config["configurable"].get("v2_deadline")
+            if (
+                limit - initial_budget < 4
+                or not ctx.question.strip()
+                or settings.v2_suspended
+                or deadline is not None
+                and asyncio.get_running_loop().time() >= deadline
+            ):
                 return None
-            initial_budget = 1
+            initial_budget += 1
             try:
-                async with asyncio.timeout_at(config["configurable"].get("v2_deadline")):
-                    call_id, proposal = await propose_reply(model, wire, pending)
+                async with asyncio.timeout_at(deadline):
+                    call_id, proposal = await propose_reply(model, wire, pending, error=error)
             except (ModelError, TimeoutError, TypeError, KeyError, ValueError):
+                return None
+            if call_id in initial_ids:
                 return None
             initial_ids.append(call_id)
             return proposal
@@ -281,6 +314,17 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             subjects = task.get("parts", [])
             if settings.v2_suspended and s["question"].strip():
                 return {**_end("engine_suspended"), "facts": {}, "transcript": [], "memory": mem}
+            if profile == "scope" and "cancelled_options" in mem and ctx.question.strip():
+                if orphaned_choice(ctx.question, mem["cancelled_options"]):
+                    return {
+                        **cleared_prompt(mem),
+                        "outcome": "ask_user",
+                        "user_question": "Предыдущий запрос отменён. Что проверить в книге?",
+                        "gaps": [],
+                        "citations": [],
+                        "satisfactory": False,
+                    }
+                mem.pop("cancelled_options")
             if profile == "scope" and input_blocked(ctx.question):
                 # Even resuming an old choice would query the publication. Pause before
                 # that lookup, and before exposing saved handles or values to a planner.
@@ -296,7 +340,14 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                     "satisfactory": False,
                 }
             if profile == "scope" and task.get("open"):
+                opened = task["open"]
                 task, mem = await resume_prompt(ctx, task, mem, propose=propose)
+                if task.get("cancelled"):
+                    return {
+                        **cleared_prompt(cancel_prompt(mem, opened["options"])),
+                        **_end("request_cancelled"),
+                        "draft": "Запрос отменён.",
+                    }
                 if task.get("open") and task["slot"] in BOUND_SLOTS | {"inputs"}:
                     # No grounded answer. Do not let a planner choose a source or a date.
                     # The same owner and publication were checked above. Reissue the same
@@ -305,8 +356,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                     return {
                         **resume_ask({"slot": task["slot"]}, ctx, state=mem),
                         "facts": s.get("facts") or {},
-                        "budget": initial_budget,
-                        "call_ids": initial_ids,
+                        **usage(),
                         "steps": [],
                         "transcript": [],
                         "citations": [],
@@ -316,13 +366,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 if not task.get("reply"):
                     task.pop("open", None)
         except (Gap, *_UPSTREAM):
-            return {
-                **_end("stale_clarification"),
-                "facts": {},
-                "transcript": [],
-                "task": {},
-                "preceding_prompt": {},
-            }
+            return {**cleared_prompt(mem), **_end("stale_clarification")}
         focus = {
             "open_book": bool(ctx.job_id),
             "previous": previous_focus(mem, ctx.job_id),
@@ -399,15 +443,13 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             "job_id": ctx.job_id,
             "pending_op": {} if build.get("kind") == "book_build" else build,
             "memory": mem,
-            "budget": initial_budget,
+            **usage(),
             "checked_clarification": False,
             "deferred_ask": {},
             "recovered_scope": {},
             "last_direct_cell": last_direct_cell(s, mem, ctx.job_id),
-            "repairs": 0,
             "facts": carried,
             "seen": [],
-            "call_ids": initial_ids,
             "transcript": messages,
             "draft": "",
             "gaps": [],
@@ -1068,7 +1110,9 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             "turn_id": answer["turn_id"],
             "replay": answer.get("replay", {}),
             "clarification": "",
-            "preceding_prompt": preceding_prompt(s),
+            "preceding_prompt": (
+                {} if "cancelled_options" in s.get("memory", {}) else preceding_prompt(s)
+            ),
             "outcome": "prepare",
         }
 
@@ -1083,6 +1127,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             or not s.get("question")
             or not s.get("job_id")
             or memory.get("active_job") != s["job_id"]
+            or "cancelled_options" in memory
             or "v2:book_not_available" in s.get("gaps", [])
             or "v2:unverified_saved_task" in s.get("gaps", [])
             or "v2:stale_clarification" in s.get("gaps", [])

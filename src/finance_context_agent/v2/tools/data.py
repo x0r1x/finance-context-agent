@@ -16,6 +16,7 @@ from finance_context_agent.v2.admission import (
     admit,
     append_request,
     input_blocked,
+    replace_request,
     unsafe_inputs,
 )
 from finance_context_agent.v2.clarification_reply import (
@@ -26,7 +27,11 @@ from finance_context_agent.v2.clarification_reply import (
     standalone_title,
 )
 from finance_context_agent.v2.continuation import inherited_window_source, requirement_for
-from finance_context_agent.v2.reply_proposal import confirm_reply
+from finance_context_agent.v2.reply_proposal import (
+    ChoiceQuoteRequired,
+    confirm_reply,
+    confirmed_cancel,
+)
 from finance_context_agent.v2.task import accept_task, check_inputs, restricted, subject_for
 
 from .catalog_cache import turn_rows
@@ -228,9 +233,17 @@ async def resume_prompt(ctx, task, state, *, propose=None):
             return resolved, state
     catalog = await turn_rows(ctx, identity)
     rows = [r for r in _rows(catalog, None) if r.get("kind") != "abstract"]
-    _, after, _, cat_after = await _snapshot(ctx.parser, ctx.job_id)
-    if (after, cat_after) != (snap, cat):
-        raise Gap("stale_clarification", "unavailable")
+
+    async def recheck():
+        # The catalogue and each proposal are awaited independently. Even reissuing
+        # a question must not expose choices after a revocation or republication.
+        if ctx.job_id not in await ctx.registry.jobs(owner_key(ctx.client, ctx.user_id)):
+            raise Gap("stale_clarification", "unavailable")
+        _, after, _, cat_after = await _snapshot(ctx.parser, ctx.job_id)
+        if (after, cat_after) != (snap, cat) or check_prompt(task, owner) != saved:
+            raise Gap("stale_clarification", "unavailable")
+
+    await recheck()
     if lookup:
         resolved = apply_reply(task, identity, rows)
     if resolved.get("open"):
@@ -241,23 +254,46 @@ async def resume_prompt(ctx, task, state, *, propose=None):
     ):
         return resolved, state
 
+    def revise(candidate, proposal):
+        if proposal.additional:
+            return append_request(candidate, proposal.additional, rows)
+        if proposal.replacement:
+            return replace_request(candidate, proposal.replacement, rows)
+        return candidate
+
     proposal = await propose(resolved)
-    # Even asking the same question again must not expose stale options.
-    if ctx.job_id not in await ctx.registry.jobs(owner_key(ctx.client, ctx.user_id)):
-        raise Gap("stale_clarification", "unavailable")
-    _, after, _, cat_after = await _snapshot(ctx.parser, ctx.job_id)
-    if (after, cat_after) != (snap, cat):
-        raise Gap("stale_clarification", "unavailable")
-    if proposal and proposal.choice:
+    await recheck()
+    if not proposal:
+        return resolved, state
+    if confirmed_cancel(resolved, proposal, rows=rows):
+        return {"cancelled": True}, state
+    if not proposal.choice:
+        return resolved, state
+    try:
+        candidate = confirm_reply(resolved, identity, rows, proposal)
+        return revise(candidate, proposal), state
+    except ChoiceQuoteRequired as exc:
+        # A bad quote is repairable only if the entire proposed action is
+        # admissible. Never use this preview as authority for execution.
         try:
-            candidate = confirm_reply(resolved, identity, rows, proposal)
-            if proposal.additional:
-                candidate = append_request(candidate, proposal.additional, rows)
-            return candidate, state
+            preview = revise(exc.candidate, exc.proposal)
         except (Gap, ValidationError):
-            # Atomic: an unsupported extra request also leaves the original choice open.
-            pass
-    return resolved, state
+            return resolved, state
+        corrected = await propose(resolved, error=exc.reason)
+    except (Gap, ValidationError):
+        return resolved, state
+
+    await recheck()
+    if not corrected or not corrected.choice:
+        return resolved, state
+    try:
+        candidate = confirm_reply(resolved, identity, rows, corrected)
+        candidate = revise(candidate, corrected)
+        if candidate["reply"]["value"] != proposal.choice or candidate["parts"] != preview["parts"]:
+            return resolved, state
+        return candidate, state
+    except (Gap, ValidationError):
+        return resolved, state
 
 
 async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict:

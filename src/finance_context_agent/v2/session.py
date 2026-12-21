@@ -56,6 +56,46 @@ def preceding_prompt(values: dict) -> dict:
     }
 
 
+def cancel_prompt(memory: dict, options: list[str]) -> dict:
+    """Retire speculative workbook handles. Keep confirmed scopes and unrelated FAS receipts."""
+    memory = dict(memory)
+    for key in ("pending_selection", "requested_window", "handles"):
+        memory.pop(key, None)
+    # Only used to reject orphan replies. Never include this in a model prompt.
+    memory["cancelled_options"] = options
+    if not (data := memory.get("data_v2")):
+        return memory
+
+    # A paused multi-part request may already have read a series. Dropping only
+    # its fact IDs leaves the backing observations and calculation scopes usable.
+    active = memory.get("scope_focus", [])
+    proofs = memory.get("answered_parts", {}).get("record", {}).get("proofs", [])
+    keep = [*active, *(r for a in active for r in a.get("results", []))]
+    keep.extend(p.get("refs", {}) for p in proofs)
+    scopes = {}
+    for refs in keep:
+        ref = refs.get("scope_ref")
+        while ref and ref not in scopes and (scope := data.get("scopes", {}).get(ref)):
+            scopes[ref] = scope
+            ref = scope.get("parent_ref")
+    series = {item["series_ref"] for item in scopes.values()}
+    results = {item.get("result_ref") for item in keep}
+    observations = {
+        point.get("ref")
+        for ref in series
+        for point in data.get("series", {}).get(ref, {}).get("calendar", {}).values()
+    }
+    memory["data_v2"] = {
+        "identity": data["identity"],
+        "rows": {},
+        "obs": {k: v for k, v in data.get("obs", {}).items() if k in observations},
+        "scopes": scopes,
+        "series": {k: v for k, v in data.get("series", {}).items() if k in series},
+        "results": {k: v for k, v in data.get("results", {}).items() if k in results},
+    }
+    return memory
+
+
 def build_input(
     snapshot: Any, text: str, job_id: str | None, replay: dict
 ) -> dict | Command | None:
