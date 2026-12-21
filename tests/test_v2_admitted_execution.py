@@ -275,5 +275,58 @@ async def test_table_can_share_only_a_single_attested_date(period):
     periods = {"periods": [period]} if period else {}
     call = Task(task=[Subject(quote=first, periods=["2027"]), Subject(quote=second, **periods)])
     req = admit(context(Annual(), q), call)["requirements"][1]
-    assert req["explicit"]["years"] == (["2027"] if period == "2027" else [])
-    assert req.get("shared_from") == (1 if period == "2027" else None)
+    assert req["explicit"]["years"] == ["2027"]
+    assert req["conditions"][0]["value"] == ["2027"]
+    assert req["shared_from"] == 1
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("lose", [True, False])
+async def test_each_literal_row_needs_a_witness_even_in_one_part(wire, lose):
+    parser = Annual(reverse=wire == "json")
+    names = ["Выручка", "Прибыль"] if wire == "native" else ["Revenue", "Profit"]
+    q = (
+        "Покажи строку «Выручка» и строку «Прибыль» за 2026 год."
+        if wire == "native"
+        else 'Show row "Revenue" and row "Profit" for 2026.'
+    )
+    parser.rows[0]["label"] = names[0]
+    parser.rows.append({**parser.rows[0], "row_key": "another", "label": names[1]})
+    for item in parser.obs:
+        item["label"] = names[0]
+    headers, catalog = await parser.get_axes("b1")
+    from unittest.mock import AsyncMock
+
+    parser.get_axes = AsyncMock(return_value=(headers, catalog))
+    parser.obs.extend(
+        [
+            {
+                **p,
+                "row_key": "another",
+                "label": names[1],
+                "value": "18",
+                "source": {**p["source"], "cell": p["source"]["cell"][0] + "75"},
+            }
+            for p in parser.obs
+        ]
+    )
+    args = dict(rows=[dict(sheet="Баланс", label=n) for n in names], periods=["2026"])
+
+    def complete(messages):
+        refs = previous(messages).get("fact_refs", [])
+        assert len(refs) == 2
+        return action(
+            wire, "finish", dict(parts=[dict(quote=q, refs=refs[:1] if lose else refs)]), "done"
+        )
+
+    done = finish(wire, [])
+    app = application(
+        parser,
+        Gateway([action(wire, "read_table", args, "read"), complete, done, done]),
+        MemorySaver(),
+        wire,
+    )
+    result = await send(app, q, "rows")
+    assert result["satisfactory"] != lose, result
+    if not lose:
+        assert {c["label"] for c in result["citations"]} == set(names)

@@ -26,7 +26,7 @@ def _check_base(ctx, ref):
         raise Gap("unconfirmed_base_scope")
 
 
-def _share_point(parts, requirements):
+def _share_point(requirements):
     """One positive date may qualify co-ordinated rows of a single table."""
     if any(r["operations"] or r["horizon"] or r["unresolved"] for r in requirements):
         return
@@ -40,13 +40,14 @@ def _share_point(parts, requirements):
         and point["action"] == "keep"
         and point.get("unit") == "periods"
         and len(point["value"]) == 1
-        and all(p.get("periods") == point["value"] for p in parts)
     ):
         return
     for req in requirements:
         if req is not source:
             req.update(
                 shared_from=source["part"],
+                conditions=source["conditions"],
+                params=source["params"],
                 explicit=source["explicit"],
                 date_count=source["date_count"],
             )
@@ -125,7 +126,7 @@ def admit(ctx, action):
     if not saved:
         if len(parts) > 1 and not task.get("parent"):
             check_partition(question, requirements)
-            _share_point(parts, requirements)
+            _share_point(requirements)
         for entry in requirements:
             entry["revision"] = make_ref(
                 "req", ctx.job_id, task.get("turn", ""), [task.get("parent"), entry]
@@ -190,6 +191,9 @@ def check_completion(task, parts, facts):
         if supplied - set(req["operations"]):
             raise Gap("unverified_operation")
         if not partial:
+            labels = {norm(c.get("label")) for f in proofs for c in f.get("citations", [])}
+            if set(req.get("titles", ())) - labels:
+                raise Gap("Не подтверждены все указанные названия строк", "ambiguous")
             if req["unresolved"]:
                 raise Gap("unresolved_requirement")
             if req.get("measure_pending") and (
