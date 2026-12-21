@@ -11,6 +11,9 @@ from .tools.scope_request import _DISPLAY, _OP, NEGATION, _canonical, _concepts,
 from .tools.selection import _QUESTION, _VALUE_QUESTION, SOURCE_SLOTS, source_choice
 
 BOUND_SLOTS = SOURCE_SLOTS | {"sheet", "row", "period"}
+_DISPLAY_COMMAND = re.compile(
+    rf"{_DISPLAY.pattern}|{_VALUE_QUESTION.pattern}|\b(?:как(?:ая|ое|ой|ие)|найди(?:те)?|find)\b"
+)
 
 
 def _targets(requirements, slot):
@@ -215,11 +218,9 @@ def standalone_title(question, *, additional=False):
     )
     if fresh:
         answer = answer[fresh.end() :]
-    command = (
-        _DISPLAY.match(answer)
-        or (_VALUE_QUESTION if additional else _QUESTION).match(answer)
-        or re.match(r"(?:как(?:ая|ое|ой|ие)|найди(?:те)?|find)\b", answer)
-    )
+    command = _DISPLAY_COMMAND.match(answer)
+    if not additional and not command:
+        command = _QUESTION.match(answer)
     if not command:
         return None
     label = re.sub(

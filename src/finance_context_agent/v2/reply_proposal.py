@@ -11,7 +11,7 @@ from .tools.question_scope import _TITLE
 from .tools.scope_request import NEGATION
 
 _ORDINAL_WORDS = {word for group in _ORDINALS for word in group}
-_JOIN = r"(?:и |and )?(?:еще|также|also|и|and)"
+_JOIN = r"(?:и |and )?(?:еще|также|also|и|and|плюс|plus)"
 
 
 class Additional(Args):
@@ -22,14 +22,44 @@ class Additional(Args):
 class ReplyProposal(Args):
     prompt_id: str = Field(min_length=1, max_length=80)
     choice: str = Field(max_length=256)
+    option_index: int | None = Field(default=None, ge=1)
     additional: Additional | None = None
+    replacement: Additional | None = None
     period: str | None = Field(default=None, min_length=1, max_length=128)
+    cancel: str | None = Field(default=None, min_length=1, max_length=2048)
 
     @model_validator(mode="after")
     def one_change(self):
-        if self.additional and self.period is not None:
+        changes = self.additional, self.replacement, self.period, self.cancel
+        if sum(value is not None for value in changes) > 1:
+            raise ValueError("conflicting_reply_changes")
+        if self.cancel is not None and (self.choice or self.option_index is not None):
             raise ValueError("conflicting_reply_changes")
         return self
+
+
+_CANCEL = re.compile(
+    r"(?:(?:пожалуйста|please)[, ]+)?"
+    r"(?:отмени(?:те)?(?: (?:этот |текущий )?(?:запрос|вопрос|расчет|задачу|поручение))?"
+    r"(?:[,.! ]+больше не (?:нужно|надо))?"
+    r"|cancel(?: (?:this|the|my|current))?(?: (?:request|question|task|calculation))?)"
+    r"(?:[, ]+(?:пожалуйста|please))?[.!]*"
+)
+
+
+def confirmed_cancel(task, proposal: ReplyProposal) -> bool:
+    """The caller checks ownership and publication before consuming the live pause."""
+    opened = task.get("open")
+    text = task["question"].strip()
+    return bool(
+        opened
+        and opened["id"] == proposal.prompt_id
+        and proposal.cancel
+        and not proposal.choice
+        and proposal.cancel.strip() == text
+        and _CANCEL.fullmatch(norm(text))
+        and all(norm(title) != norm(text).rstrip(".!") for title in opened["options"])
+    )
 
 
 def _span(text, quote):
@@ -72,14 +102,17 @@ def _check_spans(text, slot, proposal):
     if quoted:
         start, end = start - 1, end + 1
     left, right = text[:start], text[end:]
-    if extra := proposal.additional:
-        _check_extra(extra.quote)
+    if extra := proposal.additional or proposal.replacement:
+        if proposal.additional:
+            _check_extra(extra.quote)
         a, b = _span(text, extra.quote)
         if a >= end and not _frame(text[b:]):
             # A sheet or year attached to the new request cannot answer
             # the old one. Require a separate clause or an explicit addition.
-            right, joined = re.subn(rf"\b{_JOIN}$", "", _frame(text[end:a]))
-            if not (
+            right = _frame(text[end:a])
+            if proposal.additional:
+                right, joined = re.subn(rf"\b{_JOIN}$", "", right)
+            if proposal.additional and not (
                 joined
                 or re.search(r"[.;!?]", text[end - 1 : a])
                 or re.match(rf"{_JOIN}\b", norm(extra.quote))
@@ -139,6 +172,13 @@ def confirm_reply(task, identity, rows, proposal: ReplyProposal) -> dict:
     updated = apply_reply(task, identity, rows, quote=proposal.choice)
     if updated.get("open") or quoted and norm(updated["reply"]["value"]) != norm(proposal.choice):
         raise Gap("unconfirmed_choice", "ambiguous")
+    index = proposal.option_index
+    if index is not None and (
+        index > len(opened["options"]) or opened["options"][index - 1] != updated["reply"]["value"]
+    ):
+        raise Gap("unconfirmed_choice", "ambiguous")
+    if proposal.replacement and (slot != "sheet" or len(updated["changed"]) != 1):
+        raise Gap("ambiguous_reply", "ambiguous")
     if proposal.period is not None:
         if slot == "period" or len(updated["changed"]) != 1:
             raise Gap("unconfirmed_period", "ambiguous")
