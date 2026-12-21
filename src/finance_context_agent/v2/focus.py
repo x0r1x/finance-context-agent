@@ -84,8 +84,13 @@ def pin_scopes(memory, selected, question):
         key = refs.get("scope_ref")
         if key not in scopes or fact.get("partial"):
             continue
+        if key in current:
+            continue
+        pinned = confirmed_refs(memory, refs, question)
         if (
             not refs.get("result_ref")
+            and not pinned.get("parent_ref")
+            and not fact.get("display_periods")
             and len(scopes[key]["selected"]) == 1
             and any(
                 len(scopes[prior["scope_ref"]]["selected"]) > 1
@@ -97,8 +102,7 @@ def pin_scopes(memory, selected, question):
         ):
             # A one-cell drill-down must not change the subject of the next reduction.
             continue
-        if key not in current:
-            current[key] = confirmed_refs(memory, refs, question)
+        current[key] = pinned
     return list(current.values())[:8]
 
 

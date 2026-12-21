@@ -52,20 +52,27 @@ def _project(data, ref, question):
     """Apply the original instruction once. Never guess between different origins."""
     base = data["scopes"][ref]
     calendar = data["series"][base["series_ref"]]["calendar"]
-    steps = expected_steps(question)
-    if not steps:
+    plans = [expected_steps(question)]
+    if not plans[0]:
         return base
-    try:
-        chosen, removed, params = select(base, calendar, steps, question)
-    except Gap as original:
+    other = expected_steps(question, origin="selection")
+    if other != plans[0]:
+        plans.append(other)
+    candidates, errors = [], []
+    for plan in plans:
+        try:
+            candidates.append((plan, *select(base, calendar, plan, question)))
+        except Gap as error:
+            errors.append(error)
+    if not candidates:
         # A repeated request can already be satisfied by the parent's selection.
         try:
             select(base, calendar, [], question)
         except Gap:
-            raise original from None
+            raise errors[0] from None
         return base
-    other = expected_steps(question, origin="selection")
-    if other != steps and select(base, calendar, other, question)[0] != chosen:
+    steps, chosen, removed, params = candidates[0]
+    if any(keys != chosen for _, keys, _, _ in candidates[1:]):
         raise Gap("Уточните начало отсчёта — весь календарь или выбранные годы", "ambiguous")
     return {
         "series_ref": base["series_ref"],
@@ -105,23 +112,23 @@ def interrupted(memory, question):
         return memory
     if prior and prior["question"] == question:
         return memory
+    replacement = all_years(question) and bool(active)
     try:
         steps = expected_steps(question)
-        if not steps:
+        if not steps and not replacement:
             return memory
-        # A date interval in a separate query is not an attempted filter edit.
+        # A comparison's endpoints never replace the window of the next reduction.
         params = parameters(question)
         if len(steps) == 1 and (key := steps[0].get("keep", {}).get("periods")):
             if params[key].get("implicit"):
-                if (
-                    active
-                    or prior
-                    or len(question) > 2048
-                    or operations(question) & {"sub", "pct_change"}
-                ):
+                if len(question) > 2048 or operations(question) & {"sub", "pct_change"}:
                     return memory
-                window = {"question": question, "periods": params[key]["value"]}
-                return {**memory, "requested_window": window}
+                if not active:
+                    if prior:
+                        return memory
+                    window = {"question": question, "periods": params[key]["value"]}
+                    return {**memory, "requested_window": window}
+                replacement = True
     except Gap:
         pass  # Preserve an ambiguous selection verbatim for clarification.
     pending = {"question": question[:2048]}
@@ -138,11 +145,20 @@ def interrupted(memory, question):
             source = window or prior
             pending["source_question"] = source.get("source_question", source["question"])
             return updated
-        if len(active) != 1 or len(question) > 2048 or all_years(question):
+        if len(active) != 1 or len(question) > 2048:
             return updated
-        base = prior or active[0]
-        _basis(memory, base["scope_ref"])
-        scope = _project(data, base["scope_ref"], question)
+        base = (prior or active[0])["scope_ref"]
+        _basis(memory, base)
+        if replacement:
+            # The new window can include points outside the last successful filter.
+            # Follow only the recorded lineage on this publication.
+            while parent := data["scopes"][base].get("parent_ref"):
+                _basis(memory, parent)
+                base = parent
+            root = data["scopes"][base]
+            if all_years(question):
+                _full_series(data["series"][root["series_ref"]], root)
+        scope = _project(data, base, question)
         pending.update(_save(updated, scope), selected=scope["selected"])
     except Gap as error:
         pending["reason"] = error.reason
@@ -183,10 +199,12 @@ def _full_series(series, proposed):
     return proposed
 
 
-def _variant(text, previous, label):
+def _variant(text, previous, label, *, from_question=False):
     """Bind an elliptical inclusion/exclusion to the base of the earlier measure."""
-    clauses = list(_MODIFIER.finditer(selection_subject(text)))
-    if not clauses or _DATE.search(text):
+    clauses = [
+        m for m in _MODIFIER.finditer(selection_subject(text)) if not _DATE.match(m.string, m.end())
+    ]
+    if not clauses:
         return False
     if len(clauses) != 1:
         raise Gap("Уточните состав показателя", "ambiguous")
@@ -209,11 +227,15 @@ def _variant(text, previous, label):
         return re.sub(r"\b(?:субсиди(?:й|ями|и)|subsid(?:y|ies))\b", "subsidy", value)
 
     previous = norm(previous)
+    if from_question:
+        # With no published source yet, require an entire title after an
+        # optional display instruction. Extra words may be part of the title.
+        previous = re.sub(r"^(?:покажи(?:те)?|выведи(?:те)?|show|display)\s+", "", previous)
     before = _MODIFIER.search(previous)
     if (
         not base
         or not before
-        or not re.search(r"(?<!\w)" + re.escape(base) + "$", previous[: before.start()].strip())
+        or previous[: before.start()].strip() != base
         or not component
         or term(component) != term(clause)
     ):
@@ -271,7 +293,11 @@ def _target(memory, proposed, question, *, final, turn=None):
     if window and not active:
         # No observation is inherited here. Reuse only explicit user constraints.
         prior = window["question"]
-        related = same and _variant(text, prior, row["label"]) or named_subject(prior, row["label"])
+        related = (
+            same
+            and _variant(text, prior, row["label"], from_question=True)
+            or named_subject(prior, row["label"])
+        )
         if not related and standalone:
             return _full_series(series, proposed)
         if not related or set(proposed["selected"]) != set(window["periods"]):
@@ -294,23 +320,24 @@ def _target(memory, proposed, question, *, final, turn=None):
         and any(data["obs"][ref].get("turn") != turn for ref in _points(data, proposed))
     ):
         raise Gap("Заново прочитайте периоды нового показателя", "ambiguous")
+    if not restore and _PREVIOUS.search(text):
+        return _previous_year(data, data["scopes"][base], proposed)
     if switched and not sheet_change and not same and not restore:
         if not _DATE.search(text) and not expected_steps(text):
             return _full_series(series, proposed)
         return None
     if restore:
+        if all_years(text):
+            # Restoring the entire horizon is stronger than undoing one edit.
+            return _full_series(series, proposed)
         if not pending:
             base = active[0].get("parent_ref")
-            if not base and all_years(text):
-                return _full_series(series, proposed)
             if not base:
                 raise Gap("Для отмены нужен родитель подтверждённой выборки", "ambiguous")
         _basis(memory, base)
         target = data["scopes"][base]
     else:
         # A new window or a point question is not a reduction on the old window.
-        if _PREVIOUS.search(text):
-            return _previous_year(data, data["scopes"][base], proposed)
         endpoints = len(_DATE.findall(text)) == 2 and operations(text) & {"sub", "pct_change"}
         if not same and (all_years(text) or endpoints):
             return None
@@ -341,7 +368,7 @@ def check_continuation(memory, proposed, question):
 
 
 def reconcile_reads(memory, question, task):
-    """A wide exploratory page cannot undo verified exclusions on a subsequent exact read."""
+    """An extra page cannot undo verified exclusions, regardless of read order."""
     reads = task.get("reads", [])
     goals = task.get("parts") or []
     if (
@@ -363,25 +390,37 @@ def reconcile_reads(memory, question, task):
     if not scope or not scope["excluded"]:
         return task
     calendar = data["series"][scope["series_ref"]]["calendar"]
-    last = reads[-1]
-    bound = set(last.get("bound", {}).values())
+    selected = {calendar[k]["ref"] for k in scope["selected"]}
     if (
-        not bound
-        or last.get("unavailable")
-        or bound != {calendar[k]["ref"] for k in scope["selected"]}
+        not selected
+        or None in selected
+        or not any(
+            not read.get("unavailable") and set(read.get("bound", {}).values()) == selected
+            for read in reads
+        )
     ):
         return task
-    # Only waive an earlier obligation with the same bound observation, never an
+    # Only waive an obligation with the same bound observation, never an
     # unread key, another subject or a period supplied by the user's task.
     excluded = {calendar[k]["ref"] for k in scope["excluded"]} - {None}
-    updated = []
+    updated, operands = [], {}
     for read in reads:
         required = [
             key
             for key in read.get("required", read.get("expected", []))
             if read.get("bound", {}).get(key) not in excluded
         ]
-        updated.append({**read, "required": required})
+        coverage = {**read, "required": required}
+        updated.append(coverage)
+        if coverage != read:
+            # A later page updates the operand's read coverage too. Keep it in
+            # sync with the task, without touching the stored source citation.
+            for ref in selected:
+                item = data["obs"].get(ref, {})
+                if item.get("turn") == task["turn"] and item.get("coverage") == read:
+                    operands[ref] = {**item, "coverage": coverage}
+    if operands:
+        memory["data_v2"] = {**data, "obs": {**data["obs"], **operands}}
     return {**task, "reads": updated}
 
 

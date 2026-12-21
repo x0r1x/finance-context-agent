@@ -148,7 +148,7 @@ class TwoMeasures(Annual):
         ]
 
     async def get_observations(self, job, **kwargs):
-        if kwargs["row_key"] == "r":
+        if kwargs["row_key"] != "b":
             return {"observations": self.revenue, "truncated": False}
         return await super().get_observations(job, **kwargs)
 
@@ -446,3 +446,237 @@ async def test_cross_sheet_single_period_requires_a_comparable_axis(wire, q, gra
     assert answer["satisfactory"] == (grain == "year" and years == YEARS[2:3])
     if answer["satisfactory"]:
         assert [(c["sheet"], c["period_id"]) for c in answer["citations"]] == [("Юг", "2025")]
+
+
+@pytest.mark.parametrize("opening", [True, False])
+@pytest.mark.parametrize(
+    "original,wrong,right,question",
+    [
+        ("Оптовая цена без НДС", "Цена с НДС", "Оптовая цена с НДС", "Теперь то же, но с НДС."),
+        (
+            "Adjusted EBITDA without subsidies",
+            "EBITDA with subsidies",
+            "Adjusted EBITDA with subsidies",
+            "Same years, but with subsidies.",
+        ),
+    ],
+)
+async def test_qualifier_requires_the_whole_base_label(opening, original, wrong, right, question):
+    wire = "native"
+    parser = TwoMeasures(label=wrong)
+    parser.rows[0]["label"] = original
+    parser.rows[1]["label"] = wrong
+    for obs in parser.obs:
+        obs["label"] = original
+    parser.rows.append({**parser.rows[1], "row_key": "third", "label": right})
+    parser.revenue.extend(
+        [
+            {
+                **obs,
+                "label": right,
+                "row_key": "third",
+                "source": {**obs["source"], "cell": obs["source"]["cell"].replace("15", "42")},
+            }
+            for obs in parser.revenue
+        ]
+    )
+
+    done = finish(wire, [])
+    model = Gateway([*([reread(wire, YEARS, original)[0]] if opening else []), done])
+    app = application(parser, model, MemorySaver(), wire)
+    request = f"Покажи {original} за 2023–2027 годы."
+    assert (await send(app, request, "open"))["satisfactory"] == opening
+    for label in (wrong, right):
+        model.replies[:] = [reread(wire, YEARS, label)[0], done, done, done]
+        answer = await send(app, question, "right" if label == right else "wrong")
+        assert answer["satisfactory"] == (label == right), answer
+        if label == right:
+            assert {c["label"] for c in answer["citations"]} == {right}
+        else:
+            assert not answer["citations"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_same_named_year_does_not_cancel_a_change_of_component(wire):
+    other = "EBITDA с субсидиями"
+    parser = TwoMeasures(label=other)
+    parser.rows[1]["label"] = other
+    done = finish(wire, [])
+    model = Gateway([reread(wire, YEARS[2:3])[0], done])
+    app = application(parser, model, MemorySaver(), wire)
+    assert (await send(app, f"{LABEL} за 2025 год.", "open"))["satisfactory"]
+    for label in (LABEL, other):
+        model.replies[:] = [reread(wire, YEARS[2:3], label)[0], done, done, done]
+        answer = await send(
+            app, "А на тот же 2025 год, но с субсидиями?", "same" if label == LABEL else "other"
+        )
+        assert answer["satisfactory"] == (label == other)
+        if label == other:
+            assert [(c["label"], c["period_id"]) for c in answer["citations"]] == [(other, "2025")]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "q,expected",
+    [
+        ("А максимум за 2024–2025 годы?", YEARS[1:3]),
+        ("And the maximum for all years?", YEARS),
+        ("Оставь 2026–2027. Максимум?", YEARS[3:]),
+    ],
+)
+async def test_failed_change_of_window_supersedes_previous_exclusions(wire, q, expected):
+    done = finish(wire, [])
+    model = Gateway([*read(wire), done, reduce(wire, "min", exclude=True), done, done])
+    app = application(Annual(reverse=True), model, MemorySaver(), wire)
+    await send(app, OPEN, "open")
+    assert (await send(app, LOW, "edit"))["satisfactory"]
+    assert not (await send(app, q, "failed"))["satisfactory"]
+    follow = "А минимум на тех же годах?"
+    model.replies[:] = [reduce(wire, "min"), done]
+    refused = await send(app, follow, "old")
+    assert not refused["satisfactory"] and not refused["citations"]
+    model.replies[:] = [*reread(wire, expected, op="min"), done]
+    answer = await send(app, follow, "new")
+    assert answer["satisfactory"] and {c["period_id"] for c in answer["citations"]} == set(expected)
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_previous_year_changes_alongside_the_subject(wire):
+    done = finish(wire, [])
+    model = Gateway([reread(wire, YEARS[2:3])[0], done])
+    app = application(TwoMeasures(), model, MemorySaver(), wire)
+    assert (await send(app, f"{LABEL} за 2025.", "open"))["satisfactory"]
+    for index, years in enumerate([YEARS, YEARS[2:3], YEARS[1:2]]):
+        model.replies[:] = [reread(wire, years, "Выручка")[0], done, done, done]
+        answer = await send(app, "А выручка годом раньше?", f"new-{index}")
+        assert answer["satisfactory"] == (years == YEARS[1:2])
+        if answer["satisfactory"]:
+            assert [(c["label"], c["period_id"]) for c in answer["citations"]] == [
+                ("Выручка", "2024")
+            ]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("selected", [AFTER, AFTER[:2], YEARS])
+async def test_exact_read_can_precede_exploration(wire, failed, selected):
+    done = finish(wire, [])
+    model = Gateway(
+        [*read(wire), done, *([] if failed else [reduce(wire, "min", exclude=True)]), done]
+    )
+    app = application(Annual(), model, MemorySaver(), wire)
+    await send(app, OPEN, "open")
+    assert (await send(app, LOW, "edit"))["satisfactory"] != failed
+    stored = {}
+
+    def explore(messages):
+        stored.update(previous(messages)["data"]["rows"][0]["refs"])
+        args = {"rows": [{"sheet": "Баланс", "label": LABEL}], "periods": YEARS[::-1]}
+        return action(wire, "read_table", args, "wide")
+
+    def calculate(_):
+        args = {"scope": stored["scope_ref"], "expr": {"max": stored["series_ref"]}}
+        return action(wire, "compute", args, "calc")
+
+    model.replies[:] = [reread(wire, selected)[0], explore, calculate, done]
+    result = await send(app, HIGH, "maximum")
+    assert result["satisfactory"] == (selected == AFTER), result
+    if selected == AFTER:
+        assert {c["period_id"] for c in result["citations"]} == set(AFTER)
+    else:
+        assert not result["citations"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Оставь прогноз и убери первый год. Где минимум?",
+        "Keep forecast and exclude the first year. Where is the minimum?",
+    ],
+)
+@pytest.mark.parametrize("origin", ["calendar", "selection"])
+async def test_both_origins_for_ordinal_after_phase(wire, question, origin):
+    def proposal(messages):
+        current = focus(messages)
+        [ref] = current["scopes"]
+        [count] = current["parameters"]
+        args = {
+            "scope": ref["scope_ref"],
+            "expr": {"min": ref["series_ref"]},
+            "select": [
+                {"keep": {"phase": "forecast"}},
+                {"exclude": {"first": count, "from": origin, "by": "year"}},
+            ],
+        }
+        return action(wire, "compute", args, "calculate")
+
+    done = finish(wire, [])
+    model = Gateway([*read(wire), done, proposal, done])
+    app = application(Annual(reverse=True), model, MemorySaver(), wire)
+    assert (await send(app, OPEN, "open"))["satisfactory"]
+    result = await send(app, question, "edit")
+    assert result["satisfactory"] == (origin == "selection"), result
+    if origin == "selection":
+        assert {c["period_id"] for c in result["citations"]} == set(YEARS[2:])
+        assert "65 млн" in result["choices"][0]["message"]["content"]
+    else:
+        assert not result["citations"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_both_origins_with_distinct_valid_selections_require_clarification(wire):
+    done = finish(wire, [])
+    model = Gateway(
+        [
+            *read(wire),
+            done,
+            reduce(wire, "min", exclude=True),
+            done,
+            reduce(wire, "min", exclude=True),
+            done,
+        ]
+    )
+    app = application(Annual(), model, MemorySaver(), wire)
+    await send(app, OPEN, "open")
+    assert (await send(app, LOW, "first"))["satisfactory"]
+    result = await send(app, "Убери первый прогнозный год. Где минимум?", "next")
+    assert not result["satisfactory"] and not result["citations"]
+    assert "начало отсчёта" in result["choices"][0]["message"]["content"]
+
+
+@pytest.mark.parametrize(
+    "wire,question",
+    [
+        ("native", "Оставь только первый прогнозный год."),
+        ("json", "Keep only the first forecast year."),
+    ],
+)
+async def test_single_selected_point_is_not_an_incidental_drill_down(wire, question):
+    done = finish(wire, [])
+    model = Gateway(
+        [*read(wire), done, reread(wire, YEARS[1:2])[0], done, reduce(wire, "max"), done]
+    )
+    app = application(Annual(reverse=True), model, MemorySaver(), wire)
+    assert (await send(app, OPEN, "open"))["satisfactory"]
+    assert (await send(app, question, "select"))["satisfactory"]
+    answer = await send(app, "А максимум?", "max")
+    assert answer["satisfactory"] and [c["period_id"] for c in answer["citations"]] == ["2024"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("years", [YEARS, AFTER])
+async def test_restore_all_after_another_interrupted_change(wire, years):
+    done = finish(wire, [])
+    model = Gateway([*read(wire), done, reduce(wire, "min", exclude=True), done, done])
+    app = application(Annual(), model, MemorySaver(), wire)
+    await send(app, OPEN, "open")
+    assert (await send(app, LOW, "filter"))["satisfactory"]
+    assert not (await send(app, "Убери последний год.", "interrupted"))["satisfactory"]
+    model.replies.extend([*reread(wire, years, op="min"), done, done, done])
+    answer = await send(app, UNDO, "restore")
+    assert answer["satisfactory"] == (years == YEARS)
+    if years == YEARS:
+        assert {c["period_id"] for c in answer["citations"]} == set(YEARS)
+    else:
+        assert not answer["citations"]
