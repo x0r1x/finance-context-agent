@@ -197,6 +197,16 @@ def names_sheet(question, sheet):
     )
 
 
+def implicit_sheet(question, sheets):
+    """A relative sheet request cannot silently reuse the previous source."""
+    text = norm(question)
+    if not re.search(r"\b(?:лист(?:а|е|у|ы|ах|ов)?|вкладк[а-я]*|(?:work)?sheets?|tabs?)\b", text):
+        return True
+    if any(names_sheet(question, s) for s in sheets if isinstance(s, str) and s):
+        return False
+    raise Gap("Уточните название листа для продолжения", "ambiguous")
+
+
 def without_titles(question: str) -> str:
     """Remove sheet references before looking for amounts, dates or restrictions."""
     return _SHEET.sub(" ", _PAIR.sub(" ", norm(question)))

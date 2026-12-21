@@ -83,6 +83,31 @@ async def test_dependent_lookup_with_competing_report(wire, q, label, sheet, cel
     assert {c["cell"]: c["value"] for c in answer["citations"]} == cells
 
 
+@pytest.mark.parametrize(
+    "q,rows",
+    [
+        ("Покажи выручку на листах «Восток» и «Запад» за те же годы.", [EAST, WEST]),
+        ('Show revenue on sheets "Восток" and "Запад" for the same years.', [WEST, EAST]),
+    ],
+)
+async def test_explicit_pair_supersedes_single_inherited_sheet(q, rows):
+    wire = "native"
+    done = finish(wire, [])
+    both = dict(rows=rows, periods=WINDOW, task=[dict(quote=q, label="Выручка")])
+    actions = [
+        action(wire, "read_table", table(OPEN, WEST), "first"),
+        done,
+        action(wire, "read_table", both, "pair"),
+        done,
+        done,
+    ]
+    app = application(Regions(), Gateway(actions), MemorySaver(), wire)
+    assert (await send(app, OPEN, "open"))["satisfactory"]
+    answer = await send(app, q, "pair")
+    assert answer["satisfactory"], answer
+    assert {c["cell"] for c in answer["citations"]} == {"C18", "D18", "L18", "K18"}
+
+
 async def confirmed(q):
     ctx = context(Reports(), OPEN)
     ctx.task = dict(turn="first", question=OPEN)
@@ -102,6 +127,9 @@ async def confirmed(q):
         (NEXT, "Запад", "pending", False),
         (NEXT, "Запад", "two", False),
         (NEXT, "Запад", "duplicate", False),
+        ("Покажи валовую прибыль за те же годы на другом листе.", "Запад", None, False),
+        ("Покажи валовую прибыль за те же годы на соседней вкладке.", "Запад", None, False),
+        ("Show gross profit for the same years on a different worksheet.", "Запад", None, False),
         ("Валовая прибыль за 2042–2043 годы.", "Запад", None, False),
         ("Валовая прибыль за те же годы, не с листа «Запад».", "Запад", None, False),
         ("Валовая прибыль за те же годы с листа «Восток».", "Восток", None, True),
@@ -136,6 +164,27 @@ async def test_row_handle_from_another_report_cannot_redirect_read():
     args = dict(row_ref=row["ref"], periods=WINDOW)
     rejected = await execute_data("read_series", args, ctx, scoped=True)
     assert not rejected["facts"]
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "А минимум за те же годы на другом листе?",
+        "А минимум на другой вкладке?",
+        "Minimum for the same years on a different worksheet?",
+        "Show the minimum for the same years, but not on this sheet.",
+    ],
+)
+async def test_relative_sheet_cannot_reuse_a_saved_handle_or_compute(q):
+    ctx = await confirmed(q)
+    [refs] = ctx.state["scope_focus"]
+    [row_ref] = ctx.state["data_v2"]["rows"]
+    for tool, args in [
+        ("read_series", dict(row_ref=row_ref, periods=WINDOW)),
+        ("compute", dict(scope=refs["scope_ref"], expr={"min": refs["series_ref"]})),
+    ]:
+        result = await execute_data(tool, args, ctx, scoped=True)
+        assert result["status"] == "ambiguous" and not result["facts"]
 
 
 @pytest.mark.parametrize("wire", ["json", "native"])

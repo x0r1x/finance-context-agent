@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
-from itertools import islice
+from itertools import chain, islice
 from typing import Any
 
 from pydantic import ValidationError
@@ -36,6 +36,7 @@ from .data_contract import (
 )
 from .period_scope import matches_period, quarter_keys, split_restrictions, verified_bases
 from .question_scope import (
+    implicit_sheet,
     names_sheet,
     qualifier_conflict,
     requested_money_display,
@@ -178,7 +179,18 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
             catalog = await turn_rows(ctx, ident)
         else:
             catalog = None
-        if scoped and catalog and not task.get("parent") and len(task.get("parts") or []) <= 1:
+        if (
+            scoped
+            and state.get("scope_focus")
+            and not task.get("parent")
+            and isinstance(model, (Find, Read, ReadTable, ScopedCompute))
+            and implicit_sheet(
+                question,
+                chain(summary.get("sheets") or (), (r.get("sheet") for r in catalog or ())),
+            )
+            and catalog
+            and len(task.get("parts") or []) <= 1
+        ):
             # Local to this tool call. Never treat a planner's hint as a sheet
             # choice or append the previous sheet name to the analyst's quote.
             source = inherited_window_source(state, question)

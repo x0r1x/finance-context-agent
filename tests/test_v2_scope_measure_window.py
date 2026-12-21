@@ -286,6 +286,9 @@ async def test_result_description_does_not_authorize_using_the_wrong_row_or_wind
     [
         "Не возвращай горизонт целиком. Пересчитай минимум.",
         "Не восстанавливай полный горизонт. Где минимум?",
+        "Не надо сейчас возвращать весь горизонт. Где минимум?",
+        "Возвращать горизонт целиком не нужно. Где минимум?",
+        "Never restore the entire horizon. Minimum?",
         "Do not restore the entire horizon. Minimum?",
     ],
 )

@@ -28,10 +28,17 @@ _PREVIOUS = re.compile(
 
 
 def _restore(text):
-    match = RESTORE_WINDOW.search(text)
-    if match and re.search(r"\b(?:не|not|don't)\s+$", text[: match.start()]):
-        raise Gap("Уточните, нужно ли отменить отбор", "ambiguous")
-    return bool(match)
+    requested = False
+    for clause in re.split(r"[.!?;]", text):
+        if not (change := RESTORE_WINDOW.search(clause)):
+            continue
+        # Negation may govern the verb through a modal, or follow it in Russian.
+        if re.search(r"\b(?:не|not|don['’]t|never)\b", clause) or re.search(
+            r"\b(?:без|without)\s+$", clause[: change.start()]
+        ):
+            raise Gap("Уточните, нужно ли отменить отбор", "ambiguous")
+        requested = True
+    return requested
 
 
 def _basis(memory, ref, *, restore=False):
