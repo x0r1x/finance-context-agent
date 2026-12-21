@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import re
 
-from finance_context_agent.v2.clarification_reply import open_prompt
+from finance_context_agent.v2.clarification_reply import open_prompt, ordinal_number
 from finance_context_agent.v2.focus import previous_focus, source_scope
 from finance_context_agent.v2.tools.data_contract import Gap, norm
 from finance_context_agent.v2.tools.period_scope import matches_period, verified_bases
 from finance_context_agent.v2.tools.period_scope import requested_basis as _requested_basis
-from finance_context_agent.v2.tools.question_scope import scoped_text, without_titles
+from finance_context_agent.v2.tools.question_scope import (
+    _TITLE,
+    scoped_text,
+    without_titles,
+)
 from finance_context_agent.v2.tools.scope_request import operations
 
 _QUESTIONS = {
@@ -120,6 +124,25 @@ _PERIOD_ONLY = re.compile(
 _QUOTED = re.compile(r'«([^«»]{1,180})»|"([^"]{1,180})"')
 _PERIOD_KEY = re.compile(r"((?:19|20)\d{2})(?:Q([1-4]))?", re.I)
 _EXPLICIT_SCOPE = re.compile(r"\b(?:лист\w*|раздел\w*|книг\w*|вкладк\w*)\b|!", re.I)
+
+
+def orphaned_choice(question, options):
+    """A choice by itself cannot start a task after the question was cancelled."""
+    text = norm(question).strip(" .!?")
+    titles = {norm(title).strip(" .!?") for title in options}
+    if text in titles or _PERIOD_ONLY.fullmatch(text):
+        return True
+    text = re.sub(r"^(?:пожалуйста|please)[, ]+|[, ]+(?:пожалуйста|please)$", "", text)
+    text = re.sub(
+        r"^(?:(?:выбираю|давай(?:те)?|choose|use) )?(?:the )?"
+        r"(?:(?:на )?листе? |строк[уа] |вариант |sheet |row |option )?",
+        "",
+        text,
+    )
+    if literal := re.fullmatch(_TITLE, text):
+        return literal[1] in titles
+    ordinal = re.sub(r" (?:лист|строк[ау]|вариант|one|sheet|row|option)$", "", text)
+    return text in titles or ordinal_number(ordinal) is not None
 
 
 def last_direct_cell(s, mem, job):
