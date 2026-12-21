@@ -5,7 +5,7 @@ import re
 from datetime import date
 
 from .data_contract import Gap, make_ref, norm
-from .period_scope import canonical_dates, verified_bases
+from .period_scope import canonical_dates, matches_period, verified_bases
 from .question_scope import _PERIOD, display_precision, without_titles
 from .scope_request import NEGATION, annual_series, horizon_phase, operations, requests_horizon
 
@@ -479,11 +479,21 @@ def _ordered_conditions(text, *, include_points=False):
     return result
 
 
-def _conditions(question):
-    return [
-        (make_ref("p", "", "", p) if "quote" in p else None, p)
-        for _, p in _ordered_conditions(without_titles(question))
-    ]
+def _ref(p):
+    return make_ref("p", "", "", p) if "quote" in p else None
+
+
+def condition_parameters(conditions):
+    """Use the same handles for a checked condition and its public hint."""
+    return {ref: p for p in conditions if (ref := _ref(p))}
+
+
+def _conditions(question, requirement=None):
+    if requirement is not None:
+        if "selection" in requirement.get("unresolved", ()):
+            raise Gap("unresolved_selection", "ambiguous")
+        return [(_ref(p), p) for p in requirement["conditions"]]
+    return [(_ref(p), p) for _, p in _ordered_conditions(without_titles(question))]
 
 
 _LEAVE = re.compile(r"\bleave\s+(?P<out>out\s+)?(?:(?:only|the)\s+)?$")
@@ -561,11 +571,12 @@ def parameters(question: str) -> dict:
         return {}
 
 
-def expected_steps(question, *, origin="calendar"):
+def expected_steps(question, *, origin="calendar", requirement=None):
     """Replay an instruction on a known parent, without accepting planner defaults."""
-    check_selection_intent(question)
+    if requirement is None:
+        check_selection_intent(question)
     steps = []
-    for ref, p in _conditions(question):
+    for ref, p in _conditions(question, requirement):
         if not ref:
             rule = {"phase": p["phase"]}
         elif p["unit"] == "periods":
@@ -678,9 +689,10 @@ def _match(rule, action, keys, calendar, params, index):
     return _group_keys(pool, calendar, p), p
 
 
-def select(parent, calendar, steps, question, *, binary=False):
-    check_selection_intent(question, binary=binary)
-    conditions = _conditions(question)
+def select(parent, calendar, steps, question, *, binary=False, requirement=None):
+    if requirement is None:
+        check_selection_intent(question, binary=binary)
+    conditions = _conditions(question, requirement)
     params = dict(conditions)
     keys = parent["selected"]
     removed = dict(parent["excluded"])
@@ -723,6 +735,14 @@ def select(parent, calendar, steps, question, *, binary=False):
                 removed[key] = {"action": action, "rule": rule}
         keys = [k for k in keys if k not in removed]
     if reasons != required:
+        if requirement and any(
+            matches_period(period, {"period_id": key, "timeline": calendar[key]})
+            for p in required
+            if p["action"] == "exclude" and p.get("unit") == "periods"
+            for period in p["value"]
+            for key in keys
+        ):
+            raise Gap("excluded_period_used")
         # A read may itself already be exactly the requested time window.
         if len(required) != 1 or reasons or required[0]["action"] != "keep":
             raise Gap("Не выполнены условия отбора в порядке вопроса")
@@ -735,6 +755,14 @@ def select(parent, calendar, steps, question, *, binary=False):
             matches = set(keys) == _group_keys(list(calendar), calendar, p)
         if not matches:
             raise Gap("Отбор по вопросу не выполнен")
+    # A ban is effective even on an old scope which contains the prohibited
+    # observation. Unlike a planner selection, it never needs a step or hint.
+    if requirement and (banned := requirement.get("forbidden_inputs")):
+        for key in keys:
+            source = {"period_id": key, "timeline": calendar[key]}
+            if any(matches_period(p, source) for p in banned):
+                removed[key] = {"action": "forbid", "rule": {"periods": banned}}
+        keys = [k for k in keys if k not in removed]
     if not keys:
         raise Gap("В выборке не осталось периодов", "missing")
     applied = []

@@ -8,12 +8,16 @@ from .arithmetic import extreme, relative_change, subtract
 from .compute import _kind
 from .coverage import missing_keys, obligations, source_ref, unbound_exclusion
 from .data_contract import Gap, ScopedCompute, make_ref, norm, reply, show, source_label
+from .period_scope import matches_period
 from .question_scope import format_money
 from .scope_calendar import (
+    OPERAND_ROLES,
+    bind_calendar,
     calendar_selection,
     check_horizon_axis,
     check_saved_selection,
     horizon_keys,
+    needs_calendar,
     store_record,
 )
 from .scope_calendar import save_scope as save_scope
@@ -28,6 +32,7 @@ from .scope_request import (
 )
 from .scope_select import (
     annual_key,
+    condition_parameters,
     interval,
     parameters,
     requested_year_count,
@@ -38,7 +43,6 @@ from .selection import matches_subject
 
 _PRECISION = 320
 _LABEL = {"min": "Минимум", "max": "Максимум", "sub": "Разность", "pct_change": "Изменение"}
-_ROLES = {"sub": ["minuend", "subtrahend"], "pct_change": ["current", "base"]}
 
 
 def _resolve(st, ref, job, snap):
@@ -61,6 +65,9 @@ def _resolve(st, ref, job, snap):
                 c.get("job_id") != job
                 or c.get("snapshot") != snap
                 or (c["timeline"].get("axis_id") != series["axis_id"])
+                or not matches_period(key, c)
+                or any(c.get(k) != series["coverage"][k] for k in ("row_key", "sheet"))
+                or series["coverage"]["bound"].get(key) != point_ref
             ):
                 raise Gap("Источник не принадлежит области", "unavailable")
     return parent, series
@@ -86,7 +93,7 @@ def _align(citations, calendar, keys):
             raise Gap("Не доказаны непересекающиеся интервалы ряда")
 
 
-def _evaluate(op, values, dimension, question, citations):
+def _evaluate(op, values, dimension, question, citations, requirement=None):
     if op in {"min", "max"}:
         result, hits = extreme(values, op)
     else:
@@ -107,7 +114,8 @@ def _evaluate(op, values, dimension, question, citations):
     if dimension[0] == "money":
         factors = {c["scale_factor"] for c in citations}
         factor = factors.pop() if len(factors) == 1 else 1
-        display = format_money(question, result, dimension, source_factor=factor)
+        options = {"requirement": requirement} if requirement and "money" in requirement else {}
+        display = format_money(question, result, dimension, source_factor=factor, **options)
     if display is False:
         raise Gap("Не подтверждены единицы вывода")
     return show(result), dimension[1], display or f"{show(result)} {dimension[1]}", hits
@@ -115,7 +123,10 @@ def _evaluate(op, values, dimension, question, citations):
 
 def _task_fragment(task, question, series, op):
     goals = task.get("parts") or []
+    reqs = task.get("requirements")
     if len(goals) < 2:
+        if reqs:
+            return 1, reqs[0]["quote"]
         if goals and task.get("parent"):
             question = goals[0]["quote"] + " " + question
         return 1, question
@@ -125,8 +136,12 @@ def _task_fragment(task, question, series, op):
         for i, goal in enumerate(goals, 1)
         if matches_subject(goal, coverage, scoped=True)
     }
-    requested = {i for i, g in enumerate(goals, 1) if op in operations(g["quote"])}
-    if requested or operations(question):
+    requested = {
+        i
+        for i, g in enumerate(goals, 1)
+        if op in (reqs[i - 1]["operations"] if reqs else operations(g["quote"]))
+    }
+    if reqs or requested or operations(question):
         candidates = {i: q for i, q in candidates.items() if i in requested}
     # A part number from an earlier turn is not evidence for this assignment.
     origin = coverage["part"]
@@ -135,6 +150,15 @@ def _task_fragment(task, question, series, op):
     if len(candidates) != 1:
         raise Gap("Нужно однозначно подтвердить часть поручения", "ambiguous")
     return candidates.popitem()
+
+
+def _operands(req, citations):
+    expected = req["operands"]
+    if len(expected) != 2:
+        raise Gap("Уточните периоды и порядок входов", "ambiguous")
+    if not all(matches_period(k, c) for k, c in zip(expected, citations, strict=True)):
+        raise Gap("Порядок входов не соответствует указанным периодам")
+    return expected
 
 
 def calculate_scoped(
@@ -159,12 +183,30 @@ def calculate_scoped(
     calendar = series["calendar"]
     part, fragment = _task_fragment(task, question, series, op)
     check_compute(task, model, part, op)
-    requested = operations(fragment)
+    reqs = task.get("requirements")
+    req = reqs[part - 1] if reqs else None
+    requested = req["operations"] if req else operations(fragment)
     if requested and op not in requested:
         raise Gap("Операция не соответствует вопросу")
-    full_axis = (
-        all_years(fragment) or requested_year_count(fragment) is not None
-    ) and op not in _ROLES
+    binary = op in OPERAND_ROLES
+    if req:
+        current = series.get("binding")
+        # A fresh read on the same confirmed years can switch row, hence
+        # its observation handles need not coincide with the old ones.
+        if not current or current["revision"] != req["revision"]:
+            current = None
+        elif current.get("error"):
+            raise Gap(*current["error"])
+        full_axis = not binary and (
+            req.get("all_years", req["horizon"])
+            or req["year_count"] is not None
+            or initial
+            and (current["full_axis"] if current else needs_calendar(req, independent=True))
+        )
+    else:
+        full_axis = not binary and (
+            all_years(fragment) or requested_year_count(fragment) is not None
+        )
     if full_axis and not series.get("published"):
         raise Gap("Не подтверждён полный календарь выбранного ряда", "ambiguous")
     if full_axis and axes is not None:
@@ -176,15 +218,23 @@ def calculate_scoped(
         ]
         if len(rows) != 1:
             raise Gap("Не подтверждена строка выбранного ряда", "ambiguous")
-        check_horizon_axis(rows[0], axes, series["axis_id"], fragment)
-    target = horizon_keys(series["published"], calendar, fragment) if full_axis else []
+        check_horizon_axis(rows[0], axes, series["axis_id"], fragment, requirement=req)
+    target = (
+        horizon_keys(series["published"], calendar, fragment, requirement=req) if full_axis else []
+    )
     steps = proposal["select"]
-    phase = horizon_phase(fragment)
+    phase = req.get("phase") if req else horizon_phase(fragment)
     if full_axis and phase and not steps and set(parent["selected"]) > set(target):
         steps = [{"keep": {"phase": phase}}]
-    chosen, removed, params = select(parent, calendar, steps, fragment, binary=op in _ROLES)
-    if op not in _ROLES and (initial or full_axis):
-        expected, required_keys = calendar_selection(series, fragment)
+    chosen, removed, params = select(
+        parent, calendar, steps, fragment, binary=binary, requirement=req
+    )
+    if not binary and (initial or full_axis):
+        if req:
+            binding = current or bind_calendar(series, req, full_axis=full_axis)
+            expected, required_keys = binding["steps"], binding["required"]
+        else:
+            expected, required_keys = calendar_selection(series, fragment)
         if required_keys is not None:
             if set(chosen) - set(required_keys):
                 raise Gap(
@@ -199,7 +249,8 @@ def calculate_scoped(
             full_axis, target = True, required_keys
     scope = parent
     scope_ref = model.scope
-    if steps:
+    changed = steps or removed != parent["excluded"]
+    if changed:
         scope = {
             "series_ref": parent["series_ref"],
             "parent_ref": model.scope,
@@ -218,18 +269,22 @@ def calculate_scoped(
     else:
         if len(set(arg)) != 2 or not set(arg) <= known.keys():
             raise Gap("Нужны две разные точки выбранного ряда")
-        refs, roles = arg, _ROLES[op]
+        refs, roles = arg, OPERAND_ROLES[op]
     if not refs:
         raise Gap("Нет чисел среди выбранных периодов", "missing")
     check_inputs(task, question, refs, st, catalog, sheets, False, scoped=True)
     operands = [st["obs"][r] for r in refs]
     citations = [o["citation"] for o in operands]
-    if task.get("requirements"):
-        check_evidence(task["requirements"][part - 1], citations)
-    check_measure(selection_subject(fragment), citations[0]["label"], catalog)
-    if annual_values(fragment) and any(not annual_key(known[r], calendar[known[r]]) for r in refs):
+    if req:
+        check_evidence(req, citations)
+    subject = req.get("subject", fragment) if req else selection_subject(fragment)
+    check_measure(subject, citations[0]["label"], catalog)
+    annual = req.get("annual_values") if req else annual_values(fragment)
+    if annual and any(not annual_key(known[r], calendar[known[r]]) for r in refs):
         raise Gap("Не подтверждена годовая частота выбранного ряда", "ambiguous")
-    pair = ordered_roles(fragment, op, citations) if op in _ROLES else []
+    pair = []
+    if binary:
+        pair = _operands(req, citations) if req else ordered_roles(fragment, op, citations)
     _align(citations, calendar, [k for k in chosen if calendar[k]["ref"] in refs])
     parts = [part]
     if any(part not in o["parts"] for o in operands):
@@ -252,7 +307,10 @@ def calculate_scoped(
             calendar[k]["ref"] or unbound_exclusion(series["coverage"], k) for k in unused
         )
     else:
-        for required in obligations(task, parts, operands, citations):
+        # An earlier read remains evidence. A legacy task's text fallback
+        # cannot reinterpret the calendar of an accepted part.
+        reads = {**task, "parts": []} if req else task
+        for required in obligations(reads, parts, operands, citations):
             for key in missing_keys(required, citations, excluded):
                 unknown.setdefault(key, "Нет входа для обязательного периода")
     with localcontext(Context(prec=_PRECISION)):
@@ -261,7 +319,7 @@ def calculate_scoped(
         if any(d != dimension for d, _ in pairs):
             raise Gap("Несовместимые единицы или валюты")
         amount, unit, display, hits = _evaluate(
-            op, [v for _, v in pairs], dimension, fragment, citations
+            op, [v for _, v in pairs], dimension, fragment, citations, req
         )
     inputs = [
         {
@@ -311,13 +369,24 @@ def calculate_scoped(
         "fragment": fragment,
     }
     result_ref = make_ref("calc", job, snap, record)
+    if req:
+        requirement = {**requirement, "revision": req["revision"]}
+        record["binding"] = {
+            "revision": req["revision"],
+            "conditions": req["conditions"],
+            "forbidden_inputs": req.get("forbidden_inputs", []),
+            "binary": binary,
+        }
+        if changed:
+            scope["binding"] = record["binding"]
     refs_out = {
         "scope_ref": scope_ref,
         "series_ref": parent["series_ref"],
         "parent_ref": scope["parent_ref"],
         "result_ref": result_ref,
     }
-    data = {**result, "refs": refs_out, "parameters": parameters(question), "inputs": inputs}
+    hints = condition_parameters(req["conditions"]) if req else parameters(question)
+    data = {**result, "refs": refs_out, "parameters": hints, "inputs": inputs}
     label = source_label(citations[0])
     prefix = f" среди {len(used)} известных из {len(used) + len(unknown)}" if unknown else ""
     where = ", ".join(f"{used[i]} ({inputs[i]['sheet']}!{inputs[i]['cell']})" for i in hits)
@@ -351,7 +420,7 @@ def calculate_scoped(
     if (
         hits
         and part < len(goals)
-        and requests_matches(goals[part]["quote"])
+        and (reqs[part].get("matches") if reqs else requests_matches(goals[part]["quote"]))
         and all(part + 1 in o["parts"] for o in operands)
         and set(goals[part].get("periods", [])) <= set(used)
     ):
