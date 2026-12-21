@@ -5,7 +5,12 @@ import re
 from .tools.coverage import source_ref
 from .tools.data_contract import Gap, make_ref, norm
 from .tools.question_scope import _MODIFIER, display_precision, names_sheet, without_titles
-from .tools.scope_calendar import check_saved_selection, selection_requirement, store_record
+from .tools.scope_calendar import (
+    OPERAND_ROLES,
+    check_saved_selection,
+    selection_requirement,
+    store_record,
+)
 from .tools.scope_request import (
     RESTORE_WINDOW,
     SAME_WINDOW,
@@ -85,6 +90,61 @@ def _basis(memory, ref, *, restore=False):
             if any("from" in rule for step in steps for rule in step.values()):
                 select(scope, series["calendar"], [], fragment)
     return series["coverage"]
+
+
+def confirmed_result(memory):
+    """Read the last accepted calculation only through its displayed, versioned proof."""
+    active = memory.get("scope_focus", [])
+    if len(active) != 1 or memory.get("pending_selection") or memory.get("requested_window"):
+        raise Gap("Уточните исходную выборку", "ambiguous")
+    proofs = active[0].get("results", [])
+    if len(proofs) != 1:
+        raise Gap("Уточните исходный расчёт", "ambiguous")
+    [proof] = proofs
+    data = memory["data_v2"]
+    ref, result = proof["scope_ref"], proof["result_ref"]
+    record = data.get("results", {}).get(result, {})
+    operation = proof["operation"]
+    if (
+        not proof.get("revision")
+        or proof["revision"] != record.get("binding", {}).get("revision")
+        or record.get("snapshot") != memory.get("fcb_etag")
+        or record.get("status") != "ok"
+        or record.get("result", {}).get("operation") != operation
+        or record.get("scope_ref") != ref
+        or ref not in data.get("scopes", {})
+    ):
+        raise Gap("Нет подтверждённой версии расчёта", "unavailable")
+    _basis(memory, ref)
+    if operation == "sub":
+        inputs = proof.get("inputs", [])
+        refs = [i.get("ref") for i in inputs]
+        scope = data["scopes"][ref]
+        series = data["series"][scope["series_ref"]]
+        if (
+            [i.get("role") for i in inputs] != OPERAND_ROLES[operation]
+            or len(set(refs)) != 2
+            or record.get("proposal", {}).get("expr", {}).get("sub") != refs
+            or inputs
+            != [
+                {k: i.get(k) for k in ("role", "ref", "period_id")}
+                for i in record.get("inputs", [])
+            ]
+        ):
+            raise Gap("Не подтверждены обе роли разности", "ambiguous")
+        for item in inputs:
+            key, source = item["period_id"], item["ref"]
+            obs = data["obs"].get(source)
+            if (
+                key not in scope["selected"]
+                or series["calendar"][key].get("ref") != source
+                or series["coverage"]["bound"].get(key) != source
+                or not obs
+                or not obs.get("usable")
+                or source_ref(obs["citation"]) != source
+            ):
+                raise Gap("Не подтверждён источник разности", "unavailable")
+    return proof
 
 
 def _project(data, ref, question, requirement=None):
@@ -267,7 +327,7 @@ def inherited_window_source(memory, question, requirement=None):
         if _restore(text):
             if not (requirement["all_years"] if requirement else all_years(question)):
                 return None
-        elif not SAME_WINDOW.search(text) or (
+        elif not (SAME_WINDOW.search(text) or requirement and requirement.get("window_change")) or (
             requirement["date_count"] if requirement else _DATE.search(text)
         ):
             return None
@@ -393,7 +453,8 @@ def _previous_year(data, base, proposed):
 def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     """Return the selection a dependent answer must use, independent of read handles."""
     text = without_titles(question)
-    same = _SAME.search(text)
+    change = (requirement or {}).get("window_change")
+    same = _SAME.search(text) or change
     restore = _restore(text)
     active = memory.get("scope_focus", [])
     pending = memory.get("pending_selection")
@@ -437,7 +498,15 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
             return None
         raise Gap("Уточните исходный ряд и годы отбора", "ambiguous")
     base = active[0]["scope_ref"]
+    if change and requirement["edit"]["scope_ref"] != base:
+        raise Gap("Изменилась исходная выборка", "unavailable")
     original = _basis(memory, base, restore=restore)
+    if requirement and requirement.get("swap"):
+        # A difference may have been calculated on two known endpoints of
+        # a wider, incomplete calendar. Preserve exactly those two sources.
+        if proposed != data["scopes"].get(requirement["base_scope"]):
+            raise Gap("Для обмена нужна выборка исходной разности", "ambiguous")
+        return None
     switched = (row["row_key"], row["sheet"]) != (original["row_key"], original["sheet"])
     explicit_sheet = names_sheet(question, row["sheet"])
     if (
@@ -460,6 +529,23 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     variant = (same or implicit) and _variant(text, original["label"], row["label"])
     if switched and not (named or sheet_change or variant):
         raise Gap("Подтвердите смену показателя или листа", "ambiguous")
+    if switched and change == "rule":
+        binding = series.get("binding", {})
+        if (
+            not binding.get("full_axis")
+            or binding.get("revision") != requirement["revision"]
+            or binding.get("error")
+            or final
+            and proposed["selected"] != binding["required"]
+        ):
+            raise Gap("Повторите отбор по календарю нового ряда", "ambiguous")
+        fresh = _points(data, {**proposed, "selected": binding["required"]})
+        prior = _points(data, data["scopes"][base])
+        if {p[2:] for p in prior.values()} != {p[2:] for p in fresh.values()}:
+            raise Gap("Уточните сценарий, отчёт и периметр нового ряда", "ambiguous")
+        if turn and any(data["obs"][ref].get("turn") != turn for ref in fresh):
+            raise Gap("Заново прочитайте периоды нового показателя", "ambiguous")
+        return proposed
     if (
         switched
         and turn
@@ -469,9 +555,14 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     if not restore and _PREVIOUS.search(text):
         return _previous_year(data, data["scopes"][base], proposed)
     if switched and not sheet_change and not same and not restore:
-        if not dates and not expected_steps(text, requirement=requirement):
+        if dates or expected_steps(text, requirement=requirement):
+            return None
+        prior = data["scopes"][base]
+        narrowed = prior["excluded"] or (
+            set(prior["selected"]) < set(data["series"][prior["series_ref"]]["published"])
+        )
+        if not (requirement and requirement["operations"] and narrowed and not pending):
             return _full_series(series, proposed)
-        return None
     if restore:
         if all_requested:
             # Restoring the entire horizon is stronger than undoing one edit.

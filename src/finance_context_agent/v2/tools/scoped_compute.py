@@ -153,10 +153,12 @@ def _task_fragment(task, question, series, op):
     return candidates.popitem()
 
 
-def _operands(req, citations):
+def _operands(req, citations, refs):
     expected = req["operands"]
     if len(expected) != 2:
         raise Gap("Уточните периоды и порядок входов", "ambiguous")
+    if req.get("swap") and refs != req.get("operand_refs"):
+        raise Gap("Порядок источников не соответствует обмену ролями")
     if not all(matches_period(k, c) for k, c in zip(expected, citations, strict=True)):
         raise Gap("Порядок входов не соответствует указанным периодам")
     return expected
@@ -178,7 +180,9 @@ def calculate_scoped(
 ):
     """Evaluate within a given scope. On an initial read the page has no authority of its own."""
     task = task or {}
-    proposal = model.model_dump(by_alias=True, exclude_none=True, exclude={"interpretation"})
+    proposal = model.model_dump(
+        by_alias=True, exclude_none=True, exclude={"interpretation", "edit"}
+    )
     [(op, arg)] = proposal["expr"].items()
     parent, series = _resolve(st, model.scope, job, snap)
     check_saved_selection(st, model.scope)
@@ -228,6 +232,10 @@ def calculate_scoped(
         horizon_keys(series["published"], calendar, fragment, requirement=req) if full_axis else []
     )
     steps = proposal["select"]
+    if req and req.get("window_change") == "rule" and not steps and current:
+        # A shortened repeat has no new unit to parameterize. Use the ordered
+        # selection bound to this row's published calendar during the read.
+        steps = current["steps"]
     phase = req.get("phase") if req else horizon_phase(fragment)
     if full_axis and phase and not steps and set(parent["selected"]) > set(target):
         steps = [{"keep": {"phase": phase}}]
@@ -289,7 +297,7 @@ def calculate_scoped(
         raise Gap("Не подтверждена годовая частота выбранного ряда", "ambiguous")
     pair = []
     if binary:
-        pair = _operands(req, citations) if req else ordered_roles(fragment, op, citations)
+        pair = _operands(req, citations, refs) if req else ordered_roles(fragment, op, citations)
     _align(citations, calendar, [k for k in chosen if calendar[k]["ref"] in refs])
     parts = [part]
     if any(part not in o["parts"] for o in operands):
@@ -382,6 +390,11 @@ def calculate_scoped(
             "forbidden_inputs": req.get("forbidden_inputs", []),
             "binary": binary,
         }
+        # Repeated calculations can have the same public id on different
+        # revisions. A later, unverified attempt cannot overwrite a displayed one.
+        previous = st.get("results", {}).get(result_ref)
+        if previous and previous.get("binding") != record["binding"]:
+            result_ref = make_ref("calc", job, snap, record)
         if changed:
             scope["binding"] = record["binding"]
     refs_out = {

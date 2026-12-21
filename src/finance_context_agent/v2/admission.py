@@ -1,16 +1,36 @@
 """Accept immutable, turn-local requirements before a scoped action can use them."""
 
-from .continuation import check_continuation
-from .interpretation import Interpretation, check_partition, interpret, names_published_measure
+import re
+from typing import Literal
+
+from pydantic import Field
+
+from .continuation import check_continuation, confirmed_result
+from .interpretation import (
+    Interpretation,
+    _exchanges_inputs,
+    check_partition,
+    interpret,
+    names_published_measure,
+    window_request,
+)
 from .part_revision import PeriodEdit, revise_period
 from .task import accept_task
 from .tools.data_contract import Args, Gap, Read, ReadTable, ScopedCompute, make_ref, norm
 from .tools.period_scope import matches_period
 
 
+class SwapEdit(Args):
+    change: Literal["swap"]
+    result_ref: str = Field(pattern=r"^calc_[a-f0-9]{24}$")
+    revision: str = Field(pattern=r"^req_[a-f0-9]{24}$")
+    quote: str = Field(min_length=1, max_length=256)
+    occurrence: int = Field(default=1, ge=1, le=2048)
+
+
 class Interpreted(Args):
     interpretation: Interpretation | None = None
-    edit: PeriodEdit | None = None
+    edit: SwapEdit | PeriodEdit | None = None
 
 
 def _check_base(ctx, ref):
@@ -60,6 +80,60 @@ def _share_point(requirements):
             )
 
 
+def _swap(ctx, task, entry, edit):
+    prior = confirmed_result(ctx.state)
+    scope = prior["scope_ref"]
+    _check_base(ctx, scope)
+    if prior["operation"] != "sub" or entry.get("base_scope", scope) != scope:
+        raise Gap("Нужна подтверждённая разность и её исходная выборка", "ambiguous")
+    raw = entry["quote"]
+    quote, start, end = raw, 0, len(raw)
+    if edit:
+        quote = edit.quote
+        hits = enumerate(re.finditer(re.escape(quote), raw), 1)
+        hit = next((m for i, m in hits if i == edit.occurrence), None)
+        if (
+            not hit
+            or not _exchanges_inputs(norm(quote))
+            or edit.revision != prior["revision"]
+            or edit.result_ref != prior["result_ref"]
+        ):
+            raise Gap("Не подтверждено основание обмена ролями")
+        start, end = hit.span()
+    entry.update(
+        base_scope=scope,
+        operands=[i["period_id"] for i in reversed(prior["inputs"])],
+        operand_refs=[i["ref"] for i in reversed(prior["inputs"])],
+        edit={
+            "change": "swap",
+            "turn": task.get("turn"),
+            "quote": quote,
+            "start": start,
+            "end": end,
+            "occurrence": edit.occurrence if edit else 1,
+            "result_ref": prior["result_ref"],
+            "revision": prior["revision"],
+        },
+    )
+
+
+def _prior_window(ctx, text):
+    memory = getattr(ctx, "state", {})
+    active = memory.get("scope_focus", [])
+    if not active or not window_request(text) or memory.get("pending_selection"):
+        return None
+    if len(active) != 1:
+        raise Gap("Уточните исходную выборку", "ambiguous")
+    [source] = active
+    scope = source["scope_ref"]
+    _check_base(ctx, scope)
+    basis = {"scope_ref": scope, "rules": memory["data_v2"]["scopes"][scope].get("parameters", [])}
+    if source.get("results") or source.get("result_ref"):
+        proof = confirmed_result(memory)
+        basis.update({k: proof[k] for k in ("result_ref", "revision", "operation")})
+    return basis
+
+
 def admit(ctx, action):
     """An action may propose a part. Only the server can issue its requirements."""
     question = getattr(ctx, "question", "")
@@ -70,6 +144,7 @@ def admit(ctx, action):
         getattr(ctx, "task", {}), getattr(action, "task", None), question, scoped=True
     )
     proposal = getattr(action, "interpretation", None)
+    swap = edit if isinstance(edit, SwapEdit) else None
     parts = task.get("parts") or [{"quote": question}]
     if proposal:
         if proposal.part > len(parts):
@@ -125,8 +200,20 @@ def admit(ctx, action):
                         raise Gap("unverified_saved_task", "ambiguous")
                 entry = {**restored, **entry}
         else:
-            spec = interpret(text, proposed)
+            prior = None
+            if len(parts) == 1 and not task.get("parent") and not task.get("reply"):
+                prior = _prior_window(ctx, text)
+            spec = interpret(text, proposed, prior=prior)
             entry = {**spec, "part": number, "quote": text}
+            if prior:
+                entry["edit"] = {
+                    "change": spec["window_change"],
+                    "turn": task.get("turn"),
+                    "quote": text,
+                    "start": 0,
+                    "end": len(text),
+                    **{k: prior[k] for k in ("scope_ref", "result_ref", "revision") if k in prior},
+                }
             if proposed:
                 entry["proposal"] = proposal_ref
                 entry["operation"] = proposed.operation
@@ -137,10 +224,22 @@ def admit(ctx, action):
         if len(parts) > 1 and not task.get("parent"):
             check_partition(question, requirements)
             _share_point(requirements)
+        if any(r.get("swap") for r in requirements):
+            if len(parts) != 1 or task.get("parent") or task.get("reply"):
+                raise Gap("Уточните исходную разность", "ambiguous")
+            _swap(ctx, task, requirements[0], swap)
         for entry in requirements:
             entry["revision"] = make_ref(
                 "req", ctx.job_id, task.get("turn", ""), [task.get("parent"), entry]
             )
+    if swap:
+        accepted = requirements[0].get("edit", {})
+        if (
+            not requirements[0].get("swap")
+            or swap.occurrence != accepted.get("occurrence")
+            or any(accepted.get(k) != getattr(swap, k) for k in ("result_ref", "revision", "quote"))
+        ):
+            raise Gap("Не подтверждено основание обмена ролями")
     if proposal and proposal.base_scope:
         check_continuation(
             ctx.state,

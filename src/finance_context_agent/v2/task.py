@@ -452,6 +452,11 @@ def _check_calculation(req, fact):
             or roles != OPERAND_ROLES[operation]
             or len(periods) != 2
             or periods != req["operands"]
+            or req.get("swap")
+            and (
+                refs != req.get("operand_refs")
+                or fact.get("refs", {}).get("scope_ref") != req.get("base_scope")
+            )
             or not all(matches_period(k, c) for k, c in zip(periods, citations, strict=True))
         ):
             raise ValueError("unverified_operand_order")

@@ -1,0 +1,276 @@
+"""A continuation can edit a verified result without granting a new choice of inputs."""
+
+from copy import deepcopy
+
+import pytest
+
+from finance_context_agent.clients.registry import MemoryBookRegistry
+from finance_context_agent.v2 import task
+from finance_context_agent.v2.tools.coverage import source_ref
+from finance_context_agent.v2.tools.data import execute_data
+from tests.test_v2_admission import state
+from tests.test_v2_scope_dialogue import (
+    Gateway,
+    MemorySaver,
+    action,
+    application,
+    finish,
+    focus,
+    previous,
+    send,
+)
+from tests.test_v2_scope_measure_window import EN, KEPT, RU, YEARS, Window, compute, read
+from tests.test_v2_task_scope import context
+
+SWAP = "Теперь поменяй местами вычитаемое и уменьшаемое."
+
+
+async def difference(parser, wire, *, full=False, attach=True):
+    before = (
+        'Subtract revenue for 2035 from revenue for 2030 on sheet "East".'
+        if parser.sheet == "East"
+        else "Лист «Порт». Из выручки 2030 года вычти показатель 2035 года."
+    )
+    saver, results = MemorySaver(), []
+    years = YEARS if full else YEARS[::5]
+
+    def calculate(messages):
+        page = previous(messages)
+        results.append(page)
+        refs = page["data"]["refs"]
+        bound = page["data"]["coverage"]["bound"]
+        args = {"scope": refs["scope_ref"], "expr": {"sub": [bound[k] for k in YEARS[::5]]}}
+        return action(wire, "compute", args, "difference")
+
+    def complete(messages):
+        result = previous(messages)
+        results.append(result)
+        witnesses = results[0]["fact_refs"] if attach else []
+        proof = {"quote": before, "refs": [*witnesses, *result["fact_refs"]]}
+        return action(wire, "finish", {"parts": [proof]}, "end")
+
+    steps = [*read(wire, parser, parser.sales, years[::-1], before), calculate, complete]
+    app = application(parser, Gateway(steps), saver, wire)
+    first = await send(app, before, "before")
+    assert first["satisfactory"], (first, results)
+    assert results[-1]["data"]["value"] == "30000"
+    return saver, results[-1]["data"]
+
+
+def reverse(wire, data, **extra):
+    args = {
+        "expr": {"sub": [i["ref"] for i in data["inputs"][::-1]]},
+        "scope": data["refs"]["scope_ref"],
+        **extra,
+    }
+    return action(wire, "compute", args, "reverse")
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "question,full",
+    [
+        (SWAP, False),
+        ("Переставь местами уменьшаемое и вычитаемое.", True),
+        ("Swap the subtrahend and the minuend.", False),
+        ("Reverse the order of the operands.", True),
+    ],
+)
+async def test_swap_uses_ordered_result_not_first_shown_fact_or_calendar(wire, question, full):
+    parser, results = Window(english=question.isascii()), []
+    saver, before = await difference(parser, wire, full=full, attach=not full)
+    model = Gateway([reverse(wire, before), finish(wire, results)])
+    answer = await send(application(parser, model, saver, wire), question, "swap")
+    assert answer["satisfactory"], (answer, results)
+    after = results[-1]["data"]
+    assert after["value"] == "-30000"
+    assert [i["role"] for i in after["inputs"]] == ["minuend", "subtrahend"]
+    assert [i["ref"] for i in after["inputs"]] == [i["ref"] for i in before["inputs"][::-1]]
+    expected = ["G11", "B11"] if question.isascii() else ["M24", "R24"]
+    assert [c["cell"] for c in answer["citations"]] == expected
+    [req] = state(saver)["task"]["requirements"]
+    assert req["operands"] == ["2035", "2030"]
+    assert req["edit"]["result_ref"] == before["refs"]["result_ref"]
+    replay = await send(application(parser, Gateway([]), saver, wire), question, "swap")
+    assert replay["citations"] == answer["citations"]
+    assert state(saver)["task"]["requirements"] == [req]
+
+    # The next independent edit must use this new orientation.
+    model = Gateway([reverse(wire, after), finish(wire, results)])
+    answer = await send(application(parser, model, saver, wire), question, "again")
+    assert answer["satisfactory"] and results[-1]["data"]["value"] == "30000"
+
+
+def _edit(proof, quote):
+    return {
+        "change": "swap",
+        "result_ref": proof["result_ref"],
+        "revision": proof["revision"],
+        "quote": quote,
+    }
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_optional_edit_and_wrong_order_then_repair(wire):
+    parser, results = Window(), []
+    saver, before = await difference(parser, wire)
+
+    def wrong(messages):
+        [saved] = focus(messages)["scopes"]
+        [result] = saved["results"]
+        assert result["result_ref"] == before["refs"]["result_ref"]
+        swap = _edit(result, SWAP[7:-1])
+        args = {
+            "scope": result["scope_ref"],
+            "expr": {"sub": [i["ref"] for i in result["inputs"]]},
+            "edit": swap,
+            "interpretation": {
+                "operation": "sub",
+                "base_scope": result["scope_ref"],
+                "grounds": [{"role": "operation", "quote": swap["quote"]}],
+            },
+        }
+        return action(wire, "compute", args, "wrong")
+
+    def repair(messages):
+        assert previous(messages)["status"] == "invalid"
+        assert not previous(messages)["fact_refs"]
+        return reverse(wire, before)
+
+    gateway = Gateway([wrong, repair, finish(wire, results)])
+    answer = await send(application(parser, gateway, saver, wire), SWAP, "swap")
+    assert answer["satisfactory"] and results[-1]["data"]["value"] == "-30000"
+    [entry] = state(saver)["task"]["requirements"]
+    assert entry["edit"]["start"] == 7 and entry["edit"]["end"] == len(SWAP) - 1
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_swap_declined_without_approved_action_or_exact_sources(wire):
+    parser = Window()
+    saver, before = await difference(parser, wire)
+    memory = state(saver)["memory"]
+    proof = memory["scope_focus"][0]["results"][0]
+    args = {
+        "scope": before["refs"]["scope_ref"],
+        "expr": {"sub": [i["ref"] for i in before["inputs"][::-1]]},
+    }
+
+    async def attempt(question=SWAP, *, change=None, **extra):
+        ctx = context(parser, question)
+        ctx.state = deepcopy(memory)
+        ctx.client, ctx.user_id, ctx.thread_id = memory["data_v2"]["identity"][:3]
+        ctx.registry = MemoryBookRegistry({"local:local": ["b1"]})
+        ctx.turn_id = "repeat"
+        ctx.task = {"turn": ctx.turn_id, "job": ctx.job_id, "question": question, "reads": []}
+        if change:
+            change(ctx.state["scope_focus"][0], ctx.state["data_v2"])
+        out = await execute_data("compute", {**args, **extra}, ctx, scoped=True)
+        return out, ctx
+
+    valid, ctx = await attempt()
+    assert valid["status"] == "ok" and valid["data"]["value"] == "-30000", valid
+    [req] = ctx.task["requirements"]
+    [fact] = valid["facts"]
+    task._check_calculation(req, fact)
+    # A real new handle with the same value, row and period is still not
+    # the input of the accepted difference.
+    replaced = deepcopy(fact)
+    replaced["citations"][0]["cell"] = "ZZ88"
+    replaced["inputs"][0].update(cell="ZZ88", ref=source_ref(replaced["citations"][0]))
+    with pytest.raises(ValueError, match="unverified_operand_order"):
+        task._check_calculation(req, replaced)
+
+    for question in (
+        "Не меняй местами уменьшаемое и вычитаемое.",
+        "Менять местами вычитаемое и уменьшаемое не нужно.",
+        "Do not swap the minuend and subtrahend.",
+        "The minuend and the subtrahend.",
+        "Укажи уменьшаемое и вычитаемое.",
+        "Поменяй местами листы. Вычитаемое и уменьшаемое оставь как есть.",
+    ):
+        out, _ = await attempt(question)
+        assert not out["facts"], (question, out)
+    for fields in [
+        {"quote": "вычитаемое"},
+        {"occurrence": 2},
+        {"revision": "req_" + "0" * 24},
+        {"result_ref": "calc_" + "0" * 24},
+    ]:
+        out, _ = await attempt(edit={**_edit(proof, SWAP), **fields})
+        assert not out["facts"]
+    for change in [
+        lambda p, d: p.pop("results"),
+        lambda p, d: p["results"].append({**proof, "part": 2}),
+        lambda p, d: p["results"][0]["inputs"].reverse(),
+        lambda p, d: p["results"][0].update(revision="old"),
+        lambda p, d: d["results"][proof["result_ref"]]["inputs"].reverse(),
+        lambda p, d: d["obs"][args["expr"]["sub"][0]]["citation"].update(cell="Y11"),
+        lambda p, d: d["identity"].__setitem__(-1, "stale"),
+    ]:
+        out, _ = await attempt(change=change)
+        assert not out["facts"], out
+
+
+class LongerForecast(Window):
+    def __init__(self, english):
+        super().__init__(english)
+        for row in [*self.rows, *self.obs]:
+            if row["label"] == self.sales:
+                row["label"] = "EBITDA"
+        self.sales = "EBITDA"
+        last = next(o for o in self.obs if o["label"] == self.sales and o["period_id"] == "2035")
+        self.obs.append(
+            {
+                **last,
+                "period_id": "2036",
+                "value": "100",
+                "source": {**last["source"], "cell": "H11" if english else "L24"},
+                "timeline": {
+                    **last["timeline"],
+                    "start_date": "2036-01-01",
+                    "end_date": "2036-12-31",
+                },
+            }
+        )
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "question,repeat",
+    [
+        ("А теперь по EBITDA", False),
+        ("Now for EBITDA", False),
+        ("А теперь по EBITDA за те же годы?", False),
+        ("Minimum EBITDA for the same years?", False),
+        ("А теперь по EBITDA. Так же убери первые два.", True),
+        ("Now for EBITDA, as before exclude the first two.", True),
+        ("По EBITDA так же убери первые два прогнозных года. Где минимум?", True),
+        ("For EBITDA, exclude the first two forecast years as before. Minimum?", True),
+    ],
+)
+async def test_transferring_points_and_repeating_a_rule_use_different_calendars(
+    wire, question, repeat
+):
+    parser, results, saver = LongerForecast(question.isascii()), [], MemorySaver()
+    opening, instruction = (EN if question.isascii() else RU)[:2]
+    done = finish(wire, results)
+    gw = Gateway(
+        [
+            *read(wire, parser, parser.profit, YEARS[::-1], opening),
+            done,
+            compute(wire, "min", saved=True, exclude=True),
+            done,
+        ]
+    )
+    app = application(parser, gw, saver, wire)
+    assert (await send(app, opening, "start"))["satisfactory"]
+    low = await send(app, instruction, "narrow")
+    assert low["satisfactory"] and {c["period_id"] for c in low["citations"]} == set(KEPT)
+    years = YEARS + ["2036"] if repeat else KEPT
+    steps = [*read(wire, parser, parser.sales, years[::-1]), compute(wire, "min"), done]
+    app = application(parser, Gateway(steps), saver, wire)
+    answer = await send(app, question, "switch")
+    assert answer["satisfactory"], (answer, results[-1])
+    assert {c["label"] for c in answer["citations"]} == {"EBITDA"}
+    assert {c["period_id"] for c in answer["citations"]} == set(KEPT + (["2036"] if repeat else []))
+    assert results[-1]["data"]["value"] == ("100000" if repeat else "210000")

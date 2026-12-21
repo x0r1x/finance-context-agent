@@ -88,9 +88,9 @@ def pin_scopes(memory, selected, question, *, task=None):
         key = refs.get("scope_ref")
         if key not in scopes or fact.get("partial"):
             continue
-        if key in current:
-            continue
-        pinned = confirmed_refs(memory, refs, question, task=task, fact=fact)
+        pinned = current.get(key)
+        if not pinned:
+            pinned = dict(confirmed_refs(memory, refs, question, task=task, fact=fact))
         if (
             not refs.get("result_ref")
             and not pinned.get("parent_ref")
@@ -107,6 +107,23 @@ def pin_scopes(memory, selected, question, *, task=None):
             # A one-cell drill-down must not change the subject of the next reduction.
             continue
         current[key] = pinned
+        # A table, its supporting cells and multiple results can share one
+        # scope. Preserve all verified results independently of display order.
+        if refs.get("result_ref") and (revision := fact.get("requirement", {}).get("revision")):
+            proof = {
+                "result_ref": refs["result_ref"],
+                "scope_ref": key,
+                "revision": revision,
+                "operation": fact["operation"],
+                "part": fact["parts"][0],
+            }
+            if fact["operation"] == "sub":
+                proof["inputs"] = [
+                    {k: i[k] for k in ("role", "ref", "period_id")} for i in fact["inputs"]
+                ]
+            results = pinned.setdefault("results", [])
+            if proof not in results:
+                results.append(proof)
     return list(current.values())[:8]
 
 

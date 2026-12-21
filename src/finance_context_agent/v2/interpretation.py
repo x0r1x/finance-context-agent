@@ -32,6 +32,83 @@ _OPEN = re.compile(
     r"сумм(?:у|а|иру\w*)|sum|summation)\b"
 )
 _BINARY = {"sub", "pct_change"}
+_LEFT = re.compile(r"\b(?:уменьшаем\w*|minuend)\b")
+_RIGHT = re.compile(r"\b(?:вычитаем\w*|subtrahend)\b")
+_INPUTS = re.compile(r"\b(?:операнд(?:ы|ов|ами)|вход(?:ы|ов|ами)|operands|inputs)\b")
+_EXCHANGE = re.compile(
+    r"\b(?:swap|exchange|interchange|reverse|switch|переставь(?:те)?|разверни(?:те)?|"
+    r"(?:по|об)?меняй(?:те)?|измени(?:те)?)\b"
+)
+_ORDER = re.compile(r"\b(?:местами|порядок|роли|order|roles)\b")
+_CARRY = re.compile(
+    r"\b(?:(?:теперь|то же|аналогично|а) (?:по|для)|"
+    r"(?:now|and|(?:do )?the same) for|how about|what about)\b"
+)
+_REPEAT = re.compile(r"\b(?:так же|аналогично|как прежде|как раньше|as before|likewise|again)\b")
+_SHORT_EDGE = re.compile(
+    rf"{selection._PREFIX}(?P<edge>{selection._EDGE}) (?P<n>{selection._COUNT})"
+    r"\b(?=\s*(?:$|[,.!?;]))"
+)
+
+
+def window_request(text):
+    """A new subject can leave the preceding operation and period unit implicit."""
+    visible = question.without_titles(text)
+    return bool(
+        _CARRY.search(visible) or _REPEAT.search(visible) and selection._POSITION.search(visible)
+    )
+
+
+def _repeated_edge(visible, prior):
+    """Only an exact action, position and count can inherit an omitted unit or phase."""
+    if not prior or not _REPEAT.search(visible) or not (edge := _SHORT_EDGE.search(visible)):
+        return None
+    token = edge["n"]
+    count = int(token) if token.isdecimal() and len(token) <= 2 else selection._COUNTS.get(token)
+    action = "exclude" if edge["exclude"] else "keep"
+    position = "first" if edge["edge"].startswith(("перв", "first")) else "last"
+    rules = prior["rules"]
+    if (
+        len(rules) != 1
+        or rules[0].get("position") != position
+        or rules[0].get("action") != action
+        or rules[0].get("value") != count
+        or request.NEGATION.search(visible)
+    ):
+        raise Gap("Уточните единицу и область повторного отбора", "ambiguous")
+    return edge.start(), edge.end(), {**rules[0], "quote": visible[edge.start("edge") : edge.end()]}
+
+
+def _exchanges_inputs(text):
+    """An affirmative action must govern both roles, with no other target or condition."""
+    verbs = list(_EXCHANGE.finditer(text))
+    if not verbs:
+        return False
+    left, right, both = (list(p.finditer(text)) for p in (_LEFT, _RIGHT, _INPUTS))
+    if not (left or right or both):
+        return False
+    [verb, *_] = verbs
+    if (
+        len(verbs) != 1
+        or (len(left), len(right), len(both)) not in {(1, 1, 0), (0, 0, 1)}
+        or verb[0].startswith(("поменя", "меня", "измени"))
+        and not _ORDER.search(text)
+        or request.signed_operations(text, [("sub", verb)]) != {"sub"}
+    ):
+        raise Gap("Уточните изменение порядка двух входов", "ambiguous")
+    # Allow either role order and either placement of the imperative. A
+    # different operation, qualifier or a named source needs its own request.
+    rest = text
+    for marker in (_LEFT, _RIGHT, _INPUTS, _EXCHANGE, _ORDER):
+        rest = marker.sub(" ", rest)
+    if not re.fullmatch(
+        r"(?:[\s,.!?—-]|\b(?:а|и|с|теперь|снова|пожалуйста|в|у|для|предыдущ\w*|"
+        r"последн\w*|разност\w*|вычитани\w*|and|now|please|the|of|in|with|again|"
+        r"previous|last|difference|subtraction)\b)*",
+        rest,
+    ):
+        raise Gap("Уточните, какие входы поменять местами", "ambiguous")
+    return True
 
 
 def _requested_operations(visible):
@@ -49,8 +126,8 @@ def _requested_operations(visible):
             implied.extend(
                 ("sub", m) for m in _CHANGE_VERB.finditer(visible) if m[0] not in {"did", "how did"}
             )
-        left = re.search(r"\b(?:уменьшаем\w*|minuend)\b", visible)
-        right = re.search(r"\b(?:вычитаем\w*|subtrahend)\b", visible)
+        left = _LEFT.search(visible)
+        right = _RIGHT.search(visible)
         if left and right:
             implied.extend((("sub", left), ("sub", right)))
     ops.update(request.signed_operations(visible, implied))
@@ -154,7 +231,9 @@ def _grounds(raw, text, proposal, required):
         fragment = text[start:end]
         covered = {r for r in required if r[0] == item.role and start <= r[1] and r[2] <= end}
         if item.role == "operation":
-            if request.operations(fragment) != {proposal.operation}:
+            if request.operations(fragment) != {proposal.operation} and not (
+                proposal.operation == "sub" and _exchanges_inputs(fragment)
+            ):
                 raise Gap("Цитата не подтверждает операцию")
         elif not covered and not (
             item.role == "open" and proposal.operation == "open" and fragment.strip()
@@ -167,7 +246,7 @@ def _grounds(raw, text, proposal, required):
     return result
 
 
-def interpret(text: str, proposal: Interpretation | None, *, partitioned=False) -> dict:
+def interpret(text: str, proposal: Interpretation | None, *, partitioned=False, prior=None) -> dict:
     """Retain compatible hints for old calls. Never let a proposal erase a requirement."""
     visible = norm(text)
     for title in (question._PAIR, question._SHEET):
@@ -195,8 +274,9 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False) 
             required.add((role, m.start(), end))
             visible = visible[: m.start()] + " " * (end - m.start()) + visible[end:]
 
+    swap = _exchanges_inputs(norm(text))
     try:
-        ops = _requested_operations(visible)
+        ops = {"sub"} if swap else _requested_operations(visible)
     except Gap:
         if proposal:
             raise
@@ -217,6 +297,12 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False) 
     )
     if not measure:
         required.update(("open", *m.span()) for m in unknown)
+    if prior and not (ops or unresolved or unknown or request._DISPLAY.search(visible)):
+        previous = prior.get("operation")
+        if previous in {"min", "max"}:
+            ops.add(previous)
+        elif previous:
+            raise Gap("Уточните операцию и входы нового показателя", "ambiguous")
     if proposal:
         op = proposal.operation
         if (
@@ -233,7 +319,7 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False) 
         unresolved.append("operation")
     operands = []
     binary = ops & _BINARY
-    if len(binary) == 1:
+    if len(binary) == 1 and not swap:
         try:
             operands = request.operand_periods(visible, next(iter(binary)))
         except Gap:
@@ -251,9 +337,16 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False) 
 
     precision, conditions = None, []
     try:
+        repeated = _repeated_edge(visible, prior)
+        if repeated:
+            start, end, _ = repeated
+            visible = visible[:start] + " " * (end - start) + visible[end:]
         precision, _ = question.display_precision(visible)
         selection.check_selection_intent(visible, binary=bool(binary))
         spans, missed = selection.selection_evidence(visible)
+        if repeated:
+            spans.append(repeated)
+            spans.sort(key=lambda item: item[0])
         mentioned = set()
         for start, end, condition in spans:
             # A repeated endpoint inside a reduction is a second instruction.
@@ -288,11 +381,18 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False) 
         if proposal:
             raise
         unresolved.append("selection")
+    if prior and request.NEGATION.search(visible):
+        raise Gap("Уточните, какие условия сохранить", "ambiguous")
+    repeated_rule = prior and _REPEAT.search(visible) and any(c.get("position") for c in conditions)
+    if repeated_rule and request.SAME_WINDOW.search(visible):
+        raise Gap("Уточните, повторить правило на новом ряду или взять прежние годы", "ambiguous")
     return {
         **_execution_fields(text, visible, required, conditions, count, horizon),
         "titles": titles,
         "measure_pending": measure,
         "operations": sorted(ops),
+        **({"swap": True} if swap else {}),
+        **({"window_change": "rule" if repeated_rule else "points"} if prior else {}),
         "operands": operands,
         "conditions": conditions,
         "grounds": _grounds(text, visible, proposal, required) if proposal else [],
