@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from finance_context_agent.v2.interpretation import Interpretation, check_partition, interpret
 from finance_context_agent.v2.tools.data_contract import Gap
 from finance_context_agent.v2.tools.question_scope import format_money
+from finance_context_agent.v2.tools.scope_request import check_distinct_requests
 from finance_context_agent.v2.tools.scope_select import parameters
 
 
@@ -288,6 +289,8 @@ def test_omitting_proposal_cannot_discard_a_threshold_from_a_difference(text):
         "Do not calculate percentage change in revenue from 2023 to 2027.",
         "Не вычисляй минимум за все годы.",
         "Do not calculate the maximum for all years.",
+        "Минимум за все годы не считай.",
+        "The maximum is not needed.",
     ],
 )
 def test_negation_governs_explicit_and_implicit_operations(text):
@@ -303,12 +306,18 @@ def test_negation_governs_explicit_and_implicit_operations(text):
         ("Find the maximum, not the minimum for all years.", "max"),
         ("Не вычисляй минимум. Найди максимум за все годы.", "max"),
         ("Calculate the change in revenue in rubles from 2023 to 2027. Do not round.", "sub"),
+        ("Вычисли изменение выручки в рублях с 2023 по 2027, не округляй.", "sub"),
+        ("Минимум за все годы не округляй.", "min"),
+        ("Максимум не нужен, найди минимум за все годы.", "min"),
+        ("The maximum is not needed, find the minimum for all years.", "min"),
+        ("Нужен минимум, максимум не считай.", "min"),
     ],
 )
 def test_negation_is_local_to_the_instruction(text, expected):
     intent = interpret(text, None)
     assert intent["operations"] == [expected]
     assert not intent["unresolved"]
+    check_distinct_requests(text)
 
 
 def test_change_uses_the_same_display_unit_as_the_accepted_request():

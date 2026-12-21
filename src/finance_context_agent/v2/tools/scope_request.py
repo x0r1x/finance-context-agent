@@ -1,6 +1,7 @@
 """Constraints independently evidenced by the analyst's fragment in scope mode."""
 
 import re
+from itertools import pairwise
 
 from .data_contract import Gap, norm
 from .period_scope import matches_period, split_restrictions
@@ -295,39 +296,53 @@ _BASE = re.compile(
 )
 
 
-NEGATION = re.compile(r"\b(?:не|not|don['’]t|never)\b")
-_CLAUSE_BREAK = re.compile(r"[.!?;]|\b(?:а|but)\b")
+# A display instruction about rounding does not reverse the action or its inputs.
+NEGATION = re.compile(r"\b(?:не|not|don['’]t|never)\b(?!\s+(?:округл\w*|round\w*)\b)")
+_CLAUSE_BREAK = re.compile(r"[,!?;]|\.(?!\w)|\b(?:а|but)\b")
+_JOIN = re.compile(r"\b(?:и|and)\b")
 
 
-def signed_operations(text, mentions):
-    """Negation governs the local request, not a later independent instruction."""
+def signed_operations(text, mentions, *, distinct=False):
+    """Assign polarity to a whole clause before checking its actions for repeats."""
+    if not mentions:
+        return set()
     found, negative = set(), set()
-    for op, match in mentions:
-        prefix = _CLAUSE_BREAK.split(text[: match.start()])[-1]
-        negated = NEGATION.search(prefix) or re.search(r"\b(?:вместо|rather than)\s+$", prefix)
-        (negative if negated else found).add(op)
+    last = {}
+    boundaries = [0, *(m.end() for m in _CLAUSE_BREAK.finditer(text)), len(text)]
+    for start, stop in pairwise(boundaries):
+        local = [(op, m) for op, m in mentions if start <= m.start() < stop]
+        negated = NEGATION.search(text, start, stop)
+        if negated and not local:
+            raise Gap("Уточните, к какому действию относится отрицание", "ambiguous")
+        for op, match in local:
+            if negated or re.search(r"\b(?:вместо|rather than)\s+$", text[start : match.start()]):
+                negative.add(op)
+                continue
+            if (
+                distinct
+                and op in last
+                and (last[op] < start or _JOIN.search(text, last[op], match.start()))
+            ):
+                raise Gap("Укажите отдельную часть ответа для каждого расчёта", "ambiguous")
+            last[op] = match.end()
+            found.add(op)
     if negative and (not found or negative & found):
         raise Gap("Уточните требуемую операцию", "ambiguous")
     return found
 
 
-def operations(question):
+def operations(question, *, distinct=False):
     """Only explicit operations are binding. 'Change' alone leaves its unit open."""
     text, _ = split_restrictions(without_titles(question))
     mentions = [(op, m) for op, pattern in _OP.items() for m in pattern.finditer(text)]
     if not any(op == "pct_change" for op, _ in mentions):
         mentions.extend(("sub", m) for m in _DIFFERENCE.finditer(text))
-    return signed_operations(text, mentions)
+    return signed_operations(text, mentions, distinct=distinct)
 
 
 def check_distinct_requests(question):
     """Repeated actions in separate clauses need separately scoped proofs."""
-    seen = set()
-    for clause in re.split(r"[.!?;,]|\b(?:и|and)\b", without_titles(question)):
-        requested = operations(clause)
-        if seen & requested:
-            raise Gap("Укажите отдельную часть ответа для каждого расчёта", "ambiguous")
-        seen.update(requested)
+    operations(question, distinct=True)
 
 
 def operand_periods(question, op):
