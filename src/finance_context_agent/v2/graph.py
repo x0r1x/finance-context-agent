@@ -103,6 +103,20 @@ def _handles(data):
     return items
 
 
+def _finish_version(s, ctx, args, facts):
+    """Match the checked answer across the durable finish → verify boundary."""
+    return token(
+        "finish_",
+        ctx.job_id,
+        s["turn_id"],
+        ctx.question,
+        ctx.state.get("fcb_etag"),
+        ctx.task,
+        args,
+        facts,
+    )
+
+
 def _end(code):
     # A partial fact from an unrelated intermediate action must not masquerade as the answer.
     out = {**finish_output([], ["v2:" + code]), "outcome": "check"}
@@ -480,10 +494,13 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                         return resume_ask(scope)
             except ValueError as exc:
                 return invalid(str(exc))
+            finished = {**call, "args": parts.model_dump()}
+            if mode(s) == "scope" and ctx.task.get("requirements"):
+                finished["checked_version"] = _finish_version(s, ctx, finished["args"], checked)
             return {
                 "outcome": "verify",
                 "task": ctx.task,
-                "call": {**call, "args": parts.model_dump()},
+                "call": finished,
                 "facts": checked,
             }
         if name == "clarify":
@@ -517,14 +534,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         if settings.v2_suspended:
             return _end("engine_suspended")
         parts = Finish.model_validate(s["call"]["args"])
-        if (
-            mode(s) == "scope"
-            and (
-                not ctx.task.get("requirements")
-                or any("explicit" not in r for r in ctx.task["requirements"])
-            )
-            and any(f.get("scoped") for f in s["facts"].values())
-        ):
+        version = s["call"].get("checked_version")
+        if version:
+            if version != _finish_version(s, ctx, s["call"]["args"], s["facts"]):
+                return _end("unverified_saved_task")
+        elif mode(s) == "scope" and any(f.get("scoped") for f in s["facts"].values()):
             # A process may have stopped after an old finish but before verification.
             try:
                 ctx.task = admit(ctx, parts)
@@ -533,7 +547,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 check_completion(ctx.task, parts, checked)
                 check_display(ctx.state, s["question"], parts, checked, s["turn_id"], task=ctx.task)
                 s = {**s, "facts": checked}
-            except ValueError:
+            except (KeyError, ValueError):
                 return _end("unverified_saved_task")
         limit = settings.v2_research_calls if ctx.state.get("fas_v2") else settings.v2_model_calls
         if s["budget"] >= limit:
@@ -889,6 +903,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             or not s.get("job_id")
             or memory.get("active_job") != s["job_id"]
             or "v2:book_not_available" in s.get("gaps", [])
+            or "v2:unverified_saved_task" in s.get("gaps", [])
+            or any("explicit" not in req for req in (s.get("task") or {}).get("requirements", []))
         ):
             return {}
         updated = interrupted(memory, s["question"], task=s.get("task"))

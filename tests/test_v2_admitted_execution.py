@@ -132,3 +132,61 @@ async def test_read_only_permitted_inputs_and_hide_only_restricted_outputs(wire,
     assert set(requested) == {"2041", "2043", "2044"}
     assert answer["satisfactory"], (answer, results)
     assert {c["cell"] for c in answer["citations"]} == {"X18", "K18"}
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_comparison_after_clarification_has_two_operands_and_no_pending_edit(wire):
+    q = "На сколько изменилась выручка за 2044 относительно 2041? Сначала уточни лист."
+    ask = action(wire, "clarify", dict(slot="sheet", question="Какой лист?"), "ask")
+    read = action(wire, "read_table", dict(rows=[WEST], periods=["2041", "2044"]), "read")
+
+    def compute(messages):
+        [row] = previous(messages)["data"]["rows"]
+        bound = row["coverage"]["bound"]
+        return action(
+            wire,
+            "compute",
+            dict(scope=row["refs"]["scope_ref"], expr={"sub": [bound["2044"], bound["2041"]]}),
+            "calc",
+        )
+
+    results, saver = [], MemorySaver()
+    model = Gateway([ask, read, compute, finish(wire, results), finish(wire, [])])
+    app = application(Regions(), model, saver, wire)
+    assert (await send(app, q, "ask"))["awaiting_user"]
+    assert not state(saver)["memory"].get("pending_selection")
+    answer = await send(app, "На листе «Запад».", "compare")
+    assert answer["satisfactory"], (answer, results)
+    assert [(c["period_id"], c["value"]) for c in answer["citations"]] == [
+        ("2044", "28"),
+        ("2041", "34"),
+    ]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Покажи только годы, когда рентабельность выше 30%.",
+        "Show only years with profitability above 30%.",
+        "Дай весь ряд. Исключи 2021 год.",
+        "Дай весь ряд. Исключи 2023–2027.",
+        "Убери первые шесть прогнозных лет. Покажи ряд.",
+    ],
+)
+async def test_unsatisfied_selection_never_certifies_an_unfiltered_page(wire, q):
+    parser = Annual()
+    label = "Рентабельность"
+    parser.rows[0]["label"] = label
+    for point, value in zip(parser.obs, ["0.1", "0.6", "0.8", "0.3", "0.02"], strict=True):
+        point.update(label=label, value=value, unit={"kind": "ratio"}, scale_factor=1)
+    args = dict(rows=[dict(sheet="Баланс", label=label)], periods=YEARS)
+    done = finish(wire, [])
+    app = application(
+        parser,
+        Gateway([action(wire, "read_table", args, "read"), done, done, done]),
+        MemorySaver(),
+        wire,
+    )
+    result = await send(app, q, "unfulfilled")
+    assert not result["satisfactory"] and not result["citations"]

@@ -265,10 +265,12 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False) 
         remaining = visible
         for _, start, end in required:
             remaining = remaining[:start] + " " * (end - start) + remaining[end:]
-        if not ops:
-            # A percentage in a row title is not a duration. Calculations
-            # still require evidence for any numerical threshold.
-            remaining = re.sub(r"\b\d+(?:[.,]\d+)?\s*%", " ", remaining)
+        if not ops and not proposal:
+            # A label or a threshold may contain a percentage. Discovery
+            # is safe, but only an already grounded title can discharge it.
+            remaining, unbound = re.subn(r"\b\d+(?:[.,]\d+)?\s*%", " ", remaining)
+            if unbound:
+                unresolved.append("quantity")
         if (
             re.search(question._PERIOD, visible)
             and selection._WINDOW_EDIT.search(remaining)

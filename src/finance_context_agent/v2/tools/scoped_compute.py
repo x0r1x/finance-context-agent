@@ -3,6 +3,7 @@
 from decimal import Context, localcontext
 
 from ..admission import check_compute, check_evidence
+from ..continuation import check_continuation
 from ..task import check_inputs
 from .arithmetic import extreme, relative_change, subtract
 from .compute import _kind
@@ -173,6 +174,7 @@ def calculate_scoped(
     *,
     initial=False,
     axes=None,
+    memory=None,
 ):
     """Evaluate within a given scope. On an initial read the page has no authority of its own."""
     task = task or {}
@@ -185,6 +187,9 @@ def calculate_scoped(
     check_compute(task, model, part, op)
     reqs = task.get("requirements")
     req = reqs[part - 1] if reqs else None
+    if memory is not None and (not model.interpretation or not model.interpretation.base_scope):
+        # Only the uniquely matched task part can define a continuation.
+        check_continuation(memory, model.scope, question, turn=task["turn"], requirement=req)
     requested = req["operations"] if req else operations(fragment)
     if requested and op not in requested:
         raise Gap("Операция не соответствует вопросу")

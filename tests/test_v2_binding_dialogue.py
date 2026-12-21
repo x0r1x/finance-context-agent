@@ -171,3 +171,9 @@ async def test_unwanted_maximum_does_not_block_the_minimum(wire, language, opera
     else:
         assert_incomplete(answer)
         assert not answer["citations"]
+
+
+@pytest.mark.parametrize("pages", [[REST, ["2025"]], [["2025"], REST]])
+async def test_certified_excluded_blank_can_be_the_whole_last_page(wire, language, pages):
+    answer, result, parser = await selection(wire, language, ONLY, empty="2025", pages=pages)
+    check_minimum(answer, result, parser, REST, "2026")

@@ -13,7 +13,6 @@ from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
 from finance_context_agent.v2.admission import Interpreted, admit
 from finance_context_agent.v2.continuation import inherited_window_source, requirement_for
-from finance_context_agent.v2.focus import check_continuation
 from finance_context_agent.v2.task import accept_task, check_inputs, restricted, subject_for
 
 from .catalog_cache import turn_rows
@@ -285,14 +284,6 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
                 independent=independent,
             )
         elif isinstance(model, ScopedCompute):
-            if not model.interpretation or not model.interpretation.base_scope:
-                check_continuation(
-                    state,
-                    model.scope,
-                    question,
-                    turn=task["turn"],
-                    requirement=requirement_for(task),
-                )
             result = calculate_scoped(
                 model,
                 st,
@@ -304,6 +295,7 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
                 summary.get("sheets") or (),
                 initial=not confirmed_window(state, model.scope),
                 axes=axes,
+                memory=state,
             )
         elif isinstance(model, ComputeBatch):
             result = _calculate_batch(model, st, job, snap, question, task, catalog)
@@ -1032,7 +1024,7 @@ async def _read(
                 )
             ]
         for fact in facts:
-            if binding and binding["excluded"]:
+            if binding and binding.get("excluded"):
                 fact["selection_exclusions"] = list(binding["excluded"])
             if refs:
                 fact["refs"] = refs

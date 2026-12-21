@@ -5,7 +5,7 @@ import re
 from .tools.coverage import source_ref
 from .tools.data_contract import Gap, make_ref, norm
 from .tools.question_scope import _MODIFIER, display_precision, names_sheet, without_titles
-from .tools.scope_calendar import check_saved_selection, store_record
+from .tools.scope_calendar import check_saved_selection, selection_requirement, store_record
 from .tools.scope_request import (
     RESTORE_WINDOW,
     SAME_WINDOW,
@@ -164,6 +164,10 @@ def interrupted(memory, question, *, task=None):
     if not req and (task or {}).get("requirements"):
         # A single saved window cannot represent unrelated parts.
         return memory
+    if req:
+        # Operand dates survive a clarification as operands, never as two
+        # successive edits of the last confirmed selection.
+        req = selection_requirement(req)
     all_requested = req["all_years"] if req else all_years(question)
     replacement = all_requested and bool(active)
     try:

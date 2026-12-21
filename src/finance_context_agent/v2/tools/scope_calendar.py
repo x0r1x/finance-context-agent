@@ -198,7 +198,7 @@ def _page_history(st, task, coverage, req, axis, published):
     return reads, missing
 
 
-def _read_conditions(req):
+def selection_requirement(req):
     """Endpoints name operands. They need not define the range of a separate display."""
     if not set(req["operations"]) & OPERAND_ROLES.keys():
         return req
@@ -217,7 +217,7 @@ def _read_conditions(req):
 
 def bind_calendar(series, requirement, *, full_axis):
     """Apply the accepted rules to headers before consulting availability or values."""
-    req = _read_conditions(requirement)
+    req = selection_requirement(requirement)
     calendar = series["calendar"]
     base = series["published"] if full_axis else series["window"]
     keys = sorted(base, key=lambda k: calendar[k]["end_date"] or k)
@@ -477,7 +477,7 @@ def display_selection(st, saved, fragment, *, requirement=None):
                 return refs, [] if requirement["conditions"] or needs_calendar(
                     requirement
                 ) else None
-            requirement = _read_conditions(requirement)
+            requirement = selection_requirement(requirement)
             binding = series["binding"]
             if binding.get("error") or binding["revision"] != requirement["revision"]:
                 return refs, []
