@@ -95,6 +95,46 @@ async def test_a_conflict_on_either_side_excludes_only_that_period() -> None:
     assert f"period_conflict:{REPAYMENT}:2027" in snap.values["gaps"]
 
 
+@pytest.mark.parametrize(
+    ("key", "cell", "period", "when"),
+    [
+        (REPAYMENT, "E49", "2027", "за 2027"),
+        (ORIGIN, "E27", "2027Q4", "на конец 2027 года"),
+    ],
+)
+async def test_requested_conflict_is_not_reported_as_absent(
+    key: str, cell: str, period: str, when: str,
+) -> None:
+    parser = _book()
+    parser.axes = [{"id": "forecast", "periods": [{"period_key": period}]}]
+    for row in (ORIGIN, REPAYMENT):
+        parser.observations[JOB, row][0]["period_id"] = period
+    parser.observations[JOB, key].append(observation(key, period, "99", cell))
+    snap = await _ask(_graph(_why(), parser), QUESTION[:-1] + f" {when}?")
+    text = snap.values["draft"]
+    assert f"за {period}: получены разные значения" in text
+    assert f"period_conflict:{key}:{period}" in snap.values["gaps"]
+    assert f"| {period} |" not in text
+    assert "Нет значений обеих строк" not in text
+    assert not any(gap.startswith("period_absent:") for gap in snap.values["gaps"])
+
+
+async def test_requested_conflict_keeps_other_comparisons_and_real_absences() -> None:
+    parser = _book()
+    parser.observations[JOB, ORIGIN].append(observation(ORIGIN, "2027", "99", "E27"))
+    for key, value, cell in [(ORIGIN, "0", "F27"), (REPAYMENT, "12", "F49")]:
+        parser.observations[JOB, key].append(observation(key, "2028", value, cell))
+    snap = await _ask(_graph(_why(), parser), QUESTION[:-1] + " за 2027, 2028 и 2029?")
+    text = snap.values["draft"]
+    assert "| 2028 | 0 | 12 | 12.00 |" in text
+    assert "| 2027 |" not in text
+    assert "Нет значений обеих строк за: 2029." in text
+    assert f"period_conflict:{ORIGIN}:2027" in snap.values["gaps"]
+    assert [gap for gap in snap.values["gaps"] if gap.startswith("period_absent:")] == [
+        "period_absent:2029"
+    ]
+
+
 async def test_conflicts_outside_the_requested_comparison_are_not_reported() -> None:
     parser = _book()
     parser.observations[JOB, REPAYMENT].extend([

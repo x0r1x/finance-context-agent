@@ -8709,6 +8709,7 @@ def build_graph(
         scoped = bool(targets or scope.keys)
         wanted = set(scope.keys).union(pid for _label, ids in targets for pid in ids)
         values: list[dict[str, dict[str, Any]]] = []
+        conflicts: set[str] = set()
         for row, name, key, observed in zip(rows, names, keys, reads, strict=True):
             if observed is None:
                 lines.append(f"Строку «{name}» прочитать не удалось.")
@@ -8725,6 +8726,7 @@ def build_graph(
             by_period: dict[str, dict[str, Any]] = {}
             for period, point in points.items():
                 if point is None:
+                    conflicts.add(period)
                     note = _conflict_note(name, period)
                     lines.append(note)
                     calculations.append(literals_calculation([note]))
@@ -8738,9 +8740,14 @@ def build_graph(
             values.append(by_period)
         common = [period for period in values[0] if period in values[1]]
         if scoped:
-            confirmed = set(common)
-            missing = [label for label, ids in targets if not confirmed.intersection(ids)]
-            missing.extend(key for key in scope.keys if key not in confirmed and key not in missing)
+            if conflicts:
+                logger.info(
+                    "compare rows excluded from missing reason=period_conflict periods=%d",
+                    len(conflicts),
+                )
+            accounted = conflicts.union(common)
+            missing = [label for label, ids in targets if accounted.isdisjoint(ids)]
+            missing.extend(key for key in scope.keys if key not in accounted and key not in missing)
             if missing:
                 note = f"Нет значений обеих строк за: {', '.join(missing)}."
                 lines.append(note)
