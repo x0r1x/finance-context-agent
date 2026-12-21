@@ -6,13 +6,28 @@ from datetime import date
 
 from .data_contract import Gap, make_ref, norm
 from .period_scope import verified_bases
-from .question_scope import _EXCLUDE, _PERIOD, without_titles
+from .question_scope import _PERIOD, without_titles
 
-_KEEP = r"(?<!не )(?<!not )\b(?:остав\w*|возьми\w*|только|keep|only|take)\s+(?:the )?"
-_ACTION = rf"(?P<exclude>{_EXCLUDE})|(?P<keep>{_KEEP})"
+_DROP = (
+    r"исключ(?:и(?:в|ть|те)?|ая)|уб(?:ери\w*|рав|рать)|пропуст\w*|отброс\w*|"
+    r"откин\w*|выкин\w*|выброс\w*|исключены|"
+    r"exclud(?:e|ed|ing)|omit(?:ted|ting)?|skip(?:ped|ping)?|remov(?:e|ed|ing)|drop(?:ped|ping)?"
+)
+_RETAIN = r"остав(?:ь(?:те)?|ив|ить|ля\w*)|возьми\w*|выбер\w*|только|keep|only|take|retain"
+_ACTION = (
+    rf"\b(?:(?P<exclude>без(?: учета)?|кроме|за исключением|except(?: for)?|without|{_DROP})|"
+    rf"(?P<keep>{_RETAIN}))\b"
+)
+_PREFIX = _ACTION + r"\s+(?:(?:the|из расчета|из выборки|из ряда|только за)\s+)?"
+_BEFORE = re.compile(_PREFIX + "$")
+_AFTER = re.compile(r"^\s*(?:[,–—-]\s*)?(?:(?:пожалуйста|please)\s*,?\s*)?" + _ACTION)
+_WITHIN = re.compile(
+    r"\b(?:покажи(?:те)?|выведи(?:те)?|за|для|по|среди|в|на|show|for|in|during|over|among)"
+    r"(?: the)?\s+$"
+)
 _PHASE = r"прогноз\w*|факт(?:ическ\w*)?|forecast|actual"
 _ORDINAL = re.compile(
-    rf"(?:(?:{_ACTION}))?(?P<quote>\b(?P<edge>перв\w*|последн\w*|first|last)\s+"
+    r"(?P<quote>\b(?P<edge>перв\w*|последн\w*|first|last)\s+"
     r"(?:(?P<count>\d+|один|одного|дв[ае]|двух|три|трех|четыре|четырех|пят[ьи]|"
     r"one|two|three|four|five)\s+)?"
     rf"(?:(?P<phase>{_PHASE})\s+)?"
@@ -20,10 +35,10 @@ _ORDINAL = re.compile(
     r"(?:\s+(?P<trailing>прогноза|факта))?\b)"
 )
 _EXPLICIT = re.compile(
-    rf"(?:{_ACTION})(?P<quote>{_PERIOD}(?:(?:\s*,\s*|\s+(?:и|and)\s+|"
+    rf"{_PREFIX}(?P<quote>{_PERIOD}(?:(?:\s*,\s*|\s+(?:и|and)\s+|"
     rf"\s*(?:[–—-]|по|to|through)\s*){_PERIOD})*)"
 )
-_PHASE_ONLY = re.compile(rf"(?:{_ACTION})(?P<phase>{_PHASE})\b")
+_PHASE_ONLY = re.compile(rf"{_PREFIX}(?P<phase>{_PHASE})\b")
 _YEAR = r"\b(?:19|20)\d{2}\b(?!-\d{2}\b)"
 _LIST = re.compile(rf"(?P<quote>{_PERIOD}(?:(?:\s*,\s*|\s+(?:и|and)\s+){_PERIOD})+)")
 _RANGE = re.compile(
@@ -40,6 +55,26 @@ def _invalid_count(match):
     return token.isdecimal() and (len(token) > 2 or not 1 <= int(token) <= 32)
 
 
+def _ordinal_action(text, match):
+    """Anchor the action to this group. A count by itself proves neither polarity."""
+    head, tail = text[: match.start()], text[match.end() :]
+    prefix = _BEFORE.search(head)
+    suffix = _AFTER.match(tail)
+    if suffix and re.match(
+        rf"\s+(?:the )?(?:{_PERIOD}|{_PHASE}|перв|последн|first|last)", tail[suffix.end() :]
+    ):
+        suffix = None  # e.g. "keep the last three years, exclude 2024"
+    actions = {"exclude" if m["exclude"] else "keep" for m in (prefix, suffix) if m}
+    if not actions and _WITHIN.search(head):
+        return "keep"
+    return actions.pop() if len(actions) == 1 else None
+
+
+def selection_source(question):
+    """A phase in an ordinal describes its group, not all source observations."""
+    return _ORDINAL.sub(" ", norm(question))
+
+
 def check_selection_intent(question, *, binary=False):
     """Don't reinterpret a negated instruction as a positive phase predicate."""
     text = without_titles(question)
@@ -50,8 +85,12 @@ def check_selection_intent(question, *, binary=False):
     for match in _ORDINAL.finditer(text):
         if _invalid_count(match):
             raise Gap("Допустимо от 1 до 32 групп", "invalid")
-        if _NEGATED.search(text[: match.start()]):
+        if _NEGATED.search(text[: match.start()]) or re.match(
+            r"\s*(?:не|not|don['’]t|never)\s+", text[match.end() :]
+        ):
             raise Gap("Уточните, какие периоды оставить при отрицании", "ambiguous")
+        if not _ordinal_action(text, match):
+            raise Gap(f"Уточните, оставить или исключить «{match['quote']}»", "ambiguous")
     if not binary:
         for m in _RANGE.finditer(text):
             if not 0 <= int(m[3]) - int(m[2]) < 32:
@@ -122,7 +161,7 @@ def parameters(question: str) -> dict:
                 "unit": by,
                 "position": "first" if match["edge"].startswith(("перв", "first")) else "last",
                 "phase": "forecast" if shorthand else _phase(match["phase"] or match["trailing"]),
-                "action": "exclude" if match["exclude"] else "keep",
+                "action": _ordinal_action(text, match),
             }
         )
     explicit = list(_EXPLICIT.finditer(text))
@@ -178,6 +217,40 @@ def parameters(question: str) -> dict:
             if _WINDOW.fullmatch(text[start : text.index(after["quote"])]):
                 ordered[i - 1], ordered[i] = ordered[i], ordered[i - 1]
     return dict(ordered)
+
+
+def _conditions(text, params):
+    # Phase predicates have no parameter ref but share the same ordering.
+    ordered = list(params.items())
+    for m in _PHASE_ONLY.finditer(text):
+        predicate = {"action": "exclude" if m["exclude"] else "keep", "phase": _phase(m["phase"])}
+        i = next(
+            (
+                i
+                for i, (_, p) in enumerate(ordered)
+                if "quote" in p and text.index(p["quote"]) > m.start()
+            ),
+            len(ordered),
+        )
+        ordered.insert(i, (None, predicate))
+    return ordered
+
+
+def expected_steps(question, *, origin="calendar"):
+    """Replay an instruction on a known parent, without accepting planner defaults."""
+    check_selection_intent(question)
+    steps = []
+    for ref, p in _conditions(without_titles(question), parameters(question)):
+        if not ref:
+            rule = {"phase": p["phase"]}
+        elif p["unit"] == "periods":
+            rule = {"periods": ref}
+        else:
+            rule = {p["position"]: ref, "by": p["unit"], "from": p.get("origin", origin)}
+            if p["phase"]:
+                rule["where"] = {"phase": p["phase"]}
+        steps.append({p["action"]: rule})
+    return steps
 
 
 def annual_key(key, point):
@@ -278,7 +351,7 @@ def select(parent, calendar, steps, question, *, binary=False):
         raise Gap("Слишком длинная цепочка отбора")
     supplied = {rule.get("periods") for step in steps for rule in step.values()}
     required = []
-    for ref, p in params.items():
+    for ref, p in _conditions(without_titles(question), params):
         if _same_rule(p, inherited):
             continue
         if p.get("implicit"):
@@ -290,21 +363,6 @@ def select(parent, calendar, steps, question, *, binary=False):
             if ref not in supplied and (binary or available == set(p["value"])):
                 continue
         required.append(p)
-    # Phase predicates have no parameter ref, but they still participate in
-    # the same ordered plan as the ordinal and period predicates.
-    text = without_titles(question)
-    for m in _PHASE_ONLY.finditer(text):
-        predicate = {"action": "exclude" if m["exclude"] else "keep", "phase": _phase(m["phase"])}
-        if not _same_rule(predicate, inherited):
-            i = next(
-                (
-                    i
-                    for i, p in enumerate(required)
-                    if "quote" in p and text.index(p["quote"]) > m.start()
-                ),
-                len(required),
-            )
-            required.insert(i, predicate)
     for step in steps:
         [(action, rule)] = step.items()
         chosen, param = _match(rule, action, keys, calendar, params)

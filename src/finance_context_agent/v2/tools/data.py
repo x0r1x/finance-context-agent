@@ -43,7 +43,7 @@ from .question_scope import (
     without_titles,
 )
 from .row_search import probe_perimeter, rank_candidate, requested_perimeters
-from .scope_select import check_selection_intent
+from .scope_select import check_selection_intent, selection_source
 from .scoped_compute import ScopedCompute, calculate_scoped, save_scope
 from .selection import (
     check_subject,
@@ -629,7 +629,7 @@ async def _read(
     filters = {**proposed, "basis": None}
     # Both a structured task and the read action come from the planner. In
     # scoped mode neither can make a second published scenario disappear.
-    constraints = {"quote": part["quote"]} if scoped else part
+    constraints = {"quote": selection_source(part["quote"])} if scoped else part
     for text, keys in local.items():
         options = [
             o

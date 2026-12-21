@@ -11,6 +11,7 @@ from .data_contract import Gap, ScopedCompute, make_ref, norm, reply, show, sour
 from .question_scope import format_money, without_titles
 from .scope_calendar import save_scope as save_scope
 from .scope_calendar import store_record
+from .scope_request import check_measure
 from .scope_select import interval, parameters, select
 
 _PRECISION = 320
@@ -168,9 +169,10 @@ def calculate_scoped(
         explicit_pair = _check_roles(fragment, op, [known[r] for r in refs])
     if not refs:
         raise Gap("Нет чисел среди выбранных периодов", "missing")
-    check_inputs(task, question, refs, st, catalog, sheets, False)
+    check_inputs(task, question, refs, st, catalog, sheets, False, scoped=True)
     operands = [st["obs"][r] for r in refs]
     citations = [o["citation"] for o in operands]
+    check_measure(fragment, citations[0]["label"])
     _align(citations, calendar, [k for k in chosen if calendar[k]["ref"] in refs])
     parts = sorted(set.intersection(*(set(o["parts"]) for o in operands)))
     if not parts:

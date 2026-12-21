@@ -6,6 +6,7 @@ from .tools.coverage import missing_keys, obligations
 from .tools.data_contract import Gap, Subject, norm
 from .tools.period_scope import matches_period, split_restrictions
 from .tools.question_scope import guard_observation, names_sheet, without_titles
+from .tools.scope_select import selection_source
 from .tools.selection import check_subject, local_question, matches_dimensions
 
 
@@ -108,21 +109,22 @@ def _subjects(task, question, source, catalog=()):
         yield index, with_restrictions(part)
 
 
-def _matches_input(source, part, catalog, sheets):
+def _matches_input(source, part, catalog, sheets, scoped):
     # Reuse the same longest-title and literal-label checks as a new read.
     # A mismatch rules out this part only, not an independent second part.
     try:
         check_subject(part, source, catalog, sheets=sheets)
     except Gap:
         return False
+    question = selection_source(part["quote"]) if scoped else part["quote"]
     return (
         matches_dimensions(source, part)
         and (not part.get("periods") or restricted(part["periods"], source))
-        and guard_observation(part["quote"], source)
+        and guard_observation(question, source)
     )
 
 
-def check_inputs(task, question, refs, store, catalog, sheets, comparator):
+def check_inputs(task, question, refs, store, catalog, sheets, comparator, *, scoped=False):
     """Old refs and derived values retain their original sources across turns."""
     for ref in refs:
         item = store["obs"].get(ref)
@@ -138,7 +140,7 @@ def check_inputs(task, question, refs, store, catalog, sheets, comparator):
                     and (
                         comparator
                         and not task.get("parts")
-                        or _matches_input(source, part, catalog, sheets)
+                        or _matches_input(source, part, catalog, sheets, scoped)
                     )
                 }
                 if not matches:
