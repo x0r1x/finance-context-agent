@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from .data_contract import Gap, norm, phase_and_scenario
-from .period_scope import requested_basis, verified_bases
+from .period_scope import requested_basis, split_restrictions, verified_bases
 from .question_scope import (
     guard_observation,
     names_sheet,
@@ -15,7 +15,7 @@ from .question_scope import (
     without_titles,
 )
 from .row_search import requested_perimeters
-from .scope_request import annual_values
+from .scope_request import all_years, annual_values
 from .scope_select import parameters, selection_source
 
 _RELATIVE_YEAR = re.compile(
@@ -45,6 +45,18 @@ def frequency_only(question):
     return annual_values(question) and not requested_basis(without_titles(question))
 
 
+def calendar_obligation(part):
+    """For an open horizon the published axis supplies the required keys at read time."""
+    if not part.get("periods") or not all_years(part["quote"]):
+        return part
+    positive, _ = split_restrictions(without_titles(part["quote"]))
+    if re.search(r"\d{4}", positive):
+        return part
+    # The planner can describe the horizon during discovery and list keys
+    # later. Neither should restrict the row or become a required period.
+    return {k: v for k, v in part.items() if k != "periods"}
+
+
 def normalized_subject(part):
     """Keep the quoted constraints authoritative across lookup, read and compute in scope."""
     part = dict(part)
@@ -63,7 +75,7 @@ def normalized_subject(part):
             selection_source(without_titles(question)),
         ):
             part.pop("phase", None)
-    return part
+    return calendar_obligation(part)
 
 
 def local_question(question, row, catalog):

@@ -14,7 +14,13 @@ from .tools.scope_request import (
     requests_series,
 )
 from .tools.scope_select import check_selection_coverage, selection_source, selection_subject
-from .tools.selection import check_subject, local_question, matches_dimensions, normalized_subject
+from .tools.selection import (
+    calendar_obligation,
+    check_subject,
+    local_question,
+    matches_dimensions,
+    normalized_subject,
+)
 
 
 def initial_task(state, job: str) -> dict:
@@ -44,6 +50,11 @@ def initial_task(state, job: str) -> dict:
 
 
 def accept_task(task: dict, proposed: list[Subject] | None, question: str, *, scoped=False) -> dict:
+    if scoped and task.get("parts") and not task.get("parent"):
+        # Older checkpoints may still contain the discovery hint, even when
+        # the next call references only the part number. A clarification can
+        # supply explicit periods outside the original quote.
+        task = {**task, "parts": [calendar_obligation(p) for p in task["parts"]]}
     if not proposed:
         return task
     if task.get("reads") and not task.get("parts"):
