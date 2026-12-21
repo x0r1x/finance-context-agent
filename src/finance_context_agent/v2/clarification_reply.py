@@ -6,8 +6,8 @@ import re
 
 from .interpretation import interpret
 from .tools.data_contract import Gap, make_ref, norm
-from .tools.question_scope import _SHEET, _TITLE, names_sheet, scoped_text, sheet_pair
-from .tools.scope_request import _DISPLAY, NEGATION, named_subject
+from .tools.question_scope import _PERIOD, _SHEET, _TITLE, names_sheet, scoped_text, sheet_pair
+from .tools.scope_request import _DISPLAY, _canonical, named_subject
 from .tools.selection import SOURCE_SLOTS, source_choice
 
 BOUND_SLOTS = SOURCE_SLOTS | {"sheet", "row", "period"}
@@ -183,23 +183,33 @@ def _choice(answer, slot, options, rows):
     return matches.pop() if len(matches) == 1 else None
 
 
-def new_subject(task, rows):
-    """Only an independently named request may supersede a pending clarification."""
-    answer = norm(task["question"])
-    # A choice followed by an extra request still owes the original part.
-    # The new subject must start an independent instruction of its own.
+def standalone_title(question):
+    """A fresh display must account for the full turn: command, label and optional date."""
+    answer = norm(question).rstrip(" .!?")
     fresh = re.match(
         r"(?:(?:начни )?новый (?:запрос|вопрос)|(?:start a )?new (?:question|request))[.!:]\s*",
         answer,
     )
     if fresh:
         answer = answer[fresh.end() :]
-    elif not _DISPLAY.match(answer):
+    command = _DISPLAY.match(answer)
+    if not command:
+        return None
+    label = re.sub(
+        rf"\s+(?:(?:за|на|в|for|on|in)\s+)?{_PERIOD}(?:\s*[–—-]\s*{_PERIOD})?(?:\s+год[ауы]?)?$",
+        "",
+        answer[command.end() :].strip(),
+    )
+    quoted = re.fullmatch(_TITLE, label)
+    return _canonical(quoted[1] if quoted else label)
+
+
+def new_subject(task, rows):
+    """Only a complete independent display may supersede a pending clarification."""
+    title = standalone_title(task["question"])
+    if not title:
         return task
-    first = re.split(r"[.!?;,]|\b(?:и|and)\b", answer, maxsplit=1)[0]
-    if NEGATION.search(answer):
-        return task
-    candidates = {r["label"] for r in rows if named_subject(first, r["label"])}
+    candidates = {r["label"] for r in rows if _canonical(norm(r["label"])) == title}
     if candidates and not any(
         named_subject(part["quote"], name) for name in candidates for part in task["parts"]
     ):

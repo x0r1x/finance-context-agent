@@ -535,7 +535,7 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
         and (change or inherited_window_source(memory, question, requirement))
     ):
         raise Gap("Подтвердите смену листа для нового показателя", "ambiguous")
-    if change and switched:
+    if change:
         # Explicit years replace the calendar, not the source restrictions.
         previous = _source_dimensions(data, data["scopes"][base])
         if len(previous) != 1 or _source_dimensions(data, proposed) != previous:

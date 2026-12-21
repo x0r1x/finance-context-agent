@@ -454,7 +454,7 @@ async def test_earlier_answer_is_not_the_subject_of_a_new_clarification(wire, en
     assert result["satisfactory"] and result["citations"][0]["cell"] == "D18"
 
 
-@pytest.mark.parametrize("naming", ["ordinal", "sheet", "new"])
+@pytest.mark.parametrize("naming", ["ordinal", "sheet", "new", "reverse"])
 async def test_a_second_request_in_a_choice_cannot_cancel_the_open_one(wire, english, naming):
     parser, saver = Locations(english), MemorySaver()
     extra = {**parser.rows[1], "label": "EBITDA", "row_key": "earnings", "axis_ids": ["eb"]}
@@ -475,11 +475,14 @@ async def test_a_second_request_in_a_choice_cannot_cancel_the_open_one(wire, eng
     )
     await pause(parser, saver, wire, english=english)
     prefix = {
+        "reverse": ("Покажи ещё", "Show"),
         "ordinal": ("Второй. Ещё покажи", "Second. Also show"),
         "sheet": (f"{parser.second}. Покажи ещё", f"{parser.second}. Also show"),
         "new": ("Начни новый запрос. Покажи", "Start a new request. Show"),
     }[naming][english]
     text = prefix + (" EBITDA for 2043." if english else " EBITDA за 2043.")
+    if naming == "reverse":
+        text += " Use the second option." if english else " Выбираю второй лист."
     table = dict(rows=[dict(sheet=parser.second, label="EBITDA")], periods=["2043"])
     model = Gateway([action(wire, "read_table", table, "read"), finish(wire, [])])
     result = await send(application(parser, model, saver, wire), text, "choice")

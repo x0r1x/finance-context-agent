@@ -420,17 +420,32 @@ async def test_new_measure_does_not_grant_access_to_a_prohibited_point(wire, ope
 
 
 @pytest.mark.parametrize("wire", ["native", "json"])
-@pytest.mark.parametrize("change", ["years", "sheet", "report", "currency", "perimeter"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "years",
+        "sheet",
+        "report",
+        "currency",
+        "perimeter",
+        "same_report",
+        "same_currency",
+        "same_years",
+    ],
+)
 async def test_changing_periods_does_not_release_the_source(wire, change):
     english = wire == "json"
     parser, saver = LongerForecast(english), MemorySaver()
+    same = change.startswith("same_")
+    change = change.removeprefix("same_")
+    label = parser.profit if same else "EBITDA"
     for item in parser.rows + parser.obs:
         if item["label"] == "EBITDA" and change == "sheet":
             item.get("source", item)["sheet"] = "Elsewhere"
     for obs in parser.obs:
         obs["report"] = "IFRS" if english else "МСФО"
         obs["perimeter"] = "group"
-        if obs["label"] == "EBITDA":
+        if obs["label"] == label and obs["period_id"] in YEARS[-2:]:
             if change == "report":
                 obs["report"] = "РСБУ"
             if change == "currency":
@@ -449,9 +464,12 @@ async def test_changing_periods_does_not_release_the_source(wire, change):
     )
     first = await send(application(parser, model, saver, wire), start, "open")
     assert first["satisfactory"], first
-    target = next(r for r in parser.rows if r["label"] == "EBITDA")
-    row = {"label": "EBITDA", "sheet": target["sheet"]}
+    target = next(r for r in parser.rows if r["label"] == label)
+    row = {"label": label, "sheet": target["sheet"]}
     q = "Now for EBITDA for 2034–2035." if english else "А теперь по EBITDA за 2034–2035 годы."
+
+    if same:
+        q = q.replace("EBITDA", "operating profit" if english else "операционной прибыли")
 
     def reduce(messages):
         body = previous(messages).get("data", {}).get("rows", [])
@@ -471,4 +489,4 @@ async def test_changing_periods_does_not_release_the_source(wire, change):
     assert answer["satisfactory"] == (change == "years"), answer
     if change == "years":
         assert {c["period_id"] for c in answer["citations"]} == {"2034", "2035"}
-        assert "210" in answer["choices"][0]["message"]["content"]
+        assert ("11" if same else "210") in answer["choices"][0]["message"]["content"]

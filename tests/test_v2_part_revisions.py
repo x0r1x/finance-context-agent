@@ -87,6 +87,8 @@ async def start(wire):
         "qualifier",
         "extra",
         "other_ordinal",
+        "implicit_both",
+        "standalone",
     ],
 )
 async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, variant):
@@ -103,6 +105,14 @@ async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, 
         )
         if variant == "other_ordinal":
             question = question.replace("two", "one").replace("второй", "первой")
+    if variant == "implicit_both":
+        question = (
+            "Update profit for 2026. Show both measures."
+            if wire == "json"
+            else "Обнови прибыль за 2026. Покажи оба показателя."
+        )
+    if variant == "standalone":
+        question = "Show profit for 2026." if wire == "json" else "Покажи прибыль за 2026 год."
     if variant == "qualifier":
         question = (
             "Profit for 2026 excluding subsidies."
@@ -129,7 +139,7 @@ async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, 
             edit["revision"] = "req_" + "f" * 24
         requested = "2025" if variant == "old_year" else "2026"
         args = dict(rows=[rows[1]], periods=[requested], edit=edit)
-        if variant == "omitted":
+        if variant in {"omitted", "implicit_both", "standalone"}:
             args = dict(rows=[dict(sheet="Баланс", label=rows[1]["label"])], periods=[requested])
         return action(wire, "read_table", args, "reread")
 
@@ -150,6 +160,10 @@ async def test_one_explicit_correction_is_not_a_new_version_of_every_part(wire, 
 
     model = Gateway([revise, submit, finish(wire, []), finish(wire, [])])
     result = await send(application(parser, model, saver, wire), question, "correction")
+    if variant == "standalone":
+        assert result["satisfactory"] and len(result["citations"]) == 1
+        assert result["citations"][0]["cell"] == parser.cells["2026"][0] + "87"
+        return
     if variant not in {"valid", "explicit"}:
         assert not result["satisfactory"], result
         return

@@ -109,13 +109,31 @@ _CORRECTION = re.compile(
 
 def needs_part_edit(ctx):
     """A reference to a previous multi-part answer cannot silently start a fresh read."""
+    from .clarification_reply import standalone_title
+
     task = getattr(ctx, "task", {})
-    return (
-        not task.get("parent")
-        and not task.get("period_edit")
-        and getattr(ctx, "state", {}).get("answered_parts")
-        and _CORRECTION.search(norm(ctx.question))
-    )
+    if (
+        task.get("parent")
+        or task.get("period_edit")
+        or not getattr(ctx, "state", {}).get("answered_parts")
+    ):
+        return False
+    prior = _previous(ctx)
+    if not prior:
+        return True
+    title = standalone_title(ctx.question)
+    named = {
+        _number(f): c["label"]
+        for f in prior["proofs"]
+        for c in f["citations"]
+        if named_subject(ctx.question, c["label"])
+    }
+    if not named:
+        return bool(_CORRECTION.search(norm(ctx.question)))
+    if len(named) == len(prior["parts"]):
+        return bool(_CORRECTION.search(norm(ctx.question)))
+    # Never drop a sibling by passing only the fragment naming the corrected row.
+    return not any(_canonical(norm(label)) == title for label in named.values())
 
 
 def _single_change(text, label, period, number):
