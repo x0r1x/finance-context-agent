@@ -205,6 +205,33 @@ def confirmed_window(memory, scope_ref):
     return bool(points and any(witnesses(r.get("scope_ref")) == points for r in active))
 
 
+def check_saved_selection(st, ref):
+    """Recheck each positional edit against its source, including older checkpoints."""
+    scope = st["scopes"][ref]
+    while parent_ref := scope.get("parent_ref"):
+        parent = st["scopes"][parent_ref]
+        if any("from" in rule for step in scope["select"] for rule in step.values()):
+            series = st["series"][scope["series_ref"]]
+            # A later reduction can share the scope. Only its *creation*
+            # identifies the question that authorized this selection.
+            fragment = scope.get("instruction") or next(
+                (
+                    r["fragment"]
+                    for r in st.get("results", {}).values()
+                    if r.get("scope_ref") == ref and r["proposal"]["scope"] == parent_ref
+                ),
+                series["quote"],
+            )
+            keys, removed, params = select(parent, series["calendar"], scope["select"], fragment)
+            if (keys, removed, params) != (
+                scope["selected"],
+                scope["excluded"],
+                scope["parameters"],
+            ):
+                raise Gap("Уточните периоды сохранённого отбора", "ambiguous")
+        ref, scope = parent_ref, parent
+
+
 def calendar_selection(series, fragment):
     """Start at the published axis. Subsequent rules count inside the preceding selection."""
     steps = expected_steps(fragment, origin="selection")

@@ -31,13 +31,57 @@ _WITHIN = re.compile(
 _CUE = re.compile(_ACTION)
 _CLAUSE = re.compile(r"[,.!?;]|\b(?:и|но|and|but)\b")
 _PHASE = r"прогноз\w*|факт(?:ическ\w*)?|forecast|actual"
+_COUNTS = {
+    word: n
+    for n, words in enumerate(
+        (
+            "один одного одном one",
+            "два две двух two",
+            "три трех three",
+            "четыре четырех four",
+            "пять пяти five",
+            "шесть шести six",
+            "семь семи seven",
+            "восемь восьми eight",
+            "девять девяти nine",
+            "десять десяти ten",
+            "одиннадцать одиннадцати eleven",
+            "двенадцать двенадцати twelve",
+        ),
+        1,
+    )
+    for word in words.split()
+}
+_COUNT = r"\d+|" + "|".join(_COUNTS)
+_EDGE = r"перв(?:ый|ые|ых|ого|ом|ую|ая|ой|ым|ыми)|последн\w*|first|last"
+_UNIT = (
+    r"лет|год(?:а|ы|у|ов|ах)?|квартал\w*|месяц\w*|период\w*|years?|quarters?|months?|periods?|"
+    r"прогноз(?:а|ов)?|forecasts?|гг?|yrs?"
+)
+# A position near a time unit is an obligation even if the narrower grammar
+# below cannot bind a number, or a planner never received a parameter ref.
+_POSITION = re.compile(
+    rf"\b(?:{_EDGE}|половин\w*|half)\b"
+    rf"(?=(?:[\s\-–—/]+\w+(?:[.,]\s*\d+)?){{0,5}}\s+(?:{_UNIT}|кв|мес|qtrs?)\b)"
+    rf"|\b(?:втор\w*|трет\w*|четверт\w*|second|third|fourth)\s+(?:(?:{_PHASE})\s+)?(?:{_UNIT})\b"
+)
+_MORE = re.compile(rf"\b(?:и|а также|или|and|or|plus)\s+(?:the )?(?:{_EDGE})\b")
+_ROW_TITLE = re.compile(
+    r"""\b(?:показател\w*|ряд\w*|строк\w*|row|measure|series|metric)\s+[«"“']([^»"”']+)[»"”']"""
+)
 _ORDINAL = re.compile(
-    r"(?P<quote>\b(?P<edge>перв\w*|последн\w*|first|last)\s+"
-    r"(?:(?P<count>\d+|один|одного|дв[ае]|двух|три|трех|четыре|четырех|пят[ьи]|"
-    r"one|two|three|four|five)\s+)?"
+    rf"(?P<quote>\b(?:(?P<before>{_COUNT})\s+)?(?P<edge>{_EDGE})\s+"
+    rf"(?:(?P<after>{_COUNT})\s+)?"
     rf"(?:(?P<phase>{_PHASE})\s+)?"
-    r"(?P<unit>лет|год\w*|квартал\w*|месяц\w*|years?|quarters?|months?|прогноз(?:а|ов)?|forecasts?)"
+    rf"(?P<unit>{_UNIT})"
     r"(?:\s+(?:of (?:the )?)?(?P<trailing>прогноза|факта|forecast|actuals?))?\b)"
+)
+_SINGULAR = re.compile(
+    r"год[ау]?|квартал[ае]?|месяц[ае]?|период[ае]?|прогноза?|year|quarter|month|period|forecast"
+)
+_EXTRA = re.compile(
+    rf"\b(?!\d{{4}}\b)(?:{_COUNT}|или|либо|or|несколько|примерно|около|более|менее|about|around|several|"
+    r"least|most|двадцать|тридцать|twenty|thirty)(?:\s+(?:и|and|из|of|of the))?[\s\-–—/,.]+$"
 )
 _EXPLICIT = re.compile(
     rf"{_PREFIX}(?P<quote>{_PERIOD}(?:(?:\s*,\s*|\s+(?:и|and)\s+|"
@@ -52,17 +96,30 @@ _RANGE = re.compile(
 _Q = r"(?:\d{4}\s*[-/]?\s*)?[qк][1-4](?:\s+\d{4})?"
 _QUARTER_RANGE = re.compile(rf"\b{_Q}\s*(?:[–—-]|по|до|to|through)\s*{_Q}\b")
 _NEGATED = re.compile(r"\b(?:не|not|don['’]t|never)(?:\s+\w+){0,3}\s+$")
-_WINDOW = re.compile(r"\s+(?:внутри окна|в выборке|within the (?:window|selection))\b\s*")
+_WINDOW = re.compile(
+    r"\s+(?:внутри окна|в (?:выборке|окне)|из выборки|(?:in|within) the (?:window|selection))\b\s*"
+)
+_MODEL = re.compile(r"\s+(?:всей модели|(?:of|in) the (?:whole |entire )?model)\b\s*")
 
 
-def _invalid_count(match):
-    token = match["count"] or "1"
-    return token.isdecimal() and (len(token) > 2 or not 1 <= int(token) <= 32)
+def _count(match):
+    token = match["before"] or match["after"]
+    if not token:
+        if not _SINGULAR.fullmatch(match["unit"]) or match["edge"].endswith(
+            ("ые", "ие", "ых", "их", "ыми", "ими")
+        ):
+            raise Gap("Уточните число групп для отбора", "ambiguous")
+        return 1
+    if token.isdecimal():
+        if len(token) > 2 or not 1 <= int(token) <= 32:
+            raise Gap("Допустимо от 1 до 32 групп", "invalid")
+        return int(token)
+    return _COUNTS[token]
 
 
-def _ordinal_action(text, match):
+def _ordinal_action(text, match, tail):
     """Anchor the action to this group. A count by itself proves neither polarity."""
-    head, tail = text[: match.start()], text[match.end() :]
+    head = text[: match.start()]
     prefix = _BEFORE.search(head)
     suffix = _AFTER.match(tail)
     within = _WITHIN.search(head)
@@ -87,7 +144,7 @@ def _ordinal_action(text, match):
             prefix = cue
             break
     if suffix and re.match(
-        rf"\s+(?:the )?(?:{_PERIOD}|{_PHASE}|перв|последн|first|last)", tail[suffix.end() :]
+        rf"\s+(?:the )?(?:(?:{_COUNT})\s+)?(?:{_PERIOD}|{_PHASE}|{_EDGE})", tail[suffix.end() :]
     ):
         suffix = None  # e.g. "keep the last three years, exclude 2024"
     actions = {"exclude" if m["exclude"] else "keep" for m in (prefix, suffix) if m}
@@ -98,12 +155,64 @@ def _ordinal_action(text, match):
 
 def selection_source(question):
     """A phase in an ordinal describes its group, not all source observations."""
-    return _ORDINAL.sub(" ", norm(question))
+    text = norm(question)
+    titles = [m.span(1) for m in _ROW_TITLE.finditer(text)]
+    return _ORDINAL.sub(lambda m: m[0] if any(a <= m.start() < b for a, b in titles) else " ", text)
 
 
 def selection_subject(question):
     """'Keep forecast' names a filter. A quoted row title remains a subject."""
     return _PHASE_ONLY.sub(" ", selection_source(question))
+
+
+def _ordinals(text):
+    """Bind whole phrases. Never promote a partial match to a default of one."""
+    text = _ROW_TITLE.sub(lambda m: " " * len(m[0]), text)
+    matches = {m.start("edge"): m for m in _ORDINAL.finditer(text)}
+    if any(cue.start() not in matches for cue in _POSITION.finditer(text)):
+        raise Gap("Уточните число, фазу и единицу отбора периодов", "ambiguous")
+    if matches and _MORE.search(text):
+        raise Gap("Укажите полный список периодов для нескольких границ", "ambiguous")
+    for match in matches.values():
+        head, tail = text[: match.start()], text[match.end() :]
+        origin = {}
+        if anchor := _MODEL.match(tail) or _WINDOW.match(tail):
+            origin = {"origin": "calendar" if anchor.re is _MODEL else "selection"}
+            tail = " " + tail[anchor.end() :]
+        if _NEGATED.search(head) or re.match(r"\s*[,–—-]?\s*(?:не|not|don['’]t|never)\s+", tail):
+            raise Gap("Уточните, какие периоды оставить при отрицании", "ambiguous")
+        if (
+            match["before"]
+            and match["after"]
+            or _EXTRA.search(head)
+            or re.match(rf"\s+(?:(?:или|либо|or)\s+)?(?!\d{{4}}\b)(?:{_COUNT})\b", tail)
+            or match["phase"]
+            and match["trailing"]
+            or _WINDOW.match(tail)
+            or _MODEL.match(tail)
+        ):
+            raise Gap("Уточните количество и условие отбора периодов", "ambiguous")
+        unit = match["unit"]
+        by = "year"
+        if unit.startswith(("квартал", "quarter")):
+            by = "quarter"
+        elif unit.startswith(("месяц", "month")):
+            by = "month"
+        forecast = unit.startswith(("прогноз", "forecast"))
+        annual = forecast or unit.startswith(("период", "period"))
+        yield (
+            match.start(),
+            {
+                **origin,
+                **({"annual_only": True} if annual else {}),
+                "quote": match["quote"],
+                "value": _count(match),
+                "unit": by,
+                "position": "first" if match["edge"].startswith(("перв", "first")) else "last",
+                "phase": "forecast" if forecast else _phase(match["phase"] or match["trailing"]),
+                "action": _ordinal_action(text, match, tail),
+            },
+        )
 
 
 def check_selection_intent(question, *, binary=False):
@@ -113,19 +222,22 @@ def check_selection_intent(question, *, binary=False):
         raise Gap("Диапазон кварталов требует явного списка всех ключей", "ambiguous")
     if any(_NEGATED.search(text[: m.start()]) for m in re.finditer(_PERIOD, text)):
         raise Gap("Уточните выбор периодов при отрицании", "ambiguous")
-    for match in _ORDINAL.finditer(text):
-        if _invalid_count(match):
-            raise Gap("Допустимо от 1 до 32 групп", "invalid")
-        if _NEGATED.search(text[: match.start()]) or re.match(
-            r"\s*(?:не|not|don['’]t|never)\s+", text[match.end() :]
-        ):
-            raise Gap("Уточните, какие периоды оставить при отрицании", "ambiguous")
-        if not _ordinal_action(text, match):
-            raise Gap(f"Уточните, оставить или исключить «{match['quote']}»", "ambiguous")
+    for _, p in _ordinals(text):
+        if not p["action"]:
+            raise Gap(f"Уточните, оставить или исключить «{p['quote']}»", "ambiguous")
     if not binary:
         for m in _RANGE.finditer(text):
             if not 0 <= int(m[3]) - int(m[2]) < 32:
                 raise Gap("Нужен возрастающий диапазон до 32 лет", "ambiguous")
+
+
+def check_selection_coverage(question, fragments):
+    """Splitting a task cannot drop a count, polarity, phase or counting origin."""
+    check_selection_intent(question, binary=True)
+    original = [p for _, p in _ordinals(without_titles(question))]
+    parts = [p for q in fragments for _, p in _ordinals(without_titles(q))]
+    if original != parts:
+        raise Gap("Сохраните условие отбора целиком в одной части поручения", "ambiguous")
 
 
 def _same_rule(param, previous):
@@ -146,55 +258,16 @@ def _phase(word):
     return "forecast" if word.startswith(("прогноз", "forecast")) else "actual"
 
 
-def parameters(question: str) -> dict:
+def _conditions(question):
+    """Keep occurrence offsets until every relative instruction has been ordered."""
     text = without_titles(question)
-    result = {}
+    result = list(_ordinals(text))
 
-    def add(param):
-        if _NEGATED.search(text[: text.index(param["quote"])]):
-            return
-        result[make_ref("p", "", "", param)] = param
+    def add(match, param):
+        start = match.start("quote")
+        if not _NEGATED.search(text[:start]):
+            result.append((start, param))
 
-    for match in _ORDINAL.finditer(text):
-        if _NEGATED.search(text[: match.start()]) or _invalid_count(match):
-            continue
-        count = match["count"] or "1"
-        number = (
-            int(count)
-            if count.isdecimal()
-            else next(
-                i
-                for i, prefix in enumerate(
-                    ("од|one", "дв|two", "тр|three", "четыр|four", "пят|five"), 1
-                )
-                if re.match(prefix, count)
-            )
-        )
-        unit = match["unit"]
-        by = "year"
-        if unit.startswith(("квартал", "quarter")):
-            by = "quarter"
-        elif unit.startswith(("месяц", "month")):
-            by = "month"
-        anchor = {}
-        tail = text[match.end() :]
-        if re.match(r"\s+(?:всей модели|(?:of|in) the (?:whole |entire )?model)\b", tail):
-            anchor = {"origin": "calendar"}
-        elif _WINDOW.match(tail):
-            anchor = {"origin": "selection"}
-        shorthand = unit.startswith(("прогноз", "forecast"))
-        add(
-            {
-                **anchor,
-                **({"annual_only": True} if shorthand else {}),
-                "quote": match["quote"],
-                "value": number,
-                "unit": by,
-                "position": "first" if match["edge"].startswith(("перв", "first")) else "last",
-                "phase": "forecast" if shorthand else _phase(match["phase"] or match["trailing"]),
-                "action": _ordinal_action(text, match),
-            }
-        )
     explicit = list(_EXPLICIT.finditer(text))
     for match in explicit:
         if _QUARTER_RANGE.search(match["quote"]):
@@ -206,24 +279,26 @@ def parameters(question: str) -> dict:
             keys = [str(y) for y in range(int(keys[0]), int(keys[1]) + 1)]
         if len(keys) <= 32:
             add(
+                match,
                 {
                     "quote": match["quote"],
                     "value": keys,
                     "unit": "periods",
                     "action": "exclude" if match["exclude"] else "keep",
-                }
+                },
             )
     for match in _LIST.finditer(text):
         if any(m.start() <= match.start() < m.end() for m in explicit):
             continue
         add(
+            match,
             {
                 "quote": match["quote"],
                 "unit": "periods",
                 "action": "keep",
                 "implicit": True,
                 "value": re.findall(_PERIOD, match["quote"]),
-            }
+            },
         )
     for match in _RANGE.finditer(text):
         if any(m.start() <= match.start() < m.end() for m in explicit):
@@ -231,49 +306,51 @@ def parameters(question: str) -> dict:
         start, end = int(match[2]), int(match[3])
         if 0 <= end - start < 32:
             add(
+                match,
                 {
                     "quote": match["quote"],
                     "unit": "periods",
                     "action": "keep",
                     "implicit": True,
                     "value": [str(year) for year in range(start, end + 1)],
-                }
+                },
             )
-    ordered = sorted(result.items(), key=lambda pair: text.index(pair[1]["quote"]))
-    # The window is an input to the ordinal, even when named after it.
-    for i in range(1, len(ordered)):
-        before, after = ordered[i - 1][1], ordered[i][1]
-        if before.get("origin") == "selection" and after.get("implicit"):
-            start = text.index(before["quote"]) + len(before["quote"])
-            if _WINDOW.fullmatch(text[start : text.index(after["quote"])]):
-                ordered[i - 1], ordered[i] = ordered[i], ordered[i - 1]
-    return dict(ordered)
-
-
-def _conditions(text, params):
-    # Phase predicates have no parameter ref but share the same ordering.
-    ordered = list(params.items())
-    if phase := horizon_phase(text):
-        ordered.insert(0, (None, {"action": "keep", "phase": phase}))
     for m in _PHASE_ONLY.finditer(text):
-        predicate = {"action": "exclude" if m["exclude"] else "keep", "phase": _phase(m["phase"])}
-        i = next(
+        result.append(
             (
-                i
-                for i, (_, p) in enumerate(ordered)
-                if "quote" in p and text.index(p["quote"]) > m.start()
-            ),
-            len(ordered),
+                m.start(),
+                {
+                    "action": "exclude" if m["exclude"] else "keep",
+                    "phase": _phase(m["phase"]),
+                },
+            )
         )
-        ordered.insert(i, (None, predicate))
-    return ordered
+    if phase := horizon_phase(text):
+        result.append((-1, {"action": "keep", "phase": phase}))
+    result.sort(key=lambda pair: pair[0])
+    # The window is an input to the ordinal, even when named after it.
+    for i in range(1, len(result)):
+        start, before = result[i - 1]
+        end, after = result[i]
+        if before.get("origin") == "selection" and after.get("implicit"):
+            if _WINDOW.fullmatch(text[start + len(before["quote"]) : end]):
+                result[i - 1], result[i] = result[i], result[i - 1]
+    return [(make_ref("p", "", "", p) if "quote" in p else None, p) for _, p in result]
+
+
+def parameters(question: str) -> dict:
+    """Hints only. An ambiguous request must never break graph preparation."""
+    try:
+        return {ref: p for ref, p in _conditions(question) if ref}
+    except Gap:
+        return {}
 
 
 def expected_steps(question, *, origin="calendar"):
     """Replay an instruction on a known parent, without accepting planner defaults."""
     check_selection_intent(question)
     steps = []
-    for ref, p in _conditions(without_titles(question), parameters(question)):
+    for ref, p in _conditions(question):
         if not ref:
             rule = {"phase": p["phase"]}
         elif p["unit"] == "periods":
@@ -337,6 +414,23 @@ def filtered(keys, calendar, phase):
     return [k for k in keys if calendar[k]["phase"] == phase]
 
 
+def _group_keys(pool, calendar, p):
+    """Count distinct calendar groups before looking up any observation."""
+    groups = {}
+    for key in filtered(pool, calendar, p["phase"]):
+        point = calendar[key]
+        if p.get("annual_only") and point.get("ordinal_year") is None:
+            start, end = interval(point)
+            if start.month != 1 or end.month != 12:
+                raise Gap("Уточните единицу отсчёта периодов", "ambiguous")
+        groups.setdefault(group(point, p["unit"]), []).append(key)
+    order = sorted(groups, reverse=p["position"] == "last")
+    take = order[: p["value"]]
+    if len(take) != p["value"]:
+        raise Gap("В календаре недостаточно групп для отсчёта", "partial")
+    return {key for g in take for key in groups[g]}
+
+
 def _match(rule, action, keys, calendar, params, index):
     if "phase" in rule:
         return filtered(keys, calendar, rule["phase"]), {"action": action, **rule}
@@ -366,24 +460,13 @@ def _match(rule, action, keys, calendar, params, index):
     if p.get("origin", rule["from"]) != rule["from"] or not 1 <= p["value"] <= 32:
         raise Gap("Не подтверждены начало отсчёта или размер группы")
     pool = list(calendar) if rule["from"] == "calendar" else keys
-    pool = filtered(pool, calendar, phase)
-    if p.get("annual_only") and any(
-        calendar[k].get("ordinal_year") is None
-        and (interval(calendar[k])[0].month != 1 or interval(calendar[k])[1].month != 12)
-        for k in pool
-    ):
-        raise Gap("Уточните единицу отсчёта прогноза", "ambiguous")
-    groups = {k: group(calendar[k], rule["by"]) for k in pool}
-    ordered = sorted(set(groups.values()), reverse=field == "last")
-    if len(ordered) < p["value"]:
-        raise Gap("В календаре недостаточно групп для отсчёта", "partial")
-    take = set(ordered[: p["value"]])
-    return [k for k, g in groups.items() if g in take], p
+    return _group_keys(pool, calendar, p), p
 
 
 def select(parent, calendar, steps, question, *, binary=False):
     check_selection_intent(question, binary=binary)
-    params = parameters(question)
+    conditions = _conditions(question)
+    params = dict(conditions)
     keys = parent["selected"]
     removed = dict(parent["excluded"])
     reasons = []
@@ -392,7 +475,7 @@ def select(parent, calendar, steps, question, *, binary=False):
         raise Gap("Слишком длинная цепочка отбора")
     supplied = {rule.get("periods") for step in steps for rule in step.values()}
     required = []
-    for ref, p in _conditions(without_titles(question), params):
+    for ref, p in conditions:
         if _same_rule(p, inherited):
             continue
         if p.get("implicit"):
@@ -434,12 +517,7 @@ def select(parent, calendar, steps, question, *, binary=False):
         elif p["unit"] == "periods":
             matches = set(_period_keys(calendar, keys, p["value"]).values()) == set(p["value"])
         else:
-            keys_in_phase = filtered(list(calendar), calendar, p["phase"])
-            groups = {k: group(calendar[k], p["unit"]) for k in keys_in_phase}
-            order = sorted(set(groups.values()), reverse=p["position"] == "last")
-            matches = len(order) >= p["value"] and set(keys) == {
-                k for k, g in groups.items() if g in order[: p["value"]]
-            }
+            matches = set(keys) == _group_keys(list(calendar), calendar, p)
         if not matches:
             raise Gap("Отбор по вопросу не выполнен")
     if not keys:

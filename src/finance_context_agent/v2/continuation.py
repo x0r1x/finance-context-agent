@@ -5,7 +5,7 @@ import re
 from .tools.coverage import source_ref
 from .tools.data_contract import Gap, make_ref, norm
 from .tools.question_scope import _MODIFIER, names_sheet, without_titles
-from .tools.scope_calendar import store_record
+from .tools.scope_calendar import check_saved_selection, store_record
 from .tools.scope_request import all_years, check_measure, named_subject, operations
 from .tools.scope_select import annual_key, expected_steps, parameters, select, selection_subject
 from .tools.selection import check_subject
@@ -35,7 +35,7 @@ def _restore(text):
     return bool(match)
 
 
-def _basis(memory, ref):
+def _basis(memory, ref, *, restore=False):
     data = memory.get("data_v2", {})
     scope = data.get("scopes", {}).get(ref)
     series = scope and data.get("series", {}).get(scope["series_ref"])
@@ -45,6 +45,19 @@ def _basis(memory, ref):
         or series["identity"][3:5] != [memory.get("active_job"), memory.get("fcb_etag")]
     ):
         raise Gap("Нет подтверждённой выборки в текущей публикации", "unavailable")
+    if not restore:
+        check_saved_selection(data, ref)
+        # In older checkpoints an entirely missed ordinal could have left a
+        # successful result on the unfiltered root, with no selection steps.
+        if not scope["parent_ref"]:
+            for entry in memory.get("scope_focus", []):
+                if entry["scope_ref"] != ref:
+                    continue
+                result = data.get("results", {}).get(entry.get("result_ref"), {})
+                fragment = result.get("fragment", series["quote"])
+                steps = expected_steps(fragment)
+                if any("from" in rule for step in steps for rule in step.values()):
+                    select(scope, series["calendar"], [], fragment)
     return series["coverage"]
 
 
@@ -72,7 +85,9 @@ def _project(data, ref, question):
             raise errors[0] from None
         return base
     steps, chosen, removed, params = candidates[0]
-    if any(keys != chosen for _, keys, _, _ in candidates[1:]):
+    if any(error.status == "partial" for error in errors) or any(
+        keys != chosen for _, keys, _, _ in candidates[1:]
+    ):
         raise Gap("Уточните начало отсчёта — весь календарь или выбранные годы", "ambiguous")
     return {
         "series_ref": base["series_ref"],
@@ -84,11 +99,14 @@ def _project(data, ref, question):
     }
 
 
-def _save(memory, scope):
+def _save(memory, scope, question):
     """Persist a reversible selection; this does not create a calculation or evidence."""
     data = memory["data_v2"]
     ref = make_ref("s", *data["identity"][3:5], scope)
     if ref not in data["scopes"]:
+        # A projected edit may have no calculation record of its own.
+        scope = {**scope, "instruction": question}
+        ref = make_ref("s", *data["identity"][3:5], scope)
         data = {**data, "scopes": dict(data["scopes"])}
         store_record(data, "scopes", ref, scope)
         memory["data_v2"] = data
@@ -159,7 +177,7 @@ def interrupted(memory, question):
             if all_years(question):
                 _full_series(data["series"][root["series_ref"]], root)
         scope = _project(data, base, question)
-        pending.update(_save(updated, scope), selected=scope["selected"])
+        pending.update(_save(updated, scope, question), selected=scope["selected"])
     except Gap as error:
         pending["reason"] = error.reason
     return updated
@@ -308,7 +326,7 @@ def _target(memory, proposed, question, *, final, turn=None):
             return None
         raise Gap("Уточните исходный ряд и годы отбора", "ambiguous")
     base = active[0]["scope_ref"]
-    original = _basis(memory, base)
+    original = _basis(memory, base, restore=restore)
     switched = (row["row_key"], row["sheet"]) != (original["row_key"], original["sheet"])
     sheet_change = names_sheet(question, row["sheet"]) and row["label"] == original["label"]
     variant = same and _variant(text, original["label"], row["label"])
@@ -464,4 +482,4 @@ def confirmed_refs(memory, refs, question):
     """An equivalent read must not erase the reversible parent of an earlier filter."""
     scope = memory["data_v2"]["scopes"][refs["scope_ref"]]
     target = _target(memory, scope, question, final=True)
-    return _save(memory, target) if target and target != scope else refs
+    return _save(memory, target, question) if target and target != scope else refs
