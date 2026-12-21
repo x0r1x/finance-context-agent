@@ -772,10 +772,9 @@ async def _read(
     covered = {}
     observed = {}
     if req:
+        # An exclusion belongs to the subsequent calendar binding. It
+        # cannot change the underlying page or its observation handles.
         exempt = {*forbidden, *outputs}
-        for condition in req["conditions"]:
-            if condition["action"] == "exclude" and condition.get("unit") == "periods":
-                exempt.update(condition["value"])
     else:
         exempt = waived_keys(scoped_text(part["quote"], row) or "")
     optional = {p for p in expected if p.upper() in exempt}

@@ -2,6 +2,7 @@
 
 import sys
 
+import httpx
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
 
@@ -135,8 +136,9 @@ async def test_read_only_permitted_inputs_and_hide_only_restricted_outputs(wire,
 
 
 @pytest.mark.parametrize("wire", ["native", "json"])
-async def test_comparison_after_clarification_has_two_operands_and_no_pending_edit(wire):
-    q = "На сколько изменилась выручка за 2044 относительно 2041? Сначала уточни лист."
+@pytest.mark.parametrize("units", [" в тысячах рублей", ""])
+async def test_comparison_after_clarification_has_two_operands_and_no_pending_edit(wire, units):
+    q = f"На сколько изменилась выручка за 2044 относительно 2041{units}? Сначала уточни лист."
     ask = action(wire, "clarify", dict(slot="sheet", question="Какой лист?"), "ask")
     read = action(wire, "read_table", dict(rows=[WEST], periods=["2041", "2044"]), "read")
 
@@ -156,6 +158,10 @@ async def test_comparison_after_clarification_has_two_operands_and_no_pending_ed
     assert (await send(app, q, "ask"))["awaiting_user"]
     assert not state(saver)["memory"].get("pending_selection")
     answer = await send(app, "На листе «Запад».", "compare")
+    if not units:
+        # "Change" alone leaves absolute vs. relative change open.
+        assert not answer["satisfactory"] and not answer["citations"]
+        return
     assert answer["satisfactory"], (answer, results)
     assert [(c["period_id"], c["value"]) for c in answer["citations"]] == [
         ("2044", "28"),
@@ -190,3 +196,84 @@ async def test_unsatisfied_selection_never_certifies_an_unfiltered_page(wire, q)
     )
     result = await send(app, q, "unfulfilled")
     assert not result["satisfactory"] and not result["citations"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("change", ["as_saved", "task", "fact"])
+async def test_saved_finish_is_valid_only_for_the_same_accepted_task_and_facts(wire, change):
+    class Pause(Gateway):
+        async def complete(self, *, messages, tools=None):
+            if "Независимо проверь" in messages[0]["content"]:
+                raise RuntimeError("simulated interruption before verification")
+            return await super().complete(messages=messages, tools=tools)
+
+    class Checkpoint(MemorySaver):
+        resume = False
+
+        async def aget_tuple(self, config):
+            record = await super().aget_tuple(config)
+            if self.resume and record:
+                values = record.checkpoint["channel_values"]
+                if values.get("outcome") == "verify":
+                    if change == "task":
+                        values["task"]["requirements"][0]["revision"] = "req_" + "0" * 24
+                    if change == "fact":
+                        proof = values["call"]["args"]["parts"][0]["refs"][0]
+                        values["facts"][proof]["citations"][0]["cell"] = "A2"
+            return record
+
+    question = "Покажи выручку за все годы с листа «Запад»."
+    args = dict(rows=[WEST], periods=["2041", "2042", "2043", "2044"])
+    saver, parser = Checkpoint(), Regions()
+    model = Pause([action(wire, "read_table", args, "read"), finish(wire, [])])
+    with pytest.raises((httpx.HTTPStatusError, RuntimeError)):
+        await send(application(parser, model, saver, wire), question, "resume")
+    assert state(saver)["outcome"] == "verify"
+    saver.resume = True
+    result = await send(application(parser, Gateway([]), saver, wire), question, "resume")
+    assert result["satisfactory"] == (change == "as_saved"), result
+    if change != "as_saved":
+        assert not result["citations"] and "v2:unverified_saved_task" in result["gaps"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("amount", [15, 20])
+async def test_literal_row_number_is_not_a_year_or_a_threshold(wire, amount):
+    parser = Annual()
+    row = "НДС 20%" if wire == "native" else "VAT 20%"
+    q = (
+        f"Покажи весь ряд по строке «НДС {amount}%»."
+        if wire == "native"
+        else f'Show the full series for row "VAT {amount}%".'
+    )
+    for source in [*parser.rows, *parser.obs]:
+        source["label"] = row
+    args = dict(rows=[dict(sheet="Баланс", label=row)], periods=YEARS)
+    done = finish(wire, [])
+    app = application(
+        parser,
+        Gateway([action(wire, "read_table", args, "read"), done, done, done]),
+        MemorySaver(),
+        wire,
+    )
+    result = await send(app, q, "title")
+    assert result["satisfactory"] == (amount == 20)
+    assert [c["label"] for c in result["citations"]] == ([row] * 5 if amount == 20 else [])
+
+
+@pytest.mark.parametrize("period", ["2027", "2026", None])
+async def test_table_can_share_only_a_single_attested_date(period):
+    from finance_context_agent.v2.admission import Interpreted, admit
+    from finance_context_agent.v2.tools.data_contract import Subject
+    from tests.test_v2_task_scope import context
+
+    class Task(Interpreted):
+        task: list[Subject]
+
+    first, second = "А на конец 2027", "и остаток денежных средств?"
+    q = f"{first} {second}"
+    periods = {"periods": [period]} if period else {}
+    call = Task(task=[Subject(quote=first, periods=["2027"]), Subject(quote=second, **periods)])
+    req = admit(context(Annual(), q), call)["requirements"][1]
+    assert req["explicit"]["years"] == (["2027"] if period == "2027" else [])
+    assert req.get("shared_from") == (1 if period == "2027" else None)

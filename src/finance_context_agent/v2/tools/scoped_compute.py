@@ -184,12 +184,12 @@ def calculate_scoped(
     check_saved_selection(st, model.scope)
     calendar = series["calendar"]
     part, fragment = _task_fragment(task, question, series, op)
-    check_compute(task, model, part, op)
     reqs = task.get("requirements")
     req = reqs[part - 1] if reqs else None
     if memory is not None and (not model.interpretation or not model.interpretation.base_scope):
         # Only the uniquely matched task part can define a continuation.
         check_continuation(memory, model.scope, question, turn=task["turn"], requirement=req)
+    check_compute(task, model, part, op)
     requested = req["operations"] if req else operations(fragment)
     if requested and op not in requested:
         raise Gap("Операция не соответствует вопросу")

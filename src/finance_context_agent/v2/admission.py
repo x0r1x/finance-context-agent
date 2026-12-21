@@ -3,7 +3,7 @@
 from .continuation import check_continuation
 from .interpretation import Interpretation, check_partition, interpret, names_published_measure
 from .task import accept_task
-from .tools.data_contract import Args, Gap, Read, ReadTable, ScopedCompute, make_ref
+from .tools.data_contract import Args, Gap, Read, ReadTable, ScopedCompute, make_ref, norm
 from .tools.period_scope import matches_period
 
 
@@ -24,6 +24,32 @@ def _check_base(ctx, ref):
         or not any(ref in (item.get("scope_ref"), item.get("parent_ref")) for item in active)
     ):
         raise Gap("unconfirmed_base_scope")
+
+
+def _share_point(parts, requirements):
+    """One positive date may qualify co-ordinated rows of a single table."""
+    if any(r["operations"] or r["horizon"] or r["unresolved"] for r in requirements):
+        return
+    dated = [r for r in requirements if r["date_count"] or r["conditions"]]
+    if len(dated) != 1 or len(dated[0]["conditions"]) != 1:
+        return
+    [source] = dated
+    [point] = source["conditions"]
+    if not (
+        point.get("implicit")
+        and point["action"] == "keep"
+        and point.get("unit") == "periods"
+        and len(point["value"]) == 1
+        and all(p.get("periods") == point["value"] for p in parts)
+    ):
+        return
+    for req in requirements:
+        if req is not source:
+            req.update(
+                shared_from=source["part"],
+                explicit=source["explicit"],
+                date_count=source["date_count"],
+            )
 
 
 def admit(ctx, action):
@@ -95,12 +121,15 @@ def admit(ctx, action):
                 entry["operation"] = proposed.operation
                 if proposed.base_scope:
                     entry["base_scope"] = proposed.base_scope
+        requirements.append(entry)
+    if not saved:
+        if len(parts) > 1 and not task.get("parent"):
+            check_partition(question, requirements)
+            _share_point(parts, requirements)
+        for entry in requirements:
             entry["revision"] = make_ref(
                 "req", ctx.job_id, task.get("turn", ""), [task.get("parent"), entry]
             )
-        requirements.append(entry)
-    if not saved and len(parts) > 1 and not task.get("parent"):
-        check_partition(question, requirements)
     if proposal and proposal.base_scope:
         check_continuation(
             ctx.state,
@@ -133,6 +162,8 @@ def check_evidence(req, sources):
     """Do not promote a new exclusion to a proven one until the inputs respect it."""
     if "selection" in req["unresolved"]:
         raise Gap("unresolved_selection", "ambiguous")
+    if req.get("titles") and any(norm(c.get("label")) not in req["titles"] for c in sources):
+        raise Gap("Не подтверждено указанное название строки", "ambiguous")
     for condition in req["conditions"]:
         if condition["action"] == "exclude" and condition.get("unit") == "periods":
             if any(matches_period(k, c) for k in condition["value"] for c in sources):

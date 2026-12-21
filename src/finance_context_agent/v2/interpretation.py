@@ -169,8 +169,12 @@ def _grounds(raw, text, proposal, required):
 def interpret(text: str, proposal: Interpretation | None, *, partitioned=False) -> dict:
     """Retain compatible hints for old calls. Never let a proposal erase a requirement."""
     visible = norm(text)
-    for title in (question._PAIR, question._SHEET, selection._ROW_TITLE):
+    for title in (question._PAIR, question._SHEET):
         visible = _mask(title, visible)
+    # A literal measure is masked for calendar parsing only. Preserve the
+    # requirement so a different label cannot consume the masked number.
+    titles = list(dict.fromkeys(m[1].strip() for m in selection._ROW_TITLE.finditer(visible)))
+    visible = _mask(selection._ROW_TITLE, visible)
     required = set()
     unresolved = []
     _, limits = periods.split_restrictions(visible)
@@ -285,6 +289,7 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False) 
         unresolved.append("selection")
     return {
         **_execution_fields(text, visible, required, conditions, count, horizon),
+        "titles": titles,
         "measure_pending": measure,
         "operations": sorted(ops),
         "operands": operands,
