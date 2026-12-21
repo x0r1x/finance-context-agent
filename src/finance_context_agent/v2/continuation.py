@@ -101,12 +101,13 @@ def confirmed_result(memory):
     if len(proofs) != 1:
         raise Gap("Уточните исходный расчёт", "ambiguous")
     [proof] = proofs
-    data = memory["data_v2"]
-    ref, result = proof["scope_ref"], proof["result_ref"]
+    data = memory.get("data_v2", {})
+    ref, result = proof.get("scope_ref"), proof.get("result_ref")
     record = data.get("results", {}).get(result, {})
-    operation = proof["operation"]
+    operation = proof.get("operation")
     if (
         not proof.get("revision")
+        or not operation
         or proof["revision"] != record.get("binding", {}).get("revision")
         or record.get("snapshot") != memory.get("fcb_etag")
         or record.get("status") != "ok"
@@ -116,6 +117,12 @@ def confirmed_result(memory):
     ):
         raise Gap("Нет подтверждённой версии расчёта", "unavailable")
     _basis(memory, ref)
+    if active[0]["scope_ref"] != ref:
+        # An equivalent projected scope can retain the reversible parent.
+        # It may not change any of the selected observation handles.
+        saved = data["scopes"].get(active[0]["scope_ref"])
+        if not saved or _points(data, saved) != _points(data, data["scopes"][ref]):
+            raise Gap("Изменились источники подтверждённого результата", "unavailable")
     if operation == "sub":
         inputs = proof.get("inputs", [])
         refs = [i.get("ref") for i in inputs]
@@ -454,7 +461,7 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     """Return the selection a dependent answer must use, independent of read handles."""
     text = without_titles(question)
     change = (requirement or {}).get("window_change")
-    same = _SAME.search(text) or change
+    same = _SAME.search(text) or change in {"points", "rule"}
     restore = _restore(text)
     active = memory.get("scope_focus", [])
     pending = memory.get("pending_selection")
@@ -467,7 +474,7 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     series = data["series"][proposed["series_ref"]]
     row = series["coverage"]
     named = named_subject(question, row["label"])
-    standalone = named and not same and not restore
+    standalone = named and not same and not restore and not change
     if standalone and (dates or all_requested):
         return None
     if pending and not restore:
@@ -526,7 +533,13 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
         and not (requirement["params"] if requirement else parameters(text))
         and (set(requirement["operations"]) if requirement else operations(text)) & {"min", "max"}
     )
-    variant = (same or implicit) and _variant(text, original["label"], row["label"])
+    variant = (
+        (same or implicit)
+        and _MODIFIER.search(text)
+        and _variant(text, original["label"], row["label"])
+    )
+    if change and requirement.get("named_measure") and not (named or variant):
+        raise Gap("Подтвердите строку нового показателя", "ambiguous")
     if switched and not (named or sheet_change or variant):
         raise Gap("Подтвердите смену показателя или листа", "ambiguous")
     if switched and change == "rule":
@@ -555,7 +568,7 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
     if not restore and _PREVIOUS.search(text):
         return _previous_year(data, data["scopes"][base], proposed)
     if switched and not sheet_change and not same and not restore:
-        if dates or expected_steps(text, requirement=requirement):
+        if dates or all_requested or expected_steps(text, requirement=requirement):
             return None
         prior = data["scopes"][base]
         narrowed = prior["excluded"] or (
@@ -563,6 +576,8 @@ def _target(memory, proposed, question, *, final, turn=None, requirement=None):
         )
         if not (requirement and requirement["operations"] and narrowed and not pending):
             return _full_series(series, proposed)
+        if row["sheet"] != original["sheet"] and not explicit_sheet:
+            raise Gap("Подтвердите смену листа для нового показателя", "ambiguous")
     if restore:
         if all_requested:
             # Restoring the entire horizon is stronger than undoing one edit.

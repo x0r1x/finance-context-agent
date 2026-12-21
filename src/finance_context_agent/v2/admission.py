@@ -18,6 +18,8 @@ from .part_revision import PeriodEdit, revise_period
 from .task import accept_task
 from .tools.data_contract import Args, Gap, Read, ReadTable, ScopedCompute, make_ref, norm
 from .tools.period_scope import matches_period
+from .tools.question_scope import without_titles
+from .tools.scope_request import SAME_WINDOW
 
 
 class SwapEdit(Args):
@@ -117,18 +119,28 @@ def _swap(ctx, task, entry, edit):
     )
 
 
-def _prior_window(ctx, text):
+def _prior_window(ctx, text, proposal):
     memory = getattr(ctx, "state", {})
     active = memory.get("scope_focus", [])
-    if not active or not window_request(text) or memory.get("pending_selection"):
+    if not active or memory.get("pending_selection"):
+        return None
+    carry = window_request(text)
+    if not carry and not SAME_WINDOW.search(without_titles(text)):
         return None
     if len(active) != 1:
         raise Gap("Уточните исходную выборку", "ambiguous")
     [source] = active
     scope = source["scope_ref"]
     _check_base(ctx, scope)
-    basis = {"scope_ref": scope, "rules": memory["data_v2"]["scopes"][scope].get("parameters", [])}
-    if source.get("results") or source.get("result_ref"):
+    if proposal and proposal.base_scope and proposal.base_scope != scope:
+        raise Gap("wrong_interpretation_scope")
+    data = memory["data_v2"]
+    saved = data["scopes"][scope]
+    coverage = data["series"][saved["series_ref"]]["coverage"]
+    basis = {"scope_ref": scope, "rules": saved.get("parameters", [])}
+    for key in ("forbidden_inputs", "excluded_outputs"):
+        basis[key] = [*coverage.get(key, []), *source.get("limits", {}).get(key, [])]
+    if carry and (source.get("results") or source.get("result_ref")):
         proof = confirmed_result(memory)
         basis.update({k: proof[k] for k in ("result_ref", "revision", "operation")})
     return basis
@@ -157,8 +169,6 @@ def admit(ctx, action):
             raise Gap("wrong_interpretation_part")
         if proposal.base_scope:
             _check_base(ctx, proposal.base_scope)
-            if isinstance(action, ScopedCompute) and proposal.base_scope != action.scope:
-                raise Gap("wrong_interpretation_scope")
     saved = task.get("requirements", [])
     if (
         task.get("job", ctx.job_id) != ctx.job_id
@@ -202,10 +212,12 @@ def admit(ctx, action):
         else:
             prior = None
             if len(parts) == 1 and not task.get("parent") and not task.get("reply"):
-                prior = _prior_window(ctx, text)
+                prior = _prior_window(ctx, text, proposed)
             spec = interpret(text, proposed, prior=prior)
             entry = {**spec, "part": number, "quote": text}
             if prior:
+                for key in ("forbidden_inputs", "excluded_outputs"):
+                    entry[key] = list(dict.fromkeys([*prior[key], *entry[key]]))
                 entry["edit"] = {
                     "change": spec["window_change"],
                     "turn": task.get("turn"),
@@ -217,7 +229,7 @@ def admit(ctx, action):
             if proposed:
                 entry["proposal"] = proposal_ref
                 entry["operation"] = proposed.operation
-                if proposed.base_scope:
+                if proposed.base_scope and not prior:
                     entry["base_scope"] = proposed.base_scope
         requirements.append(entry)
     if not saved:
@@ -241,13 +253,19 @@ def admit(ctx, action):
         ):
             raise Gap("Не подтверждено основание обмена ролями")
     if proposal and proposal.base_scope:
-        check_continuation(
-            ctx.state,
-            proposal.base_scope,
-            question,
-            turn=task.get("turn"),
-            requirement=requirements[proposal.part - 1],
-        )
+        req = requirements[proposal.part - 1]
+        # For a new measure, base_scope identifies the origin of the window.
+        # Its own fresh read and calculation must be checked separately.
+        if not req.get("window_change"):
+            if isinstance(action, ScopedCompute) and proposal.base_scope != action.scope:
+                raise Gap("wrong_interpretation_scope")
+            check_continuation(
+                ctx.state,
+                proposal.base_scope,
+                question,
+                turn=task.get("turn"),
+                requirement=req,
+            )
     return {**task, "scoped": True, "requirements": requirements}
 
 

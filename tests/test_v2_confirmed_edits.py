@@ -99,6 +99,12 @@ async def test_swap_uses_ordered_result_not_first_shown_fact_or_calendar(wire, q
     model = Gateway([reverse(wire, after), finish(wire, results)])
     answer = await send(application(parser, model, saver, wire), question, "again")
     assert answer["satisfactory"] and results[-1]["data"]["value"] == "30000"
+    # The exact same inputs and wording recur on the third change, on
+    # another revision. A fourth change must consume this newer revision.
+    for turn, amount in [("third", "-30000"), ("fourth", "30000")]:
+        model = Gateway([reverse(wire, results[-1]["data"]), finish(wire, results)])
+        answer = await send(application(parser, model, saver, wire), question, turn)
+        assert answer["satisfactory"] and results[-1]["data"]["value"] == amount
 
 
 def _edit(proof, quote):
@@ -234,6 +240,25 @@ class LongerForecast(Window):
         )
 
 
+async def narrowed(wire, english):
+    parser, saver = LongerForecast(english), MemorySaver()
+    opening, instruction = (EN if english else RU)[:2]
+    done = finish(wire, [])
+    gw = Gateway(
+        [
+            *read(wire, parser, parser.profit, YEARS[::-1], opening),
+            done,
+            compute(wire, "min", saved=True, exclude=True),
+            done,
+        ]
+    )
+    app = application(parser, gw, saver, wire)
+    assert (await send(app, opening, "start"))["satisfactory"]
+    low = await send(app, instruction, "narrow")
+    assert low["satisfactory"] and {c["period_id"] for c in low["citations"]} == set(KEPT)
+    return parser, saver
+
+
 @pytest.mark.parametrize("wire", ["native", "json"])
 @pytest.mark.parametrize(
     "question,repeat",
@@ -251,21 +276,9 @@ class LongerForecast(Window):
 async def test_transferring_points_and_repeating_a_rule_use_different_calendars(
     wire, question, repeat
 ):
-    parser, results, saver = LongerForecast(question.isascii()), [], MemorySaver()
-    opening, instruction = (EN if question.isascii() else RU)[:2]
+    parser, saver = await narrowed(wire, question.isascii())
+    results = []
     done = finish(wire, results)
-    gw = Gateway(
-        [
-            *read(wire, parser, parser.profit, YEARS[::-1], opening),
-            done,
-            compute(wire, "min", saved=True, exclude=True),
-            done,
-        ]
-    )
-    app = application(parser, gw, saver, wire)
-    assert (await send(app, opening, "start"))["satisfactory"]
-    low = await send(app, instruction, "narrow")
-    assert low["satisfactory"] and {c["period_id"] for c in low["citations"]} == set(KEPT)
     years = YEARS + ["2036"] if repeat else KEPT
     steps = [*read(wire, parser, parser.sales, years[::-1]), compute(wire, "min"), done]
     app = application(parser, Gateway(steps), saver, wire)
@@ -274,3 +287,91 @@ async def test_transferring_points_and_repeating_a_rule_use_different_calendars(
     assert {c["label"] for c in answer["citations"]} == {"EBITDA"}
     assert {c["period_id"] for c in answer["citations"]} == set(KEPT + (["2036"] if repeat else []))
     assert results[-1]["data"]["value"] == ("100000" if repeat else "210000")
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "question,years,amount",
+    [
+        ("А теперь по EBITDA за все годы.", YEARS + ["2036"], "100000"),
+        ("Now for EBITDA for 2030–2031.", YEARS[:2], "240000"),
+        ("А теперь по EBITDA.", KEPT, "210000"),
+        ("Minimum EBITDA for the same years?", KEPT, "210000"),
+    ],
+)
+async def test_proposed_base_is_not_the_new_subject(wire, question, years, amount):
+    parser, saver = await narrowed(wire, question.isascii())
+    results = []
+    _, read_row = read(wire, parser, parser.sales, years)
+
+    def find(messages):
+        [prior] = focus(messages)["scopes"]
+        goal = {"operation": "min", "base_scope": prior["scope_ref"], "grounds": []}
+        if "2030" in question:
+            goal["grounds"].append({"role": "keep", "quote": "2030–2031"})
+        if "все годы" in question:
+            goal["grounds"].append({"role": "keep", "quote": "все годы"})
+        args = {"query": parser.sales, "sheet": parser.sheet, "interpretation": goal}
+        return action(wire, "find_rows", args, "find")
+
+    steps = [find, read_row, compute(wire, "min"), finish(wire, results)]
+    answer = await send(application(parser, Gateway(steps), saver, wire), question, "switch")
+    assert answer["satisfactory"], (answer, results)
+    assert {c["period_id"] for c in answer["citations"]} == set(years)
+    assert results[-1]["data"]["value"] == amount
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("question", ["А теперь по дивидендам.", "Now for dividends."])
+async def test_unknown_new_measure_cannot_be_silently_replaced_by_the_old_row(wire, question):
+    parser, saver = await narrowed(wire, question.isascii())
+    steps = [compute(wire, "min", saved=True), finish(wire, [])]
+    answer = await send(application(parser, Gateway(steps), saver, wire), question, "other")
+    assert not answer["satisfactory"] and not answer["citations"]
+
+
+@pytest.mark.parametrize(
+    "wire,opening,question",
+    [
+        (
+            "native",
+            "Покажи операционную прибыль за все годы. Не используй 2032.",
+            "А теперь по EBITDA.",
+        ),
+        (
+            "json",
+            "Show operating profit for all years. Do not use 2032.",
+            "Show EBITDA for the same years.",
+        ),
+    ],
+)
+async def test_new_measure_does_not_grant_access_to_a_prohibited_point(wire, opening, question):
+    calls = []
+
+    class Observed(LongerForecast):
+        async def get_observations(self, job, **kwargs):
+            calls.append(kwargs["period_ids"])
+            return await super().get_observations(job, **kwargs)
+
+    parser, saver = Observed(opening.isascii()), MemorySaver()
+    years = [key for key in YEARS if key != "2032"]
+    first = [*read(wire, parser, parser.profit, years), finish(wire, [])]
+    app = application(parser, Gateway(first), saver, wire)
+    answer = await send(app, opening, "start")
+    assert answer["satisfactory"], answer
+    search, forbidden_read = read(wire, parser, parser.sales, YEARS)
+    row = {}
+
+    def attempt(messages):
+        row.update(previous(messages)["data"]["rows"][0])
+        return forbidden_read(messages)
+
+    def repair(messages):
+        assert not previous(messages)["facts"]
+        args = {"row_ref": row["ref"], "periods": years}
+        return action(wire, "read_series", args, "safe")
+
+    steps = [search, attempt, repair, finish(wire, [])]
+    answer = await send(application(parser, Gateway(steps), saver, wire), question, "next")
+    assert answer["satisfactory"] and {c["period_id"] for c in answer["citations"]} == set(years)
+    assert calls == [years, years]

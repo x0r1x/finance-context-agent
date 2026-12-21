@@ -190,7 +190,12 @@ def calculate_scoped(
     part, fragment = _task_fragment(task, question, series, op)
     reqs = task.get("requirements")
     req = reqs[part - 1] if reqs else None
-    if memory is not None and (not model.interpretation or not model.interpretation.base_scope):
+    if memory is not None and (
+        not model.interpretation
+        or not model.interpretation.base_scope
+        or req
+        and req.get("window_change")
+    ):
         # Only the uniquely matched task part can define a continuation.
         check_continuation(memory, model.scope, question, turn=task["turn"], requirement=req)
     check_compute(task, model, part, op)

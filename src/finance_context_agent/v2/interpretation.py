@@ -386,13 +386,23 @@ def interpret(text: str, proposal: Interpretation | None, *, partitioned=False, 
     repeated_rule = prior and _REPEAT.search(visible) and any(c.get("position") for c in conditions)
     if repeated_rule and request.SAME_WINDOW.search(visible):
         raise Gap("Уточните, повторить правило на новом ряду или взять прежние годы", "ambiguous")
+    change = {}
+    if prior:
+        mode = "points"
+        if repeated_rule:
+            mode = "rule"
+        elif not request.SAME_WINDOW.search(visible) and (
+            horizon or re.search(question._PERIOD, visible)
+        ):
+            mode = "new_periods"
+        change = {"window_change": mode, "named_measure": bool(_CARRY.search(visible))}
     return {
         **_execution_fields(text, visible, required, conditions, count, horizon),
         "titles": titles,
         "measure_pending": measure,
         "operations": sorted(ops),
         **({"swap": True} if swap else {}),
-        **({"window_change": "rule" if repeated_rule else "points"} if prior else {}),
+        **change,
         "operands": operands,
         "conditions": conditions,
         "grounds": _grounds(text, visible, proposal, required) if proposal else [],

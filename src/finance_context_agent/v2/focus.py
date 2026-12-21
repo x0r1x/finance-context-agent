@@ -1,7 +1,7 @@
 """Dialogue context from the selected, verified output, not the retrieval candidate set."""
 
 from finance_context_agent.v2.continuation import check_continuation as check_continuation
-from finance_context_agent.v2.continuation import confirmed_refs
+from finance_context_agent.v2.continuation import confirmed_refs, requirement_for
 from finance_context_agent.v2.runtime import canonical
 
 
@@ -107,6 +107,11 @@ def pin_scopes(memory, selected, question, *, task=None):
             # A one-cell drill-down must not change the subject of the next reduction.
             continue
         current[key] = pinned
+        numbers = fact.get("parts") or [fact.get("part")]
+        if len(numbers) == 1 and (req := requirement_for(task, numbers[0])):
+            limits = {k: req[k] for k in ("forbidden_inputs", "excluded_outputs") if req.get(k)}
+            if limits:
+                pinned["limits"] = limits
         # A table, its supporting cells and multiple results can share one
         # scope. Preserve all verified results independently of display order.
         if refs.get("result_ref") and (revision := fact.get("requirement", {}).get("revision")):
