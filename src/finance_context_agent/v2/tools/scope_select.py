@@ -84,13 +84,16 @@ _EXTRA = re.compile(
     rf"\b(?!\d{{4}}\b)(?:{_COUNT}|или|либо|or|несколько|примерно|около|более|менее|about|around|several|"
     r"least|most|двадцать|тридцать|twenty|thirty)(?:\s+(?:и|and|из|of|of the))?[\s\-–—/,.]+$"
 )
+# A unit between two period names does not release the second from the
+# governing action. Share the separator with lists and input/output bans.
+_LIST_LINK = rf"(?:\s+(?:{_UNIT})\b)?(?:\s*,\s*|\s+(?:и|and)\s+)"
 _EXPLICIT = re.compile(
-    rf"{_PREFIX}(?P<quote>{_PERIOD}(?:(?:\s*,\s*|\s+(?:и|and)\s+|"
+    rf"{_PREFIX}(?P<quote>{_PERIOD}(?:(?:{_LIST_LINK}|"
     rf"\s*(?:[–—-]|по|to|through)\s*){_PERIOD})*)"
 )
 _PHASE_ONLY = re.compile(rf"{_PREFIX}(?P<phase>{_PHASE})\b")
 _YEAR = r"\b(?:19|20)\d{2}\b(?!-\d{2}\b)"
-_LIST = re.compile(rf"(?P<quote>{_PERIOD}(?:(?:\s*,\s*|\s+(?:и|and)\s+){_PERIOD})+)")
+_LIST = re.compile(rf"(?P<quote>{_PERIOD}(?:{_LIST_LINK}{_PERIOD})+)")
 _RANGE = re.compile(
     rf"(?P<quote>({_YEAR})(?:\s+год[ауе]?)?\s*(?:[–—-]|по|до|to|through)\s*({_YEAR}))"
 )

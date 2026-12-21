@@ -230,6 +230,45 @@ def test_unresolved_selection_is_not_a_positive_period(q, fragment):
             interpret(q, proposal("min", (role, fragment)))
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "На сколько тысяч рублей выросла выручка с 2023 по 2027?",
+        "By how many dollars did revenue grow from 2023 to 2027?",
+    ],
+)
+def test_currency_can_specify_absolute_change_without_a_display_instruction(text):
+    intent = interpret(text, None)
+    assert intent["operations"] == ["sub"]
+    assert intent["operands"] == ["2027", "2023"]
+
+
+def test_currency_does_not_turn_a_threshold_into_a_difference():
+    text = "Did revenue exceed a million dollars from 2023 to 2027?"
+    assert not interpret(text, None)["operations"]
+    with pytest.raises(Gap):
+        interpret(text, proposal("sub", ("keep", "2023 to 2027")))
+
+
+@pytest.mark.parametrize(
+    ("clause", "first"),
+    [
+        ("Исключи 2024 год и 2025 год", "Исключи 2024 год"),
+        ("Exclude 2024 year and 2025 year", "Exclude 2024 year"),
+        ("Исключи 2024 год, 2025 год", "Исключи 2024 год"),
+    ],
+)
+def test_repeated_unit_does_not_detach_the_last_item_from_an_exclusion(clause, first):
+    q = clause + ". Minimum?"
+    for plan in (None, proposal("min", ("exclude", clause))):
+        spec = interpret(q, plan)
+        assert [(c["action"], c["value"]) for c in spec["conditions"]] == [
+            ("exclude", ["2024", "2025"])
+        ]
+    with pytest.raises(Gap):
+        interpret(q, proposal("min", ("exclude", first), ("keep", "2025")))
+
+
 def test_binary_operands_retain_direction_independent_of_calendar_order():
     question = "Subtract 2031 from 2028."
     plan = proposal("sub", ("keep", "2031"), ("keep", "2028"))
@@ -253,6 +292,8 @@ def partition(*quotes):
         ("Не используй", "2027. Дай максимум."),
         ("Do not", "show 2045."),
         ("Нужен не", "минимум, а максимум."),
+        ("Не", "оставляй только факт. Где минимум?"),
+        ("Do not", "keep only actual. Minimum?"),
         ("Subtract 2027", "from 2024."),
         ("Покажи выручку за пять", "лет."),
         ("Round to two", "decimal places."),
@@ -269,6 +310,8 @@ def test_partition_cannot_detach_a_condition(first, second):
         ("Максимум за все фактические годы.", "Минимум за все прогнозные годы."),
         ("Покажи выручку за 2027.", "Покажи прибыль за 2027."),
         ("Минимум без 2028.", "Максимум за 2028."),
+        ("Найди минимум за 2023–2027.", "Найди максимум за 2023–2027."),
+        ("Find the minimum for 2023–2027.", "Find the maximum for 2023–2027."),
         ("Find the lowest EBITDA over all years.", "If tied, list all years."),
     ],
 )

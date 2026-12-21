@@ -39,8 +39,13 @@ def _requested_operations(visible):
     if re.search(r"\b(?:экстремум(?:ы|ов|ам|ами|ах)|extrema)\b", visible):
         ops.update(("min", "max"))
     if not ops and (
-        _CHANGE_VERB.search(visible)
-        and question.money_request(visible, scoped=True)
+        # The subject parser also consumes the auxiliary "did". It is not a
+        # request for a difference, even next to a named currency and two dates.
+        any(m[0] not in {"did", "how did"} for m in _CHANGE_VERB.finditer(visible))
+        and (
+            question.money_request(visible, scoped=True)
+            or re.search(rf"(?<!\w)(?:{question._DISPLAY_UNIT})(?!\w)", visible)
+        )
         and len(re.findall(question._PERIOD, visible)) == 2
         or re.search(r"\b(?:уменьшаем\w*|minuend)\b", visible)
         and re.search(r"\b(?:вычитаем\w*|subtrahend)\b", visible)
@@ -101,7 +106,7 @@ def _grounds(raw, text, proposal, required):
     return result
 
 
-def interpret(text: str, proposal: Interpretation | None) -> dict:
+def interpret(text: str, proposal: Interpretation | None, *, partitioned=False) -> dict:
     """Retain compatible hints for old calls. Never let a proposal erase a requirement."""
     visible = norm(text)
     for title in (question._PAIR, question._SHEET, selection._ROW_TITLE):
@@ -188,7 +193,8 @@ def interpret(text: str, proposal: Interpretation | None) -> dict:
         for start, end, condition in spans:
             # A repeated endpoint inside a reduction is a second instruction.
             # Inclusion in the range cannot explain its role in that instruction.
-            if ops & {"min", "max"} and condition.get("implicit"):
+            # Each independently verified part may legitimately use the same window.
+            if not partitioned and ops & {"min", "max"} and condition.get("implicit"):
                 keys = condition["value"]
                 if mentioned.intersection(keys):
                     raise Gap("Уточните роль повторно указанного периода", "ambiguous")
@@ -229,7 +235,7 @@ def interpret(text: str, proposal: Interpretation | None) -> dict:
 
 def check_partition(question: str, requirements: list[dict]) -> None:
     """A part boundary must not change a mention's role or detach a filter."""
-    whole = interpret(question, None)
+    whole = interpret(question, None, partitioned=True)
 
     def joined(key):
         return [value for req in requirements for value in req[key]]
@@ -242,8 +248,7 @@ def check_partition(question: str, requirements: list[dict]) -> None:
     if (
         edits(whole["conditions"]) != edits(joined("conditions"))
         or set(whole["operations"]) != set(joined("operations"))
-        or "operation" in whole["unresolved"]
-        and "operation" not in joined("unresolved")
+        or set(whole["unresolved"]) - set(joined("unresolved"))
         or any(whole[k] != joined(k) for k in ("forbidden_inputs", "excluded_outputs"))
         or any(
             whole[k] is not None and not any(r[k] == whole[k] for r in requirements)
