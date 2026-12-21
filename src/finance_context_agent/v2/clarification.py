@@ -13,6 +13,10 @@ from finance_context_agent.v2.tools.question_scope import scoped_text, without_t
 from finance_context_agent.v2.tools.scope_request import operations
 
 _QUESTIONS = {
+    "inputs": (
+        "Какие периоды запрещено читать и использовать? Повторите запрос целиком, "
+        "указав запрет для каждого периода отдельной фразой."
+    ),
     "book": "Какую книгу открыть?",
     "sheet": "Какой лист использовать?",
     "row": "Какую строку использовать? Укажите её название и при необходимости раздел.",
