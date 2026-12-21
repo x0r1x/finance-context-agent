@@ -10,7 +10,7 @@ from finance_context_agent.v2.tools.data import execute_data
 from finance_context_agent.v2.tools.data_contract import Gap, Subject
 from finance_context_agent.v2.tools.scope_select import check_selection_intent
 from tests.test_v2_engine import Gateway
-from tests.test_v2_scope_dialogue import action, application, finish, previous, send
+from tests.test_v2_scope_dialogue import action, application, finish, focus, previous, send
 from tests.test_v2_scope_sources import EAST, WEST, YEARS, Regions
 from tests.test_v2_task_scope import context
 
@@ -219,6 +219,8 @@ def test_existing_keys_are_never_page_hints(keys):
     [
         "Покажи полный годовой ряд выручки с листа «Запад».",
         'Show the complete annual series of revenue on sheet "Запад".',
+        "Покажи годовой ряд выручки с листа «Запад».",
+        'Show the annual series of revenue on sheet "Запад".',
     ],
 )
 async def test_open_series_requires_the_axis_but_a_dated_series_uses_its_own_window(q):
@@ -231,6 +233,47 @@ async def test_open_series_requires_the_axis_but_a_dated_series_uses_its_own_win
     out = await execute_data("read_table", args, context(Regions(), q), scoped=True)
     assert out["status"] == "ok"
     assert [f["citations"][0]["cell"] for f in out["facts"]] == ["L18", "K18"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize("source", ["saved", "pair", "full"])
+@pytest.mark.parametrize(
+    "q",
+    [
+        "А минимум годового ряда по текущей выборке?",
+        "What is the minimum of the annual series within the current selection?",
+    ],
+)
+async def test_annual_frequency_cannot_reset_a_confirmed_window(wire, source, q):
+    parser = Regions()
+    parser.rows = [r for r in parser.rows if r["sheet"] == WEST["sheet"]]
+    first = "Покажи выручку на листе «Запад» за 2041–2042 годы."
+    pair = YEARS[:2]
+    args = dict(rows=[WEST], periods=pair, task=[dict(quote=first, periods=pair, **WEST)])
+    results = []
+    done = finish(wire, results)
+    plan = [action(wire, "read_table", args, "first"), done]
+    if source != "saved":
+        args = dict(rows=[WEST], periods=pair if source == "pair" else YEARS)
+        plan.append(action(wire, "read_table", args, "again"))
+
+    def calculate(messages):
+        if source == "saved":
+            refs = focus(messages)["scopes"][0]
+        else:
+            refs = previous(messages)["data"]["rows"][0]["refs"]
+        expr = dict(scope=refs["scope_ref"], expr={"min": refs["series_ref"]})
+        return action(wire, "compute", expr, "min")
+
+    app = application(parser, Gateway([*plan, calculate, done, done]), MemorySaver(), wire)
+    assert (await send(app, first, "window"))["satisfactory"]
+    answer = await send(app, q, "minimum")
+    assert answer["satisfactory"] == (source != "full")
+    if answer["satisfactory"]:
+        assert results[-1]["data"]["periods"] == ["2042"]
+        assert {c["cell"] for c in answer["citations"]} == {"X18", "L18"}
+    else:
+        assert not answer["citations"]
 
 
 @pytest.mark.parametrize(

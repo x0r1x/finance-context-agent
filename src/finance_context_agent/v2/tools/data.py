@@ -49,7 +49,7 @@ from .scope_calendar import (
     display_selection,
     published_window,
 )
-from .scope_request import all_years, annual_values, check_measure
+from .scope_request import all_years, annual_values, check_measure, undated_annual_series
 from .scope_select import check_selection_intent, selection_source, selection_subject
 from .scoped_compute import ScopedCompute, calculate_scoped, save_scope
 from .selection import (
@@ -201,22 +201,12 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
             result = await _find(
                 ctx.parser, job, snap, model, st, axes, question, task, catalog, scoped=scoped
             )
-        elif isinstance(model, Read):
-            result = await _read(
-                ctx.parser,
-                job,
-                snap,
-                model,
-                st,
-                axes,
-                question,
-                task,
-                summary,
-                catalog,
-                scoped=scoped,
+        elif isinstance(model, (Read, ReadTable)):
+            read = _read if isinstance(model, Read) else _table
+            independent = not task.get("parent") and not any(
+                state.get(k) for k in ("scope_focus", "pending_selection", "requested_window")
             )
-        elif isinstance(model, ReadTable):
-            result = await _table(
+            result = await read(
                 ctx.parser,
                 job,
                 snap,
@@ -228,6 +218,7 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
                 summary,
                 catalog,
                 scoped=scoped,
+                independent=independent,
             )
         elif isinstance(model, ScopedCompute):
             check_continuation(state, model.scope, question)
@@ -595,6 +586,7 @@ async def _read(
     catalog=None,
     *,
     scoped=False,
+    independent=False,
     read_limit=32,
 ):
     row = st["rows"].get(args.row_ref)
@@ -806,7 +798,13 @@ async def _read(
         and any(not annual_frequency(o, row_axes) for o in observed.values())
     ):
         raise Gap("Не подтверждена годовая частота выбранного ряда", "ambiguous")
-    if scoped and all_years(part["quote"]) and observed:
+    # A new undated series needs complete coverage. Its frequency alone
+    # cannot reset a previously confirmed selection in a continuation.
+    if (
+        scoped
+        and observed
+        and (all_years(part["quote"]) or independent and undated_annual_series(part["quote"]))
+    ):
         published = published_window(expected, row_axes, observed, part["quote"])
         if not published:
             raise Gap("Не подтверждён полный календарь выбранного ряда", "ambiguous")
@@ -933,7 +931,19 @@ async def _formula(parser, job, snap, args, st):
 
 
 async def _table(
-    parser, job, snap, args, st, axes, question, task, summary, catalog, *, scoped=False
+    parser,
+    job,
+    snap,
+    args,
+    st,
+    axes,
+    question,
+    task,
+    summary,
+    catalog,
+    *,
+    scoped=False,
+    independent=False,
 ):
     if len(args.rows) * len(args.periods) > 24:
         raise Gap("Слишком много пар строка × период")
@@ -1007,6 +1017,7 @@ async def _table(
                 summary,
                 catalog,
                 scoped=scoped,
+                independent=independent,
                 read_limit=min(12, 24 // len(args.rows)),
             )
         except Gap as exc:

@@ -25,13 +25,18 @@ def annual_series(text):
     return bool(_ANNUAL_SERIES.search(text))
 
 
-def all_years(question):
+def undated_annual_series(question):
     text = without_titles(question)
-    # A bare annual series has no page boundary. A dated or positional
-    # series still uses its own window, including when described as full.
-    if annual_series(text) and not re.search(
+    return annual_series(text) and not re.search(
         rf"{_PERIOD}|\b(?:лет|год[ауые]?|годах|years?|перв\w*|последн\w*|first|last)\b", text
-    ):
+    )
+
+
+def all_years(question):
+    """Only an explicit full horizon can replace a previously selected window."""
+    text = without_titles(question)
+    complete = re.search(rf"\b(?:полн(?:ый|ого|ом)|complete) {_ANNUAL_SERIES.pattern}", text)
+    if complete and undated_annual_series(question):
         return True
     return any(
         _ALL.search(sentence) and not requests_matches(sentence)
