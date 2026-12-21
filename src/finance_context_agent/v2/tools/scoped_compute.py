@@ -2,6 +2,7 @@
 
 from decimal import Context, localcontext
 
+from ..admission import check_compute, check_evidence
 from ..task import check_inputs
 from .arithmetic import extreme, relative_change, subtract
 from .compute import _kind
@@ -151,12 +152,13 @@ def calculate_scoped(
 ):
     """Evaluate within a given scope. On an initial read the page has no authority of its own."""
     task = task or {}
-    proposal = model.model_dump(by_alias=True, exclude_none=True)
+    proposal = model.model_dump(by_alias=True, exclude_none=True, exclude={"interpretation"})
     [(op, arg)] = proposal["expr"].items()
     parent, series = _resolve(st, model.scope, job, snap)
     check_saved_selection(st, model.scope)
     calendar = series["calendar"]
     part, fragment = _task_fragment(task, question, series, op)
+    check_compute(task, model, part, op)
     requested = operations(fragment)
     if requested and op not in requested:
         raise Gap("Операция не соответствует вопросу")
@@ -222,6 +224,8 @@ def calculate_scoped(
     check_inputs(task, question, refs, st, catalog, sheets, False, scoped=True)
     operands = [st["obs"][r] for r in refs]
     citations = [o["citation"] for o in operands]
+    if task.get("requirements"):
+        check_evidence(task["requirements"][part - 1], citations)
     check_measure(selection_subject(fragment), citations[0]["label"], catalog)
     if annual_values(fragment) and any(not annual_key(known[r], calendar[known[r]]) for r in refs):
         raise Gap("Не подтверждена годовая частота выбранного ряда", "ambiguous")

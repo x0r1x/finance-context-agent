@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from finance_context_agent.v2.admission import Interpreted
 from finance_context_agent.v2.tools.data_contract import TaskInput
 
 BoundedText = Annotated[
@@ -46,6 +47,10 @@ class Clarify(TaskInput):
         "report",
         "basis",
     ] = "other"
+
+
+class ScopedClarify(Clarify, Interpreted):
+    pass
 
 
 class Part(Arguments):
@@ -141,6 +146,8 @@ def configured_tools(*, scoped: bool = False) -> ToolRegistry:
     from finance_context_agent.v2.tools.data import data_specs, execute_data
 
     result = ToolRegistry()
+    if scoped:
+        result.specs["clarify"] = (ScopedClarify, result.specs["clarify"][1])
     result.register(data_specs(scoped=scoped), partial(execute_data, scoped=scoped))
     result.register(analysis_specs(), execute_analysis)
     result.pin_findings = pin_rendered_findings

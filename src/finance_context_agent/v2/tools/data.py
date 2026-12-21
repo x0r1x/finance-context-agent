@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
+from finance_context_agent.v2.admission import Interpreted, admit
 from finance_context_agent.v2.continuation import inherited_window_source
 from finance_context_agent.v2.focus import check_continuation
 from finance_context_agent.v2.task import accept_task, check_inputs, restricted, subject_for
@@ -77,10 +78,26 @@ _MAX_OBS_STORED = 256
 _CELL = re.compile(r"\$?[A-Z]{1,3}\$?[1-9]\d{0,6}", re.ASCII)
 
 
+class ScopedFind(Find, Interpreted):
+    pass
+
+
+class ScopedRead(Read, Interpreted):
+    pass
+
+
+class ScopedTable(ReadTable, Interpreted):
+    pass
+
+
+class ComputeAction(ScopedCompute, Interpreted):
+    pass
+
+
 def data_specs(*, scoped=False):
     specs = {
         "find_rows": (
-            Find,
+            ScopedFind if scoped else Find,
             "Найти по подписи и вариантам на листе/в разделе; возвращает ссылки и периоды, "
             "не числа. Не угадывай между дублями.",
         ),
@@ -90,7 +107,7 @@ def data_specs(*, scoped=False):
             "выводов затем прочитай строки.",
         ),
         "read_series": (
-            Read,
+            ScopedRead if scoped else Read,
             "Прочитать периоды одной выданной строки. Ключи периодов из find_rows; передай "
             "все явные условия: ось, сценарий, базис, валюту.",
         ),
@@ -100,7 +117,7 @@ def data_specs(*, scoped=False):
             "путать зависимость с причиной.",
         ),
         "read_table": (
-            ReadTable,
+            ScopedTable if scoped else ReadTable,
             "Точные подписи на указанных листах, при необходимости в разделах; общие периоды. "
             "До 24 пар строка × период. Если подпись неизвестна, сначала find_rows.",
         ),
@@ -125,7 +142,7 @@ def data_specs(*, scoped=False):
     if scoped:
         del specs["compute_batch"]
         specs["compute"] = (
-            ScopedCompute,
+            ComputeAction,
             "Вычислить по сохранённой выборке. scope — scope_ref, select — изменения "
             "отбора по порядку, expr — min/max по series_ref или sub/pct_change "
             "по двум наблюдениям. Не перечисляй периоды для экстремума.",
@@ -155,14 +172,24 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
             raise Gap("Неизвестный инструмент")
         model = specs[name][0].model_validate(args)
         question = getattr(ctx, "question", "")
-        task = accept_task(
-            getattr(ctx, "task", {}), getattr(model, "task", None), question, scoped=scoped
-        )
-        if scoped:
-            task = {**task, "scoped": True}
         job = ctx.job_id
         if not job or job not in await ctx.registry.jobs(owner_key(ctx.client, ctx.user_id)):
             raise Gap("Нет доступной открытой книги", "unavailable")
+        if isinstance(model, Interpreted):
+            try:
+                task = admit(ctx, model)
+            except Gap as exc:
+                return {**reply(exc.status, missing=[exc.reason]), "code": exc.reason}
+            # The accepted requirements survive a lookup failure. Bindings and facts
+            # still require the publication fences below. Stateless calls stay local.
+            if getattr(ctx, "turn_id", None):
+                ctx.task = task
+        else:
+            task = accept_task(
+                getattr(ctx, "task", {}), getattr(model, "task", None), question, scoped=scoped
+            )
+            if scoped:
+                task = {**task, "scoped": True}
         summary, snap, axes, cat = await _snapshot(ctx.parser, job)
         if not task.get("turn"):
             # A direct tool consumer may have no graph turn identifier.
@@ -732,7 +759,7 @@ async def _read(
     ambiguous = False
     unqualified = args.model_copy(update={"axis_id": None, "currency": None})
     legacy = args.model_copy(update={"axis_id": None})
-    proposed = args.model_dump()
+    proposed = args.model_dump(exclude={"interpretation"})
     # Action hints can reject a mismatch, never settle a tie left by the accepted task.
     filters = {**proposed, "basis": None}
     # Both a structured task and the read action come from the planner. In

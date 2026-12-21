@@ -14,6 +14,7 @@ from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.pending_op import BOOK_READY, remove_book_build
 from finance_context_agent.v2 import replay
+from finance_context_agent.v2.admission import Interpreted, admit, check_completion
 from finance_context_agent.v2.argument_hints import argument_hint
 from finance_context_agent.v2.books import allowed, books
 from finance_context_agent.v2.clarification import (
@@ -395,6 +396,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             ids.append(fid)
         data = {
             "status": status,
+            **({"code": out["code"]} if "code" in out else {}),
             "data": out.get("data"),
             "missing": out.get("missing", []),
             "fact_refs": ids,
@@ -440,9 +442,20 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
         if deferred and not recovery_query_matches(deferred, name, args):
             return resume_ask(deferred)
         try:
-            ctx.task = accept_task(
-                ctx.task, getattr(args, "task", None), ctx.question, scoped=mode(s) == "scope"
-            )
+            # Data actions have a single admission point in execute_data, shared
+            # with direct adapters. A pause has no adapter, so admit it here.
+            if name == "finish" and mode(s) == "scope" and any(
+                f.get("scoped") for f in s["facts"].values()
+            ):
+                # Includes an old in-flight checkpoint created before admission.
+                ctx.task = admit(ctx, args)
+            elif isinstance(args, Interpreted):
+                if name == "clarify":
+                    ctx.task = admit(ctx, args)
+            else:
+                ctx.task = accept_task(
+                    ctx.task, getattr(args, "task", None), ctx.question, scoped=mode(s) == "scope"
+                )
         except ValueError as exc:
             return invalid(str(exc))
         if name == "finish":
@@ -454,6 +467,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 )
                 assert_explicit_period(parts, checked)
                 if mode(s) == "scope":
+                    check_completion(ctx.task, parts, checked)
                     check_display(ctx.state, s["question"], parts, checked, s["turn_id"])
                 scope = s.get("recovered_scope") or {}
                 if scope:
@@ -464,6 +478,7 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
                 return invalid(str(exc))
             return {
                 "outcome": "verify",
+                "task": ctx.task,
                 "call": {**call, "args": parts.model_dump()},
                 "facts": checked,
             }
