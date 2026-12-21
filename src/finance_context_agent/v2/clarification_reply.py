@@ -149,12 +149,26 @@ def change_period(task, part, quote, turn):
 
 
 _ORDINALS = (
-    ("первый", "первая", "первую", "first"),
-    ("второй", "вторая", "вторую", "second"),
-    ("третий", "третья", "третью", "third"),
-    ("четвертый", "четвертая", "четвертую", "fourth"),
-    ("пятый", "пятая", "пятую", "fifth"),
+    ("первый", "первая", "первую", "первому", "первой", "first"),
+    ("второй", "вторая", "вторую", "второму", "second"),
+    ("третий", "третья", "третью", "третьему", "третьей", "third"),
+    ("четвертый", "четвертая", "четвертую", "четвертому", "четвертой", "fourth"),
+    ("пятый", "пятая", "пятую", "пятому", "пятой", "fifth"),
 )
+
+_CANCEL = re.compile(
+    r"(?:(?:пожалуйста|please)[, ]+)?"
+    r"(?:(?:отмени(?:те)?|забудь(?:те)?)(?: (?:этот |текущий )?"
+    r"(?:запрос|вопрос|расчет|задачу|поручение))?(?:[,.! ]+больше не (?:нужно|надо))?"
+    r"|cancel(?: (?:this|the|my|current))?(?: (?:request|question|task|calculation))?)"
+    r"(?:[, ]+(?:пожалуйста|please))?[.!]*"
+)
+
+
+def ordinal_number(word):
+    if re.fullmatch(r"\d{1,2}", word):
+        return int(word)
+    return next((i for i, words in enumerate(_ORDINALS, 1) if word in words), None)
 
 
 def _choice(answer, slot, options, rows, *, question=None):
@@ -181,12 +195,12 @@ def _choice(answer, slot, options, rows, *, question=None):
                     if hit.start() <= offset and offset + len(fragment) <= hit.end():
                         return None
     text = norm(answer).rstrip(" .!?")
+    if _CANCEL.fullmatch(text) or (not re.fullmatch(_TITLE, text) and NEGATION.search(text)):
+        return None
     ordinal = text.removeprefix("the ").removesuffix(" one")
     for noun in ("лист", "sheet") if slot == "sheet" else ("строка", "строку", "row"):
         ordinal = ordinal.removesuffix(" " + noun)
-    number = next((i for i, words in enumerate(_ORDINALS, 1) if ordinal in words), None)
-    if re.fullmatch(r"\d{1,2}", ordinal):
-        number = int(ordinal)
+    number = ordinal_number(ordinal)
     if number is not None:
         if 1 <= number <= len(options) and options[number - 1] in titles:
             selected = options[number - 1]

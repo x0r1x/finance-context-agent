@@ -4,13 +4,12 @@ import re
 
 from pydantic import Field, model_validator
 
-from .clarification_reply import _ORDINALS, apply_reply, change_period, check_prompt
+from .clarification_reply import _CANCEL, apply_reply, change_period, check_prompt, ordinal_number
 from .tools.data_contract import Args, Gap, Text, norm
 from .tools.period_scope import _YEAR_KEY
 from .tools.question_scope import _TITLE
 from .tools.scope_request import NEGATION
 
-_ORDINAL_WORDS = {word for group in _ORDINALS for word in group}
 _JOIN = r"(?:и |and )?(?:еще|также|also|и|and|плюс|plus)"
 
 
@@ -38,28 +37,23 @@ class ReplyProposal(Args):
         return self
 
 
-_CANCEL = re.compile(
-    r"(?:(?:пожалуйста|please)[, ]+)?"
-    r"(?:отмени(?:те)?(?: (?:этот |текущий )?(?:запрос|вопрос|расчет|задачу|поручение))?"
-    r"(?:[,.! ]+больше не (?:нужно|надо))?"
-    r"|cancel(?: (?:this|the|my|current))?(?: (?:request|question|task|calculation))?)"
-    r"(?:[, ]+(?:пожалуйста|please))?[.!]*"
-)
-
-
-def confirmed_cancel(task, proposal: ReplyProposal) -> bool:
+def confirmed_cancel(task, proposal: ReplyProposal, *, rows=()) -> bool:
     """The caller checks ownership and publication before consuming the live pause."""
     opened = task.get("open")
     text = task["question"].strip()
-    return bool(
-        opened
-        and opened["id"] == proposal.prompt_id
-        and proposal.cancel
-        and not proposal.choice
-        and proposal.cancel.strip() == text
-        and _CANCEL.fullmatch(norm(text))
-        and all(norm(title) != norm(text).rstrip(".!") for title in opened["options"])
-    )
+    if (
+        not opened
+        or opened["id"] != proposal.prompt_id
+        or not proposal.cancel
+        or proposal.choice
+        or proposal.cancel.strip() != text
+        or not _CANCEL.fullmatch(norm(text))
+    ):
+        return False
+    field = "sheet" if opened["slot"] == "sheet" else "label"
+    titles = {norm(row.get(field)) for row in rows}
+    titles.update(map(norm, opened["options"]))
+    return not any(title.rstrip(" .!") == norm(text).rstrip(" .!") for title in titles)
 
 
 def _span(text, quote):
@@ -76,7 +70,7 @@ def _span(text, quote):
     return hit.span()
 
 
-def _check_extra(quote):
+def _check_extra(quote, *, replacing):
     """A second goal cannot contain a competing choice. Its subject is checked separately."""
     text = norm(quote)
     rest, years = re.subn(rf"\b{_YEAR_KEY.pattern}\b", " ", text)
@@ -84,9 +78,13 @@ def _check_extra(quote):
         years > 1
         or re.search(r"\d", rest)
         or re.search(r"[.!?;]\s+\S", text)
-        or NEGATION.search(text)
-        or re.search(r"\b(?:нет|или|либо|вместо|но|no|or|instead|but)\b", text)
-        or _ORDINAL_WORDS.intersection(re.findall(r"\w+", text))
+        or re.search(r"\b(?:нет|или|либо|но|no|or|but)\b", text)
+        or any(ordinal_number(word) for word in re.findall(r"\w+", text))
+        or not replacing
+        and (
+            NEGATION.search(text)
+            or re.search(r"\b(?:вместо|только|замени\w*|instead|only|replace)\b", text)
+        )
     ):
         raise Gap("ambiguous_reply", "ambiguous")
 
@@ -103,8 +101,7 @@ def _check_spans(text, slot, proposal):
         start, end = start - 1, end + 1
     left, right = text[:start], text[end:]
     if extra := proposal.additional or proposal.replacement:
-        if proposal.additional:
-            _check_extra(extra.quote)
+        _check_extra(extra.quote, replacing=bool(proposal.replacement))
         a, b = _span(text, extra.quote)
         if a >= end and not _frame(text[b:]):
             # A sheet or year attached to the new request cannot answer
@@ -112,11 +109,13 @@ def _check_spans(text, slot, proposal):
             right = _frame(text[end:a])
             if proposal.additional:
                 right, joined = re.subn(rf"\b{_JOIN}$", "", right)
-            if proposal.additional and not (
-                joined
-                or re.search(r"[.;!?]", text[end - 1 : a])
-                or re.match(rf"{_JOIN}\b", norm(extra.quote))
-            ):
+                if not (
+                    joined
+                    or re.search(r"[.;!?]", text[end - 1 : a])
+                    or re.match(rf"{_JOIN}\b", norm(extra.quote))
+                ):
+                    raise Gap("ambiguous_reply", "ambiguous")
+            elif not re.search(r"[,.;!]", text[end - 1 : a]):
                 raise Gap("ambiguous_reply", "ambiguous")
         elif b <= start and not _frame(text[:a]):
             left = text[b:start]
@@ -128,7 +127,10 @@ def _check_spans(text, slot, proposal):
         a, _ = _span(text, proposal.period)
         # Bare digits after a title might be part of the title itself.
         if a < end or not re.fullmatch(
-            rf"(?:но |but )?(?:уже |now )?(?:за|в|на|for|on) {_YEAR_KEY.pattern}(?: году?)?"
+            r"(?:но |but )?(?:уже |now )?(?:за|в|на|for|on|"
+            r"(?:(?:год|период) (?:замени|измени)|(?:замени|измени) (?:год|период)) на|"
+            r"(?:change|replace) (?:the )?(?:year|period) (?:to|with)) "
+            rf"{_YEAR_KEY.pattern}(?: году?)?"
             r"(?: пожалуйста| please)?",
             _frame(text[end:]),
         ):
@@ -136,19 +138,38 @@ def _check_spans(text, slot, proposal):
         right = ""
 
     markers = {
-        "sheet": ("(?:на )?листе?|(?:on )?(?:the )?sheet|the", "лист|sheet"),
-        "row": ("строку|(?:the )?row|the", "строку|строка|row"),
+        "sheet": ("(?:на )?листе?|(?:on )?(?:the )?sheet|the|по", "лист|листу|sheet"),
+        "row": ("строку|(?:the )?row|the|по", "строку|строка|строке|row"),
         "period": ("за|в|на|for|on", "год|году|year"),
     }
     before, after = markers[slot]
     frame = norm(f"{_frame(left)} @ {_frame(right)}")
     if not re.fullmatch(
-        rf"(?:(?:пожалуйста|please) )?(?:(?:давай(?:те)?|выбираю|use|choose) )?"
+        r"(?:(?:пожалуйста|please) )?(?:(?:давай(?:те)?|выбираю|берем|возьми|use|choose) )?"
         rf"(?:(?:{before}) )?@(?: (?:{after}|вариант|option))?(?: (?:пожалуйста|please))?",
         frame,
     ):
         raise Gap("unconfirmed_reply_fragment", "ambiguous")
     return bool(quoted)
+
+
+def _quoted_proposal(task, proposal):
+    """Test a copied menu name against one actual ordinal, solely to allow a repair."""
+    question = task["question"]
+    options = task["open"]["options"]
+    if proposal.choice in question or proposal.choice not in options:
+        return proposal
+    ordinals = [word for word in re.findall(r"\w+", question) if ordinal_number(norm(word))]
+    if len(ordinals) != 1:
+        raise Gap("ambiguous_reply", "ambiguous")
+    # Copying a previous subject is another quoting error only if the entire
+    # current turn can independently be accounted for as a single choice.
+    changes = {"choice": ordinals[0]}
+    if proposal.additional and any(
+        proposal.additional.quote == part["quote"] for part in task["parts"]
+    ):
+        changes["additional"] = None
+    return proposal.model_copy(update=changes)
 
 
 def confirm_reply(task, identity, rows, proposal: ReplyProposal) -> dict:
@@ -168,6 +189,8 @@ def confirm_reply(task, identity, rows, proposal: ReplyProposal) -> dict:
     slot = opened["slot"]
     if slot not in {"sheet", "row", "period"} or NEGATION.search(norm(proposal.choice)):
         raise Gap("ambiguous_reply", "ambiguous")
+    original = proposal
+    proposal = _quoted_proposal(task, proposal)
     quoted = _check_spans(task["question"], slot, proposal)
     updated = apply_reply(task, identity, rows, quote=proposal.choice)
     if updated.get("open") or quoted and norm(updated["reply"]["value"]) != norm(proposal.choice):
@@ -195,4 +218,8 @@ def confirm_reply(task, identity, rows, proposal: ReplyProposal) -> dict:
             point = updated["parts"][n - 1]["periods"][0]
             if point in req["forbidden_inputs"] + req["excluded_outputs"]:
                 raise Gap("unconfirmed_period", "ambiguous")
+    if original is not proposal:
+        if updated["reply"]["value"] != original.choice:
+            raise Gap("unconfirmed_choice", "ambiguous")
+        raise Gap("choice_quote_required", "ambiguous")
     return updated
