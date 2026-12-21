@@ -134,15 +134,16 @@ def resolve_reply(task, question, row, catalog):
     return task
 
 
-def check_subject(part, row, catalog, structured=False, sheets=()):
+def check_subject(part, row, catalog, structured=False, sheets=(), *, scoped_sheet=None):
     text = scoped_text(part["quote"], {"sheet": row["sheet"]}, catalog, sheets)
-    if text is None:
+    if text is None or scoped_sheet and row["sheet"] != scoped_sheet:
         raise Gap("Выбран другой лист", "missing")
     if qualifier_conflict(text, row.get("label")):
         raise Gap("Подпись противоречит условию вопроса", "missing")
     if (
         structured
         and row.get("uniqueness", {}).get("book") is False
+        and not (scoped_sheet == row["sheet"] and row["uniqueness"]["sheet"])
         and not names_sheet(part["quote"], row["sheet"])
         and requested_perimeters(text) != {row.get("confirmed_perimeter")}
     ):

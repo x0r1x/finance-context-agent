@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from finance_context_agent.clients.parser import ParserError
 from finance_context_agent.clients.registry import owner_key
+from finance_context_agent.v2.continuation import inherited_window_source
 from finance_context_agent.v2.focus import check_continuation
 from finance_context_agent.v2.task import accept_task, check_inputs, restricted, subject_for
 
@@ -175,6 +176,15 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
             catalog = await turn_rows(ctx, ident)
         else:
             catalog = None
+        if scoped and catalog and not task.get("parent") and len(task.get("parts") or []) <= 1:
+            # Local to this tool call. Never treat a planner's hint as a sheet
+            # choice or append the previous sheet name to the analyst's quote.
+            source = inherited_window_source(state, question)
+            if (
+                source
+                and scoped_text(question, source, catalog, summary.get("sheets") or ()) is not None
+            ):
+                task = {**task, "window_sheet": source["sheet"]}
         if isinstance(model, (Compute, ComputeBatch, CellKind, Formula)):
             if isinstance(model, (CellKind, Formula)):
                 checks = [([model.observation_ref], False)]
@@ -226,7 +236,7 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
                 independent=independent,
             )
         elif isinstance(model, ScopedCompute):
-            check_continuation(state, model.scope, question)
+            check_continuation(state, model.scope, question, turn=task["turn"])
             result = calculate_scoped(
                 model,
                 st,
@@ -370,10 +380,14 @@ def _axes(row, axes):
 
 
 def _sheet_chosen(question, sheet, task):
-    return names_sheet(question, sheet) or (
-        task.get("parent")
-        and task.get("slot") == "sheet"
-        and norm(question).strip(' .!?«»"“”') == norm(sheet)
+    return (
+        names_sheet(question, sheet)
+        or task.get("window_sheet") == sheet
+        or (
+            task.get("parent")
+            and task.get("slot") == "sheet"
+            and norm(question).strip(' .!?«»"“”') == norm(sheet)
+        )
     )
 
 
@@ -425,6 +439,8 @@ async def _find(parser, job, snap, args, st, axes, question, task, catalog, *, s
     wanted = requested_perimeters(text)
     queries = [args.query, *args.alternatives]
     for row in _rows(catalog, args.sheet):
+        if task.get("window_sheet") and row["sheet"] != task["window_sheet"]:
+            continue
         if row.get("kind") == "abstract" or (
             args.section and norm(args.section) not in [norm(s) for s in _path(row)]
         ):
@@ -605,7 +621,14 @@ async def _read(
         check_selection_intent(part["quote"], binary=True)
     structured = bool(task.get("parts"))
     subject = {**part, "quote": selection_subject(part["quote"])} if scoped else part
-    check_subject(subject, row, catalog, structured, summary.get("sheets") or ())
+    check_subject(
+        subject,
+        row,
+        catalog,
+        structured,
+        summary.get("sheets") or (),
+        scoped_sheet=task.get("window_sheet"),
+    )
     if scoped:
         check_measure(subject["quote"], row["label"], catalog or ())
         if args.basis == "full_year" and frequency_only(part["quote"]):
