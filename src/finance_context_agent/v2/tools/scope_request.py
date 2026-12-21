@@ -7,8 +7,9 @@ from .period_scope import matches_period
 from .question_scope import _MODIFIER, _PERIOD, without_titles
 
 _PHASE = r"прогноз\w*|факт(?:ическ\w*|а)?|forecast|actual"
+_FULL_HORIZON = r"(?:(?:весь|полный) горизонт|горизонт (?:целиком|полностью))"
 _ALL = re.compile(
-    r"\b(?:вс(?:е|ех|ем|еми)\s+(?:имеющ\w* |доступн\w* |представленн\w* )?"
+    rf"\b(?:{_FULL_HORIZON}|вс(?:е|ех|ем|еми)\s+(?:имеющ\w* |доступн\w* |представленн\w* )?"
     rf"(?:(?:{_PHASE})\s+)?(?:год\w*|лет|период\w*)(?:\s+(?:прогноза|факта))?|"
     r"(?:весь|всю|всем|всего|всей|целый)\s+"
     r"(?:период\w*|горизонт\w*|модел\w*|(?:годов\w* )?ряд\w*)|"
@@ -23,7 +24,7 @@ _WINDOW = r"выборк\w*|отбор\w*|фильтр\w*|окн\w*|набор\w
 _WINDOW_EN = r"selection|filter|window|range|set"
 SAME_WINDOW = re.compile(
     rf"\b(?:текущ\w* (?:{_WINDOW})|(?:current|this) (?:{_WINDOW_EN})|"
-    rf"(?:эт\w*|прежн\w*|выбранн\w*|оставш\w*|(?:т[еоау]|тех|том|тем|тот|той) же) "
+    rf"(?:эт\w*(?: же)?|прежн\w*|выбранн\w*|оставш\w*|(?:т[еоау]|тех|том|тем|тот|той) же) "
     rf"(?:год\w*|лет|период\w*|{_WINDOW})|"
     rf"(?:same|those|these|remaining|selected) (?:\w+ )?"
     rf"(?:years?|periods?|{_WINDOW_EN}|months?|quarters?))\b"
@@ -31,6 +32,7 @@ SAME_WINDOW = re.compile(
 RESTORE_WINDOW = re.compile(
     r"\b(?:отмен\w*|сним\w*|убер\w*)\s+(?:(?:последн|текущ)\w*\s+)?"
     r"(?:отбор\w*|фильтр\w*|исключени\w*)"
+    rf"|\b(?:верн|возвраща|восстанов|восстанавлива)\w*\s+{_FULL_HORIZON}\b"
     r"|\b(?:верн\w*|восстанов\w*)\s+(?:все\s+|исходн\w*\s+|прежн\w*\s+)?"
     r"(?:год\w*|период\w*|выборк\w*|как было)"
     r"|\b(?:undo|restore|(?:remove|cancel|clear) (?:the )?(?:current )?"
