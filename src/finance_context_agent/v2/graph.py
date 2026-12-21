@@ -24,7 +24,7 @@ from finance_context_agent.v2.clarification import (
     recovery_query_matches,
     recovery_result_matches,
 )
-from finance_context_agent.v2.continuation import check_display, interrupted
+from finance_context_agent.v2.continuation import check_display, interrupted, reconcile_reads
 from finance_context_agent.v2.focus import (
     main_series,
     pin_scopes,
@@ -234,6 +234,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             focus["scopes"] = saved_scopes(mem)
             if mem.get("pending_selection"):
                 focus["pending_selection"] = mem["pending_selection"]
+            if mem.get("requested_window"):
+                focus["requested_window"] = mem["requested_window"]
             focus["parameters"] = parameters(s["question"])
             system += SCOPED
         if wire != "native":
@@ -526,8 +528,10 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             selected = [s["facts"][r] for p in parts.parts for r in p.refs]
             memory["main_series"] = main_series(memory, selected)
             if mode(s) == "scope":
-                memory["scope_focus"] = pin_scopes(memory, selected, s["question"])
-                memory.pop("pending_selection", None)
+                if pinned := pin_scopes(memory, selected, s["question"]):
+                    memory["scope_focus"] = pinned
+                    memory.pop("pending_selection", None)
+                    memory.pop("requested_window", None)
         if tools.pin_findings is not None:
             refs = dict.fromkeys(r for p in parts.parts for r in p.refs)
             memory = tools.pin_findings(memory, [s["facts"][r] for r in refs])
@@ -612,6 +616,8 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             else s["seen"],
             "outcome": "agent",
         }
+        if mode(s) == "scope" and name in {"read_series", "read_table"}:
+            update["task"] = reconcile_reads(mem, ctx.question, update["task"])
         if name == "open_book" and out.get("selected_job"):
             update["job_id"] = out["selected_job"]
         if name in {"analysis_status", "run_analysis"} and out.get("settled_id"):
@@ -816,7 +822,10 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             years = ", ".join(pending["selected"])
             hint = f"Подтвердите периоды для расчёта — {years}."
         else:
-            hint = "Уточните показатель и периоды, которые нужно оставить."
+            hint = (
+                pending.get("reason", "")
+                + " Уточните показатель и периоды, которые нужно оставить."
+            )
         return {
             "memory": updated,
             "draft": f"{s.get('draft', '')}\nНе завершён отбор «{pending['question']}». {hint}",

@@ -4,10 +4,10 @@ import re
 
 from .tools.coverage import source_ref
 from .tools.data_contract import Gap, make_ref, norm
-from .tools.question_scope import names_sheet, without_titles
+from .tools.question_scope import _MODIFIER, names_sheet, without_titles
 from .tools.scope_calendar import store_record
 from .tools.scope_request import all_years, check_measure, named_subject, operations
-from .tools.scope_select import expected_steps, select, selection_subject
+from .tools.scope_select import annual_key, expected_steps, parameters, select, selection_subject
 from .tools.selection import check_subject
 
 _RESTORE = re.compile(
@@ -23,6 +23,9 @@ _SAME = re.compile(
     r"(?:years?|periods?|window|selection|range|months?|quarters?))\b"
 )
 _DATE = re.compile(r"\b\d{4}\b")
+_PREVIOUS = re.compile(
+    r"\b(?:годом раньше|на год раньше|предыдущ\w* год\w*|(?:a|one) year earlier|previous year)\b"
+)
 
 
 def _restore(text):
@@ -54,9 +57,12 @@ def _project(data, ref, question):
         return base
     try:
         chosen, removed, params = select(base, calendar, steps, question)
-    except Gap:
+    except Gap as original:
         # A repeated request can already be satisfied by the parent's selection.
-        select(base, calendar, [], question)
+        try:
+            select(base, calendar, [], question)
+        except Gap:
+            raise original from None
         return base
     other = expected_steps(question, origin="selection")
     if other != steps and select(base, calendar, other, question)[0] != chosen:
@@ -97,8 +103,27 @@ def interrupted(memory, question):
             return {k: v for k, v in memory.items() if k != "pending_selection"}
     except Gap:
         return memory
-    if prior and prior["question"] == question or not _expected_change(text):
+    if prior and prior["question"] == question:
         return memory
+    try:
+        steps = expected_steps(question)
+        if not steps:
+            return memory
+        # A date interval in a separate query is not an attempted filter edit.
+        params = parameters(question)
+        if len(steps) == 1 and (key := steps[0].get("keep", {}).get("periods")):
+            if params[key].get("implicit"):
+                if (
+                    active
+                    or prior
+                    or len(question) > 2048
+                    or operations(question) & {"sub", "pct_change"}
+                ):
+                    return memory
+                window = {"question": question, "periods": params[key]["value"]}
+                return {**memory, "requested_window": window}
+    except Gap:
+        pass  # Preserve an ambiguous selection verbatim for clarification.
     pending = {"question": question[:2048]}
     updated = {**memory, "pending_selection": pending}
     try:
@@ -108,8 +133,10 @@ def interrupted(memory, question):
             check_subject(
                 {"quote": selection_subject(question)}, original, list(data["rows"].values())
             )
-        if prior and not prior.get("scope_ref"):
-            pending["source_question"] = prior.get("source_question", prior["question"])
+        window = memory.get("requested_window")
+        if window or prior and not prior.get("scope_ref"):
+            source = window or prior
+            pending["source_question"] = source.get("source_question", source["question"])
             return updated
         if len(active) != 1 or len(question) > 2048 or all_years(question):
             return updated
@@ -117,16 +144,9 @@ def interrupted(memory, question):
         _basis(memory, base["scope_ref"])
         scope = _project(data, base["scope_ref"], question)
         pending.update(_save(updated, scope), selected=scope["selected"])
-    except Gap:
-        pass  # No unique interpretation. Only the request survives.
+    except Gap as error:
+        pending["reason"] = error.reason
     return updated
-
-
-def _expected_change(text):
-    try:
-        return bool(expected_steps(text) or all_years(text))
-    except Gap:
-        return True
 
 
 def _points(data, scope):
@@ -142,7 +162,9 @@ def _points(data, scope):
             raise Gap("Не подтверждён источник за период " + key, "missing")
         source = item["citation"]
         begin, end = entry["start_date"], entry["end_date"]
-        period = (source["period_id"], begin, end, None if begin and end else series["axis_id"])
+        # Without dates only a verified annual calendar can bridge different axes.
+        comparable = begin and end or entry.get("ordinal_year") is not None
+        period = (source["period_id"], begin, end, None if comparable else series["axis_id"])
         points[ref] = (
             period,
             entry["phase"],
@@ -155,6 +177,70 @@ def _points(data, scope):
     return points
 
 
+def _full_series(series, proposed):
+    if set(proposed["selected"]) != set(series.get("published", [])):
+        raise Gap("Уточните период или прочитайте весь ряд нового показателя", "ambiguous")
+    return proposed
+
+
+def _variant(text, previous, label):
+    """Bind an elliptical inclusion/exclusion to the base of the earlier measure."""
+    clauses = list(_MODIFIER.finditer(selection_subject(text)))
+    if not clauses or _DATE.search(text):
+        return False
+    if len(clauses) != 1:
+        raise Gap("Уточните состав показателя", "ambiguous")
+    [request] = clauses
+    current = norm(label)
+    marker = _MODIFIER.search(current)
+    if not marker or bool(marker["exclude"]) != bool(request["exclude"]):
+        raise Gap("Уточните, какой вариант показателя нужен", "ambiguous")
+    base = current[: marker.start()].strip()
+    component = current[marker.end() :].strip()
+    clause = request.string[request.end() :].strip(" .?!")
+    tail = _SAME.search(clause)
+    if tail:
+        clause = re.sub(
+            r"\s+(?:за|на|для|по|for|on|in|over)(?: the)?$", "", clause[: tail.start()].strip()
+        )
+
+    # The request may be in English while the workbook labels are in Russian.
+    def term(value):
+        return re.sub(r"\b(?:субсиди(?:й|ями|и)|subsid(?:y|ies))\b", "subsidy", value)
+
+    previous = norm(previous)
+    before = _MODIFIER.search(previous)
+    if (
+        not base
+        or not before
+        or not re.search(r"(?<!\w)" + re.escape(base) + "$", previous[: before.start()].strip())
+        or not component
+        or term(component) != term(clause)
+    ):
+        raise Gap("Не подтверждено условие для выбранного показателя", "ambiguous")
+    return True
+
+
+def _previous_year(data, base, proposed):
+    def year(scope):
+        series = data["series"][scope["series_ref"]]
+        if len(scope["selected"]) == 1:
+            key = scope["selected"][0]
+            return annual_key(key, series["calendar"][key])
+        return None
+
+    before, now = year(base), year(proposed)
+    if not before or not now or int(now) != int(before) - 1:
+        raise Gap("Нужен год, предшествующий показанному", "ambiguous")
+    old, new = (
+        next(iter(_points(data, base).values())),
+        next(iter(_points(data, proposed).values())),
+    )
+    if old[2:] != new[2:]:
+        raise Gap("Уточните сценарий, отчёт и периметр", "ambiguous")
+    return proposed
+
+
 def _target(memory, proposed, question, *, final, turn=None):
     """Return the selection a dependent answer must use, independent of read handles."""
     text = without_titles(question)
@@ -162,20 +248,35 @@ def _target(memory, proposed, question, *, final, turn=None):
     restore = _restore(text)
     active = memory.get("scope_focus", [])
     pending = memory.get("pending_selection")
-    if not active and not pending and not same:
+    window = memory.get("requested_window")
+    if not active and not pending and not same and not window:
         return None
     data = memory["data_v2"]
-    row = data["series"][proposed["series_ref"]]["coverage"]
+    series = data["series"][proposed["series_ref"]]
+    row = series["coverage"]
     named = named_subject(question, row["label"])
     standalone = named and not same and not restore
     if standalone and (_DATE.search(text) or all_years(text)):
         return None
     if pending and not restore:
         if not pending.get("scope_ref"):
-            if standalone:
-                return None
+            source = pending.get("source_question", pending["question"])
+            repeated = named_subject(source, row["label"]) or any(
+                _basis(memory, r["scope_ref"])["row_key"] == row["row_key"] for r in active
+            )
+            if standalone and not repeated:
+                return _full_series(series, proposed)
             raise Gap("Уточните показатель и годы незавершённого отбора", "ambiguous")
         active = [pending]
+    if window and not active:
+        # No observation is inherited here. Reuse only explicit user constraints.
+        prior = window["question"]
+        related = same and _variant(text, prior, row["label"]) or named_subject(prior, row["label"])
+        if not related and standalone:
+            return _full_series(series, proposed)
+        if not related or set(proposed["selected"]) != set(window["periods"]):
+            raise Gap("Уточните исходный показатель и указанные годы", "ambiguous")
+        return proposed
     if len(active) != 1:
         if standalone:
             return None
@@ -183,9 +284,9 @@ def _target(memory, proposed, question, *, final, turn=None):
     base = active[0]["scope_ref"]
     original = _basis(memory, base)
     switched = (row["row_key"], row["sheet"]) != (original["row_key"], original["sheet"])
-    if switched and not (
-        named or names_sheet(question, row["sheet"]) and row["label"] == original["label"]
-    ):
+    sheet_change = names_sheet(question, row["sheet"]) and row["label"] == original["label"]
+    variant = same and _variant(text, original["label"], row["label"])
+    if switched and not (named or sheet_change or variant):
         raise Gap("Подтвердите смену показателя или листа", "ambiguous")
     if (
         switched
@@ -193,28 +294,32 @@ def _target(memory, proposed, question, *, final, turn=None):
         and any(data["obs"][ref].get("turn") != turn for ref in _points(data, proposed))
     ):
         raise Gap("Заново прочитайте периоды нового показателя", "ambiguous")
-    if switched and not same and not restore:
+    if switched and not sheet_change and not same and not restore:
         if not _DATE.search(text) and not expected_steps(text):
-            series = data["series"][proposed["series_ref"]]
-            if set(proposed["selected"]) != set(series.get("published", [])):
-                raise Gap(
-                    "Для нового показателя уточните период или прочитайте весь ряд", "ambiguous"
-                )
+            return _full_series(series, proposed)
         return None
     if restore:
         if not pending:
             base = active[0].get("parent_ref")
+            if not base and all_years(text):
+                return _full_series(series, proposed)
             if not base:
                 raise Gap("Для отмены нужен родитель подтверждённой выборки", "ambiguous")
         _basis(memory, base)
         target = data["scopes"][base]
     else:
         # A new window or a point question is not a reduction on the old window.
+        if _PREVIOUS.search(text):
+            return _previous_year(data, data["scopes"][base], proposed)
         endpoints = len(_DATE.findall(text)) == 2 and operations(text) & {"sub", "pct_change"}
-        if not same and (
-            all_years(text) or endpoints or _DATE.search(text) and not expected_steps(text)
-        ):
+        if not same and (all_years(text) or endpoints):
             return None
+        if not same and _DATE.search(text):
+            steps = expected_steps(text)
+            if not steps or len(steps) == 1 and "periods" in steps[0].get("keep", {}):
+                # A named replacement window may include previously excluded years.
+                # The compute contract checks its explicit list or range independently.
+                return None
         target = _project(data, base, question)
     actual = _points(data, proposed)
     wanted = _points(data, target)
@@ -233,6 +338,51 @@ def check_continuation(memory, proposed, question):
     scope = memory.get("data_v2", {}).get("scopes", {}).get(proposed)
     if scope:
         _target(memory, scope, question, final=False)
+
+
+def reconcile_reads(memory, question, task):
+    """A wide exploratory page cannot undo verified exclusions on a subsequent exact read."""
+    reads = task.get("reads", [])
+    goals = task.get("parts") or []
+    if (
+        len(reads) < 2
+        or len(goals) > 1
+        or task.get("parent")
+        or any(p.get("periods") for p in goals)
+        or _DATE.search(question)
+        or all_years(question)
+        or _RESTORE.search(norm(question))
+    ):
+        return task
+    pending = memory.get("pending_selection")
+    active = [pending] if pending else memory.get("scope_focus", [])
+    if len(active) != 1:
+        return task
+    data = memory.get("data_v2", {})
+    scope = data.get("scopes", {}).get(active[0].get("scope_ref"))
+    if not scope or not scope["excluded"]:
+        return task
+    calendar = data["series"][scope["series_ref"]]["calendar"]
+    last = reads[-1]
+    bound = set(last.get("bound", {}).values())
+    if (
+        not bound
+        or last.get("unavailable")
+        or bound != {calendar[k]["ref"] for k in scope["selected"]}
+    ):
+        return task
+    # Only waive an earlier obligation with the same bound observation, never an
+    # unread key, another subject or a period supplied by the user's task.
+    excluded = {calendar[k]["ref"] for k in scope["excluded"]} - {None}
+    updated = []
+    for read in reads:
+        required = [
+            key
+            for key in read.get("required", read.get("expected", []))
+            if read.get("bound", {}).get(key) not in excluded
+        ]
+        updated.append({**read, "required": required})
+    return {**task, "reads": updated}
 
 
 def check_display(memory, question, parts, facts, turn):

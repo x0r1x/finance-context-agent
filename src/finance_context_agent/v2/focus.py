@@ -74,7 +74,7 @@ def main_series(memory, selected):
 
 
 def pin_scopes(memory, selected, question):
-    """Keep confirmed handles separately from the short display history."""
+    """Return new confirmed handles only for an actual change of the main selection."""
     data = memory.get("data_v2", {})
     scopes = data.get("scopes", {})
     previous = memory.get("scope_focus", [])
@@ -88,16 +88,18 @@ def pin_scopes(memory, selected, question):
             not refs.get("result_ref")
             and len(scopes[key]["selected"]) == 1
             and any(
-                data["series"][prior["series_ref"]]["coverage"]["row_key"]
+                len(scopes[prior["scope_ref"]]["selected"]) > 1
+                and data["series"][prior["series_ref"]]["coverage"]["row_key"]
                 == data["series"][refs["series_ref"]]["coverage"]["row_key"]
                 for prior in previous
+                if prior["scope_ref"] in scopes
             )
         ):
             # A one-cell drill-down must not change the subject of the next reduction.
             continue
         if key not in current:
             current[key] = confirmed_refs(memory, refs, question)
-    return list(current.values())[:8] or previous
+    return list(current.values())[:8]
 
 
 def saved_scopes(memory):
