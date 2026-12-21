@@ -355,8 +355,9 @@ def independent_point(text, label, year):
     if not qualifier:
         return False
     body = prefix[: qualifier.start()] + " " + suffix
-    body = _canonical(body).replace(_canonical(norm(label)), " ", 1)
     body = re.sub(r"\b(?:только|only)\b", " ", _DISPLAY.sub(" ", _VALUE_QUESTION.sub(" ", body)))
+    # Strip question words before normalizing adjective endings in the label.
+    body = _canonical(body).replace(_canonical(norm(label)), " ", 1)
     return not extremum_remainder(body).strip(' .,!?«»"')
 
 
