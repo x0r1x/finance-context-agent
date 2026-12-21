@@ -5,8 +5,8 @@ from copy import deepcopy
 
 from .data_contract import Gap, make_ref, phase_and_scenario
 from .period_scope import matches_period
-from .scope_request import all_years
-from .scope_select import annual_key, parameters
+from .scope_request import all_years, annual_values, horizon_phase
+from .scope_select import annual_key, expected_steps, filtered, parameters, select
 
 
 def store_record(st, bucket, ref, record):
@@ -58,7 +58,14 @@ def _window(expected, question, entries, observed):
     return sorted(required)
 
 
-def published_window(expected, row_axes, observed):
+def horizon_keys(published, calendar, question):
+    keys = filtered(published, calendar, horizon_phase(question))
+    if annual_values(question) and any(not annual_key(k, calendar[k]) for k in keys):
+        raise Gap("Не подтверждена годовая частота выбранного ряда", "ambiguous")
+    return keys
+
+
+def published_window(expected, row_axes, observed, question=None):
     # A requested alias can already stand for a published ISO period. Count
     # the header once, keeping the requested key as its handle in this scope.
     axes = {(o.get("timeline") or {}).get("axis_id") for o in observed.values()}
@@ -80,7 +87,14 @@ def published_window(expected, row_axes, observed):
         if actual not in headers or actual in keys:
             return []
         keys[actual] = key
-    return [keys.get(h, h) for h in headers]
+    published = [keys.get(h, h) for h in headers]
+    if question is None:
+        return published
+    points = {
+        k: _point(h, observed.get(k, {}), k, ())
+        for k, h in zip(published, headers.values(), strict=True)
+    }
+    return horizon_keys(published, points, question)
 
 
 def save_scope(st, job, snap, coverage, row_axes, observed, question, task, missing=()):
@@ -104,7 +118,7 @@ def save_scope(st, job, snap, coverage, row_axes, observed, question, task, miss
     if all_years(fragment):
         if not published:
             return {}
-        window = published.copy()
+        window = published_window(expected, row_axes, observed, fragment)
     else:
         window = _window(expected, fragment, headers, observed)
     # FCB may publish a strictly annual axis without dates. This is a
@@ -171,3 +185,40 @@ def save_scope(st, job, snap, coverage, row_axes, observed, question, task, miss
         "refs": {"scope_ref": scope_ref, "series_ref": ref, "parent_ref": None},
         "parameters": parameters(question),
     }
+
+
+def display_selection(st, saved, fragment):
+    """Prove the direct display independently of the page used for exploration."""
+    refs = saved.get("refs", {})
+    try:
+        steps = expected_steps(fragment)
+        if not steps:
+            return refs, None
+        series = st["series"][refs["series_ref"]] if refs else None
+        if not series or not series["published"]:
+            return refs, []
+        calendar = series["calendar"]
+        origin = {"selected": list(calendar), "excluded": {}}
+        keys, _, _ = select(origin, calendar, steps, fragment)
+        parent = st["scopes"][refs["scope_ref"]]
+        if set(keys) < set(parent["selected"]):
+            # A confirmed subset must also be the continuation after a broad
+            # read. Preserve its parent for undo, as for an explicit compute.
+            chosen, removed, params = select(parent, calendar, steps, fragment)
+            if set(chosen) != set(keys):
+                return refs, []
+            scope = {
+                "series_ref": refs["series_ref"],
+                "parent_ref": refs["scope_ref"],
+                "selected": chosen,
+                "excluded": removed,
+                "parameters": params,
+                "select": steps,
+            }
+            ref = make_ref("s", *st["identity"][3:5], scope)
+            store_record(st, "scopes", ref, scope)
+            refs = {**refs, "scope_ref": ref, "parent_ref": scope["parent_ref"]}
+        return refs, keys
+    except Gap:
+        # A binary operation may still prove its two inputs on this read.
+        return refs, []

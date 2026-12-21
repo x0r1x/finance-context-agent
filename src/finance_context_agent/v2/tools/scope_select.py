@@ -7,6 +7,7 @@ from datetime import date
 from .data_contract import Gap, make_ref, norm
 from .period_scope import verified_bases
 from .question_scope import _PERIOD, without_titles
+from .scope_request import horizon_phase
 
 _DROP = (
     r"исключ(?:и(?:в|ть|те)?|ая)|уб(?:ери\w*|рав|рать)|пропуст\w*|отброс\w*|"
@@ -27,6 +28,8 @@ _WITHIN = re.compile(
     r"\b(?:покажи(?:те)?|выведи(?:те)?|за|для|по|среди|в|на|show|for|in|during|over|among)"
     r"(?: the)?\s+$"
 )
+_CUE = re.compile(_ACTION)
+_CLAUSE = re.compile(r"[,.!?;]|\b(?:и|но|and|but)\b")
 _PHASE = r"прогноз\w*|факт(?:ическ\w*)?|forecast|actual"
 _ORDINAL = re.compile(
     r"(?P<quote>\b(?P<edge>перв\w*|последн\w*|first|last)\s+"
@@ -62,12 +65,33 @@ def _ordinal_action(text, match):
     head, tail = text[: match.start()], text[match.end() :]
     prefix = _BEFORE.search(head)
     suffix = _AFTER.match(tail)
+    within = _WITHIN.search(head)
+    if not prefix and within:
+        # A temporal preposition may follow the object of an explicit
+        # instruction ("exclude observations for ..."). Stay in this clause.
+        clause = _CLAUSE.split(head[: within.start()])[-1].strip()
+        for cue in _CUE.finditer(clause):
+            bridge = clause[cue.end() :].strip()
+            if _ORDINAL.search(bridge) or re.search(_PERIOD, bridge):
+                continue
+            # A modifier inside a measure ("EBITDA without subsidies") is
+            # distinct from an exclusion governing the period phrase.
+            if (
+                cue[0] in {"без", "without", "кроме", "except"}
+                and cue.start()
+                and not re.match(
+                    r"(?:данн\w*|значени\w*|наблюдени\w*|data|values?|observations?)\b", bridge
+                )
+            ):
+                continue
+            prefix = cue
+            break
     if suffix and re.match(
         rf"\s+(?:the )?(?:{_PERIOD}|{_PHASE}|перв|последн|first|last)", tail[suffix.end() :]
     ):
         suffix = None  # e.g. "keep the last three years, exclude 2024"
     actions = {"exclude" if m["exclude"] else "keep" for m in (prefix, suffix) if m}
-    if not actions and _WITHIN.search(head):
+    if not actions and within:
         return "keep"
     return actions.pop() if len(actions) == 1 else None
 
@@ -229,6 +253,8 @@ def parameters(question: str) -> dict:
 def _conditions(text, params):
     # Phase predicates have no parameter ref but share the same ordering.
     ordered = list(params.items())
+    if phase := horizon_phase(text):
+        ordered.insert(0, (None, {"action": "keep", "phase": phase}))
     for m in _PHASE_ONLY.finditer(text):
         predicate = {"action": "exclude" if m["exclude"] else "keep", "phase": _phase(m["phase"])}
         i = next(
@@ -303,7 +329,7 @@ def group(point, by):
     raise Gap("Интервал выходит за пределы выбранной группы")
 
 
-def _filtered(keys, calendar, phase):
+def filtered(keys, calendar, phase):
     if not phase:
         return keys
     if any(calendar[k]["phase"] not in ("forecast", "actual") for k in keys):
@@ -313,7 +339,7 @@ def _filtered(keys, calendar, phase):
 
 def _match(rule, action, keys, calendar, params):
     if "phase" in rule:
-        return _filtered(keys, calendar, rule["phase"]), {"action": action, **rule}
+        return filtered(keys, calendar, rule["phase"]), {"action": action, **rule}
     field = next(k for k in ("periods", "first", "last") if k in rule)
     p = params.get(rule[field])
     if not p or p["action"] != action:
@@ -332,7 +358,7 @@ def _match(rule, action, keys, calendar, params):
     if p.get("origin", rule["from"]) != rule["from"] or not 1 <= p["value"] <= 32:
         raise Gap("Не подтверждены начало отсчёта или размер группы")
     pool = list(calendar) if rule["from"] == "calendar" else keys
-    pool = _filtered(pool, calendar, phase)
+    pool = filtered(pool, calendar, phase)
     if p.get("annual_only") and any(
         calendar[k].get("ordinal_year") is None
         and (interval(calendar[k])[0].month != 1 or interval(calendar[k])[1].month != 12)
@@ -400,7 +426,7 @@ def select(parent, calendar, steps, question, *, binary=False):
         elif p["unit"] == "periods":
             matches = set(_period_keys(calendar, keys, p["value"]).values()) == set(p["value"])
         else:
-            keys_in_phase = _filtered(list(calendar), calendar, p["phase"])
+            keys_in_phase = filtered(list(calendar), calendar, p["phase"])
             groups = {k: group(calendar[k], p["unit"]) for k in keys_in_phase}
             order = sorted(set(groups.values()), reverse=p["position"] == "last")
             matches = len(order) >= p["value"] and set(keys) == {

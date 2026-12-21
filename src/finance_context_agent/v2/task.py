@@ -166,14 +166,21 @@ def _supporting_inputs(task, item, facts):
     supplied = {p["operation"] for p in proofs if p.get("requirement")}
     if requested and (supplied - requested or (requested - supplied and not item.missing)):
         raise ValueError("unverified_operation")
+    series = requests_series(question)
+    displayed = {source_ref(c) for p in proofs if p.get("direct_read") for c in p["citations"]}
+    if series and not item.missing and not displayed:
+        raise ValueError("requested_series_not_displayed")
     support = set()
     for proof in proofs:
         if proof.get("requirement", {}).get("basis") == "ordered_pair":
             order = ordered_roles(question, proof["operation"], proof["citations"])
             if order != proof["requirement"]["periods"]:
                 raise ValueError("unverified_operand_order")
-            if not requests_series(question):
-                support.update(map(source_ref, proof["citations"]))
+            pair = {source_ref(c) for c in proof["citations"]}
+            if series and not item.missing and not pair <= displayed:
+                raise ValueError("requested_series_missing_inputs")
+            if not series:
+                support.update(pair)
     return support
 
 
@@ -250,7 +257,13 @@ def check_answer(task, parts, facts) -> dict:
                 checked[ref] = {**fact, "partial": False, "missing_keys": []}
             elif fact.get("coverage"):
                 sources = [c for f in direct if f.get("part") == n for c in f["citations"]]
-                scopes = obligations(task, [n], [], fact["citations"])
+                if "display_periods" in fact:
+                    keys = fact["display_periods"]
+                    if not all(restricted(keys, c) for c in fact["citations"]):
+                        raise ValueError("outside_requested_selection")
+                    scopes = [{**fact["coverage"], "required": keys}]
+                else:
+                    scopes = obligations(task, [n], [], fact["citations"])
                 missing = list(
                     dict.fromkeys(k for scope in scopes for k in missing_keys(scope, sources))
                 )

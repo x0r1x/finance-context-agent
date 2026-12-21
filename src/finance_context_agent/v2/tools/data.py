@@ -43,9 +43,9 @@ from .question_scope import (
     without_titles,
 )
 from .row_search import probe_perimeter, rank_candidate, requested_perimeters
-from .scope_calendar import published_window
-from .scope_request import all_years, check_measure
-from .scope_select import check_selection_intent, selection_source, selection_subject
+from .scope_calendar import display_selection, published_window
+from .scope_request import all_years, annual_values, check_measure
+from .scope_select import annual_key, check_selection_intent, selection_source, selection_subject
 from .scoped_compute import ScopedCompute, calculate_scoped, save_scope
 from .selection import (
     check_subject,
@@ -244,6 +244,9 @@ async def execute_data(name: str, args: dict, ctx: Any, *, scoped=False) -> dict
         if (after, cat_after) != (snap, cat):
             raise Gap("Книга обновилась во время чтения; результат не использован", "unavailable")
         result["state"] = {**state, "fcb_etag": snap, "data_v2": st}
+        if scoped:
+            for fact in result["facts"]:
+                fact["scoped"] = True
         return result
     except ValidationError:
         return reply("invalid", missing=["Аргументы не соответствуют схеме инструмента"])
@@ -558,7 +561,7 @@ async def _read(
     subject = {**part, "quote": selection_subject(part["quote"])} if scoped else part
     check_subject(subject, row, catalog, structured, summary.get("sheets") or ())
     if scoped:
-        check_measure(part["quote"], row["label"])
+        check_measure(subject["quote"], row["label"], catalog or ())
     part["basis"] = read_basis(part, row, args, structured)
     periods = list(dict.fromkeys(args.periods))
     declared = part.get("periods")
@@ -739,11 +742,15 @@ async def _read(
                 "citations": [c],
             }
         )
+    if scoped and annual_values(part["quote"]) and any(
+        not annual_key(o["period_id"], o.get("timeline") or {}) for o in observed.values()
+    ):
+        raise Gap("Не подтверждена годовая частота выбранного ряда", "ambiguous")
     if scoped and all_years(part["quote"]) and observed:
-        published = published_window(expected, row_axes, observed)
+        published = published_window(expected, row_axes, observed, part["quote"])
         if not published:
             raise Gap("Не подтверждён полный календарь выбранного ряда", "ambiguous")
-        expected = list(dict.fromkeys([*expected, *published]))
+        expected = published
     coverage = {
         "part": index,
         "row_key": row["row_key"],
@@ -793,10 +800,12 @@ async def _read(
         saved = save_scope(
             st, job, snap, coverage, row_axes, observed, question, task, missing=missing
         )
+        refs, keys = display_selection(st, saved, part["quote"])
         for fact in facts:
-            fact["scoped"] = True
-            if saved.get("refs"):
-                fact["refs"] = saved["refs"]
+            if refs:
+                fact["refs"] = refs
+            if keys is not None:
+                fact["display_periods"] = keys
     return reply(
         status,
         {

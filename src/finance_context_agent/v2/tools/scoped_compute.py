@@ -8,10 +8,17 @@ from .compute import _kind
 from .coverage import missing_keys, obligations, source_ref, unbound_exclusion
 from .data_contract import Gap, ScopedCompute, make_ref, norm, reply, show, source_label
 from .question_scope import format_money
+from .scope_calendar import horizon_keys, store_record
 from .scope_calendar import save_scope as save_scope
-from .scope_calendar import store_record
-from .scope_request import all_years, check_measure, operations, ordered_roles
-from .scope_select import interval, parameters, select
+from .scope_request import (
+    all_years,
+    annual_values,
+    check_measure,
+    horizon_phase,
+    operations,
+    ordered_roles,
+)
+from .scope_select import annual_key, interval, parameters, select, selection_subject
 
 _PRECISION = 320
 _LABEL = {"min": "Минимум", "max": "Максимум", "sub": "Разность", "pct_change": "Изменение"}
@@ -123,18 +130,21 @@ def calculate_scoped(
     full_axis = all_years(fragment) and op not in _ROLES
     if full_axis and not series.get("published"):
         raise Gap("Не подтверждён полный календарь выбранного ряда", "ambiguous")
-    chosen, removed, params = select(
-        parent, calendar, proposal["select"], fragment, binary=op in _ROLES
-    )
+    target = horizon_keys(series["published"], calendar, fragment) if full_axis else []
+    steps = proposal["select"]
+    phase = horizon_phase(fragment)
+    if full_axis and phase and not steps and set(parent["selected"]) > set(target):
+        steps = [{"keep": {"phase": phase}}]
+    chosen, removed, params = select(parent, calendar, steps, fragment, binary=op in _ROLES)
     scope = parent
     scope_ref = model.scope
-    if proposal["select"]:
+    if steps:
         scope = {
             "series_ref": parent["series_ref"],
             "parent_ref": model.scope,
             "selected": chosen,
             "excluded": removed,
-            "select": proposal["select"],
+            "select": steps,
             "parameters": params,
         }
         scope_ref = make_ref("s", job, snap, scope)
@@ -153,7 +163,9 @@ def calculate_scoped(
     check_inputs(task, question, refs, st, catalog, sheets, False, scoped=True)
     operands = [st["obs"][r] for r in refs]
     citations = [o["citation"] for o in operands]
-    check_measure(fragment, citations[0]["label"])
+    check_measure(selection_subject(fragment), citations[0]["label"], catalog)
+    if annual_values(fragment) and any(not annual_key(known[r], calendar[known[r]]) for r in refs):
+        raise Gap("Не подтверждена годовая частота выбранного ряда", "ambiguous")
     pair = ordered_roles(fragment, op, citations) if op in _ROLES else []
     _align(citations, calendar, [k for k in chosen if calendar[k]["ref"] in refs])
     parts = sorted(set.intersection(*(set(o["parts"]) for o in operands)))
@@ -165,7 +177,7 @@ def calculate_scoped(
     if full_axis:
         # An earlier request for a short window is not a complete axis. Only
         # exclusions made by this request can narrow an explicit full horizon.
-        for k in series["published"]:
+        for k in target:
             if k not in parent["selected"]:
                 unknown.setdefault(k, "Период за пределами исходной выборки")
     if pair:
@@ -209,7 +221,7 @@ def calculate_scoped(
         "basis": "ordered_pair" if pair else "published_axis" if full_axis else "selection",
     }
     if full_axis:
-        requirement["periods"] = [k for k in series["published"] if k not in removed]
+        requirement["periods"] = [k for k in target if k not in removed]
     if unused:
         coverage["unused"] = unused
     extrema = [used[i] for i in hits]

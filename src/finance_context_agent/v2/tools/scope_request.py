@@ -6,11 +6,13 @@ from .data_contract import Gap, norm
 from .period_scope import matches_period
 from .question_scope import _PERIOD, without_titles
 
+_PHASE = r"прогноз\w*|факт(?:ическ\w*|а)?|forecast|actual"
 _ALL = re.compile(
     r"\b(?:вс(?:е|ех|ем|еми)\s+(?:имеющ\w* |доступн\w* |представленн\w* )?"
-    r"(?:год\w*|лет|период\w*)|(?:весь|всю|всем|всего|всей|целый)\s+"
+    rf"(?:(?:{_PHASE})\s+)?(?:год\w*|лет|период\w*)(?:\s+(?:прогноза|факта))?|"
+    r"(?:весь|всю|всем|всего|всей|целый)\s+"
     r"(?:период\w*|горизонт\w*|модел\w*|ряд\w*)|"
-    r"(?:all|every)\s+(?:(?:available|model|the|reported)\s+)*(?:years?|periods?)|"
+    r"(?:all|every)\s+(?:(?:available|model|the|reported|actual|forecast)\s+)*(?:years?|periods?)|"
     r"(?:full|whole|entire)\s+(?:period|horizon|series|timeline|model))\b"
 )
 
@@ -19,12 +21,43 @@ def all_years(question):
     return bool(_ALL.search(without_titles(question)))
 
 
-def requests_series(question):
+def horizon_phase(question):
+    phases = {
+        "forecast" if word.startswith(("прогноз", "forecast")) else "actual"
+        for match in _ALL.finditer(without_titles(question))
+        for word in re.findall(rf"\b(?:{_PHASE})\b", match[0])
+    }
+    return phases.pop() if len(phases) == 1 else None
+
+
+def annual_values(question):
     return bool(
         re.search(
-            r"\b(?:ряд|таблиц\w*|по годам|series|table|year by year)\b", without_titles(question)
+            r"\b(?:годов(?:ая|ые|ую|ой|ых|ого|ым|ом)|annual|yearly)\b", without_titles(question)
         )
     )
+
+
+_SERIES = re.compile(r"\b(?:ряд|таблиц[ау]|по годам|series|table|year by year)\b")
+_DISPLAY = re.compile(
+    r"\b(?:покажи\w*|выведи\w*|дай\w*|нуж[ен]\w*|представь\w*|show|display|list|give|return)\b"
+)
+_OVER = re.compile(
+    r"\b(?:из|за|по|в|на|среди|для|in|for|of|from|over|across|within)\s+"
+    r"(?:the\s+)?(?:(?:весь|всю|entire|whole|full)\s+)?$"
+)
+
+
+def requests_series(question):
+    """An explicit display is a second deliverable. 'Across the series' is a scope."""
+    text = without_titles(question)
+    for hit in _SERIES.finditer(text):
+        prefix = re.split(r"[.!?;,]", text[: hit.start()])[-1]
+        if _OVER.search(prefix):
+            continue
+        if _DISPLAY.search(prefix) or not prefix.strip() or re.search(r"\b(?:и|and)\s+$", prefix):
+            return True
+    return False
 
 
 # A known concept can veto a different measure even when no matching row was
@@ -46,23 +79,47 @@ def _concepts(text):
     return {m.lastgroup for m in _CONCEPT.finditer(text)}
 
 
+def _canonical(text):
+    text = _CONCEPT.sub(lambda m: "_" + m.lastgroup, text)
+    return re.sub(r"(?<=[а-я]{3})(?:ая|ой|ую|ого|ый|ому|ым|ые|ых|им)\b", "", text)
+
+
+def _contains(text, title):
+    return bool(
+        title and title in text and re.search(r"(?<!\w)" + re.escape(title) + r"(?!\w)", text)
+    )
+
+
 def named_subject(question, label):
     """Match a full label. A component of a derived measure is not its name."""
-
-    def canonical(text):
-        text = _CONCEPT.sub(lambda m: "_" + m.lastgroup, text)
-        return re.sub(r"(?<=[а-я]{3})(?:ая|ой|ую|ого|ый|ому|ым|ые|ых|им)\b", "", text)
-
-    text = canonical(without_titles(question))
-    title = norm(label)
-    return bool(title and re.search(r"(?<!\w)" + re.escape(canonical(title)) + r"(?!\w)", text))
+    return _contains(_canonical(without_titles(question)), _canonical(norm(label)))
 
 
-def check_measure(question, label):
+def check_measure(question, label, catalog=()):
     requested = _concepts(without_titles(question))
     observed = _concepts(norm(label))
     if len(requested) == 1 and observed and requested.isdisjoint(observed):
         raise Gap("Запрошен другой показатель. Уточните строку для нового расчёта", "missing")
+    # A shared noun is insufficient when the full inflected title names a
+    # different published row. Keep literal and synonymous matches eligible.
+    if len(requested) == 1:
+        text, selected = _canonical(without_titles(question)), _canonical(norm(label))
+        matched = _contains(text, selected)
+        for row in catalog:
+            title = norm(row.get("label"))
+            if (
+                row.get("kind") != "abstract"
+                and not row.get("hidden")
+                and row.get("disposition") != "excluded"
+                and _concepts(title) == requested
+            ):
+                other = _canonical(title)
+                if (
+                    other != selected
+                    and _contains(text, other)
+                    and (not matched or _contains(other, selected))
+                ):
+                    raise Gap("В вопросе указана другая строка каталога", "missing")
 
 
 _OP = {

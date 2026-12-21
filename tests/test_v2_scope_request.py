@@ -35,6 +35,11 @@ from tests.test_v2_scope_dialogue import (
         ("Remove the first two forecast years. What is the minimum?", "exclude"),
         ("Убери только первые два прогнозных года. Какой минимум?", "exclude"),
         ("Exclude only the first two years of the forecast. Minimum?", "exclude"),
+        ("Убери данные за первые два прогнозных года. Где минимум?", "exclude"),
+        ("Без данных за первые два года прогноза найди минимум.", "exclude"),
+        ("Exclude data for the first two forecast years. Minimum?", "exclude"),
+        ("Оставь значения за первые два прогнозных года. Где минимум?", "keep"),
+        ("Покажи минимум EBITDA без субсидий за первые два прогнозных года.", "keep"),
     ],
 )
 @pytest.mark.parametrize("proposal", ["keep", "exclude"])
@@ -118,10 +123,12 @@ async def evaluate(
     attach=False,
     parser=None,
     label="Выручка",
+    shown=None,
 ):
     parser = parser or Annual(900, 940, reverse=wire == "json")
     for obj in [*parser.rows, *parser.obs]:
-        obj["label"] = label
+        if obj["label"] == LABEL:
+            obj["label"] = label
     args = {"rows": [{"sheet": "Баланс", "label": label}], "periods": periods}
     if declared:
         args["task"] = [{"quote": q, "label": label, "periods": declared}]
@@ -148,8 +155,16 @@ async def evaluate(
         result = previous(messages)
         history.append(result)
         refs = result.get("fact_refs", [])
+        if shown and refs:
+            [row] = result["data"]["rows"]
+            refs = [
+                ref
+                for ref, obs in zip(refs, row["observations"], strict=True)
+                if obs["period_id"] in shown
+            ]
         if attach and refs:
-            refs = [*supporting, *refs]
+            companions = history[0]["fact_refs"] if attach == "all" else supporting
+            refs = [*companions, *refs]
         parts = [{"quote": q, "refs": refs, "missing": not refs}]
         return action(wire, "finish", {"parts": parts}, "final")
 
@@ -309,3 +324,121 @@ async def test_approved_alias_and_equal_values_cannot_prove_direction(wire):
         answer, _, _ = await evaluate(wire, q, "min", YEARS, label=label)
         assert answer["satisfactory"]
         assert all(c["label"] == label for c in answer["citations"])
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Покажи выручку за первые два прогнозных года.",
+        "Show revenue for the first two forecast years.",
+    ],
+)
+async def test_direct_selection_checked_on_displayed_cells(wire, q):
+    for shown in [YEARS, YEARS[1:3], YEARS[1:2], YEARS[2:4]]:
+        answer, _, parser = await evaluate(wire, q, None, YEARS, declared=YEARS, shown=shown)
+        assert answer["satisfactory"] == (shown == YEARS[1:3])
+        if answer["satisfactory"]:
+            assert {c["cell"] for c in answer["citations"]} == {parser.cells[y] for y in shown}
+    assert (await evaluate(wire, q, None, YEARS[1:3]))[0]["satisfactory"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Покажи ряд выручки с 2023 по 2027 и изменение в процентах.",
+        "Show the revenue series from 2023 to 2027 and the percentage change.",
+    ],
+)
+async def test_pair_cannot_replace_a_requested_series(wire, q):
+    for keys, attach in [(YEARS, False), (YEARS[::4], True), (YEARS, "all")]:
+        answer, _, _ = await evaluate(wire, q, "pct_change", keys, order=YEARS[::-4], attach=attach)
+        assert answer["satisfactory"] == (attach == "all")
+        if answer["satisfactory"]:
+            assert {c["period_id"] for c in answer["citations"]} == set(YEARS)
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "q,needs_series",
+    [
+        ("Найди минимум выручки за весь ряд", False),
+        ("Minimum revenue across the entire series?", False),
+        ("Show the minimum across the entire series.", False),
+        ("Покажи весь ряд выручки и найди минимум", True),
+        ("Show the entire series and the minimum.", True),
+    ],
+)
+async def test_series_as_scope_or_independent_display(wire, q, needs_series):
+    answer, _, _ = await evaluate(wire, q, "min", YEARS)
+    assert answer["satisfactory"] != needs_series
+    if needs_series:
+        answer, _, _ = await evaluate(wire, q, "min", YEARS, attach="all")
+        assert answer["satisfactory"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "q,correct,other",
+    [
+        ("Покажи ряд чистой прибыли за все годы.", "Чистая прибыль", "Валовая прибыль"),
+        ("Покажи ряд чистой прибыли за все годы.", "Чистая прибыль", "Прибыль"),
+        ("Покажи ряд выручки за все годы.", "Выручка", "Доля выручки"),
+        ("Show net profit across all years.", "Net profit", "Gross profit"),
+    ],
+)
+async def test_inflected_title_compared_against_catalog(wire, q, correct, other):
+    for label, competitor in [(correct, other), (other, correct)]:
+        parser = Annual(reverse=True)
+        parser.rows.insert(0, dict(parser.rows[0], row_key="other", label=competitor))
+        answer, _, _ = await evaluate(
+            wire, q, None, YEARS, parser=parser, label=label, declared=YEARS
+        )
+        assert answer["satisfactory"] == (label == correct)
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Минимум годовой выручки за все прогнозные годы?",
+        "Minimum annual revenue across all forecast years?",
+    ],
+)
+async def test_whole_phase_is_bound_to_headers(wire, q):
+    for keys in [YEARS[3:], YEARS[1:], YEARS]:
+        answer, results, _ = await evaluate(wire, q, "min", keys, declared=keys)
+        assert answer["satisfactory"] == (keys != YEARS[3:])
+        if answer["satisfactory"]:
+            assert results[-1]["data"]["coverage"]["used"] == YEARS[1:]
+            assert results[-1]["data"]["value"] == "65000000"
+        else:
+            assert set(results[-1]["data"]["coverage"]["unknown"]) == set(YEARS[1:3])
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_quarterly_observations_cannot_prove_annual_measure(wire):
+    parser = Annual()
+    for obs in parser.obs:
+        year = obs["period_id"]
+        obs["period_id"] = year + "Q1"
+        obs["timeline"]["end_date"] = year + "-03-31"
+    q = "Покажи ряд годовой выручки за все годы."
+    keys = [o["period_id"] for o in parser.obs]
+    answer, _, _ = await evaluate(wire, q, None, keys, parser=parser)
+    assert not answer["satisfactory"] and not answer["citations"]
+
+
+@pytest.mark.parametrize("wire", ["native", "json"])
+async def test_overview_does_not_prove_a_minimum(wire):
+    q = "Где минимум выручки за все годы?"
+    gateway = Gateway(
+        [
+            action(wire, "book_overview", {}, "overview"),
+            finish(wire, []),
+            action(wire, "finish", {"parts": [{"quote": q, "missing": True}]}, "gap"),
+        ]
+    )
+    answer = await send(application(Annual(), gateway, MemorySaver(), wire), q, "minimum")
+    assert not answer["satisfactory"] and not answer["citations"]
