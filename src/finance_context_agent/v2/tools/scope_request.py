@@ -336,6 +336,25 @@ _OP = {
         r"абсолютн\w+ измен\w*|subtract\w*|deduct\w*|minus|absolute change)\b|−"
     ),
 }
+_POINT_FRAME = re.compile(r"\b(?:где|какой|теперь|год|where|what|is|the|now)\b")
+
+
+def extremum_remainder(text):
+    return _POINT_FRAME.sub(" ", _OP["min"].sub(" ", _OP["max"].sub(" ", text)))
+
+
+def independent_point(text, label, year):
+    """A date attached to a different instruction cannot narrow the extremum."""
+    prefix, _, suffix = text.partition(year)
+    qualifier = _OVER.search(prefix)
+    if not qualifier:
+        return False
+    body = prefix[: qualifier.start()] + " " + suffix
+    body = _canonical(body).replace(_canonical(norm(label)), " ", 1)
+    body = re.sub(r"\b(?:только|only)\b", " ", _DISPLAY.sub(" ", body))
+    return not extremum_remainder(body).strip(' .,!?«»"')
+
+
 _DIFFERENCE = re.compile(r"\b(?:разниц\w*|difference)\b")
 _FROM = re.compile(r"\b(?:из|from)\b")
 _SUBTRACT = re.compile(r"\b(?:вычти\w*|вычесть|отними\w*|subtract\w*|deduct\w*)\b")

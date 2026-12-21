@@ -78,7 +78,13 @@ from .scope_calendar import (
     needs_calendar,
     published_window,
 )
-from .scope_request import all_years, annual_values, check_measure, undated_annual_series
+from .scope_request import (
+    all_years,
+    annual_values,
+    check_measure,
+    named_subject,
+    undated_annual_series,
+)
 from .scope_select import (
     check_selection_intent,
     requested_year_count,
@@ -196,6 +202,22 @@ async def confirm_publication(ctx):
     identity = [ctx.client, ctx.user_id, ctx.thread_id, ctx.job_id, snap, cat]
     if ctx.state.get("data_v2", {}).get("identity") != identity:
         raise Gap("stale_followup", "unavailable")
+
+
+async def names_new_subject(ctx):
+    """After cancellation only a visible, independently named subject can start over."""
+    if not ctx.job_id:
+        return False
+    _, snap, _, cat = await _snapshot(ctx.parser, ctx.job_id)
+    identity = [ctx.client, ctx.user_id, ctx.thread_id, ctx.job_id, snap, cat]
+    catalog = await turn_rows(ctx, identity)
+    return any(
+        row.get("kind") != "abstract"
+        and not row.get("hidden")
+        and row.get("disposition") != "excluded"
+        and named_subject(ctx.question, row.get("label"))
+        for row in _rows(catalog, None)
+    )
 
 
 async def resume_prompt(ctx, task, state, *, propose=None):

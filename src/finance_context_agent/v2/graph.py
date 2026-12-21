@@ -73,7 +73,11 @@ from finance_context_agent.v2.tools.analysis import (
     resume_analysis,
     resume_parked,
 )
-from finance_context_agent.v2.tools.data import confirm_publication, resume_prompt
+from finance_context_agent.v2.tools.data import (
+    confirm_publication,
+    names_new_subject,
+    resume_prompt,
+)
 from finance_context_agent.v2.tools.data_contract import Gap
 from finance_context_agent.v2.tools.scoped_compute import parameters
 from finance_context_agent.v2.verify import assert_explicit_period, check_meaning
@@ -315,7 +319,11 @@ def build_v2_graph(parser, model, checkpointer, settings, *, registry, fas=None,
             if settings.v2_suspended and s["question"].strip():
                 return {**_end("engine_suspended"), "facts": {}, "transcript": [], "memory": mem}
             if profile == "scope" and "cancelled_options" in mem and ctx.question.strip():
-                if orphaned_choice(ctx.question, mem["cancelled_options"]):
+                if (
+                    orphaned_choice(ctx.question, mem["cancelled_options"])
+                    or input_blocked(ctx.question)
+                    or not await names_new_subject(ctx)
+                ):
                     return {
                         **cleared_prompt(mem),
                         "outcome": "ask_user",

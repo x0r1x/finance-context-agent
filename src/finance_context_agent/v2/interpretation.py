@@ -356,10 +356,7 @@ def _grounds(raw, text, proposal, required, mentions, *, hypothesis, source_open
     return result
 
 
-_RESTORE_CONTEXT = re.compile(
-    r"\b(?:год|в (?:выборку|расчет)|где|какой|теперь|и|сейчас|"
-    r"back|into the selection|where|what|is|the|now|and)\b"
-)
+_RESTORE_CONTEXT = re.compile(r"\b(?:в (?:выборку|расчет)|и|сейчас|back|into the selection|and)\b")
 
 
 def _restored_year(text, conditions, operations):
@@ -371,8 +368,7 @@ def _restored_year(text, conditions, operations):
     residue = request.RESTORE_POINT.sub(
         " ", text[: year.start()] + " " + text[year.end() :], count=1
     )
-    for op in ("min", "max"):
-        residue = request._OP[op].sub(" ", residue)
+    residue = request.extremum_remainder(residue)
     if (
         not operations
         or not operations <= {"min", "max"}

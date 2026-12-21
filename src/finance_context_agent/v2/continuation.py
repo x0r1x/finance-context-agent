@@ -12,13 +12,13 @@ from .tools.scope_calendar import (
     store_record,
 )
 from .tools.scope_request import (
-    _OVER,
     RESTORE_POINT,
     RESTORE_WINDOW,
     SAME_REFERENCE,
     SAME_WINDOW,
     all_years,
     check_measure,
+    independent_point,
     linked_dimension,
     named_subject,
     operations,
@@ -220,7 +220,7 @@ def _save(memory, scope, question, requirement=None):
 def _ambiguous_reentry(memory, text, requirement):
     """An excluded year mentioned on its own need not be the whole new window."""
     active = memory.get("scope_focus", [])
-    if len(active) != 1 or not requirement or not requirement["operations"]:
+    if len(active) != 1 or not requirement:
         return False
     conditions = requirement["conditions"]
     if len(conditions) != 1 or not conditions[0].get("implicit"):
@@ -229,14 +229,15 @@ def _ambiguous_reentry(memory, text, requirement):
     if point["action"] != "keep" or point["unit"] != "periods" or len(point["value"]) != 1:
         return False
     data = memory["data_v2"]
-    scope = data["scopes"][active[0]["scope_ref"]]
+    scope = data["scopes"].get(active[0]["scope_ref"])
+    if not scope or scope["series_ref"] not in data["series"]:
+        return True
     calendar = data["series"][scope["series_ref"]]["calendar"]
     [year] = point["value"]
     if not any(annual_key(k, calendar[k]) == year for k in scope.get("excluded", [])):
         return False
-    # A direct date qualifier can ask about just this point ("за 2025 год").
-    # Without it, a fresh single-row read is not proof of that restriction.
-    return not _OVER.search(text.partition(year)[0])
+    label = data["series"][scope["series_ref"]]["coverage"]["label"]
+    return not independent_point(text, label, year)
 
 
 def interrupted(memory, question, *, task=None):

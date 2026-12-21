@@ -94,6 +94,8 @@ async def test_cancel_survives_restart_replay_and_stale_choices(wire, cancel, or
             "2",
             "По второму.",
             "Последний вариант.",
+            "Покажи последний вариант.",
+            "Покажи за 2043 год.",
             "Второго.",
             f"Берём «{parser.first}».",
             f"По строке «{parser.second}».",
