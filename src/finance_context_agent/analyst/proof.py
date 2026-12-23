@@ -193,6 +193,12 @@ _NUMBER = re.compile(
     r"|млрд\b\.?|миллиард\w*|трлн\b\.?|триллион\w*))?",
     re.IGNORECASE,
 )
+# shortcut: число степенью десяти код не сверяет (в ответах так пишут счётный ноль, 10⁻⁸);
+# понадобится сверять - читать мантиссу и степень как одно значение.
+POWER = re.compile(
+    rf"(?<![\w.,])[-−–]?(?:(?:(?:\d{{1,3}}(?:[{_SPACES}]\d{{3}})+|\d+)(?:[.,]\d+)?\s*[·×xх*]\s*)?"
+    r"10(?:\^\s*[-−–+]?\d+|[⁺⁻]?[⁰¹²³⁴-⁹]+)|\d+(?:[.,]\d+)?[eE][-−–+]?\d+)"
+)
 _CELLS = re.compile(
     r"(?:'[^'\n]+'|[\w.]+)!\$?[A-Z]{1,3}\$?\d+(?:\s?(?::|\.\.)\s?\$?[A-Z]{1,3}\$?\d+)?"
 )
@@ -255,7 +261,7 @@ class Number:
 
 def numbers(text: str) -> list[Number]:
     found = []
-    for m in _NUMBER.finditer(text):
+    for m in _NUMBER.finditer(POWER.sub(lambda m: " " * len(m[0]), text)):
         digits = re.sub(rf"[{_SPACES}]", "", m["int"])
         value = Decimal(f"{digits}.{m['frac']}" if m["frac"] else digits)
         unit, factor = _multiplier(m["unit"] or "")

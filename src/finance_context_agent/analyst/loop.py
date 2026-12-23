@@ -1911,6 +1911,8 @@ class _Turn:
         false, unfixed = split(cut), split(doubted)
         open_parts = proof.close(self.plan, self.box.records, self.old_closes, claims)
         facts, series = self.facts(), self.namesakes(self.read_series())
+        if powers := len(proof.POWER.findall(text)):
+            logger.info("analyst numbers unchecked=%d reason=power_of_ten", powers)
         # Числа, убранные из первой фразы, - тоже потерянное: ответ не полный.
         gaps: list[str] = [f"number:{n}" for n in self.lost]
         gaps += [*self.flags, *(["claim"] if self.lost_claim else [])]

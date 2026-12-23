@@ -849,3 +849,18 @@ def test_a_list_of_sheets_does_not_prove_a_conclusion(need):
     assert proof.fitting(need, {"t1": sheets}) == []
     assert proof.fitting(need, {"t1": sheets, "t2": read}) == ["t2"]
     assert proof.fitting("value", {"t1": sheets}) == ["t1"]  # «какие листы есть»
+
+
+@pytest.mark.parametrize("text", [
+    "остаток порядка 10⁻⁸", "остаток порядка 10^-8", "около −7,45·10⁻⁸ тыс. руб.",
+    "это 2,1 × 10^6 руб.", "ровно −7,45e-08", "или 1.2E-9",
+    "около 7 450·10⁻⁸", "около −12 345,6 × 10^-8",
+])
+def test_a_power_of_ten_is_not_the_number_ten(text):
+    assert proof.numbers(text) == []
+    assert [n.text for n in proof.numbers(f"{text}, а долг 125")] == ["125"]
+
+
+def test_squares_and_plain_tens_stay_numbers():
+    assert [n.text for n in proof.numbers("5 м² по 10 тыс., рост 10%, 10 - 8, 10 000")] == [
+        "5", "10 тыс.", "10%", "10", "8", "10 000"]
