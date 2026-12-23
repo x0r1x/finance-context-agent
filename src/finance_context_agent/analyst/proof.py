@@ -19,7 +19,7 @@ from finance_context_agent.analyst.series import Series
 
 OFF_TOPIC = "not_about_book"
 NEEDS = (
-    "value", "dynamics", "calculation", "reconcile", "audit", "depends_on", "affects",
+    "agenda", "value", "dynamics", "calculation", "reconcile", "audit", "depends_on", "affects",
     "ranking", "conclusion", "explain", "not_in_book", OFF_TOPIC,
 )  # fmt: skip
 
@@ -105,7 +105,7 @@ def _fits(need: str, record: Any) -> bool:
         return tool == "rank_rows"
     if need == "not_in_book":
         return tool in ("find_rows", "book_overview", "rank_rows", "read_rows")
-    return need == "conclusion"
+    return need in ("conclusion", "agenda")
 
 
 def fitting(need: str, records: Mapping[str, Any], code: str = "") -> list[str]:
@@ -265,6 +265,96 @@ def numbers(text: str) -> list[Number]:
             )
         )  # fmt: skip
     return found
+
+
+# --- числа словами ------------------------------------------------------------------------------
+
+_SMALL = {
+    "одного": 1, "один": 1, "одну": 1, "двух": 2, "два": 2, "две": 2, "трех": 3, "три": 3,
+    "четырех": 4, "четыре": 4, "пяти": 5, "пять": 5, "шести": 6, "шесть": 6, "семи": 7,
+    "семь": 7, "восьми": 8, "восемь": 8, "девяти": 9, "девять": 9, "десяти": 10, "десять": 10,
+}  # fmt: skip
+_SMALL_RE = "|".join(_SMALL)
+_TIMES = {"вдвое": "2", "втрое": "3", "вчетверо": "4", "впятеро": "5", "вдесятеро": "10"}
+_SHARES = {"половин": Decimal("0.5"), "треть": Decimal(1) / 3, "четверт": Decimal("0.25")}
+_WORD = re.compile(
+    rf"(?<!\w)(?:(?P<times>{'|'.join(_TIMES)})"
+    rf"|в (?P<many>полтора|{_SMALL_RE}) раза?"
+    rf"|(?P<change>на) (?P<part>треть|четверть|половину)"
+    rf"|(?P<two>две трети|три четверти)"
+    rf"|(?P<share>половин[аыуе]?|треть|четверть)"
+    rf"|(?P<count>{_SMALL_RE}) (?P<unit>процент\w*|п\. ?п\.|год\w*|лет|квартал\w*"
+    rf"|тысяч\w*|миллион\w*|миллиард\w*|триллион\w*|тыс\b|млн\b|млрд\b|трлн\b))(?!\w)",
+    re.IGNORECASE,
+)
+# «Вторая половина года», «первая четверть» - часть календаря, а не доля.
+_NOT_SHARE = re.compile(r"(?:(?:перв|втор|трет|четверт|кажд|прошл|следующ)\w*|эт(?:ой|у|ом|а))\s+$")
+_ABOUT = re.compile(r"(?<!\w)(?:около|почти|примерно|порядка|приблизительно|где-то|чуть)\s")
+_LESS = re.compile(r"(?<!\w)(?:меньше|менее|не более|ниже|до)\s+(?:чем\s+)?$")
+_MORE_THAN = re.compile(r"(?<!\w)(?:больше|более|свыше|не менее|выше)\s+(?:чем\s+)?$")
+
+
+@dataclass(frozen=True)
+class Word:
+    """Число словами: «вдвое», «одного процента», «две трети»."""
+
+    text: str
+    value: Decimal
+    kind: str  # times | change | share | percent | period | scale
+    near: str = ""  # about | less | more
+
+
+def word_numbers(sentence: str) -> list[Word]:
+    found = []
+    plain = sentence.replace("ё", "е").replace("Ё", "Е")
+    for m in _WORD.finditer(plain):
+        head = plain[: m.start()].casefold()
+        said = m.group().casefold()
+        if m["times"]:
+            value, kind = Decimal(_TIMES[said]), "times"
+        elif m["many"]:
+            many = m["many"].casefold()
+            value = Decimal("1.5") if many == "полтора" else Decimal(_SMALL[many])
+            kind = "times"
+        elif m["change"] or m["share"]:
+            word = (m["part"] or m["share"]).casefold()
+            if m["share"] and _NOT_SHARE.search(head):
+                continue
+            value = next(v for stem, v in _SHARES.items() if word.startswith(stem))
+            kind = "change" if m["change"] else "share"
+        elif m["two"]:
+            value = Decimal(2) / 3 if said.startswith("две") else Decimal("0.75")
+            kind = "share"
+        else:
+            value, unit = Decimal(_SMALL[m["count"].casefold()]), m["unit"].casefold()
+            kind = "percent" if unit.startswith(("процент", "п.")) else "scale"
+            if unit.startswith(("год", "лет", "квартал")):
+                if value == 1:  # «в один год» - «в том же году», а не число данных
+                    continue
+                kind = "period"
+            elif kind == "scale":
+                value *= _multiplier(unit)[1]
+        tail = head[-25:]
+        near = "less" if _LESS.search(tail) else "more" if _MORE_THAN.search(tail) else ""
+        near = near or ("about" if _ABOUT.search(tail) else "")
+        found.append(Word(plain[m.start() : m.end()], value, kind, near))
+    return found
+
+
+def _fits_word(word: Word, have: Decimal) -> bool:
+    """Подходит ли значение из данных (в тех же единицах) под число словами."""
+    want = word.value
+    if word.near == "less":
+        return want / 2 <= have < want
+    if word.near == "more":
+        return want < have <= want * Decimal("1.5")
+    if word.near == "about":
+        return abs(have - want) <= want * Decimal("0.15")
+    if word.kind == "percent":
+        return abs(have - want) <= Decimal("0.5")
+    if word.kind == "scale":
+        return abs(have - want) <= want * Decimal("0.05")
+    return abs(have - want) <= want * Decimal("0.05")
 
 
 def _year(key: str) -> str:
@@ -570,6 +660,8 @@ class Facts:
     # Строки книги целиком за числами этого хода и прошлых: что стоит в другом периоде.
     rows: list[Series] = field(default_factory=list)
     finer: set[str] = field(default_factory=set)  # у строки есть и ряд с периодом длиннее
+    # Число, которого у названной строки за названный период нет: что там стоит в книге.
+    differs: dict[str, tuple[Series, Any]] = field(default_factory=dict)
 
     def support(
         self, sentence: str, *, scale: Decimal | None = None, near: Iterable[str] = (),
@@ -586,7 +678,14 @@ class Facts:
         допустимых), ``near`` - соседние предложения: их числа годятся в слагаемые,
         ``before`` - предыдущее предложение абзаца: его период, если в этом периода нет.
         """
-        bad, used, pool, _, periods, asked, windows = self._direct(sentence, scale, before)
+        self.differs = {}  # пометка берёт только то, что найдено в этом предложении
+        bad, used, pool, _, periods, asked, windows = self._direct(sentence, scale, before, doubts)
+        if doubts is not None:
+            doubts.extend(
+                {"number": w.text, "found": [], "words": True}
+                for w in word_numbers(without_names(sentence, self.names))
+                if not self._proves(w, sentence)
+            )
         if not bad and not asked:
             return [], used
         around = [o for text in near for o in self._direct(text, scale)[2]]
@@ -616,6 +715,41 @@ class Facts:
                 doubts.append({"number": n.text, "found": found})
         return wrong, used
 
+    def _proves(self, word: Word, sentence: str) -> bool:
+        """Есть ли в результатах хода значение или пара значений под число словами."""
+        if word.kind == "period":
+            said = [int(y) for y in _YEAR.findall(sentence)]
+            said += [int(y) for i in self.evidence if (y := _year(str(i.get("key", ""))))]
+            years = {min(said), max(said)} if said else set()
+            spans = {max(years) - min(years) + d for d in (0, 1)} if years else set()
+            spans |= {abs(a - b) + d for a, b in combinations(set(said), 2) for d in (0, 1)
+                      if str(a) in sentence and str(b) in sentence}  # fmt: skip
+            return int(word.value) in self.counts | spans
+        items = self.evidence[:60]
+        if word.kind == "scale":
+            return any(
+                _fits_word(word, abs(i["value"]) * (i.get("scale") or 1)) for i in items
+            )
+        shares = [
+            abs(i["value"]) / (100 if i.get("percent") or i.get("kind") == "percent" else 1)
+            for i in items
+            if i.get("percent") or i.get("kind") in ("percent", "rate", "ratio")
+        ]
+        ratios = [
+            abs(a["value"] / b["value"])
+            for a, b in permutations(items, 2)
+            if b["value"] and a.get("kind") == b.get("kind") in ("money", "price", None)
+        ]
+        if word.kind == "percent":
+            have = [x * 100 for x in (*shares, *ratios, *(abs(r - 1) for r in ratios))]
+        elif word.kind == "times":
+            have = [*ratios, *shares]
+        elif word.kind == "change":
+            have = [*shares, *(abs(r - 1) for r in ratios)]
+        else:
+            have = [*shares, *ratios]
+        return any(_fits_word(word, x) for x in have)
+
     def _elsewhere(self, n: Number, window: Window | None, sentence: str) -> list[dict[str, Any]]:
         """Где это число есть, когда доказательством оно не стало. Пусто - ошибка."""
         matched = [i for i in self.evidence if matches(n, i)]
@@ -623,7 +757,13 @@ class Facts:
         if matched and window is not None:
             named = _named_series(fold(sentence), [*self.series, *self.rows])
             refs = {i.get("ref") for i in self.evidence if str(i.get("ref", "")).startswith("r")}
-            row = named.ref if named else refs.pop() if len(refs) == 1 else None
+            # Без подписи - единственная прочитанная строка, и только если у фразы нет своего
+            # подлежащего («2025 - 88 129»): «Вложения в 2027…» может быть совсем не про неё.
+            bare = all(
+                w in _AROUND or w.startswith((*_AROUND_STEMS, *_UNIT_WORDS))
+                for w in re.findall(r"[^\W\d_]+", fold(sentence))
+            )
+            row = named.ref if named else refs.pop() if bare and len(refs) == 1 else None
             if row and any(i.get("ref") == row for i in matched):
                 there = [
                     i for i in self.evidence
@@ -635,6 +775,13 @@ class Facts:
                 ]  # fmt: skip
                 # У этой строки за названный период другое значение - число не оттуда.
                 if there and not any(matches(n, i) for i in there):
+                    keys = {i.get("key") for i in there if i.get("key")}
+                    found = [
+                        (s, p) for s in [*self.series, *self.rows] if s.ref == row
+                        for p in s.points if p.value is not None and {p.key} == keys
+                    ]
+                    if found and named:  # называем строку, только когда её назвала фраза
+                        self.differs[n.text] = found[0]
                     return []
         if not matched:
             # Число из подписи строки («налог (25%)») и разность двух коэффициентов периода.
@@ -654,6 +801,30 @@ class Facts:
             for i in matched[:3]
         ]  # fmt: skip
 
+    def _not_of(
+        self, n: Number, window: Window, proven: list[Mapping[str, Any]], sentence: str
+    ) -> list[dict[str, Any]]:
+        """Число доказала другая строка, а у названной фразой за этот период другое значение:
+        не ошибка, но решает взгляд со стороны."""
+        named = _named_series(fold(sentence), [*self.series, *self.rows])
+        refs = [str(i.get("ref", "")) for i in proven]
+        # Расчёты без строки книги сверять не с чем.
+        if named is None or named.ref in refs or not all(r.startswith("r") for r in refs):
+            return []
+        there = [
+            {"value": p.value, "scale": s.scale, "kind": s.kind, "percent": False}
+            for s in (*self.series, *self.rows) if s.ref == named.ref
+            for p in s.points if p.value is not None and _within(window, p.key)
+        ]  # fmt: skip
+        if not there or any(matches(n, i) for i in there):
+            return []
+        labels = {s.ref: s.label for s in self.series}
+        return [
+            {"row": labels.get(i.get("ref"), ""), "period": i.get("key", ""),
+             "cell": i.get("cell", ""), "value": str(i["value"])}
+            for i in proven[:3]
+        ]  # fmt: skip
+
     def contradicts(self, claim: str, label: str, period: str) -> bool:
         """Есть ли у названной строки за названный период значение, которого фраза не называет."""
         clean, marks = self._clean(claim)
@@ -661,14 +832,22 @@ class Facts:
         if not label or (windows and not any(_within(w, period) for w in windows)):
             return False
         said = numbers(clean)
+        # Одноимённые строки (другой лист, сценарий) должны опровергать все.
+        against = [
+            not any(matches(n, {"value": p.value, "scale": s.scale, "kind": s.kind}) for n in said)
+            for s in (*self.series, *self.rows) if fold(s.label) == fold(label)
+            for p in s.points if p.key == period and p.value is not None
+        ]  # fmt: skip
+        return bool(against) and all(against)
+
+    def point(self, label: str, period: str) -> tuple[Series, Any] | None:
+        """Значение строки с такой подписью за этот период."""
         for series in (*self.series, *self.rows):
-            if fold(series.label) != fold(label):
-                continue
-            for point in series.points:
-                if point.key == period and point.value is not None:
-                    item = {"value": point.value, "scale": series.scale, "kind": series.kind}
-                    return not any(matches(n, item) for n in said)
-        return False
+            if fold(series.label) == fold(label):
+                for point in series.points:
+                    if point.key == period and point.value is not None:
+                        return series, point
+        return None
 
     def _took_part(self, n: Number) -> bool:
         forms = {n.value, n.value * n.factor}
@@ -730,7 +909,10 @@ class Facts:
         clean, marks = _mark_periods(clean, years)
         return re.sub(r"\b[QH][1-4]\b", "  ", clean), marks
 
-    def _direct(self, sentence: str, scale: Decimal | None, before: str = "") -> tuple:
+    def _direct(
+        self, sentence: str, scale: Decimal | None, before: str = "",
+        doubts: list[dict[str, Any]] | None = None,
+    ) -> tuple:
         """``(без прямого доказательства, значения, операнды, числа без единицы, периоды,
         числа из вопроса без значения книги)``."""
         clean, marks = self._clean(sentence)
@@ -745,6 +927,13 @@ class Facts:
             earlier = {w for _, _, w in _windows(*self._clean(before))}
             inherited = earlier.pop() if len(earlier) == 1 else None
         data = []
+        words = re.findall(r"\w+", fold(sentence))
+        # Вводные, названные предложением: их значение не принадлежит никакому периоду.
+        spoken = {
+            s.ref for s in self.series
+            if (stems := _stems(s.label))
+            and all(any(w.startswith(stem) for w in words) for stem in stems)
+        }  # fmt: skip
         for at, n in enumerate(found):
             plain = not n.unit and not n.places
             if (not n.unit and n.value in (0, 1)) or (n.unit == "percent" and n.value == 100):
@@ -791,6 +980,9 @@ class Facts:
                 changed = item.get("difference") or item.get("percent")
                 if at in compared:
                     return True
+                # Без названной строки константа не доказывает число за названный период.
+                if item.get("constant"):
+                    return item.get("ref") in spoken or not (window or named or inherited)
                 if at in bound:
                     return inside(window)
                 if window:
@@ -813,6 +1005,17 @@ class Facts:
             if proven:
                 best = _best(proven, {p.year for p in window or () if p} or said)
                 used.append(best)
+                # Константа под чужой подписью и без периода - возможно, не о том.
+                if doubts is not None and all(
+                    i.get("constant") and i.get("ref") not in spoken for i in proven
+                ):
+                    doubts.append({"number": n.text, "found": [
+                        {"row": "", "period": "", "cell": best.get("cell", ""),
+                         "value": str(best["value"])}
+                    ]})  # fmt: skip
+                if doubts is not None and window and (other := self._not_of(n, window, proven,
+                                                                          sentence)):
+                    doubts.append({"number": n.text, "found": other})
                 pool.append(_operand(n, best, multiplier))
             elif any(
                 a.value == n.value and (a.unit, a.factor) == (n.unit, n.factor)
@@ -849,11 +1052,57 @@ _UP = re.compile(r"\b(?:вырос|выраст|растет|растут|рос
 _DOWN = re.compile(r"\b(?:упал|падал|пада[ею]т|паден|сниз|сниж|сократ|сокращ|уменьш)\w*")
 _MAX = re.compile(r"\b(?:максим|наибольш|пик)\w*")
 _MIN = re.compile(r"\b(?:миним|наименьш)\w*")
-_MORE = re.compile(r"\b(больше|выше|меньше|ниже),? чем (?:в )?((?:19|20)\d\d)")
+# Изменение за отрезок, заметное на глаз: выше - уже не «почти не растёт», ниже - не «резко».
+_NOTICEABLE = Decimal("0.05")
+_NO_GROWTH = re.compile(r"\bне (?:растет|растут|вырос\w*|увеличи\w+)")
+_NO_FALL = re.compile(r"\bне (?:пада\w+|упал\w*|снижа\w+|снизил\w*|сокраща\w+|уменьша\w+)")
+_UNCHANGED = re.compile(
+    r"\bне (?:меня\w+|изменя\w+|изменил\w*)|\bбез изменений|\bна (?:одном|том же) уровне"
+    r"|\bстабил(?:ен|ьн)\w*"
+)
+_STILL = re.compile(f"{_NO_GROWTH.pattern}|{_NO_FALL.pattern}|{_UNCHANGED.pattern}")
+# «Стабильно выше», «не растёт так быстро, как» - не про то, что ряд стоит на месте.
+_NOT_FLAT = re.compile(
+    r"быстрее|медленнее|так (?:же |быстро|сильно)|, как\b|\bвыше\b|\bниже\b|больше|меньше"
+    r"|положит|отрицат|прибыл|убыт"
+)
+
+
+def _flat_claim(text: str) -> tuple[bool, bool] | None:
+    """``(отрицает рост, отрицает падение)`` у фразы про «почти не меняется»."""
+    for clause in re.split(r"[,;:()]|\s[-—–]\s", text):
+        growth, fall = bool(_NO_GROWTH.search(clause)), bool(_NO_FALL.search(clause))
+        same = bool(_UNCHANGED.search(clause)) and not (
+            _UP.search(clause) or _DOWN.search(clause)
+        )
+        if (growth or fall or same) and not _NOT_FLAT.search(text):
+            return growth or same, fall or same
+    return None
+
+
+def _segment(text: str, values: Mapping[str, Decimal]) -> tuple[Decimal, Decimal] | None:
+    """Начало и конец названного отрезка: «с 2027», «2027-2029», «в 2027» (к прошлому году)."""
+    keys = list(values)
+    said = sorted({y for y in _YEAR.findall(text) if y in values}, key=keys.index)
+    if re.search(r"(?<!\w)с (?:19|20)\d\d", text) and len(said) == 1:
+        first, last = said[0], keys[-1]
+    elif len(said) >= 2:
+        first, last = said[0], said[-1]
+    elif said and keys.index(said[0]):
+        first, last = keys[keys.index(said[0]) - 1], said[0]
+    else:
+        return None
+    return (values[first], values[last]) if first != last else None
 
 
 def _stems(label: str) -> list[str]:
     return [w[: max(4, len(w) - 2)] for w in re.findall(r"\w+", fold(label)) if len(w) > 2]
+
+
+# Подпись из одних единиц - заголовок графы, а не имя показателя.
+_UNIT_LABEL = re.compile(
+    r"(?:(?:тыс|млн|млрд|руб|долл|евро|шт|чел|ед|usd|eur|rub|thousand|million)\w*|[\W_\d])+"
+)
 
 
 def _named_series(sentence: str, series: Iterable[Series]) -> Series | None:
@@ -862,7 +1111,9 @@ def _named_series(sentence: str, series: Iterable[Series]) -> Series | None:
     hits = []
     for item in series:
         stems = _stems(item.label)
-        if stems and all(any(w.startswith(s) for w in words) for s in stems):
+        if not stems or _UNIT_LABEL.fullmatch(fold(item.label)):
+            continue
+        if all(any(w.startswith(s) for w in words) for s in stems):
             hits.append((len(stems), item))
     if not hits:
         return None
@@ -872,41 +1123,241 @@ def _named_series(sentence: str, series: Iterable[Series]) -> Series | None:
     return best[0] if len(values) == 1 else None
 
 
-def wrong_direction(sentence: str, series: Iterable[Series]) -> bool:
-    """«Вырос», «упал», «максимум в 2021» против значений ряда, когда ряд и период названы."""
-    text = fold(sentence)
-    item = _named_series(text, series)
-    if item is None or re.search(r"\bне (?:вырос|растет|упал|сниз|увелич|уменьш|сократ)", text):
+# shortcut: «показатель», «значение» отсылают к числам самого предложения; без такого слова
+# числа могут быть про другое, и фразу сверяем только с рядом, названным подписью.
+_ANAPHOR = re.compile(r"\b(?:показател|величин|значени)\w*")
+
+
+def _stated(sentence: str) -> dict[str, Decimal]:
+    """«2027 — 34 543, 2030 — 43 707»: значения по годам, написанные в самом предложении."""
+    clean, marks = _mark_periods(sentence, set(_YEAR.findall(sentence)))
+    found = numbers(clean)
+    bound = [
+        (period.year, found[at])
+        for at, period in _bind(clean, marks, found).items()
+        if period.quarter is None and found[at].unit != "percent"
+    ]
+    # Единицу пишут один раз на перечисление: разные единицы - числа не одной величины.
+    if len({n.factor for _, n in bound if n.unit}) > 1:
+        return {}
+    return dict(sorted((year, n.value) for year, n in bound))
+
+
+def _order(period: Period) -> tuple[int, int]:
+    return int(period.year), period.quarter or 0
+
+
+def _inside(period: Period, low: Period | None, high: Period | None) -> bool:
+    if low and _order(period) < (int(low.year), low.quarter or 0):
         return False
-    values = {p.key: p.value for p in item.points if p.value is not None}
-    said = list(dict.fromkeys(y for y in _YEAR.findall(text) if y in values))
-    if (more := _MORE.search(text)) and more[2] in values:
-        others = [y for y in said if y != more[2]]
-        if len(others) != 1:
-            return False
-        greater = values[others[0]] > values[more[2]]
-        return greater != (more[1] in ("больше", "выше"))
-    top, bottom = bool(_MAX.search(text)), bool(_MIN.search(text))
-    if top != bottom:
-        if len(said) != 1:
-            return False
-        best = max(values.values()) if top else min(values.values())
-        other = max(map(abs, values.values())) if top else min(map(abs, values.values()))
-        negative = all(v <= 0 for v in values.values())
-        return values[said[0]] != best and not (negative and abs(values[said[0]]) == other)
-    up, down = bool(_UP.search(text)), bool(_DOWN.search(text))
-    if up == down or not said:
-        return False
-    keys = list(values)
-    if len(said) == 1:
-        at = keys.index(said[0])
-        if not at:
-            return False
-        first, last = values[keys[at - 1]], values[said[0]]
+    return not (high and _order(period) > (int(high.year), high.quarter or 4))
+
+
+# Утверждения о ряде, выписанные взглядом со стороны: вид - из закрытого меню, решает код.
+STATEMENT_KINDS = ("zero", "only", "min", "max")
+# Не о значениях ряда: по нему ставится оговорка о непрочитанном.
+BOOK_KINDS = ("absent",)
+# shortcut: уточнение крайнего значения («положительный», «на этапе…») узнаётся как любое слово
+# сверх подписи и этих; с ним фраза только переделывается, не вырезается.
+_EXTREME_WORDS = (
+    "миним", "максим", "низк", "высок", "наибол", "наимен", "сам", "пик", "уров", "состав",
+    "равен", "равн", "достиг", "был", "приход", "это",
+)
+
+
+def _base_label(label: str) -> str:
+    """Подпись без уточнения в скобках: «DSCR» и «DSCR (без ...)» - варианты одной строки."""
+    return re.sub(r"\s*\([^()]*\)", "", fold(label)).strip(" «»\"") or fold(label)
+
+
+_OPEN_SIDE = re.compile(r"\b(?:после|до)\s+(?:\S+\s+){0,2}?(?:19|20)\d\d")
+
+
+def check_statement(
+    item: Mapping[str, Any], rows: Iterable[Series], unread: Iterable[str] = ()
+) -> tuple[Series, Any, bool] | str:
+    """``(ряд, точка, доказано)``, когда значения книги опровергают утверждение; иначе причина.
+
+    ``item`` - ``{claim, row, kind, from, to, value}``. Считаем по всем точкам ряда. Взгляд мог
+    взять не ту строку, поэтому доказано (можно вырезать) - только если опровергают все строки
+    с этой подписью и её варианты; иначе это повод для переделки.
+    """
+    kind, rows = str(item.get("kind") or ""), list(rows)
+    if kind not in (*STATEMENT_KINDS, "absent"):
+        return "no_kind"
+    wanted = fold(str(item.get("row") or "")).strip(" «»\"")
+    if not wanted or not any(fold(s.label) == wanted for s in rows):
+        return "no_row"
+    bounds: list[Period | None] = []
+    for name in ("from", "to"):
+        key = str(item.get(name) or "").strip()
+        period = _key_period(key) if key else None
+        if key and period is None:
+            return "bad_period"
+        bounds.append(period)
+    # Строку, которую фраза не называет, взгляд мог подставить не ту.
+    words = re.findall(r"\w+", fold(str(item.get("claim") or "")))
+    # Скобки берём тоже: там сокращение, которым строку и называют («(DSCR)»).
+    generic = (*_AROUND_STEMS, "всег", "итог")
+    stems = [s for s in _stems(wanted) if not s.startswith(generic)]
+    if not any(w.startswith(s) for s in stems for w in words):
+        return "row_not_named"
+    # Вырезать можно, только когда строка названа полностью или своим сокращением.
+    full = any(
+        (st := [s for s in _stems(name) if not s.startswith(generic)])
+        and all(any(w.startswith(s) for w in words) for s in st)
+        for name in (_base_label(wanted), *re.findall(r"\(([^()]*)\)", wanted))
+    )
+    low, high = bounds
+    claim, unsure = str(item.get("claim") or ""), False
+    if not (low or high):
+        # Взгляд не дал границ - берём из самой фразы. У крайнего значения один год - это
+        # где оно достигнуто, а не отрезок.
+        clean, marks = _mark_periods(claim, set(_YEAR.findall(claim)))
+        windows = [w for _, _, w in _windows(clean, marks)]
+        if kind in ("zero", "only"):
+            if len(windows) == 1:
+                low, high = windows[0]
+            unsure = len(windows) > 1
+        elif len(windows) == 1 and windows[0][0] != windows[0][1]:
+            low, high = windows[0]
+    # «После 2027» и «до 2027» - включён ли сам год, неизвестно.
+    if kind in ("zero", "only") and _OPEN_SIDE.search(fold(claim)):
+        unsure = True
+    group = [s for s in rows if _base_label(s.label) == _base_label(wanted)]
+    # Квартал в границах или в самой фразе: у годового ряда квартала нет, судить не о чем.
+    named_periods = [mark[2] for mark in _mark_periods(claim, set())[1]]
+    if any(p and p.quarter for p in [*bounds, *named_periods]):
+        group = [s for s in group if s.grain != "year"]
+    named = [s for s in group if fold(s.label) == wanted]
+    if not named:
+        return "other_grain"
+    # Строка без периодов (вводная, «Итого» сбоку): отрезки и крайние значения не про неё.
+    if not any(p.value is not None and _key_period(p.key) for s in named for p in s.points):
+        # Без периодов судим только «пусто», «нет» и «ноль»: значение в книге есть, если оно
+        # ненулевое или у ячейки формула, а число не прочитано.
+        singles = [(s, p) for s in named for p in s.singles if p.role == "unread" or p.value]
+        if kind not in ("zero", "absent") or not singles:
+            return "no_periods"
+        series, point = singles[0]
+        # Период, сказанный о строке без периодов, проверить нечем.
+        sure = (
+            full and kind == "zero" and not (any(bounds) or _YEAR.search(claim))
+            and all(p.value for s in named for p in s.singles if p.role != "note")
+        )  # fmt: skip
+        return series, point, sure
+    if kind == "absent":  # показатель с периодами под «нет» обычно с уточнением: не судим
+        return "holds"
+    hidden = set(unread)
+    found = [None if s.ref in hidden else _refuted(s, kind, low, high, item) for s in group]
+    for series, point in zip(group, found, strict=True):
+        if point is not None and fold(series.label) == wanted:
+            if kind in ("min", "max"):
+                stems = (*_stems(series.label), *_AROUND_STEMS, *_UNIT_WORDS, *_EXTREME_WORDS)
+                unsure = any(
+                    w not in _AROUND and not w.startswith(stems)
+                    for w in re.findall(r"[^\W\d_]+", fold(claim))
+                )
+            sure = full and not unsure and all(p is not None for p in found)
+            return series, point, sure
+    return "unread" if hidden & {s.ref for s in named} else "holds"
+
+
+def _refuted(
+    series: Series, kind: str, low: Period | None, high: Period | None, item: Mapping[str, Any]
+) -> Any:
+    """Точка ряда, из-за которой утверждение ложно; ``None`` - этот ряд его не опровергает."""
+    points = [
+        (period, p) for p in series.points
+        if p.value is not None and (period := _key_period(p.key)) is not None
+    ]  # fmt: skip
+    inside = [p for period, p in points if _inside(period, low, high)]
+    stated = str(item.get("value") or "")
+
+    def about(point: Any, number: Number) -> bool:
+        return matches(number, {"value": point.value, "scale": series.scale, "kind": series.kind})
+
+    small = Decimal("1e-9") if series.kind in ("rate", "ratio") else Decimal("0.5")
+    # «0,0 млрд» - ноль с этой точностью: значение, которое так округляется, не опровергает.
+    zeros = [n for n in numbers(f"{stated} ; {item.get('claim') or ''}") if n.value == 0]
+
+    def present(point: Any) -> bool:
+        return abs(point.value) >= small and not any(about(point, n) for n in zeros)
+
+    if kind == "zero":
+        return next((p for p in inside if present(p)), None)
+    if kind == "only":
+        if not (low or high):
+            return None
+        return next(
+            (p for period, p in points if not _inside(period, low, high) and present(p)), None
+        )
+    said = numbers(stated)
+    # Число, которого в ряду нет вовсе, - не про эту строку: его судит сверка чисел.
+    if len(said) != 1 or not inside or not any(about(p, said[0]) for _, p in points):
+        return None
+    pick = min if kind == "min" else max
+    # Нулевые периоды до начала операций в крайние значения часто не берут: годится и так.
+    allowed = [pick(inside, key=lambda p: p.value)]
+    if nonzero := [p for p in inside if abs(p.value) >= small]:
+        best = pick(nonzero, key=lambda p: p.value)
+        allowed.append(best)
+        if all(p.value < 0 for p in nonzero):  # расходы со знаком минус: по величине
+            allowed.append(pick(nonzero, key=lambda p: abs(p.value)))
     else:
-        ordered = sorted(said, key=keys.index)
-        first, last = values[ordered[0]], values[ordered[-1]]
-    # Расходы со знаком минус: «выросли» - по величине.
-    if all(v <= 0 for v in values.values()):
-        first, last = abs(first), abs(last)
-    return (up and last <= first) or (down and last >= first)
+        best = allowed[0]
+    return None if any(about(p, said[0]) for p in allowed) else best
+
+
+_CLAUSES = re.compile(r"[;:()]|,(?!\d)|\s[-—–]\s| а | но ")
+# shortcut: подлежащее узнаётся по тому, что кроме подписи в части фразы только служебные слова;
+# любое другое слово - возможно, речь не о строке.
+_AROUND = frozenset(
+    "и а но с со по до за в во на к от почти практически все весь этот далее затем уже при этом г"
+    .split()
+)
+_AROUND_STEMS = (
+    "год", "период", "квартал", "кв", "показател", "значени", "величин", "расчет", "сош",
+)
+_UNIT_WORDS = ("тыс", "млн", "млрд", "трлн", "руб", "долл", "евро", "q")
+
+
+def _about(text: str, label: str) -> bool:
+    """«Не меняется» сказано про этот ряд: в той же части фразы только подпись, период и
+    служебные слова."""
+    stems = _stems(label)
+    for clause in _CLAUSES.split(text):
+        if not _STILL.search(clause):
+            continue
+        words = re.findall(r"\w+", _STILL.sub(" ", clause))
+        if all(any(w.startswith(s) for w in words) for s in stems) and all(
+            w.isdigit() or w in _AROUND or w.startswith((*_AROUND_STEMS, *stems)) for w in words
+        ):
+            return True
+    return False
+
+
+def wrong_direction(sentence: str, series: Iterable[Series]) -> bool:
+    """«Почти не растёт», «не меняется» против значений ряда или чисел самой фразы. Остальные
+    направления и крайние значения судят statements взгляда со стороны."""
+    text = fold(sentence)
+    flat = _flat_claim(text)
+    if not flat:
+        return False
+    item = _named_series(text, series)
+    if item is None and not _ANAPHOR.search(text):
+        return False
+    if item is not None and not _about(text, item.label):
+        return False
+    values = (
+        _stated(sentence) if item is None
+        else {p.key: p.value for p in item.points if p.value is not None}
+    )  # fmt: skip
+    clause = next(
+        (c for c in re.split(r"[;:]|\s[-—–]\s|, (?:а|но|и) ", text) if _STILL.search(c)), text
+    )
+    ends = _segment(clause, values) or _segment(text, values)
+    if ends is None or not ends[0]:
+        return False
+    change = (abs(ends[1]) - abs(ends[0])) / abs(ends[0])
+    return (flat[0] and change > _NOTICEABLE) or (flat[1] and change < -_NOTICEABLE)

@@ -79,6 +79,24 @@ def parse(formula: str) -> tuple[list[Term], list[str]]:
     return terms, constants
 
 
+def comparisons(formula: str) -> list[tuple[str, str, str]]:
+    """Сравнения двух ссылок: (левая, знак, правая)."""
+    found = [(m.lastgroup, m[m.lastgroup]) for m in _TOKEN.finditer(formula.lstrip("="))]
+    return [
+        (a[1], op[1], b[1])
+        for a, op, b in zip(found, found[1:], found[2:], strict=False)
+        if a[0] == b[0] == "ref" and op[1] in ("<", ">", "<=", ">=")
+    ]
+
+
+def skeleton(formula: str) -> str:
+    """Формула без адресов: функции, знаки и числа."""
+    return "".join(
+        "R" if m.lastgroup == "ref" else m[m.lastgroup] + ("(" if m.lastgroup == "func" else "")
+        for m in _TOKEN.finditer(formula.lstrip("="))
+    )
+
+
 def shape(formula: str, cell: str) -> str:
     """Формула в относительных ссылках: одинаковая у протянутой по периодам."""
     home = _CELL.fullmatch(cell.rpartition("!")[2])

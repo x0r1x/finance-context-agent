@@ -58,7 +58,7 @@ def test_result_units():
     assert (got.kind, got.currency, got.scale) == ("money", "RUB", D(1000))
     got = run("p * a", p=price, a=money)
     assert got.series.kind is None and got.series.scale is None and got.notes
-    got = run("a + 5", a=money)
+    got = run("a + each(5)", a=money)
     assert vals(got)["2020"] == 105 and any("единицах" in n for n in got.notes)
     assert run("a * 2", a=money).series.kind == "money"
 
@@ -266,3 +266,77 @@ def test_product_of_price_and_quantity_divided_by_a_million_keeps_the_new_unit()
     count = replace(A, ref="r2", scale=None, kind="count")
     got = run("a * b / 1000000", a=price, b=count)
     assert got.series.scale in (None, D(1_000_000))
+
+
+# --- разовая поправка и число в каждом периоде --------------------------------------------------
+
+Q = quarters(2026, 1, 4, [10, 20, 1.5, 40])
+
+
+def test_fix_replaces_one_period_and_says_so():
+    result = run('fix(q, "2026Q3", -1.5)', q=Q)
+    assert vals(result) == {"2026Q1": D(10), "2026Q2": D(20), "2026Q3": D("-1.5"),
+                            "2026Q4": D(40)}  # fmt: skip
+    assert any("2026Q3" in n and "1.5" in n and "-1.5" in n for n in result.notes)
+
+
+@pytest.mark.parametrize(
+    ("expression", "total"),
+    [('sum(fix(q, "2026Q3", -1.5))', "68.5"), ('sum(fix(fix(q, "2026Q3", -1.5), "2026Q1", 0))',
+                                                "58.5"),
+     ('last(cum(fix(q, "2026Q3", -1.5)))', "68.5"), ('sum(fix(q, "2026Q3", -1.5) * 2)', "137"),
+     ('sum(year(fix(q, "2026Q3", -1.5)))', "68.5")],
+)  # fmt: skip
+def test_fix_works_inside_aggregates_and_arithmetic(expression, total):
+    assert vals(run(expression, q=Q)) == {"*": D(total)}
+
+
+@pytest.mark.parametrize("expression", ['fix(q, "2030Q1", 1)', 'fix(sum(q), "2026Q1", 1)',
+                                        'fix(q, "2026Q1", q)'])  # fmt: skip
+def test_fix_refuses_with_a_reason(expression):
+    with pytest.raises(ToolError) as error:
+        run(expression, q=Q)
+    assert "fix" in error.value.message or "Период" in error.value.message
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["a - 3", "a + 3", "3 + a", "a + b - 3", "a + (b - 3)", "a - (-3)", "a - 3 * 2",
+     "cum(a - 3)", "sum(a + b - 3)", "avg(a - 3)", "(a - 3) / b", "(a - 3) * 2",
+     "cum(a + b - 3) + a", "max(a - 3, b)", "lag(a - 3)"],
+)  # fmt: skip
+def test_a_number_that_would_apply_to_every_period_is_refused(expression):
+    with pytest.raises(ToolError) as error:
+        run(expression, a=money(1, 2, 3, 4), b=money(5, 6, 7, 8))
+    assert error.value.code == "number_per_period"
+    assert "4" in error.value.message and "fix(" in error.value.message
+    assert "each(" in error.value.message
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["sum(a) - 3", "(sum(a) - 3) / sum(b)", 'at(a, "2021") - 3', "first(a) - 3", "a * 3",
+     "a / 3", "a - each(3)", "a + each(-3)", "a / b - 1", "1 - a / b", "a - sum(b)",
+     'a - at(a, "2020")', "a + 0", "a > 100", "when(a - 3 > 0, a, b)"],
+)  # fmt: skip
+def test_a_number_used_once_or_on_shares_is_fine(expression):
+    run(expression, a=money(1, 2, 3, 4), b=money(5, 6, 7, 8))
+
+
+@pytest.mark.parametrize("expression", ["a - 3", "sum(a - 3)"])
+def test_a_number_over_one_period_is_fine(expression):
+    run(expression, {"keys": ["2021"]}, a=money(1, 2, 3, 4))
+
+
+def test_a_share_row_takes_a_number():
+    share = replace(money(0.1, 0.2), kind="rate", scale=None)
+    assert vals(run("1 + a", a=share)) == {"2020": D("1.1"), "2021": D("1.2")}
+
+
+@pytest.mark.parametrize(("short", "key"), [("a@2021", "2021"), ("q@2026Q3", "2026Q3")])
+def test_a_ref_with_a_period_is_at(short, key):
+    name = short[0]
+    series = {"a": money(1, 2, 3, 4), "q": Q}
+    assert vals(run(short, **{name: series[name]})) == vals(
+        run(f'at({name}, "{key}")', **{name: series[name]})
+    )

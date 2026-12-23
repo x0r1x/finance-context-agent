@@ -196,27 +196,6 @@ def test_number_fixed_on_second_try_and_nothing_left_means_none():
     assert run(empty, "выручка") is None
 
 
-@pytest.mark.parametrize(
-    ("wrong", "right"),
-    [
-        ("Выручка упала в 2021 против 2020.", "Выручка выросла в 2021 против 2020."),
-        ("Максимум прибыли был в 2021.", "Максимум прибыли был в 2019."),
-        ("Прибыль в 2021 выше, чем в 2020.", "Прибыль в 2021 ниже, чем в 2020."),
-        ("Затраты с 2019 по 2021 снизились.", "Затраты с 2019 по 2021 выросли."),
-    ],
-)
-def test_direction_words_checked_against_series(wrong, right):
-    model = Model(
-        calls(plan(("как", "dynamics")), ("read_rows", {"rows": ["r0", "r1", "r2"]})),
-        calls(say(wrong, (1, ["t1"]))),
-        calls(say(right, (1, ["t1"]))),
-        OK,
-    )
-    reply = run(model, "как?")
-    assert "Направление расходится" in model.sent(2)
-    assert reply.text == right and reply.satisfactory
-
-
 def test_first_guard_quote_must_be_verbatim_and_uncovered_words_returned():
     model = Model(
         calls(plan(("покажи выручку", "value"), ("придуманное", "value"))),
@@ -654,7 +633,7 @@ def test_calc_takes_refs_straight_from_expression():
         again = await box.run("calc", {"expression": "t1.result * 2 + a", "rows": {"a": "r0"}})
         assert "error" not in again, again
         audit = await box.run("check", {"total": "r2", "terms": [{"row": "r0", "sign": "+"}]})
-        gap = await box.run("calc", {"expression": "t3.EQ.gap + 1"})
+        gap = await box.run("calc", {"expression": "t3.EQ.gap + each(1)"})
         assert "error" not in gap, (audit, gap)
         taken = await box.run("calc", {"expression": "r1", "rows": {"r1": "r0"}})
         assert taken["inputs"]["r1"]["ref"] == "r0"
@@ -766,7 +745,7 @@ def test_unlabelled_scale_and_coverage_reach_prompts():
     reply = run(model, "что там?", parser=parser)
     assert reply.satisfactory, reply.gaps
     assert "числа есть с 2020 по 2020" in model.seen[2]["messages"][1]["content"]
-    assert "не подписана" in model.seen[0]["messages"][0]["content"]
+    assert "подпись не прочитана" in model.seen[0]["messages"][0]["content"]
     assert "худшем периоде" in model.seen[0]["messages"][0]["content"]
     assert "аннуитет" in model.seen[2]["messages"][0]["content"]
 
@@ -784,7 +763,7 @@ def test_read_rows_tells_how_values_were_obtained():
     got = asyncio.run(go(parser))["rows"][0]
     assert got["basis"] == {
         "segments": [["2019", "2020", "введено числом"], ["2021", "2021", "формула"]],
-        "mark": "в книге не помечено",
+        "mark": "пометка не прочитана, в книге она может быть",
     }
     assert any("не сегодняшнее" in note for note in got["period_notes"])
     axis = year_axis(SHEET, YEARS)
@@ -860,9 +839,12 @@ def test_proven_numbers_live_into_the_next_turn():
     assert len(json.dumps(first.memory, ensure_ascii=False).encode()) < 8000
 
 
+UNKNOWN = "[убрано: такого числа нет ни в книге, ни в расчётах]"
+
+
 def said(reply):
-    """Текст без честной строки о вырезанном (склейки у подделки нет)."""
-    return reply.text.removesuffix("\n\nЧасть вывода убрана: она не подтвердилась данными.")
+    """Текст без пометок на месте вырезанного (склейки у подделки нет)."""
+    return re.sub(r"[ \t]*\[убрано:[^\]]*\]", "", reply.text).strip()
 
 
 def glue_model(glued):
@@ -879,13 +861,13 @@ def glue_model(glued):
     )
 
 
-GLUED = "Два факта.\n1) Выручка 36 871 млн руб.\n2) Затраты 15 000 млн руб."
+GLUED = "Два факта.\n1) Выручка 36 871 млн руб.\n2) ⟦a⟧\n3) Затраты 15 000 млн руб."
 
 
 def test_text_is_glued_after_a_cut():
     model = glue_model(GLUED)
     reply = run(model, "что там?")
-    assert reply.text == f"{GLUED}\n\n{loop._CUT_NOTE}" and reply.gaps == ("number:999 млн",)
+    assert reply.text == GLUED.replace("⟦a⟧", UNKNOWN) and reply.gaps == ("number:999 млн",)
     assert "999" not in model.sent(-1) and model.seen[-1]["tools"] is None
 
 
@@ -898,10 +880,86 @@ def test_bad_glue_keeps_the_cut_text_with_fixed_numbering(glued, caplog):
     with caplog.at_level(logging.INFO):
         reply = run(glue_model(glued), "что там?")
     assert reply.text == (
-        "Три факта.\n1) Выручка 36 871 млн руб.\n2) Затраты 15 000 млн руб."
-        "\n\nЧасть вывода убрана: она не подтвердилась данными."
+        f"Три факта.\n1) Выручка 36 871 млн руб.\n2) {UNKNOWN}\n3) Затраты 15 000 млн руб."
     )
     assert "analyst glue outcome=" in caplog.text
+
+
+# --- пометка на месте вырезанного ----------------------------------------------------------------
+
+
+def cut_answer(text, read=("read_rows", {"rows": ["r0", "r1"]})):
+    answer = calls(say(text, (1, ["t1"])))
+    model = Model(calls(plan(("выручка", "value")), read), answer, answer, answer, OK, OK,
+                  content("склейка не удалась"))  # fmt: skip
+    return run(model, "выручка")
+
+
+def test_the_note_gives_the_books_value_and_not_the_wrong_one(caplog):
+    with caplog.at_level(logging.INFO):
+        reply = cut_answer("Затраты известны. Выручка в 2020 - 36 871 млн руб.")
+    note = re.search(r"\[убрано:[^\]]*\]", reply.text)[0]
+    assert "«Выручка»" in note and "2020" in note and "36 500" in note
+    assert "36 871" not in reply.text and "Часть вывода убрана" not in reply.text
+    assert reply.text.startswith("Затраты известны. [убрано:")
+    assert any(c["period_id"] == "2020" for c in reply.citations)  # значение пометки подтверждено
+    assert "analyst cut kind=differs ref=r0 period=2020" in caplog.text
+
+
+@pytest.mark.parametrize("marker", ["4.", "4)", "-", "•"])
+def test_a_list_item_is_replaced_whole(marker):
+    reply = cut_answer(
+        f"Вопросы:\n{marker} Выручка в 2021 - 999 млн руб. Какая ставка сейчас?\n"
+        "Выручка в 2021 - 36 871 млн руб."
+    )
+    note = f"{marker} [убрано: пункт убран целиком: такого числа нет ни в книге, ни в расчётах]"
+    assert note in reply.text and "ставка" not in reply.text
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Выручка есть. Всего 999 млн руб. Ещё 998 млн руб.",
+     "Выручка есть.\n- Всего 999 млн руб.\n- Ещё 998 млн руб."],
+)  # fmt: skip
+def test_notes_in_a_row_become_one(text):
+    assert cut_answer(text).text.count("[убрано:") == 1
+
+
+def test_the_note_about_an_absent_row_names_it():
+    reply = cut_answer("Затраты известны. Отдельной выручки в книге нет.")
+    assert "в книге есть строка «Выручка»" in reply.text and "absence" in reply.gaps
+
+
+# --- запас на переделку и место для перечней -----------------------------------------------------
+
+
+@pytest.mark.parametrize(("need", "limit"), [("agenda", 3500), ("audit", 3500),
+                                             ("conclusion", 1500), ("value", 1500)])  # fmt: skip
+def test_a_list_with_reasons_gets_the_room_of_an_audit(need, limit):
+    long = "Выручка растёт. " * 130
+    model = Model(calls(plan(("выручка", need)), READ), calls(say(long, (1, ["t1"]))),
+                  calls(say(long, (1, ["t1"]))), calls(say(long, (1, ["t1"]))), OK, OK)  # fmt: skip
+    run(model, "выручка")
+    assert any("Сократи текст" in model.sent(i) for i in range(len(model.seen))) is (limit == 1500)
+
+
+def test_reading_stops_in_time_for_one_rework(caplog):
+    slow = Model(calls(plan(("выручка", "value")), READ), 0.9,
+                 calls(say("Выручка в 2021 - 36 871 млн руб.", (1, ["t1"]))), OK)  # fmt: skip
+    slow.script[1] = 0.9
+
+    async def complete(*, messages, tools=None, quick=False):
+        if len(slow.seen) == 0:
+            await asyncio.sleep(0.9)
+        return await Model.complete(slow, messages=messages, tools=tools, quick=quick)
+
+    slow.complete = complete
+    slow.script = [calls(plan(("выручка", "value")), READ),
+                   calls(say("Выручка в 2021 - 36 871 млн руб.", (1, ["t1"]))), OK]  # fmt: skip
+    with caplog.at_level(logging.INFO):
+        run(slow, "выручка", budget=2.0)
+    assert "analyst reading stopped reason=time" in caplog.text
+    assert [tool["function"]["name"] for tool in slow.seen[1]["tools"]] == ["answer"]
 
 
 # --- обрывы связи с моделью ---------------------------------------------------------------------
@@ -1282,7 +1340,7 @@ def test_the_review_sees_what_was_searched():
 
 
 def test_the_review_is_told_about_a_defective_cell_under_the_answer(monkeypatch):
-    async def collect(parser, job_id, today):
+    async def collect(parser, job_id, today, cells):
         cell = next(p.cell for p in (await load_book(parser, job_id)).row("r0").points
                     if p.key == "2021")  # fmt: skip
         return [defects.Defect(cell, "typed", Decimal(36871), None)]
@@ -1439,7 +1497,8 @@ def test_a_refused_model_is_not_retried(status, caplog):
 def test_a_claimed_absence_is_checked_against_the_labels(sentence, remarked):
     answer = calls(say(f"Выручка в 2021 - 36 871 млн руб. {sentence}", (1, ["t1"])))
     model = Model(calls(plan(("выручка", "value")), READ), answer, answer, OK, OK)
-    assert sentence in run(model, "выручка").text
+    # Строка найдена уверенно, а фраза после замечания повторена - она доказанно ложна.
+    assert (sentence in run(model, "выручка").text) is not remarked
     assert ("похожая строка" in model.sent(2)) is remarked
 
 
@@ -1457,3 +1516,148 @@ def test_book_and_correct_values_must_not_swap(sentence, remarked):
     run(model, "выручка")
     said = any("переставлены" in model.sent(i) for i in range(len(model.seen)))
     assert said is remarked
+
+
+@pytest.mark.parametrize(
+    ("sentence", "cut"),
+    [("Отдельной выручки в книге нет, видно только обратным счётом.", True),
+     ("Выручки по филиалам в книге нет.", False),
+     ("Выручки за 2035 год в книге нет.", False),
+     ("Выручку по названию в книге не нашёл.", False),
+     ("Выручки НДС в книге нет.", False)],
+)  # fmt: skip
+def test_a_repeated_false_absence_is_cut(sentence, cut):
+    answer = calls(say(f"Выручка в 2021 - 36 871 млн руб. {sentence}", (1, ["t1"])))
+    model = Model(calls(plan(("выручка", "value")), READ), answer, answer, OK, OK)
+    reply = run(model, "выручка")
+    assert ("absence" in reply.gaps) is cut
+    assert not (cut and sentence in reply.text)
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    ["Выручки за Q4 2021 в книге нет.", "Выручки за четвёртый квартал в книге нет.",
+     "В стресс-сценарии, выручки в книге нет.", "В стресс-сценарии выручки в книге нет.",
+     "Это не значит, что в книге нет выручки.", "Выручки в книге нет, если считать по филиалам.",
+     "Выручки на листе «Продажи» в книге нет."],
+)  # fmt: skip
+def test_a_qualified_or_denied_absence_is_not_proven_false(sentence):
+    answer = calls(say(f"Выручка в 2021 - 36 871 млн руб. {sentence}", (1, ["t1"])))
+    model = Model(calls(plan(("выручка", "value")), READ), answer, answer, answer, OK, OK,
+                  content("-"))  # fmt: skip
+    assert "absence" not in run(model, "выручка").gaps
+
+
+def test_a_note_names_only_the_row_of_its_own_sentence():
+    reply = cut_answer("Затраты в 2020 - 36 871 млн руб. Всё. Выручка в 2019 - 36 871 млн руб.")
+    notes = re.findall(r"\[убрано:[^\]]*\]", reply.text)
+    assert notes and "«Выручка» за 2020" not in notes[-1]
+
+
+def test_a_whole_list_item_says_so_and_keeps_only_the_books_values_cited():
+    reply = cut_answer(
+        "Итоги:\n- Затраты в 2019 - 10 000 млн руб. Выручка в 2020 - 36 871 млн руб.\n"
+        "Выручка в 2021 - 36 871 млн руб."
+    )
+    assert "[убрано: пункт убран целиком: " in reply.text and "10 000" not in reply.text
+    assert all(c["period_id"] != "2019" for c in reply.citations)
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    ["В книге нет выручки за 2021 год.", "Выручки за 2021 г. в книге нет.",
+     "Выручки в 2021 году в книге нет."],
+)  # fmt: skip
+def test_a_year_word_is_not_a_qualification_of_a_yearly_row(sentence):
+    answer = calls(say(f"Затраты известны. {sentence}", (1, ["t1"])))
+    model = Model(calls(plan(("выручка", "value")), READ), answer, answer, answer, OK, OK,
+                  content("-"))  # fmt: skip
+    assert "absence" in run(model, "выручка").gaps
+
+
+def stated(*statements):
+    return content(json.dumps({"statements": list(statements)}, ensure_ascii=False))
+
+
+GONE = {"claim": "Выручки в 2020 году не было", "row": "Выручка", "kind": "zero", "from": "2020",
+        "to": "2020", "value": ""}  # fmt: skip
+GONE_TEXT = "Затраты известны. Выручки в 2020 году не было."
+
+
+def test_a_statement_refuted_twice_is_cut_with_the_books_value(caplog):
+    answer = calls(say(GONE_TEXT, (1, ["t1"])))
+    model = Model(calls(plan(("выручка", "value")), READ), answer, stated(GONE), answer,
+                  stated(GONE), content("-"))  # fmt: skip
+    with caplog.at_level(logging.INFO):
+        reply = run(model, "выручка")
+    note = re.search(r"\[убрано:[^\]]*\]", reply.text)[0]
+    assert "«Выручка» за 2020" in note and "36 500" in note and "не было" not in reply.text
+    assert "statement=refuted kind=zero" in caplog.text
+    assert "у «Выручка» за 2020 = " in str(model.seen)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [{**GONE, "claim": "Выручки не было никогда"}, {**GONE, "row": "Нет такой"},
+     {**GONE, "kind": "none"}, {**GONE, "from": 2020, "to": ["x"]}, "мусор"],
+)  # fmt: skip
+def test_a_statement_that_proves_nothing_changes_nothing(statement):
+    answer = calls(say(GONE_TEXT, (1, ["t1"])))
+    model = Model(calls(plan(("выручка", "value")), READ), answer, stated(statement))
+    assert "Выручки в 2020 году не было" in run(model, "выручка").text
+
+
+def test_the_row_is_looked_for_in_the_whole_sentence_of_the_claim():
+    answer = calls(say(GONE_TEXT, (1, ["t1"])))
+    part = stated({**GONE, "claim": "в 2020 году не было"})
+    model = Model(calls(plan(("выручка", "value")), READ), answer, part, answer, part,
+                  content("-"))  # fmt: skip
+    assert "[убрано:" in run(model, "выручка").text
+
+
+def test_only_four_statements_are_judged():
+    answer = calls(say(GONE_TEXT, (1, ["t1"])))
+    model = Model(calls(plan(("выручка", "value")), READ), answer,
+                  stated(*[{**GONE, "kind": "none"}] * 4, GONE))  # fmt: skip
+    assert "Выручки в 2020 году не было" in run(model, "выручка").text
+
+
+@pytest.mark.parametrize("statements", ["строкой", {"claim": "x"}, []])
+def test_crooked_statements_do_not_spoil_the_other_fields(statements):
+    answer = calls(say(GONE_TEXT, (1, ["t1"])))
+    remark = content(json.dumps(
+        {"wrong_question": "про другое", "statements": statements}, ensure_ascii=False
+    ))  # fmt: skip
+    model = Model(calls(plan(("выручка", "value")), READ), answer, remark, answer, OK)
+    run(model, "выручка")
+    assert "ответ не на тот вопрос" in str(model.seen)
+
+
+def test_a_namesake_on_another_sheet_keeps_a_true_claim_about_it():
+    other = "Стресс"
+    rows = [
+        row(SHEET, 2, "Выручка", ["36000", "36500", "36871"]),
+        row(other, 2, "Выручка", ["50000", "55000", "60000"]),
+    ]
+    parser = BookParser([year_axis(SHEET, YEARS), year_axis(other, YEARS)], rows, [])
+    text = "Выручка в стрессе в 2020 равна 55 000 млн руб."
+    answer = calls(say(text, (1, ["t1"])))
+    remark = content(json.dumps({"false_claims": [{
+        "claim": text, "row": "Выручка", "period": "2020", "data": "36 500"}]}))  # fmt: skip
+    read = ("read_rows", {"rows": ["r0", "r1"]})
+    model = Model(calls(plan(("выручка", "value")), read), answer, remark, answer, remark,
+                  content("-"))  # fmt: skip
+    assert "55 000" in run(model, "выручка", parser=parser).text
+
+
+@pytest.mark.parametrize(
+    ("values", "cut"), [(["10", "20", "0"], False), (["10", "20", "30"], True)]
+)
+def test_only_a_nonzero_value_refutes_an_absence_in_the_named_year(values, cut):
+    rows = [row(SHEET, 2, "Выручка", values)]
+    text = "Выручки в 2021 году в книге нет."
+    answer = calls(say(f"Затраты известны. {text}", (1, ["t1"])))
+    model = Model(calls(plan(("выручка", "value")), READ), answer, answer, answer, OK, OK,
+                  content("-"))  # fmt: skip
+    reply = run(model, "выручка", parser=BookParser([year_axis(SHEET, YEARS)], rows, []))
+    assert ("убрано" in reply.text) is cut

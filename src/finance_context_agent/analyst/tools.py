@@ -17,22 +17,25 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal
+from itertools import pairwise
 from typing import Any
 
 from finance_context_agent.analyst import defects, variants
 from finance_context_agent.analyst import formula as formulas
 from finance_context_agent.analyst.book import (
     Book,
-    _number,
     col_name,
+    constant,
     load_book,
     parse_rect,
+    read_cells,
+    resolved,
     split_cell,
 )
 from finance_context_agent.analyst.calc import calculate
 from finance_context_agent.analyst.periods import calendar, resolve
 from finance_context_agent.analyst.series import Point, Series, ToolError
-from finance_context_agent.analyst.stats import describe
+from finance_context_agent.analyst.stats import describe, tidy
 from finance_context_agent.finance.audit import check as finance_check
 from finance_context_agent.finance.common import _classify_word
 from finance_context_agent.finance.controls import PARTIAL as finance_partial
@@ -43,7 +46,7 @@ RESULT_LIMIT = 6000
 TRACE_NODES = 40
 _RANGE_CELLS = 5000
 # Ячейки вне строк книги: сколько дочитать по адресу за один вызов, сразу и за какое время.
-_OUTSIDE_LIMIT, _OUTSIDE_PARALLEL, _OUTSIDE_SECONDS = 20, 8, 20.0
+_OUTSIDE_LIMIT, _OUTSIDE_PARALLEL, _OUTSIDE_SECONDS = 20, 2, 20.0
 _OUTSIDE_NOTE = "вне строк книги, прочитана по адресу"
 # Число в пояснении проверки: не часть кода проверки (I09) и не часть адреса.
 _TEXT_NUMBER = re.compile(r"(?<![\w.,])(?:\d{1,3}(?:[ \u00a0]\d{3})+|\d+)(?:[.,]\d+)?")
@@ -52,6 +55,11 @@ _ORDINARY = ("cached", "zero", "not_applicable")
 _ROW_PERIOD_CODES = frozenset(
     {"unknown_period", "empty_period", "finer_than_axis", "no_calendar", "no_anchor"}
 )
+_UNREAD_SHEETS = (
+    "строк этих листов в контексте нет: они не прочитаны, что на них - неизвестно. Не говори про "
+    "них «нет» или «соответствует»; пояснения вне таблиц тоже могли не прочитаться."
+)
+_SINGLES_SHOWN = (20, 8, 4, 2)  # значений вне периодов на строку по уровням тесноты
 _STATUS_WORDS = {
     "empty": "пусто",
     "unread": "не прочитано",
@@ -109,7 +117,7 @@ ANALYST_TOOLS: list[dict[str, Any]] = [
         "find_rows",
         "Найти строки книги по подписям. Дай сразу 3-6 формулировок одного показателя: "
         "по-русски, по-английски, сокращением. Возвращает ref, лист, единицу, охват, первое "
-        "и последнее значение.",
+        "и последнее значение; values_without_period - значения вне периодов (вводные, итоги).",
         {
             "queries": {**_ROWS, "maxItems": 8},
             "sheet": _TEXT,
@@ -148,8 +156,12 @@ ANALYST_TOOLS: list[dict[str, Any]] = [
         "calc",
         "Посчитать одно выражение по рядам: + - * /, ** (степень с числом), "
         "prev, lag, abs, min, max, round, cum, sum, avg, "
-        'first, last, at(x,"2021"), year, year_end, when(cond,a,b). rows: имя -> ref строки '
-        "(r417) или прежнего результата (t2.result); сам ref можно писать прямо в выражении.",
+        'first, last, at(x,"2021") или x@2021, year, year_end, when(cond,a,b). '
+        'fix(x,"2026Q3",-1.5) - ряд с исправленным значением одного периода (вложенный - для '
+        "нескольких). Число, прибавленное к денежному ряду, берётся в каждом периоде: разовую "
+        "поправку задавай fix, правда ежепериодное число - each(3). rows: имя -> ref строки "
+        "(r417) или прежнего результата (t2.result); сам ref можно писать прямо в выражении. "
+        "Значение вне периодов - число: ref строки, где оно одно, или адрес (Лист!C27).",
         {
             "expression": _TEXT,
             "rows": {"type": "object", "additionalProperties": _TEXT},
@@ -455,6 +467,52 @@ _SKIPPED = re.compile(
 _LISTED = re.compile(r"(?:19|20)\d\d(?: Q\d)?: ")
 
 
+_NO_THRESHOLD = "порог не задан"
+_THRESHOLD_HINT = "порог проверка не нашла, поищи его среди вводных"
+
+
+def _is_indicator(series: Series) -> bool:
+    """Коэффициент или ставка, без единицы - ряд с дробными числами. Номера периодов,
+    целые счётчики и флаги 0/1 порогом не проверяют."""
+    values = [p.value for p in series.points if p.value is not None]
+    numbering = len(values) > 1 and all(b - a == 1 for a, b in pairwise(values))
+    if numbering or set(values) <= {0, 1}:
+        return False
+    fractional = any(v != v.to_integral_value() for v in values)
+    return series.kind in ("ratio", "rate") or (series.kind is None and fractional)
+
+
+def _thresholds(book: Book, involved: set[str]) -> list[str]:
+    """С каким числом вне периодов формулы книги сравнивают показатели: это и есть пороги.
+    Первыми - по строкам проверки (``involved`` - их row_key)."""
+    found: dict[tuple[str, str], str] = {}
+    for cell, text in book._formulas.items():
+        sheet, _ = split_cell(cell)
+        for left, sign, right in formulas.comparisons(text):
+            sides = []
+            for ref in (left, right):
+                rect = parse_rect(ref, sheet)
+                if rect and (rect[1], rect[2]) == (rect[3], rect[4]):
+                    sides.append(f"{rect[0]}!{col_name(rect[1])}{rect[2]}")
+            if len(sides) != 2:
+                continue
+            first, second = sides
+            if book.single(first) is not None:  # порог пишем справа
+                first, second, sign = second, first, sign.translate(str.maketrans("<>", "><"))
+            single, ref = book.single(second), book.row_of(first)
+            if single is None or single.value is None or ref is None or book.single(first):
+                continue
+            if not _is_indicator(book.row(ref)):
+                continue
+            own = book.row(book.row_of(second)).label
+            found.setdefault(
+                (ref, second),
+                f"«{book.row(ref).label[:60]}» {sign} {second} = {single.text[:20]} («{own[:60]}»)",
+            )
+    ordered = sorted(found, key=lambda key: book.meta[key[0]].row_key not in involved)
+    return [found[key] for key in ordered[:4]]
+
+
 def _split_detail(check: dict[str, Any]) -> tuple[str, list[str]]:
     detail = str(check.get("detail") or "")
     marks = [m.start() for m in _SKIPPED.finditer(detail)]
@@ -577,7 +635,11 @@ def _named_refs(expression: str, rows: dict[str, str]) -> tuple[str, dict[str, s
     return _REF_IN_TEXT.sub(name, expression), rows
 
 
-_NOT_MARKED = "в книге не помечено"
+# Вся формула - одна сумма: только тогда верный итог получается заменой слагаемого.
+_ONE_SUM = re.compile(r"(?i)\s*=?\s*SUM\([^()]*\)\s*")
+# Шапку и пометки парсер отдаёт не все: чего не прочитали, того не называем отсутствующим.
+_NOT_MARKED = "пометка не прочитана, в книге она может быть"
+_NO_SCALE = "масштаб не указан в прочитанных данных"
 _SEGMENTS = 6
 
 
@@ -655,14 +717,77 @@ def _unit(series: Series) -> str:
         return f"{scale.get(series.scale, '')} {unit}".strip()
     if series.kind == "money":
         if series.scale is None:
-            return f"{currency or 'деньги'}, масштаб не указан"
+            return f"{currency or 'деньги'}, {_NO_SCALE}"
         return f"{scale.get(series.scale, '')} {currency or 'деньги'}".strip()
-    return f"{scale[series.scale]} (единица не указана)" if series.scale in scale else "не указана"
+    if series.unit_text:
+        return series.unit_text
+    if series.scale in scale:
+        return f"{scale[series.scale]} (единица не прочитана)"
+    return "не прочитана"
 
 
 def _section(series: Series) -> str:
     # Раздел бывает целым абзацем пояснения.
     return _clip(" / ".join(series.path[-2:]), 80)
+
+
+def _numbers(series: Series) -> list[Decimal]:
+    """Все числа строки: по периодам и вне их."""
+    return [x.value for x in (*series.points, *series.singles) if x.value is not None]
+
+
+def _has_value(series: Series) -> bool:
+    """Есть непустое значение вне периодов (не примечание), пусть и непрочитанное."""
+    return any(s.role == "unread" or (s.role == "value" and s.text) for s in series.singles)
+
+
+def _blank_note(series: Series) -> str:
+    """Пустая строка с единицей и без формул - не доказательство, что числа в книге нет."""
+    filled = any(p.value is not None or p.formula for p in series.points)
+    if not series.unit_text or series.singles or filled:
+        return ""
+    return "значений по периодам нет; число вне периодов парсер мог не отдать"
+
+
+def _single(point: Point, ref: str) -> list[Any]:
+    """Как точка ряда: колонка, значение, адрес; не число - что стоит вместо него."""
+    row = [point.key[:60], _num(point.value, cell=point.cell, ref=ref)]
+    row.append(point.cell.rpartition("!")[2])
+    if point.role == "unread":
+        formula = (point.formula or "")[:80]
+        return [*row, f"значение есть (формула {formula}), число не прочитано"]
+    if point.value is None:
+        blank = "формула без значения" if point.formula else _STATUS_WORDS["empty"]
+        row.append(point.text[:160] or blank)
+    if point.role != "value":
+        row.append("примечание")
+    return row
+
+
+def _singles(series: Series, keep: int) -> dict[str, Any]:
+    if not series.singles:
+        return {}
+    # Числа вперёд: при обрезке примечания выпадают раньше значений.
+    ordered = sorted(series.singles, key=lambda s: (s.role != "value", s.value is None))
+    shown = [_single(s, series.ref) for s in ordered[:keep]]
+    out: dict[str, Any] = {"values_without_period": shown}
+    if len(ordered) > keep:
+        out["values_without_period_not_shown"] = len(ordered) - keep
+    return out
+
+
+def _unread(book: Book) -> dict[str, Any]:
+    if not book.unread_sheets:
+        return {}
+    return {"unread_sheets": book.unread_sheets[:20], "unread_note": _UNREAD_SHEETS}
+
+
+def _formula_issues(book: Book) -> list[defects.Issue]:
+    try:
+        return defects.issues(book, defects.from_formulas(book))
+    except Exception as exc:  # добавка к отчёту: проверки finance не теряем
+        logger.warning("analyst defects formulas=failed reason=%s", type(exc).__name__)
+        return []
 
 
 def _value_at(point: Point, ref: str) -> list[Any]:
@@ -722,7 +847,10 @@ def _coverage(series: Series) -> str:
 
 def _signature(series: Series, keys: Iterable[str] | None = None) -> tuple:
     wanted = None if keys is None else set(keys)
+    # Без периодов ряды различают только сами значения.
+    alone = () if series.points else tuple((s.key, s.value, s.text) for s in series.singles)
     return (
+        alone,
         series.grain,
         series.kind,
         series.currency,
@@ -769,6 +897,14 @@ def _sheet_rows(book: Book, sheet: str | None) -> list[Series]:
         s for s in book.sheets if wanted in _fold(s)
     ]
     if not names:
+        unread = [s for s in book.unread_sheets if wanted in _fold(s)]
+        if unread:
+            logger.info("analyst sheet refused reason=no_rows")
+            raise ToolError(
+                "unread_sheet",
+                f"Лист «{unread[0]}» не прочитан: ни одной его строки в контексте нет, что на нём "
+                "- неизвестно.",
+            )
         raise ToolError(
             "unknown_sheet", f"Такого листа нет. Листы книги: {', '.join(book.sheets)}."
         )
@@ -837,6 +973,8 @@ class Toolbox:
                 {
                     **item, "kind": kind, "scale": scale, "percent": percent,
                     "difference": _is_difference(item, record),
+                    # Значение строки без периодов: в расчёте и в тексте у него периода нет.
+                    "constant": bool(series and series.singles and not series.points),
                 }
             )  # fmt: skip
         return found
@@ -846,6 +984,12 @@ class Toolbox:
         series = self.series_of(ref)
         if series is None or self._book is None or not series.ref.startswith("r"):
             return {}
+        if not series.points and series.singles:
+            made = [
+                f"{s.key}: {self._made_of(self._book, series, s)}"
+                for s in series.singles[:4] if s.formula
+            ]  # fmt: skip
+            return {"made_of": "; ".join(made) or "формулы нет: числа введены вручную"}
         changes, previous, last = [], None, None
         for point in series.points:
             if point.formula is None and point.value is None:
@@ -1005,44 +1149,24 @@ class Toolbox:
     async def _read_cells(self, cells: list[str]) -> None:
         """Значения ячеек вне строк книги - по адресу у парсера. Не вышло - остаётся как было."""
         todo = [cell for cell in cells if cell not in self._outside]
-        if len(todo) > _OUTSIDE_LIMIT:
-            logger.info("analyst outside skipped reason=limit cells=%d", len(todo) - _OUTSIDE_LIMIT)
-        todo = todo[:_OUTSIDE_LIMIT]
-        gate = asyncio.Semaphore(_OUTSIDE_PARALLEL)
-
-        async def read(cell: str) -> None:
-            async with gate:
-                try:
-                    body = await self._parser.trace(
-                        self.job, cell, direction="precedents", depth=1, keep=False
-                    )
-                    for node in body["nodes"]:
-                        address = f"{node.get('sheet')}!{node.get('addr')}"
-                        raw = node.get("cached_value")
-                        kind = node.get("node_type")
-                        if kind in (None, "unknown", "unresolved") or raw is None:
-                            continue
-                        formula = node.get("formula")
-                        self._outside[address] = (
-                            _number(raw),
-                            "=" + str(formula).lstrip("=") if formula else None,
-                            str(raw)[:80],
-                        )
-                except Exception as exc:  # одна ячейка не роняет трассу
-                    logger.warning(
-                        "analyst outside outcome=failed reason=%s status=%s",
-                        type(exc).__name__,
-                        getattr(exc, "status", "-"),
-                    )
-                self._outside.setdefault(cell, None)
-
-        try:
-            async with asyncio.timeout(_OUTSIDE_SECONDS):
-                await asyncio.gather(*(read(cell) for cell in todo))
-        except TimeoutError:
-            logger.warning("analyst outside outcome=failed reason=timeout")
+        self._outside.update(
+            await read_cells(
+                self._parser, self.job, todo,
+                _OUTSIDE_LIMIT, _OUTSIDE_PARALLEL, _OUTSIDE_SECONDS,
+            )  # fmt: skip
+        )
         for cell in todo:
             self._outside.setdefault(cell, None)
+
+    def _resolved(self, series: Series) -> Series:
+        """Непрочитанные значения строки - из дочитанного; чего нет, то в очередь на чтение."""
+        if not any(s.role == "unread" for s in series.singles):
+            return series
+        for point in series.singles:
+            if point.role == "unread" and point.cell not in self._outside:
+                self._wanted[point.cell] = None
+        singles = tuple(resolved(s, self._outside.get(s.cell)) for s in series.singles)
+        return replace(series, singles=singles)
 
     def _outside_cell(self, cell: str) -> dict[str, Any]:
         """Узел ячейки, которой нет в строках книги."""
@@ -1077,7 +1201,7 @@ class Toolbox:
 
     def _find_rows(self, book: Book, args: dict[str, Any]) -> _Output:
         rows = _sheet_rows(book, args.get("sheet"))
-        allowed = {s.ref for s in rows if _filled(s)}
+        allowed = {s.ref for s in rows if _filled(s) or _has_value(s)}
         index = _index(book)
         cache: dict[str, dict[str, float]] = {}
         rankings = []
@@ -1112,7 +1236,7 @@ class Toolbox:
                 score = score / total + 0.3 * len(own) / max(len(index.label[i]), 1)
                 score += _fold(series.label) == _fold(query)
                 meta = book.meta[series.ref]
-                zeros = not any(p.value for p in series.points)
+                zeros = not any(_numbers(series))
                 scored.append((-score, meta.hidden, zeros, i, series))
             rankings.append([item[-1] for item in sorted(scored, key=lambda x: x[:4])])
         # По очереди из каждой формулировки: одна не вытесняет остальные.
@@ -1140,6 +1264,7 @@ class Toolbox:
                         sheet: [_clip(name, 80) for name in list(found)[:keep]]
                         for sheet, found in sections.items()
                     },
+                    **_unread(book),
                 }
 
             return _Output(nothing, "Назовите лист или другие слова.")
@@ -1159,11 +1284,16 @@ class Toolbox:
                     "sheet": series.sheet,
                     "section": _section(series),
                     "unit": _unit(series),
-                    "coverage": _coverage(series),
+                    **({"coverage": _coverage(series)} if series.points else {}),
                     **({"note": _UNREAD_ROW} if book.meta[series.ref].unread else {}),
-                    "first": _value_at(filled[0], series.ref),
-                    "last": _value_at(filled[-1], series.ref),
                 }
+                if blank := _blank_note(series):
+                    item["note"] = blank
+                if filled:
+                    item["first"] = _value_at(filled[0], series.ref)
+                    item["last"] = _value_at(filled[-1], series.ref)
+                if _has_value(series):
+                    item.update(_singles(series, 2 if series.points else max(1, 4 - level)))
                 if others:
                     item["same_values_in"] = _same_on(series, others)
                 if len(values[_fold(series.label)]) > 1:
@@ -1243,7 +1373,9 @@ class Toolbox:
             if rect is None or (rect[1], rect[2]) != (rect[3], rect[4]):
                 continue
             cell = f"{rect[0]}!{col_name(rect[1])}{rect[2]}"
-            if book.row_of(cell) is not None or len(found) >= 8:
+            # Значение вне периодов - тоже вход формулы: его называем с числом.
+            period_cell = book.row_of(cell) is not None and book.single(cell) is None
+            if period_cell or len(found) >= 8:
                 continue
             found[cell] = (
                 {"cell": cell, "value": _num(book.value(cell), cell=cell)}
@@ -1306,6 +1438,10 @@ class Toolbox:
                 done.add(ref)
                 series = self._row(book, ref)
                 period = args.get("period")
+                if not series.points and series.singles:
+                    notes = ["у строки нет периодов: period к ней не применяется"] if period else []
+                    prepared.append((series, [], {}, "", notes))
+                    continue
                 # Названы периоды разной длины: каждому ряду - свои из них.
                 if len(family) > 1 and isinstance(period, dict) and set(period) == {"keys"}:
                     named = {str(k) for f in family for k in _keys(book.row(f))}
@@ -1337,6 +1473,20 @@ class Toolbox:
             budget = (400, 40, 20, 8)[level] // (1 if level == 0 else max(1, len(prepared) // 2))
             items = []
             for series, points, stats, read, notes in prepared:
+                if not series.points and series.singles:
+                    item = {
+                        "ref": series.ref,
+                        "label": series.label,
+                        "sheet": series.sheet,
+                        "section": _section(series),
+                        "unit": _unit(series),
+                        **({"period_notes": notes} if notes else {}),
+                        **_singles(self._resolved(series), _SINGLES_SHOWN[level]),
+                        **(self.composition(series.ref) if any(
+                            s.formula for s in series.singles) else {}),
+                    }  # fmt: skip
+                    items.append(_clip(item, 80) if level >= 2 else item)
+                    continue
                 summary = dict(stats)
                 # Шаги по периодам повторяют сами значения: только у короткого ряда.
                 if len(points) > 12 or level:
@@ -1353,7 +1503,10 @@ class Toolbox:
                     "stats": _plain(summary),
                     **self._formula_info(book, series, points),
                     "basis": _basis(series),
+                    **_singles(self._resolved(series), _SINGLES_SHOWN[level]),
                 }
+                if blank := _blank_note(series):
+                    item["period_notes"] = [*item.get("period_notes", []), blank]
                 if others := _variants(book, series, points):
                     # Тесно - без значений по периодам, но сами варианты остаются.
                     # Тесно - остаются только отличающиеся уточнением, и коротко.
@@ -1406,7 +1559,30 @@ class Toolbox:
             period=args.get("period"),
             analysis_date=self._today,
         )
-        return self._report(book, report["checks"])
+        output = self._report(book, report["checks"])
+        if tool == "audit":
+            self._cell_defects(output, book, await asyncio.to_thread(_formula_issues, book))
+        return output
+
+    def _cell_defects(self, output: _Output, book: Book, found: list[defects.Issue]) -> None:
+        """Дефекты по формулам проверки finance не называют: добавляем их в отчёт audit."""
+        if not found:
+            return
+        inner = output.build
+
+        def build(level: int) -> dict[str, Any]:
+            payload = inner(level)
+            keep = (8, 5, 4, 3)[level]
+            payload["cell_defects"] = [
+                {"row": issue.ref, "text": issue.text[: (400, 300, 240, 200)[level]]}
+                for issue in found[:keep]
+            ]
+            if len(found) > keep:
+                payload["cell_defects_not_shown"] = len(found) - keep
+            return payload
+
+        output.build = build
+        output.texts.extend(issue.text for issue in found[:8])
 
     def _equality(self, book: Book, args: dict[str, Any]) -> list[dict[str, Any]]:
         """Равенство, которое назвал человек: тот же вид результата, что у проверок пакета."""
@@ -1507,8 +1683,8 @@ class Toolbox:
                 if (ref := book.row_of(address)) is None:
                     continue
                 source = book.row(ref)
-                point = next(p for p in source.points if p.cell == address)
-                if point.key == key:
+                point = next((p for p in source.points if p.cell == address), None)
+                if point and point.key == key:
                     cell, grain = address, source.grain
                     sheets[source.sheet] = None
                     break
@@ -1565,11 +1741,29 @@ class Toolbox:
 
     def _report(self, book: Book, checks: list[dict[str, Any]]) -> _Output:
         by_key = {meta.row_key: ref for ref, meta in book.meta.items() if meta.row_key}
+        checks = defects.judged(book, checks)
         self._note_errors(book, checks, by_key)
-        order = {_BROKEN: 0, "ЕСТЬ СИГНАЛ": 1}
+        # «Порог не задан» у пакета finance значит лишь, что порог не передали проверке.
+        checks = [
+            {**c, "detail": str(c.get("detail") or "").replace(_NO_THRESHOLD, _THRESHOLD_HINT)}
+            for c in checks
+        ]
+        missing = [c for c in checks if _THRESHOLD_HINT in c["detail"]]
+        involved = {
+            str(row.get("row_key")) for c in missing for row in (c.get("rows") or {}).values()
+        } | {
+            book.meta[ref].row_key
+            for c in missing
+            for cell in c.get("cells") or []
+            if (ref := book.row_of(cell))
+        }
+        compared = _thresholds(book, involved) if missing else []
+        if missing:
+            logger.info("analyst check threshold=absent_in_check in_formulas=%d", len(compared))
+        order = {_BROKEN: 0, "ЕСТЬ СИГНАЛ": 1, defects.OTHERWISE: 2}
         checks = sorted(
             checks,
-            key=lambda c: order.get(c["status"], 3 if c["status"] in _PASSED else 2),
+            key=lambda c: order.get(c["status"], 4 if c["status"] in _PASSED else 3),
         )
         series: dict[str, Series] = {}
         for check in checks:
@@ -1598,18 +1792,26 @@ class Toolbox:
                 body, skipped = _split_detail(check)
                 # Тесно - проверки без нарушения и сигнала идут строкой: ни один код и ни один
                 # пропуск не должен выпасть молча при обрезке списка.
-                if level == 3 and check["status"] not in (_BROKEN, "ЕСТЬ СИГНАЛ"):
+                if level == 3 and check["status"] not in order:
                     said = [check["status"].split(" - ")[0]]
                     said += [check["reason"]] if check.get("reason") else []
                     said += ["объяснено самой проверкой"] if explained else []
                     brief[code] = " ".join([*said, *_counted(skipped, 1, 40)])
                     continue
+                # Периоды и размах несёт mismatch: на его длину detail короче.
+                room = (900, 400, 240, 160)[level]
+                if said := check.get("mismatch"):
+                    room = max(room - len(said) - 15, 100)
                 entry: dict[str, Any] = {
                     "code": code,
                     "title": check["title"],
                     "status": check["status"],
-                    "detail": _body(body, check["status"], (900, 400, 240, 160)[level]),
+                    "detail": _body(body, check["status"], room),
                 }
+                if check.get("mismatch"):  # не сокращается вместе с detail
+                    entry["mismatch"] = check["mismatch"]
+                if check["status"] == defects.OTHERWISE:
+                    entry["detail"] = body
                 if skipped:
                     entry["skipped"] = _counted(
                         skipped, (6, 3, 2, 1)[level], (240, 120, 80, 60)[level]
@@ -1656,6 +1858,7 @@ class Toolbox:
                     if unread
                     else {}
                 ),
+                **({"thresholds_in_formulas": compared} if compared else {}),
             }
 
         return _Output(
@@ -1663,7 +1866,10 @@ class Toolbox:
             "Проверьте меньше кодов за раз.",
             series,
             cells=cells,
-            texts=[str(check.get("detail") or "") for check in checks],
+            texts=[
+                *(str(check.get(f) or "") for check in checks for f in ("detail", "mismatch")),
+                *compared,
+            ],
         )
 
     # rank_rows
@@ -1689,6 +1895,10 @@ class Toolbox:
         skipped: dict[str, int] = {}
         for series in chosen:
             keys = None
+            if not series.points and series.singles:
+                reason = "нет периодов: значение читает read_rows"
+                skipped[reason] = skipped.get(reason, 0) + 1
+                continue
             if period is not None:
                 try:
                     keys = set(resolve(period, series, self._today, self._anchor).keys)
@@ -1768,13 +1978,18 @@ class Toolbox:
     def _calc(self, book: Book, args: dict[str, Any]) -> _Output:
         expression, rows = _named_refs(args["expression"], dict(args.get("rows") or {}))
         if not rows:
-            raise ToolError("bad_args", "rows: назовите хотя бы один ряд.")
-        inputs = {name: self._row(book, ref) for name, ref in rows.items()}
+            raise ToolError(
+                "bad_args",
+                "rows: назовите хотя бы один ряд, числа берут из строк. Тот же расчёт рядами: "
+                + self._with_rows(book, expression),
+            )
+        inputs = {name: self._operand(book, ref) for name, ref in rows.items()}
         result = calculate(
             expression, inputs, args.get("period"), today=self._today, anchor=self._anchor
         )
         series = replace(result.series, label=args.get("title") or result.series.label)
         points = list(series.points)
+        hints = self._fix_hints(book, rows, inputs, result.inputs, expression)
 
         def build(level: int) -> dict[str, Any]:
             shown = self._points(book, series, points, (400, 40, 20, 8)[level])
@@ -1787,6 +2002,7 @@ class Toolbox:
                 "period_read": result.read,
                 "unit": _unit(series),
                 **({"notes": list(result.notes)} if result.notes else {}),
+                **({"fix_hint": hints[: max(1, 4 >> level)]} if hints else {}),
                 **shown,
                 **({"stats": _plain(stats)} if len(points) > 1 else {}),
                 "inputs": {
@@ -1797,6 +2013,112 @@ class Toolbox:
 
         return _Output(build, "Задайте period, чтобы сузить результат.", {"result": series})
 
+    def _operand(self, book: Book, ref: str) -> Series:
+        """Ряд расчёта; значение вне периодов (по ref строки или по адресу) - число."""
+        if "!" in ref:
+            sheet, address = split_cell(ref)
+            cell = f"{sheet}!{address.upper()}"
+            single = book.single(cell)
+            if single is None:
+                raise ToolError(
+                    "unknown_ref",
+                    "Значения вне периодов по такому адресу нет: адреса показывают find_rows "
+                    "и read_rows.",
+                )
+            series = book.row(book.row_of(cell))
+            found = [resolved(single, self._outside.get(cell))]
+        else:
+            series = self._row(book, ref)
+            if series.points or not series.singles:
+                return series
+            series = self._resolved(series)
+            numbers = [s for s in series.singles if s.value is not None]
+            found = [s for s in numbers if s.role == "value"] or numbers or list(series.singles)
+        if len(found) > 1:
+            listed = ", ".join(f"{s.cell} ({s.key[:30]})" for s in found[:8])
+            raise ToolError(
+                "several_values",
+                f"У строки {series.ref} несколько значений: назови адрес. {listed}.",
+            )
+        if found[0].role == "unread":
+            raise ToolError(
+                "not_read",
+                f"В ячейке {found[0].cell} значение есть, но не прочитано: read_rows по строке "
+                "попробует дочитать.",
+            )
+        if found[0].value is None:
+            raise ToolError("not_a_number", f"В ячейке {found[0].cell} не число, считать нечего.")
+        logger.info("analyst calc constant=used")
+        return constant(series, found[0])
+
+    def _with_rows(self, book: Book, expression: str) -> str:
+        """Выражение из одних чисел - рядами: число, стоящее ровно в одной ячейке, заменяем."""
+
+        def cell(m: re.Match) -> str:
+            digits = len(m[0].partition(".")[2])
+            step = Decimal(1).scaleb(-digits)
+            found = [
+                (series.ref, None if point.role else point.key)
+                for series in book.rows
+                for point in (series.points or series.singles)
+                if point.value is not None and abs(point.value) < 10**18
+                and point.value.quantize(step) == Decimal(m[0])
+            ]  # fmt: skip
+            if len(found) != 1:
+                return m[0]
+            ref, key = found[0]
+            return ref if key is None else f'at({ref}, "{key}")'
+
+        said = re.sub(r"(?<![\w.])\d{1,18}(?:\.\d{1,12})?(?![\w.])", cell, expression[:200])
+        if said != expression[:200]:
+            return said
+        logger.info("analyst calc hint=rows_example reason=numbers_not_found")
+        return 'at(rN, "2027") - at(rN, "2025") или sum(rN) / at(rM, "2027"); rN, rM - строки.'
+
+    def _fix_hints(
+        self, book: Book, rows: dict[str, str], inputs: dict[str, Series], used: dict,
+        expression: str,
+    ) -> list[str]:  # fmt: skip
+        """Готовые fix(...) для взятых в расчёт ячеек с доказанной ошибкой и известным
+        верным значением; у годового итога - исправленный итог или как его собрать."""
+        hints: list[str] = []
+        for name, source in inputs.items():
+            cells = set(used.get(name, {}).get("cells") or ())
+            ref = rows[name]
+            for issue in self.issues:
+                for bad, (stands, right) in zip(issue.cells, issue.pairs, strict=False):
+                    if right is None:
+                        continue
+                    for point in source.points:
+                        if point.cell not in cells or point.cell not in issue.affected:
+                            continue
+                        if "fix(" in expression and f'"{point.key}"' in expression:
+                            continue
+                        was, now = tidy(stands), tidy(right)
+                        if point.cell == bad:
+                            hints.append(
+                                f"{ref} за {point.key}: в ячейке ошибка (стоит {was}, верно "
+                                f'{now}): fix({ref}, "{point.key}", {now:f})'
+                            )
+                        elif (
+                            point.cell in book.used_by(bad)
+                            and point.value is not None
+                            and _ONE_SUM.fullmatch(str(point.formula or ""))
+                        ):
+                            total = tidy(point.value - stands + right)
+                            hints.append(
+                                f"{ref} за {point.key}: итог включает ошибочную ячейку, верно "
+                                f'{total}: fix({ref}, "{point.key}", {total:f})'
+                            )
+                        elif point.cell in book.used_by(bad):
+                            hints.append(
+                                f"{ref} за {point.key}: считается из ошибочной ячейки, верного "
+                                "значения код не посчитал: соберите его из исправленных слагаемых."
+                            )
+        if hints:
+            logger.info("analyst calc hint=fix count=%d", len(hints))
+        return list(dict.fromkeys(hints))
+
     # trace
 
     def _node(self, book: Book, cell: str, key: str = "") -> dict[str, Any]:
@@ -1804,9 +2126,13 @@ class Toolbox:
         node: dict[str, Any] = {"cell": cell}
         if ref is not None:
             series = book.row(ref)
-            point = next(p for p in series.points if p.cell == cell)
-            node.update(ref=ref, label=series.label, period=point.key, unit=_unit(series))
-            key = point.key
+            node.update(ref=ref, label=series.label, unit=_unit(series))
+            if point := next((p for p in series.points if p.cell == cell), None):
+                node["period"] = key = point.key
+            elif single := book.single(cell):
+                node["column"] = single.key[:60]
+                if single.value is None and single.text:
+                    node["text"] = single.text[:80]
         if book.knows(cell):
             node["value"] = _num(book.value(cell), cell=cell, key=key, ref=ref or "")
         else:
@@ -1862,7 +2188,13 @@ class Toolbox:
             raise ToolError("bad_args", "Нужно ровно одно: row (ref строки) или cell (Лист!F12).")
         direction, depth = args["direction"], args.get("depth", 1)
         extra: dict[str, Any] = {}
-        if "row" in args:
+        if "row" in args and not (found := self._row(book, args["row"])).points and found.singles:
+            numbers = [s for s in found.singles if s.value is not None] or list(found.singles)
+            formulas_first = [s for s in numbers if s.formula] if direction == "inputs" else []
+            start = (formulas_first or numbers)[0].cell
+            extra["period_read"] = f"у строки нет периодов; разобрана ячейка {start}"
+            logger.info("analyst trace start=single_value")
+        elif "row" in args:
             series = self._row(book, args["row"])
             keys, read, notes = self._select(series, args.get("period"))
             wanted = None if keys is None else set(keys)
@@ -1992,9 +2324,11 @@ class Toolbox:
                 entry: dict[str, Any] = {
                     "sheet": name,
                     "rows": len(members),
-                    "rows_with_numbers": sum(bool(_filled(s)) for s in members),
+                    "rows_with_numbers": sum(bool(_numbers(s)) for s in members),
                     "periods": list(axes)[: max(1, 4 - level)],
                 }
+                if alone := sum(bool(s.singles) and not s.points for s in members):
+                    entry["rows_without_periods"] = alone
                 if not args.get("sheet") and level >= 2:
                     entry = {"sheet": name, "rows": len(members)}
                 else:
@@ -2016,6 +2350,7 @@ class Toolbox:
                     {"ref": s.ref, "label": s.label, "sheet": s.sheet}
                     for s in checks[: max(3, 20 >> level)]
                 ],
+                **({} if args.get("sheet") else _unread(book)),
             }
 
         return _Output(build, "Задайте sheet, чтобы увидеть разделы одного листа.")
@@ -2036,7 +2371,7 @@ def _short_read(
     """Много рядов сразу: только то, без чего ряд не прочитать."""
     keep = (
         "ref", "label", "sheet", "unit", "period_read", "values_truncated", "points", "basis",
-        "period_notes", "variants",
+        "period_notes", "variants", "values_without_period",
     )
     if not with_keys:  # рядов много: пометки о происхождении чисел не влезают
         keep = tuple(k for k in keep if k not in ("basis", "period_notes"))
@@ -2124,7 +2459,7 @@ def _group_name(group: tuple) -> str:
     parts = [names.get(kind, "без единицы" if currency is None else "")]
     parts += [currency, f"за {per}" if per else None]
     if kind == "money" and not scaled:
-        parts.append("масштаб не указан")
+        parts.append(_NO_SCALE)
     parts.append({"year": "годы", "quarter": "кварталы", "month": "месяцы"}.get(grain, grain))
     return ", ".join(p for p in parts if p) or "все строки, в процентах"
 

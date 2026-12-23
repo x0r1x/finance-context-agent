@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
+from functools import partial
 from typing import Any
 
 from finance_context_agent.analyst import prompts, proof, variants
@@ -48,6 +49,8 @@ _REVIEW_MIN = 8.0
 _PARALLEL_CALLS = 8
 _HISTORY_LIMIT = 120_000
 _TEXT_LIMIT, _AUDIT_LIMIT = 1500, 3500
+# Секунд до закрытия инструментов, которые чтение оставляет на ответ и одну переделку.
+_REWORK_RESERVE = 60.0
 _MEMORY_LIMIT = 8000
 _CITATIONS = 40
 _REVIEW_DATA = 12_000
@@ -231,11 +234,20 @@ _REVIEW_FIELDS = {
     "unanswered": (list, str), "wrong_question": str, "counter_question": bool,
     "reversed_link": str, "ignored_error": str, "unsupported_absence": str,
     "contradiction": (str, dict), "wrong_numbers": list, "false_claims": list, "unbacked": list,
+    "statements": list,
 }
 _DEPENDENTS = 5000
+_STATEMENTS = 4
 # Виды gap из ``unsettled``: взгляд не состоялся и проверки готового текста.
 _UNSETTLED = ("review_skipped", "count", "absence", "swapped", "variant")
-_CUT_NOTE = "Часть вывода убрана: она не подтвердилась данными."
+# Пометка на месте вырезанного; до склейки вместо неё стоит метка, которую модель не меняет.
+_SLOT = re.compile(r"⟦[a-z]+⟧")
+_MARKER = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])[ \t]+")
+_UNPROVEN = "такого числа нет ни в книге, ни в расчётах"
+_ELSEWHERE = "число стоит у другой строки или за другой период"
+_UNBACKED = "такой проверки или связи по формулам в разборе не было"
+_REFUTED = "утверждение не подтверждается данными книги"
+_SCALES = {1000: " тыс.", 10**6: " млн", 10**9: " млрд"}
 _SHORT_NOTE = "Ответ сокращён."
 _UNANSWERED = re.compile(r"(?im)^\W{0,4}UNANSWERED\s*:\s*\[([\d\s,]*)\][^\w\n]*$")
 
@@ -244,6 +256,58 @@ _SERVICE = re.compile(
     r"(?i)[ \t*_`#>-]*\bUNANSWERED\b[ \t*_`]*[:=—-]?[ \t*_`]*"
     r"(?:\[[^\]\n]*\]|\([^)\n]*\))?[*_`.]*"
 )
+
+
+def _ru(value: Decimal) -> str:
+    text = f"{value.quantize(Decimal('0.01')):,f}".replace(",", " ").replace(".", ",")
+    return text.rstrip("0").rstrip(",") if "," in text else text
+
+
+def _differs(series: Any, point: Any) -> str:
+    value = (
+        f"{_ru(point.value * 100)}%" if series.kind == "rate"
+        else f"{_ru(point.value)}{_SCALES.get(int(series.scale or 1), '')}"
+    )  # fmt: skip
+    return f"у строки «{series.label}» за {point.key} в книге другое значение: {value}"
+
+
+def _shown(series: Any, point: Any) -> str:
+    """Значение книги для замечания; непрочитанное называем честно."""
+    if point.value is None:
+        return "есть (формула), но число не прочитано"
+    return _differs(series, point).rpartition(": ")[2]
+
+
+def _where(key: str) -> str:
+    """Где значение: у вводной и «Всего» ключ - заголовок колонки, а не период."""
+    return f"за {key}" if proof._key_period(key) else f"в колонке «{key}»"
+
+
+def _slot(reasons: list[str]) -> list[str] | str:
+    """Метка с причинами; текст пометки подставляет ``_place_notes``."""
+    return "\x00" + "\x01".join(reasons) + "\x00"
+
+
+def _place_notes(lines: list) -> tuple[str, dict[str, str]]:
+    """Текст с метками на месте вырезанного и текст каждой метки. Соседние пометки - одна."""
+    merged: list = []
+    for line in lines:
+        if isinstance(line, tuple) and merged and isinstance(merged[-1], tuple):
+            merged[-1] = (merged[-1][0], merged[-1][1] + line[1])
+        else:
+            merged.append(line)
+    text = "\n".join(
+        line[0] + _slot(line[1]) if isinstance(line, tuple) else line for line in merged
+    )
+    notes: dict[str, str] = {}
+
+    def place(m: re.Match) -> str:
+        name = f"⟦{chr(ord('a') + len(notes) % 26) * (1 + len(notes) // 26)}⟧"
+        notes[name] = f"[убрано: {'; '.join(dict.fromkeys(m[1].split(chr(1))))}]"
+        return name
+
+    text = re.sub("\x00([^\x00]*)\x00", place, text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip(), notes
 
 
 def strip_service(text: str) -> str:
@@ -271,6 +335,36 @@ def _cited(rows: list, refs: set, years: set[str], text: str) -> list:
 
 def _stems(text: str) -> set[str]:
     return {word[:5] for word in re.findall(r"[^\W\d_]{4,}", proof.fold(text))}
+
+
+_CLAUSE = re.compile(r"[,;:()]|\s[-—–]\s")
+_NOT_FOUND = re.compile(r"(?i)\bне\s+наш[её]л")
+_CONDITION = re.compile(r"(?i)\s*(?:если|кроме|за|для|по|в|на|там|именно|с|при|пока|когда)\b")
+_GRAIN_WORDS = {
+    "year": frozenset("год года году годы годах г".split()),
+    "quarter": frozenset("квартал квартала квартале кварталы кварталах кв".split()),
+    "month": frozenset("месяц месяца месяце месяцы месяцах".split()),
+}
+_ANY_PERIOD_WORD = frozenset().union(*_GRAIN_WORDS.values())
+_BARE_WORDS = frozenset(
+    "в во с со по за для и а у о нет не нигде такой такого отдельной отдельная отдельный "
+    "отдельного "
+    "отдельных строки строка строке строк книге книга модели ее их".split()
+)
+
+
+def _topic(text: str) -> set[str]:
+    """Значащие слова для точного совпадения: длинные и сокращения заглавными (НДС, ОС)."""
+    return {
+        proof.fold(w)[:5]
+        for w in re.findall(r"[^\W\d_]{2,}", text)
+        if len(w) >= 4 or w.isupper()
+    }
+
+
+def _bare(sentence: str) -> str:
+    """Фраза без разметки и знаков по краям - для сравнения с названной ложной."""
+    return _plain(sentence).strip(" .!?;:-•«»\"")
 
 
 _COUNT_WORDS = {"дв": 2, "тр": 3, "че": 4, "пя": 5, "ше": 6}
@@ -445,6 +539,9 @@ class _Turn:
         span = max(deadline - now, 0)
         self.hard = deadline - min(_END_MARGIN, span / 20)
         self.soft = self.hard - min(_ANSWER_RESERVE, span / 3)
+        self.read_until = self.soft - min(_REWORK_RESERVE, span / 4)
+        self.reading = True
+        self.book_says: dict[str, str] = {}  # ложная фраза -> что на самом деле в книге
         self.plan = proof.Plan()
         self.calls = 0
         self.ceiling = READ_STEPS  # до какого обращения идёт нынешняя часть хода
@@ -469,6 +566,7 @@ class _Turn:
         self.demanded: list[tuple[str, tuple[str, ...]]] = []
         # Числа, которые взгляд со стороны назвал неверными в последнем просмотре.
         self.judged: set[str] = set()
+        self.book_claims: list[tuple[str, str]] = []  # absent из взгляда
         # Ошибки книги, найденные в прошлых ходах (только этой книги).
         self.known: list[dict[str, Any]] = []
 
@@ -506,7 +604,11 @@ class _Turn:
         found = []
         for error in self.book_errors():
             refs = {row["ref"] for row in error["rows"]}
-            queue = [p.cell for ref in refs for p in self.book.row(ref).points if p.cell]
+            queue = [
+                p.cell for ref in refs
+                for series in [self.book.row(ref)]
+                for p in (*series.points, *series.singles) if p.cell
+            ]  # fmt: skip
             seen = set(queue)
             while queue and not rows & refs and len(seen) < _DEPENDENTS:
                 for user in self.book.used_by(queue.pop()):
@@ -526,7 +628,7 @@ class _Turn:
         for item in used:
             record = self.box.records.get(item.get("result") or "")
             cells.update([item["cell"]] if item.get("cell") else record.cells if record else ())
-        return [issue for issue in self.box.issues if issue.affected & cells][:4]
+        return [i for i in self.box.issues if i.error and i.affected & cells][:4]
 
     def searched(self) -> list[dict[str, Any]]:
         """Что искали по названию и что нашлось: без этого «в книге нет» не проверить."""
@@ -702,7 +804,7 @@ class _Turn:
         }
         if self.known:
             context["errors_found_earlier"] = self.known
-        if not outside:
+        if not outside and self.previous.outcome != "direct":
             context["old_path"] = {
                 "outcome": self.previous.outcome,
                 "draft": self.previous.draft[:3000],
@@ -740,6 +842,7 @@ class _Turn:
         messages = self.opening()
         draft, claims = await self.work(messages)
         self.ceiling = self.calls + FIX_STEPS
+        self.reading = False
         draft, claims = await self.fix(messages, draft, claims)
         # Ложные утверждения: названные в первый раз и названные после добора.
         false, still_false = [], None
@@ -752,6 +855,7 @@ class _Turn:
             if fixed is not None:
                 # Ответ новый: замечания к прежнему о нём ничего не говорят.
                 self.seen_by_review, self.flags, self.judged = "skipped", (), set()
+                self.book_claims = []
                 draft, claims = await self.fix(messages, *fixed)
                 again = await self.review(draft, claims)
                 if again is None:  # второго взгляда нет: доказанное из первого режем
@@ -827,7 +931,13 @@ class _Turn:
                 messages.append({"role": "user", "content": prompts.LAST_CALL})
                 self.say("Пишу вывод")
             tools = None if final else [prompts.PLAN, *ANALYST_TOOLS, prompts.ANSWER]
-            if not final and self.plan.parts and left <= 3:
+            late = self.reading and self.now() >= self.read_until
+            if not final and self.plan.parts and late and len(self.box.records):
+                logger.info("analyst reading stopped reason=time")
+                tools = [prompts.ANSWER]
+                if messages[-1].get("content") != prompts.ENOUGH:
+                    messages.append({"role": "user", "content": prompts.ENOUGH})
+            elif not final and self.plan.parts and left <= 3:
                 if left == 3:
                     logger.info("analyst reading stopped reason=steps")
                     messages.append({"role": "user", "content": prompts.ENOUGH})
@@ -1014,10 +1124,19 @@ class _Turn:
         }
         refs = dict.fromkeys(str(item.get("ref") or "") for item in evidence)
         rows = [s for ref in refs if ref.startswith("r") and (s := self.box.series_of(ref))]
+        read = self.read_series()
         return proof.Facts(
-            evidence, self.question, years, counts, self.names, self.read_series(), premises, rows,
-            self.book.finer,
-        )
+            evidence, self.question, years, counts, self.names, read, premises,
+            self.namesakes([*rows, *read]), self.book.finer,
+        )  # fmt: skip
+
+    def namesakes(self, series: list) -> list:
+        """Ряды и их тёзки по подписи (другой лист, сценарий): чья это фраза, неизвестно."""
+        labels = {proof.fold(s.label) for s in series}
+        known = {s.ref for s in series}
+        return series + [
+            s for s in self.book.rows if s.ref not in known and proof.fold(s.label) in labels
+        ]
 
     def read_series(self) -> list:
         refs = dict.fromkeys(
@@ -1026,7 +1145,8 @@ class _Turn:
         return [s for ref in refs if (s := self.box.series_of(ref))]
 
     def limit(self) -> int:
-        return _AUDIT_LIMIT if any(p.need == "audit" for p in self.plan.parts) else _TEXT_LIMIT
+        roomy = any(p.need in ("audit", "agenda") for p in self.plan.parts)
+        return _AUDIT_LIMIT if roomy else _TEXT_LIMIT
 
     def hard_limit(self) -> int:
         """До 30% сверх потолка не режем: обрезанный ответ хуже чуть длинного."""
@@ -1041,7 +1161,7 @@ class _Turn:
             found.setdefault("parts", []).append(f"{p.number} «{p.quote}» ({p.need}){hint}")
         if words := proof.internal_words(text, self.names):
             found["words"] = words
-        facts, series = self.facts(), self.read_series()
+        facts, series = self.facts(), self.namesakes(self.read_series())
         scale = facts.scale(text)
         found["scale"] = facts.mixed_scale(text)
         used: list[dict[str, Any]] = []
@@ -1080,7 +1200,7 @@ class _Turn:
             "или напиши причину в missing.",
             "numbers": "Этих чисел нет в результатах (или у них другой год или масштаб): {}. "
             "Посчитай их инструментом или убери.",
-            "scale": "Единица этих строк в книге не подписана, а масштаб в ответе взят разный: "
+            "scale": "Подпись единицы этих строк не прочитана, а масштаб в ответе взят разный: "
             "{}. Возьми один масштаб на весь ответ.",
             "direction": "Направление расходится со значениями ряда: {}. Перечитай и исправь.",
             "words": "Убери из текста внутренние слова: {}.",
@@ -1165,6 +1285,8 @@ class _Turn:
     def filled(self, ref: Any) -> str:
         """За какие периоды у ряда есть числа."""
         series = self.box.series_of(str(ref))
+        if series and not series.points and series.singles:
+            return "периодов у строки нет, значения вне периодов"
         keys = [p.key for p in series.points if p.value is not None] if series else []
         if not keys:
             return "чисел нет"
@@ -1176,7 +1298,8 @@ class _Turn:
         at = next((i for i, line in enumerate(lines) if re.search(r"\w", line[0])), None)
         if at is None:
             return text
-        facts, series, scale = self.facts(), self.read_series(), self.facts().scale(text)
+        facts, series = self.facts(), self.namesakes(self.read_series())
+        scale = facts.scale(text)
         first = lines[at][0]
         near = lines[at][1:2]
 
@@ -1245,6 +1368,12 @@ class _Turn:
             )
             row = str(item.get("row") or "") if claim else ""
             listed = bool(row and self.labelled(row)) and _plain(row) in data_seen
+            if verified:
+                found = facts.point(row, str(item.get("period") or ""))
+                if found:
+                    for line in proof.sentences(claim):
+                        for said in line:
+                            self.book_says[_bare(said)] = _differs(*found)
             if claim and _plain(claim) in whole and (verified or listed or facts.support(data)[1]):
                 kept.append((claim, data[:200], bool(verified)))
                 if listed:
@@ -1252,6 +1381,59 @@ class _Turn:
             else:
                 logger.info("analyst review claim=ignored reason=no_value_or_not_in_answer")
         return kept
+
+    def statements(self, raw: Any, text: str) -> list[tuple[str, str, bool]]:
+        """Выписанные взглядом утверждения о ряде против всех точек книги."""
+        whole, found, self.book_claims = _plain(text), [], []
+        unread = {ref for ref, meta in self.book.meta.items() if meta.unread}
+        for item in (raw if isinstance(raw, list) else [])[:_STATEMENTS]:
+            claim = str(item.get("claim") or "").strip() if isinstance(item, dict) else ""
+            if not claim or _plain(claim) not in whole:
+                logger.info("analyst review statement=skipped reason=not_in_answer")
+                continue
+            kind = item.get("kind")
+            # «Нет в книге» о названной строке сперва проверяем по ней, прочее - оговорка.
+            if kind in proof.BOOK_KINDS and not (kind == "absent" and item.get("row")):
+                self.book_claims.append((item["kind"], claim))
+                continue
+            sentence = next(
+                (s for line in proof.sentences(text) for s in line if _plain(claim) in _plain(s)),
+                "",
+            )
+            try:
+                # Взгляд цитирует только начало фразы: судим по предложению ответа целиком.
+                wanted = proof.fold(str(item.get("row") or ""))
+                rows = [
+                    self.box._resolved(s) if s.singles and proof.fold(s.label) == wanted else s
+                    for s in self.book.rows
+                ]  # fmt: skip
+                verdict = proof.check_statement(
+                    {**item, "claim": sentence or claim}, rows, unread
+                )
+            except (ValueError, TypeError, AttributeError, ArithmeticError) as exc:
+                logger.warning("analyst review statement=failed reason=%s", type(exc).__name__)
+                continue
+            if isinstance(verdict, str):
+                if kind in proof.BOOK_KINDS:
+                    self.book_claims.append((kind, claim))
+                logger.info("analyst review statement=kept reason=%s", verdict)
+                continue
+            series, point, sure = verdict
+            value = _shown(series, point)
+            # Вырезаем предложение целиком: половина фразы читается как обрывок.
+            if sure and sentence:
+                self.book_says[_bare(sentence)] = (
+                    f"у строки «{series.label}» {_where(point.key)} в книге значение {value}"
+                )
+            logger.info(
+                "analyst review statement=refuted kind=%s ref=%s period=%s sure=%s",
+                item.get("kind"), series.ref, point.key, sure,
+            )  # fmt: skip
+            found.append((
+                sentence if sure and sentence else claim,
+                f"у «{series.label}» {_where(point.key)} = {value}", bool(sure and sentence),
+            ))  # fmt: skip
+        return found
 
     def once(self, found: list[str]) -> list[str]:
         fresh = [item for item in found if item not in self.told]
@@ -1344,14 +1526,66 @@ class _Turn:
                 # в answer (что именно искали и не нашли).
                 if not (_ABSENT.search(sentence) and _ABOUT_BOOK.search(sentence)):
                     continue
-                if best := self.similar_row(sentence):
+                if best := self.refuted_absence(sentence, line) or self.similar_row(sentence):
                     found.append(f"«{sentence[:200]}» - «{best.label}», {best.sheet}")
         return found[:3]
+
+    def refuted_absence(self, sentence: str, line: list[str]) -> Any:
+        """«X в книге нет» доказанно неверно: строка с числами несёт все значащие слова темы.
+
+        Тема - слова оборота с «нет» и заголовка пункта («Налог на прибыль - ...»). Все слова
+        оборота есть в подписи, а вся подпись - в обороте и заголовке. Иначе это только
+        подозрение: фраза остаётся.
+        """
+        if not (_ABSENT.search(sentence) and _ABOUT_BOOK.search(sentence)):
+            return None
+        if _NOT_FOUND.search(sentence):  # честное «по названию не нашёл»
+            return None
+        first, *rest = _CLAUSE.split(sentence)
+        # Доказанной ложью считаем только голое утверждение. Оборот с «нет» не первый - перед
+        # ним условие или отрицание; условие после него - тоже уточнение.
+        if not _ABSENT.search(first) or any(
+            _ABSENT.search(part) or _CONDITION.match(part) for part in rest
+        ):
+            return None
+        topic = {
+            w for w in _topic(first)
+            if not w.startswith(_ABOUT_ANY) and w not in _ANY_PERIOD_WORD
+        }  # fmt: skip
+        if not topic:
+            return None
+        head = _CLAUSE.split(line[0], maxsplit=1)[0] if line else ""
+        named = topic | (_topic(head) if len(head.split()) <= 8 else set())
+        years = set(_YEARS.findall(first))
+        words = [w for w in re.findall(r"\w+", proof.fold(first)) if w not in years]
+        for series in self.book.rows:
+            # Ноль в названном году не опровергает «нет»; без года опровергает сама строка.
+            have = {
+                p.key[:4] for p in series.points
+                if p.value is not None and (p.value or not years)
+            }  # fmt: skip
+            # Слово периода той же длины, что у ряда, - не уточнение.
+            bare_words = _BARE_WORDS | _GRAIN_WORDS.get(series.grain or "", frozenset())
+            label = _topic(series.label)
+            alone = any(s.value is not None or s.role == "unread" for s in series.singles)
+            if alone:  # год в подписи вводной («тариф (2026)») - тоже её год
+                have |= set(_YEARS.findall(series.label))
+            if not (topic <= label <= named and (have or alone) and years <= have):
+                continue
+            # Слово, которого нет ни в подписи, ни среди служебных, - уточнение (квартал,
+            # сценарий, лист, вариант): про это строка ничего не доказывает.
+            own = set(re.findall(r"\w+", proof.fold(series.label)))
+            if all(
+                w in bare_words or w in own or w[:5] in label or w.startswith(_ABOUT_ANY)
+                for w in words
+            ):
+                return series
+        return None
 
     def in_book(self, n: proof.Number) -> bool:
         return any(
             proof.matches(n, {"value": p.value, "scale": s.scale, "kind": s.kind})
-            for s in self.book.rows for p in s.points if p.value is not None
+            for s in self.book.rows for p in (*s.points, *s.singles) if p.value is not None
         )  # fmt: skip
 
     def swapped(self, text: str) -> list[str]:
@@ -1444,7 +1678,7 @@ class _Turn:
         wanted = proof.fold(str(label or ""))
         return {
             p.cell for s in self.book.rows if wanted and proof.fold(s.label) == wanted
-            for p in s.points if p.cell
+            for p in (*s.points, *s.singles) if p.cell
         }  # fmt: skip
 
     def reached(self, cells: set[str]) -> set[str]:
@@ -1489,7 +1723,7 @@ class _Turn:
         if searched := self.searched():
             body["searched"] = searched
         await self.box.refresh_issues()  # расчёт мог не успеть к чтению рядов
-        if self.book_errors() or self.box.issues:
+        if self.book_errors() or any(i.error for i in self.box.issues):
             used = self.facts().support(text)[1] or self.box.evidence()
             relevant = self.touching(used) if self.book_errors() else []
             relevant += [{"error": issue.text} for issue in self.defective(used)]
@@ -1549,15 +1783,19 @@ class _Turn:
                     "перевёрнуто направление связи: " + str(found["reversed_link"])[:300] + "."
                 )
             # Взгляд пишет число без единицы или с ней: сверяем значение.
-            named = {
-                n.value for x in found.get("wrong_numbers") or [] for n in proof.numbers(str(x))
-            }
+            listed = [str(x) for x in found.get("wrong_numbers") or []]
+            named = {n.value for x in listed for n in proof.numbers(x)}
+            words = {w.text.casefold() for x in listed for w in proof.word_numbers(x)}
             self.judged = {
                 d["number"] for d in doubts
-                if any(n.value in named for n in proof.numbers(d["number"]))
-                and self.disagrees(d["number"], d["found"], text)
+                if (
+                    # Числу словами мест в данных нет: код его не доказал, взгляд - отверг.
+                    d["number"].casefold() in words if d.get("words")
+                    else any(n.value in named for n in proof.numbers(d["number"]))
+                    and self.disagrees(d["number"], d["found"], text)
+                )
             }  # fmt: skip
-            if named and not self.judged:
+            if (named or words) and not self.judged:
                 logger.info("analyst review wrong_numbers=ignored reason=place_not_confirmed")
             if self.judged:
                 remarks.append(
@@ -1566,7 +1804,15 @@ class _Turn:
                 )
             false = self.false_claims(found.get("false_claims"), text)
             asked = self.asked
-            false += self.unbacked(found.get("unbacked"), text)
+            unbacked = self.unbacked(found.get("unbacked"), text)
+            for claim, _, _verified in unbacked:
+                for line in proof.sentences(claim):
+                    for said in line:
+                        self.book_says.setdefault(_bare(said), _UNBACKED)
+            false += unbacked
+            refuted = self.statements(found.get("statements"), text)
+            asked |= {claim for claim, _, verified in refuted if not verified}
+            false += refuted
             for claim, data, verified in false:
                 if verified:
                     remarks.append(f"противоречит данным: «{claim[:300]}» (в данных: {data}).")
@@ -1598,14 +1844,15 @@ class _Turn:
             def number(m: re.Match) -> str:
                 nonlocal count
                 digits = m[0].strip(" \t.)")
-                count = 1 if digits == "1" else count + 1
+                # Список может начинаться не с единицы: первый номер не меняем.
+                count = 1 if digits == "1" else count + 1 if count else int(digits)
                 return m[0].replace(digits, str(count))
 
             return _LIST_NUMBER.sub(number, body)
 
         def ragged() -> str:
-            # Склеить не вышло: соседние фразы могут ссылаться на убранное - говорим прямо.
-            return f"{renumbered()}\n\n{_CUT_NOTE}"
+            # Склеить не вышло: на месте убранного всё равно стоит пометка с причиной.
+            return renumbered()
 
         if self.hard - self.now() < _REVIEW_MIN:
             logger.info("analyst glue outcome=skipped reason=time")
@@ -1624,7 +1871,7 @@ class _Turn:
             logger.warning("analyst glue outcome=refused reason=%s", reason)
             return ragged()
         logger.info("analyst glue outcome=ok")
-        return f"{glued}\n\n{_CUT_NOTE}"
+        return glued
 
     def refused_glue(self, body: str, glued: str, false: Callable[[str], bool]) -> str:
         """Почему склеенный текст брать нельзя; пусто - можно."""
@@ -1634,13 +1881,15 @@ class _Turn:
 
         if not len(body) // 2 <= len(glued) <= len(body) + 20 or "<tool_call" in glued:
             return "length"
+        if sorted(_SLOT.findall(glued)) != sorted(_SLOT.findall(body)):
+            return "note_lost"
         if not written(glued) <= written(body):
             return "new_number"
         if not written(body) <= written(glued):  # склейка убрала фразу с доказанным числом
             return "number_lost"
         if proof.internal_words(glued, self.names):
             return "words"
-        facts, series = self.facts(), self.read_series()
+        facts, series = self.facts(), self.namesakes(self.read_series())
         scale = facts.scale(glued)
         for line in proof.sentences(glued):
             for at, sentence in enumerate(line):
@@ -1655,25 +1904,25 @@ class _Turn:
     async def finish(
         self, text: str, claims: list | None, cut: list[str], doubted: list[str]
     ) -> Reply:
-        def bare(sentence: str) -> str:
-            return _plain(sentence).strip(" .!?;:-•«»\"")
-
+        bare = _bare
         def split(claims_: list[str]) -> set[str]:
             return {bare(s) for c in claims_ for line in proof.sentences(c) for s in line} - {""}
 
         false, unfixed = split(cut), split(doubted)
         open_parts = proof.close(self.plan, self.box.records, self.old_closes, claims)
-        facts, series = self.facts(), self.read_series()
+        facts, series = self.facts(), self.namesakes(self.read_series())
         # Числа, убранные из первой фразы, - тоже потерянное: ответ не полный.
         gaps: list[str] = [f"number:{n}" for n in self.lost]
         gaps += [*self.flags, *(["claim"] if self.lost_claim else [])]
         used: list[dict[str, Any]] = []
         scale = facts.scale(text)
-        lines = []
+        lines: list[str | tuple[str, list[str]]] = []
         dropped = 0
         unclear = 0
         for line in proof.sentences(text):
             kept = []
+            pieces: list[str | list[str]] = []
+            cut_from = len(used)
             for at, sentence in enumerate(line):
                 doubts: list[dict[str, Any]] = []
                 bad, support = facts.support(
@@ -1683,28 +1932,60 @@ class _Turn:
                 # Неясное режем, только когда взгляд со стороны назвал число неверным.
                 bad += [d["number"] for d in doubts if d["number"] in self.judged]
                 unclear += sum(d["number"] not in self.judged for d in doubts)
-                reason = ""
-                if bare(sentence) in false:
+                reason, why = "", []
+                if row := self.checked(
+                    "refuted", partial(self.refuted_absence, line=line), sentence
+                ):
+                    reason = "absence"
+                    why = [f"в книге есть строка «{row.label}», лист «{row.sheet}»"]
+                    gaps.append("absence")
+                    logger.warning("analyst absence action=dropped reason=row_in_book")
+                    logger.info("analyst cut kind=absence ref=%s period=-", row.ref)
+                elif bare(sentence) in false:
                     reason = "claim"
+                    why = [self.book_says.get(bare(sentence), _REFUTED)]
+                    logger.info("analyst cut kind=claim ref=- period=-")
                     gaps.append("claim")
                     logger.warning("analyst claim action=dropped")
                 elif bad:
                     reason = "numbers " + ", ".join(bad)
+                    why = [self.why_number(n, facts, used) for n in bad]
                     gaps.extend(f"number:{n}" for n in bad)
                     logger.warning("analyst numbers unproven=%d action=dropped", len(bad))
                 elif proof.wrong_direction(sentence, series):
                     reason = "direction"
+                    why = [self.why_direction(sentence, series)]
                     gaps.append("direction")
                     logger.warning("analyst direction action=dropped")
                 else:
                     used.extend(support)
                     kept.append(sentence)
+                    pieces.append(sentence)
                 if reason:
                     dropped += 1
                     self.on_cut(sentence, reason)
-            if kept or not any(line):
+                    if pieces and isinstance(pieces[-1], list):
+                        pieces[-1] += why
+                    else:
+                        pieces.append(why)
+            cut = [w for piece in pieces if isinstance(piece, list) for w in piece]
+            marker = _MARKER.match(" ".join(line))
+            if cut and marker:
+                # Пункт списка заменяется целиком: половина пункта читается как обрывок.
+                used[cut_from:] = [u for u in used[cut_from:] if u.get("noted")]
+                if kept:
+                    cut = list(dict.fromkeys(cut))
+                    cut[0] = f"пункт убран целиком: {cut[0]}"
+                lines.append((marker[0], cut))
+            elif cut and not kept:
+                lines.append(("", cut))
+            elif cut:
+                lines.append(" ".join(
+                    _slot(p) if isinstance(p, list) else p for p in pieces
+                ))  # fmt: skip
+            else:
                 lines.append(" ".join(kept))
-        body = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+        body, notes = _place_notes(lines)
         if unclear:
             logger.info("analyst numbers unclear=%d review=%s", unclear, self.seen_by_review)
         if proof.internal_words(body, self.names):
@@ -1712,11 +1993,13 @@ class _Turn:
             body = proof.drop_internal(body).strip()
         # Служебное поле последнего вызова не выходит наружу, откуда бы оно ни взялось.
         body = strip_service(body)
-        if not re.search(r"\w{3}", body):
+        if not re.search(r"\w{3}", _SLOT.sub("", body)):
             raise _Failed("numbers_unproven" if gaps else "empty_text")
         if dropped:
             body = await self.glue(body, lambda sentence: bare(sentence) in false)
         body = strip_service(body)  # склейка - тоже текст модели
+        plain = _SLOT.sub("", body)  # наши пометки проверкам текста не подлежат
+        body = _SLOT.sub(lambda m: notes.get(m[0], m[0]), body)
         if len(body) > self.hard_limit():
             logger.warning(
                 "analyst text truncated reason=limit chars=%d limit=%d", len(body), self.limit()
@@ -1739,6 +2022,8 @@ class _Turn:
                 tail.append(f"Про «{part.quote}» не отвечу: это не про книгу.")
             if part.need == "not_in_book":
                 gaps.append("not_in_book")
+        if caveat := self.unread_caveat(plain):
+            tail.append(caveat)
         for part in open_parts:
             gaps.append(f"part:{part.need}")
             why = part.missing
@@ -1754,7 +2039,7 @@ class _Turn:
         if unmet := self.unmet_choice(used, claims):
             gaps.append("choice")
             logger.warning("analyst choice outcome=unmet count=%d", len(unmet))
-        gaps += self.unsettled(body)
+        gaps += self.unsettled(plain)
         body = "\n\n".join([body, *([" ".join(tail)] if tail else [])])
         gaps = list(dict.fromkeys(gaps))[:20]
         citations = self.citations(used)
@@ -1768,6 +2053,43 @@ class _Turn:
         return Reply(
             body, citations, tuple(gaps), not gaps, tuple(steps), self.remember(used)
         )
+
+    def unread_caveat(self, body: str) -> str:
+        """«Нет в книге» при непрочитанных листах - только с оговоркой.
+        Утверждения выписывает взгляд со стороны; без него решает только план."""
+        unread, whole = self.book.unread_sheets, _plain(body)
+        kinds = {kind for kind, claim in self.book_claims if _plain(claim) in whole}
+        if any(p.need == "not_in_book" for p in self.plan.parts):
+            kinds.add("absent")
+        if not unread or not kinds:
+            return ""
+        logger.info(
+            "analyst reply caveat=unread_sheets kinds=%s sheets=%d",
+            ",".join(sorted(kinds)), len(unread),
+        )  # fmt: skip
+        names = ", ".join(f"«{name}»" for name in unread[:8])
+        names += f" и ещё {len(unread) - 8}" if len(unread) > 8 else ""
+        return f"Не прочитаны листы: {names} - что на них, неизвестно."
+
+    def why_number(self, n: str, facts: proof.Facts, used: list[dict[str, Any]]) -> str:
+        """Почему число вырезано; значение книги из пометки - тоже доказательство ответа."""
+        if found := facts.differs.get(n):
+            series, point = found
+            used.append({
+                "cell": point.cell, "key": point.key, "value": point.value, "ref": series.ref,
+                "scale": series.scale, "kind": series.kind, "result": "m", "noted": True,
+            })  # fmt: skip
+            logger.info("analyst cut kind=differs ref=%s period=%s", series.ref, point.key)
+            return _differs(series, point)
+        kind = "elsewhere" if n in self.judged else "unknown"
+        logger.info("analyst cut kind=%s ref=- period=-", kind)
+        return _ELSEWHERE if n in self.judged else _UNPROVEN
+
+    def why_direction(self, sentence: str, series: list) -> str:
+        item = proof._named_series(proof.fold(sentence), series)
+        logger.info("analyst cut kind=direction ref=%s period=-", item.ref if item else "-")
+        row = f"рядом «{item.label}»" if item else "данными"
+        return f"«не меняется» не совпало с {row}"
 
     def unsettled(self, body: str) -> list[str]:
         """Что код знает о готовом тексте, но не снял: единое место для итога ответа."""

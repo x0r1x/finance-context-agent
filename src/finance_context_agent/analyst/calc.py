@@ -38,12 +38,15 @@ _ARITY = {
     "prev": (1, 1), "lag": (1, 2), "abs": (1, 1), "min": (1, 8), "max": (1, 8),
     "round": (1, 2), "cum": (1, 1), "sum": (1, 1), "avg": (1, 1), "first": (1, 1),
     "last": (1, 1), "at": (2, 2), "year": (1, 1), "year_end": (1, 1), "when": (3, 3),
+    "fix": (3, 3), "each": (1, 1),
 }
 _ALLOWED = (
     "Разрешено: + - * /, степень ** или ^ с числом до 50 по модулю, "
     "скобки, унарный минус, числа, имена рядов, сравнения < <= > >= == !=, "
     "функции prev(x), lag(x, n), abs(x), min, max, round(x, n), cum(x), sum(x), avg(x), "
-    'first(x), last(x), at(x, "2021"), year(x), year_end(x), when(cond, a, b).'
+    'first(x), last(x), at(x, "2021") (коротко r40@2021), year(x), year_end(x), '
+    'when(cond, a, b), fix(x, "2026Q3", -1.5) - ряд с заменённым значением одного периода, '
+    'each(n) - число, которое правда берётся в каждом периоде.'
 )
 _ADDITIVE_NOTE = "сумма по периодам осмысленна только для потоков, не для остатков на дату"
 
@@ -62,6 +65,10 @@ class _Value:
     literal: bool = False
     boolean: bool = False
     selected: bool = False  # период уже применён (cum)
+    each: bool = False  # число, которое модель явно назвала ежепериодным
+    # Число из выражения, прибавленное к каждому периоду денежного ряда; None - такого нет.
+    spread: Decimal | None = None
+    constant: bool = False  # значение вне периодов из книги
 
     @property
     def scalar(self) -> bool:
@@ -139,6 +146,14 @@ def _check(node: ast.AST, names: set[str], known: Sequence[str], depth: int = 0)
         if low is None or not low <= len(node.args) <= high:
             raise _bad(f"Функция {name[:40]!r} неизвестна или у неё другое число аргументов.")
         args = node.args
+        if name == "each" and _constant(args[0]) is None:
+            raise _bad("each берёт число.")
+        if name == "fix":
+            if not (isinstance(args[1], ast.Constant) and type(args[1].value) is str
+                    and _constant(args[2]) is not None):  # fmt: skip
+                raise _bad('fix(ряд, "период", верное значение числом), например '
+                           'fix(x, "2026Q3", -1.5).')  # fmt: skip
+            args = args[:1]
         if name in ("lag", "round") and len(args) == 2:
             top = 1000 if name == "lag" else 10
             extra = args[1]
@@ -212,7 +227,19 @@ class _Evaluator:
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
             return self.power(self.number(self.eval(node.left)), _constant(node.right))
         if isinstance(node, ast.BinOp):
-            return self.binary(_BINARY[type(node.op)], self.eval(node.left), self.eval(node.right))
+            left, right = self.eval(node.left), self.eval(node.right)
+            out = self.binary(_BINARY[type(node.op)], left, right)
+            if isinstance(node.op, ast.Add | ast.Sub):
+                for row, number in ((left, right), (right, left)):
+                    if _typed(number) and not row.scalar and row.kind == "money" \
+                            and len(row.data) > 1:  # fmt: skip
+                        out = replace(out, spread=number.data[SCALAR][0])
+                    if number.constant and row.kind == "money" and len(row.data) > 1:
+                        self.note(
+                            "значение без периода прибавлено в каждом периоде: если оно разовое, "
+                            "задай его fix в нужном периоде"
+                        )
+            return out
         if isinstance(node, ast.Compare):
             return self.compare(
                 _COMPARE[type(node.ops[0])], self.eval(node.left), self.eval(node.comparators[0])
@@ -227,7 +254,7 @@ class _Evaluator:
             unit_per=series.unit_per,
         )
         if len(series.points) == 1 and series.points[0].key == SCALAR:
-            return _Value(data, **units)
+            return _Value(data, constant=all(p.cell for p in series.points), **units)
         texts = {p.key: p.text for p in series.points}
         return _Value(data, grain=grain_of(series), texts=texts, **units)
 
@@ -281,9 +308,10 @@ class _Evaluator:
             if out is _DIV_ZERO:
                 out, sources = None, sources | {("", key)}
             data[key] = (out, sources)
+        spread = result.pop("spread", _spread(values))
         return _Value(
             data, grain=base.grain, texts=base.texts,
-            selected=any(v.selected for v in values), **result,
+            selected=any(v.selected for v in values), spread=spread, **result,
         )
 
     def same_units(self, values: list[_Value]) -> tuple[list[Decimal], dict[str, Any]]:
@@ -418,12 +446,49 @@ class _Evaluator:
         (a, b), _units = self.same_units([left, right])
         test = OPS[op]
         return self.zip(
-            [left, right], lambda x, y: Decimal(int(test(x * a, y * b))), boolean=True
+            [left, right], lambda x, y: Decimal(int(test(x * a, y * b))), boolean=True,
+            spread=None,  # порог сравнения: число в каждом периоде тут и задумано
         )
 
     # --- функции ---
 
+    def per_period(self, value: _Value, periods: int) -> None:
+        """Отказ: напечатанное число накопилось бы по периодам, а имелось в виду один раз."""
+        if value.spread is None or periods < 2 or self.domain is None:
+            return
+        number = f"{value.spread.normalize():f}"
+        raise ToolError(
+            "number_per_period",
+            f"Число {number} применится в каждом из {periods} периодов. Разовая поправка - "
+            'fix(ряд, "период", верное значение); если число правда берётся каждый период - '
+            f"each({number}).",
+        )
+
+    def fix(self, value: _Value, node: ast.expr, key: str, new: Decimal) -> _Value:
+        if value.scalar:
+            raise _bad("fix() меняет период ряда, а не число: fix применяют до sum и at.")
+        if key not in value.data:
+            keys = list(value.data)
+            raise ToolError(
+                "unknown_period",
+                f"Периода {key[:40]!r} в ряду нет: {keys[0]} - {keys[-1]}. fix ставят на ряд той "
+                'же шкалы; год из кварталов: year(fix(x, "2026Q3", значение)).',
+            )
+        old, sources = value.data[key]
+        was = "пусто" if old is None else f"{tidy(old)}"
+        self.note(f"fix: {ast.unparse(node)[:60]} за {key}: было {was}, стало {new}")
+        if self.domain is not None:
+            logger.info("analyst calc fix=applied")
+        return replace(value, data={**value.data, key: (new, sources)}, literal=False)
+
     def call(self, name: str, args: list[ast.expr]) -> _Value:
+        if name == "each":
+            number = (_constant(args[0]), frozenset())
+            return _Value({SCALAR: number}, literal=True, each=True)
+        if name == "fix":
+            return self.fix(
+                self.number(self.eval(args[0])), args[0], args[1].value, _constant(args[2])
+            )
         if name == "when":
             return self.when(*(self.eval(a) for a in args))
         if name in ("min", "max") and len(args) > 1:
@@ -463,6 +528,7 @@ class _Evaluator:
         (a, b), units = self.same_units([yes, no])
         base, keys = self.align([cond, yes, no])
         data = {}
+        spread = _spread([yes, no])
         for key in keys:
             (flag, src), y, n = (v.data[SCALAR if v.scalar else key] for v in (cond, yes, no))
             value, used = (y if flag else n) if flag is not None else (None, frozenset())
@@ -470,7 +536,7 @@ class _Evaluator:
             data[key] = (None if value is None else value * factor, src | used)
         return _Value(
             data, grain=base.grain, texts=base.texts,
-            selected=cond.selected or yes.selected or no.selected, **units,
+            selected=cond.selected or yes.selected or no.selected, spread=spread, **units,
         )
 
     def as_series(self, value: _Value, keys: Sequence[str]) -> Series:
@@ -506,6 +572,8 @@ class _Evaluator:
         return picked
 
     def total(self, name: str, value: _Value, keys: list[str]) -> _Value:
+        if name in ("sum", "avg"):
+            self.per_period(value, len(keys))
         cells = [value.data[k] for k in keys]
         sources = frozenset().union(*(src for _, src in cells))
         filled = [v for v, _ in cells if v is not None]
@@ -527,6 +595,7 @@ class _Evaluator:
         )
 
     def cum(self, value: _Value, keys: list[str]) -> _Value:
+        self.per_period(value, len(keys))
         self.note(_ADDITIVE_NOTE)
         running, seen, data = Decimal(0), frozenset(), {}
         for key in keys:
@@ -584,6 +653,8 @@ class _Evaluator:
         for i, (lo, _) in enumerate(cal.spans):
             groups.setdefault(lo // 12, []).append(i)
         data, partial = {}, []
+        if total:  # кварталы складываются: число вошло бы в год несколько раз
+            self.per_period(value, max(map(len, groups.values()), default=0))
         for year, found in groups.items():
             label = str(year)
             sources = frozenset().union(*(value.data[keys[i]][1] for i in found))
@@ -613,6 +684,20 @@ class _Evaluator:
 
 
 _DIV_ZERO = object()
+# r40@2027 - то же, что at(r40, "2027").
+_AT = re.compile(r"\b([A-Za-z_]\w*(?:\.\w+)*)@(\d{4}(?:-?Q[1-4]|-\d\d(?:-\d\d)?)?)")
+
+
+def _typed(value: _Value) -> bool:
+    """Ненулевое число из самого выражения: за ним нет ни одной ячейки и нет ``each``."""
+    if not value.scalar or value.each or value.boolean:
+        return False
+    number, sources = value.data[SCALAR]
+    return not sources and bool(number)
+
+
+def _spread(values: list[_Value]) -> Decimal | None:
+    return next((v.spread for v in values if v.spread is not None), None)
 
 
 def calculate(
@@ -641,6 +726,7 @@ def _calculate(expression, series_by_name, period, today, anchor) -> CalcResult:
         raise _bad(f"Выражение - строка от 1 до {MAX_LENGTH} символов.")
     # Кавычки с обратной чертой - след двойного экранирования в аргументах.
     expression = expression.replace('\\"', '"').replace("\\'", "'")
+    expression = _AT.sub(r'at(\1, "\2")', expression)
     if ";" in re.sub(r"\"[^\"]*\"|'[^']*'", "", expression):
         raise _bad("Одно выражение на вызов: уберите «;» и вызовите calc несколько раз.")
     try:
@@ -691,6 +777,7 @@ def _calculate(expression, series_by_name, period, today, anchor) -> CalcResult:
                 keys, read = list(selection.keys), selection.read
                 for text in selection.notes:
                     engine.note(text)
+            engine.per_period(value, len(keys))
             points = engine.as_series(value, keys).points
             # Выбор с дырами: выводы о соседях считаются по всему результату, а сам ряд
             # помечается неполным для следующих расчётов.

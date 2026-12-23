@@ -14,7 +14,7 @@ class Previous:
     """Что показала старая логика в этом ходе."""
 
     draft: str  # её текст, может быть пустым
-    outcome: str  # answer | menu | gaps | loop | timeout | outside
+    outcome: str  # answer | menu | gaps | loop | timeout | outside | direct
     options: tuple[str, ...] = ()  # варианты меню словами: подсказка модели, человеку не показываем
     evidence: tuple[dict, ...] = ()  # наблюдения парсера, которые прочитал старый путь
     calculations: tuple[dict, ...] = ()

@@ -32,6 +32,11 @@ _DYNAMIC = re.compile(r"\b(?:OFFSET|INDIRECT)\(", re.IGNORECASE)
 _LIMIT_COL, _LIMIT_ROW = 16384, 1048576
 _STATUS = {"zero_explicit": "zero", "cached": "cached"}
 _GRAINS = {1: "month", 3: "quarter", 6: "half", 12: "year"}
+# Ячейки строки вне периодов, которые отдаём как данные. unit - единица, index - номер строки.
+_SINGLE_ROLES = ("value", "note", "unknown")
+SCALAR = "*"  # ключ единственной точки у числа без оси
+# Числа колонки итога, которых нет в context.json: потолок числа, параллельность и секунды.
+_TOTALS_LIMIT, _TOTALS_PARALLEL, _TOTALS_SECONDS = 40, 2, 10.0
 
 
 def col_name(col: int) -> str:
@@ -104,6 +109,10 @@ class Book:
     finer: set[str] = field(default_factory=set)
     words: Any = field(default=None, repr=False)  # индекс слов для поиска, строит tools
     defects: Any = field(default=None, repr=False)  # (задача, начало): известные ошибки ячеек
+    # Листы книги, у которых в контексте нет ни одной строки: что на них - неизвестно.
+    unread_sheets: list[str] = field(default_factory=list)
+    # Ячейки строк без других значений: дочитываются один раз при открытии книги.
+    pending: list[str] = field(default_factory=list)
     _values: dict[str, Decimal | None] = field(default_factory=dict)
     _cell_row: dict[str, str] = field(default_factory=dict)
     _formulas: dict[str, str] = field(default_factory=dict)
@@ -120,6 +129,12 @@ class Book:
                 "Найдите строку через find_rows.",
             )
         return self.rows[int(match[1])]
+
+    def single(self, cell: str) -> Point | None:
+        """Значение вне периодов по адресу."""
+        ref = self._cell_row.get(cell)
+        found = self.row(ref).singles if ref else ()
+        return next((s for s in found if s.cell == cell), None)
 
     def value(self, cell: str) -> Decimal | None:
         return self._values.get(cell)
@@ -167,6 +182,47 @@ def _point_value(raw: Any, status: str, formula: str | None) -> tuple[Decimal | 
     return value, _STATUS.get(status, "zero" if value == 0 else "cached")
 
 
+def constant(series: Series, single: Point) -> Series:
+    """Одно значение вне периодов как число для расчёта."""
+    point = replace(single, key=SCALAR, text=single.key)
+    return replace(series, points=(point,), singles=(), grain=None)
+
+
+def _singles(book: Book, row: dict[str, Any], sheet: str, taken: set[str]) -> tuple[Point, ...]:
+    found = []
+    for cell in row.get("cells") or []:
+        address = f"{sheet}!{cell['addr']}"
+        if cell.get("role") not in _SINGLE_ROLES or address in taken:
+            continue
+        formula = book._formulas.get(address)
+        raw = cell.get("cached_value")
+        value, _ = _point_value(raw, "", formula)
+        header = str(cell.get("header") or "").strip() or str(cell["addr"]).rstrip("0123456789")
+        text = "" if raw is None else str(raw)
+        found.append(Point(header, text, value, address, formula, cell["role"]))
+    return tuple(found)
+
+
+def _totals(
+    book: Book, row: dict[str, Any], sheet: str, label_col: int, cells: list[str], taken: set[str]
+) -> tuple[Point, ...]:
+    """Формулы строки вне периодов и вне ``cells`` контекста: значение есть, но парсер его
+    не отдал. Левее колонки подписи - формулы самих названий, это не значения."""
+    taken = taken | {f"{sheet}!{c['addr']}" for c in row.get("cells") or []}
+    found = []
+    for cell in cells:
+        name, address = split_cell(cell)
+        column = address.rstrip("0123456789")
+        if (
+            name == sheet
+            and cell not in taken
+            and address[len(column) :] == str(row["row"])
+            and col_number(column) > label_col
+        ):
+            found.append(Point(column, "", None, cell, book._formulas[cell], "unread"))
+    return tuple(found)
+
+
 def _headers(periods: list[dict[str, Any]]) -> list[tuple[str, str]]:
     """Ключи строки без оси - заголовки колонок; повтор различаем буквой колонки."""
     found, seen = [], set()
@@ -200,7 +256,8 @@ def _split(book: Book, later: list[tuple[int, list]]) -> None:
             if not any(p.value is not None or p.formula for p in points):
                 continue
             ref = f"r{len(book.rows)}"
-            book.rows.append(replace(series, ref=ref, grain=_GRAINS.get(length), points=points))
+            apart = replace(series, ref=ref, grain=_GRAINS.get(length), points=points, singles=())
+            book.rows.append(apart)
             book.meta[ref] = replace(meta, statuses=tuple(meta.statuses[i] for i in picked))
             for point in points:
                 if point.cell in book._cell_row:
@@ -222,12 +279,15 @@ def _split(book: Book, later: list[tuple[int, list]]) -> None:
 
 def _build(context: dict[str, Any], graph: dict[str, Any]) -> Book:
     book = Book()
+    formula_rows: dict[str, list[str]] = {}
     for link in graph["links"]:
         cell = link["cell"]
         sheet, _ = split_cell(cell)
         if link.get("formula"):
             book._formulas[cell] = "=" + str(link["formula"]).lstrip("=")
             book.dynamic = book.dynamic or bool(_DYNAMIC.search(book._formulas[cell]))
+            if link.get("row_key"):
+                formula_rows.setdefault(str(link["row_key"]), []).append(cell)
         refs = tuple(link.get("refs") or ())
         book._refs[cell] = refs
         for ref in refs:
@@ -244,6 +304,7 @@ def _build(context: dict[str, Any], graph: dict[str, Any]) -> Book:
     lost = uneven = 0
     later: list[tuple[int, list]] = []
     role_cells: dict[str, Decimal | None] = {}
+    alone: list[tuple[str, tuple[Point, ...]]] = []
     for block in context["blocks"]:
         for row in block["rows"]:
             sheet = row.get("sheet") or block["sheet"]
@@ -289,9 +350,36 @@ def _build(context: dict[str, Any], graph: dict[str, Any]) -> Book:
                     status = "unread"
                 points.append(Point(key, text or key, value, cell, formula))
                 kept.append(status)
-                if status != "not_applicable" and not missing:
-                    book._values[cell] = value
-                    book._cell_row.setdefault(cell, ref)
+            blank = ("empty", "formula_blank", "not_applicable")
+            taken = {p.cell for p, s in zip(points, kept, strict=True) if s not in blank}
+            singles = _singles(book, row, sheet, taken)
+            singles += _totals(
+                book,
+                row,
+                sheet,
+                int(block.get("label_col") or 0),
+                formula_rows.get(str(row.get("row_key") or ""), []),
+                {p.cell for p in points},
+            )
+            # Только значения вне периодов: пустые точки оси - не пропуски и не нули.
+            if (
+                any(s.role == "unread" or (s.role == "value" and s.text) for s in singles)
+                and not unread
+                and all(
+                    s in ("empty", "not_applicable")
+                    for p, s in zip(points, kept, strict=True)
+                    if p.cell not in {single.cell for single in singles}
+                )
+            ):
+                points, kept = [], []
+            if not points and not row.get("hidden"):
+                book.pending += [s.cell for s in singles if s.role == "unread"]
+            for point, status in zip(points, kept, strict=True):
+                if status not in ("not_applicable", "unread"):
+                    book._values[point.cell] = point.value
+                    book._cell_row.setdefault(point.cell, ref)
+            if singles:
+                alone.append((ref, singles))
             groups = _by_length(points)
             if len(groups) > 1:
                 later.append((len(book.rows), groups))
@@ -301,6 +389,14 @@ def _build(context: dict[str, Any], graph: dict[str, Any]) -> Book:
             if parent := str(row.get("parent_label") or "").strip():
                 path += [] if parent in path else [parent]
             factor = row.get("scale_factor")
+            unit_text = next(
+                (
+                    str(c.get("cached_value") or "").strip()[:40]
+                    for c in row.get("cells") or []
+                    if c.get("role") == "unit"
+                ),
+                "",
+            )
             book.rows.append(
                 Series(
                     ref=ref,
@@ -313,6 +409,8 @@ def _build(context: dict[str, Any], graph: dict[str, Any]) -> Book:
                     scale=Decimal(str(factor)) if factor is not None else None,
                     unit_per=hints.get("unit_per"),
                     points=tuple(points),
+                    singles=singles,
+                    unit_text=unit_text,
                 )
             )
             book.meta[ref] = RowMeta(
@@ -325,14 +423,105 @@ def _build(context: dict[str, Any], graph: dict[str, Any]) -> Book:
                 unread=unread,
             )
     _split(book, later)
+    # После точек всех рядов: ячейка, которая у другой строки период, остаётся за ней.
+    for ref, singles in alone:
+        for single in singles:
+            # Непрочитанная ячейка «неизвестна»: trace и read_rows дочитают её по адресу.
+            if single.role != "unread":
+                book._values[single.cell] = single.value
+            book._cell_row.setdefault(single.cell, ref)
     for cell, value in role_cells.items():
         book._values.setdefault(cell, value)
     book.sheets = list(dict.fromkeys(series.sheet for series in book.rows))
+    declared = (context.get("workbook") or {}).get("sheets") or []
+    book.unread_sheets = [str(s) for s in declared if s not in book.sheets]
+    logger.info(
+        "analyst book single_values=%d rows_with_single=%d sheets_without_rows=%d",
+        sum(len(found) for _, found in alone),
+        len(alone),
+        len(book.unread_sheets),
+    )
     if lost or uneven:
         logger.warning(
             "analyst book degraded=axis rows_without_periods=%d rows_uneven=%d", lost, uneven
         )
     return book
+
+
+async def read_cells(
+    parser: Any, job_id: str, cells: list[str], limit: int, parallel: int, seconds: float
+) -> dict[str, tuple[Decimal | None, str | None, str]]:
+    """Значения ячеек по адресу через trace парсера: (значение, формула, текст). Чего парсер
+    не отдал (сбой, потолок числа или времени), того в ответе нет."""
+    if len(cells) > limit:
+        logger.info("analyst outside skipped reason=limit cells=%d", len(cells) - limit)
+    gate = asyncio.Semaphore(parallel)
+    found: dict[str, tuple[Decimal | None, str | None, str]] = {}
+
+    async def read(cell: str) -> None:
+        async with gate:
+            if cell in found:  # уже пришла соседом другой ячейки
+                return
+            try:
+                body = await parser.trace(
+                    job_id, cell, direction="precedents", depth=1, keep=False
+                )
+                for node in body["nodes"]:
+                    raw = node.get("cached_value")
+                    if node.get("node_type") in (None, "unknown", "unresolved") or raw is None:
+                        continue
+                    formula = node.get("formula")
+                    found[f"{node.get('sheet')}!{node.get('addr')}"] = (
+                        _number(raw),
+                        "=" + str(formula).lstrip("=") if formula else None,
+                        str(raw)[:80],
+                    )
+            except Exception as exc:  # одна ячейка не роняет ни книгу, ни трассу
+                logger.warning(
+                    "analyst outside outcome=failed reason=%s status=%s",
+                    type(exc).__name__,
+                    getattr(exc, "status", "-"),
+                )
+
+    try:
+        async with asyncio.timeout(seconds):
+            await asyncio.gather(*(read(cell) for cell in cells[:limit]))
+    except TimeoutError:
+        logger.warning("analyst outside outcome=failed reason=timeout")
+    return found
+
+
+def resolved(point: Point, got: tuple[Decimal | None, str | None, str] | None) -> Point:
+    """Непрочитанное значение с тем, что отдал парсер."""
+    if got is None or point.role != "unread":
+        return point
+    value, _, text = got
+    role = "value" if value is not None or text.startswith("#") else "note"
+    return replace(point, value=value, text=text, role=role)
+
+
+async def _read_totals(parser: Any, job_id: str, book: Book) -> None:
+    started = time.monotonic()
+    got = await read_cells(
+        parser, job_id, book.pending, _TOTALS_LIMIT, _TOTALS_PARALLEL, _TOTALS_SECONDS
+    )
+    read = 0
+    for cell in book.pending:
+        if cell not in got:
+            continue
+        index = int(book._cell_row[cell][1:])
+        series = book.rows[index]
+        singles = tuple(resolved(s, got[cell]) if s.cell == cell else s for s in series.singles)
+        book.rows[index] = replace(series, singles=singles)
+        book._values[cell] = got[cell][0]
+        read += 1
+    logger.log(
+        logging.INFO if read == len(book.pending) else logging.WARNING,
+        "analyst book totals read=%d unread=%d ms=%d",
+        read,
+        len(book.pending) - read,
+        int((time.monotonic() - started) * 1000),
+    )
 
 
 _FAILURES = {
@@ -371,6 +560,8 @@ async def _fetch(parser: Any, job_id: str, key: tuple[str, str], cache: _Cache) 
     try:
         context, graph = await asyncio.gather(parser.get_context(job_id), parser.get_graph(job_id))
         book = await asyncio.to_thread(_build, context, graph)
+        if book.pending:
+            await _read_totals(parser, job_id, book)
     except Exception as exc:  # наружу только ToolError, причина в логе
         raise _failure(exc) from exc
     finally:

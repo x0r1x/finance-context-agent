@@ -11,6 +11,7 @@ import pytest
 from finance_context_agent.analyst import book as books
 from finance_context_agent.analyst import defects, proof, tools
 from finance_context_agent.analyst.formula import parse, shape
+from finance_context_agent.analyst.series import Point, Series
 from finance_context_agent.analyst.tools import ANALYST_TOOLS, RESULT_LIMIT, Toolbox
 from finance_context_agent.clients.parser import ParserError
 from tests.test_analyst_book import BookParser, row, year_axis
@@ -610,7 +611,7 @@ def test_many_checks_with_many_gaps_count_what_does_not_fit():
 
 
 def defective(monkeypatch, checks, delay=0.0):
-    async def collect(parser, job_id, today):
+    async def collect(parser, job_id, today, cells):
         await asyncio.sleep(delay)
         return checks
 
@@ -797,3 +798,95 @@ def test_a_crowded_audit_names_every_check_and_counts_its_gaps():
     brief = payload["other_checks"]
     assert set(brief) == {c["code"] for c in partial}
     assert all("ещё 1" in text for text in brief.values())
+
+
+@pytest.mark.parametrize("expression", ["r0@2020", 'at(r0, "2020")'])
+def test_calc_takes_a_ref_with_a_period(expression):
+    assert "error" not in run(box(), "calc", expression=expression)
+
+
+def test_calc_of_bare_numbers_is_shown_with_rows():
+    rows = [row(SHEET, 2, "PQR", ["1111", "2222", "3333"])]
+    toolbox = box(BookParser([year_axis(SHEET, (2019, 2020, 2021))], rows))
+    refused = run(toolbox, "calc", expression="3333 - 7")
+    assert refused["error"] == "bad_args" and 'at(r0, "2021") - 7' in refused["message"]
+
+
+def test_calc_names_the_ready_fix_of_a_known_defect(monkeypatch):
+    wrong = defects.Defect(f"{SHEET}!D2", "typed", Decimal(999), Decimal(150))
+    defective(monkeypatch, [wrong])
+    toolbox = warmed()
+    calc = run(toolbox, "calc", expression="sum(a)", rows={"a": "r0"})
+    assert any('fix(r0, "2019", 150)' in hint for hint in calc["fix_hint"])
+    fixed = run(toolbox, "calc", expression='sum(fix(a, "2019", 150))', rows={"a": "r0"})
+    assert "fix_hint" not in fixed
+
+
+@pytest.mark.parametrize(("formula", "hinted"), [("=SUM(C2:C4)", True), ("=sum(C2:C4)", True),
+                                                 ("=SUM(C2:C4)/1000", False),
+                                                 ("=SUM(C2:C4)-SUM(D2:D4)", False)])  # fmt: skip
+def test_the_corrected_total_needs_the_formula_to_be_one_sum(formula, hinted):
+    total = Series("r1", "Итого", "PL", (), "year", "money", None, None, None,
+                   (Point("2024", "2024", Decimal(500), "PL!C9", formula),))  # fmt: skip
+
+    class Book:
+        def used_by(self, cell):
+            return ["PL!C9"]
+
+    toolbox = box()
+    toolbox.issues = [defects.Issue("K1", "r0", "t", frozenset({"PL!C2", "PL!C9"}),
+                                    ((Decimal(100), Decimal(200)),), ("PL!C2",))]  # fmt: skip
+    hints = toolbox._fix_hints(Book(), {"a": "r1"}, {"a": total},
+                               {"a": {"cells": ["PL!C9"]}}, "a")  # fmt: skip
+    assert any("fix(" in hint for hint in hints) is hinted
+
+
+def i15(status: str = "НАРУШЕНО", left: float = 0.42, right: float = 0.87, flow: str = "PL!C4"):
+    cells = ["PL!C9", flow, "PL!C5"]
+    point = {"value": left - right, "cells": cells}
+    # Остальные годы сходятся: расхождение в меньшей части периодов - дефект ячейки.
+    same = {"2020": {"value": 1.5}, "2021": {"value": 1.6}}
+    series = {"gap": {"2019": point}, "left": {"2019": {"value": left}, **same},
+              "right": {"2019": {"value": right}, **same}}  # fmt: skip
+    return {"code": "I15", "status": status, "series": series}
+
+
+def test_a_ratio_off_its_own_rows_is_a_known_defect():
+    (found,) = defects.from_checks([i15()])
+    assert (found.cell, found.kind, found.stands, found.expected) == (
+        "PL!C9", "ratio", Decimal("0.42"), Decimal("0.87"),
+    )  # fmt: skip
+    assert "I15" in defects.CODES and "ratio" in defects._ORDER
+
+
+@pytest.mark.parametrize(
+    "check",
+    [i15(left=0.8701, right=0.87), i15(status="РАССЧИТАНО"), i15(flow="CF!C4")],
+)  # fmt: skip
+def test_rounding_an_unbroken_check_or_another_sheet_is_not_a_defect(check):
+    assert defects.from_checks([check]) == []
+
+
+def ratios(*pairs: tuple[float, float]) -> dict:
+    """I15 по годам: что стоит в книге и что даёт простое определение."""
+    series: dict = {"gap": {}, "left": {}, "right": {}}
+    for at, (left, right) in enumerate(pairs):
+        year = str(2019 + at)
+        series["gap"][year] = {"value": left - right, "cells": [f"PL!C{at}9", f"PL!C{at}4"]}
+        series["left"][year], series["right"][year] = {"value": left}, {"value": right}
+    return {"code": "I15", "status": "НАРУШЕНО", "series": series}
+
+
+@pytest.mark.parametrize(
+    ("pairs", "kinds"),
+    [(((0.42, 0.87), (1.5, 1.5), (1.6, 1.6)), ["ratio"]),
+     (((0.42, 0.87), (1.1, 1.5), (1.2, 1.6)), ["method", "method", "method"]),
+     # Часть периодов без общей формулы и меньше трёх сверенных - порча ячеек.
+     (((0.42, 0.87), (1.1, 1.5), (1.6, 1.6)), ["ratio", "ratio"]),
+     (((0.42, 0.87),), ["ratio"]),
+     (((1.3, 1.33), (0.87, 0.8749)), [])],
+)  # fmt: skip
+def test_a_ratio_counted_otherwise_in_most_periods_is_not_called_a_defect(pairs, kinds):
+    found = defects.from_checks([ratios(*pairs)])
+    assert [d.kind for d in found] == kinds
+    assert all(d.stands is not None and d.expected is not None for d in found)

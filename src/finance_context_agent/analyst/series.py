@@ -17,6 +17,9 @@ class Point:
     value: Decimal | None  # None - пусто или не число
     cell: str  # "Лист!F12"; у вычисленного ряда ""
     formula: str | None = None
+    # Только у значения вне периодов: value | note | unknown. key у него - заголовок колонки,
+    # text - что стоит в ячейке строкой.
+    role: str = ""
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,8 @@ class Series:
     points: tuple[Point, ...]  # по порядку оси, с пустыми
     # Часть периодов выпала (разреженный расчёт): соседние точки - не соседние периоды.
     partial: bool = False
+    singles: tuple[Point, ...] = ()  # значения вне периодов
+    unit_text: str = ""  # единица из колонки «ед. изм.» строки, когда своей у ряда нет
 
 
 class ToolError(Exception):
