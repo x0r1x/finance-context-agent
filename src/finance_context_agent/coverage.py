@@ -156,7 +156,10 @@ GAP_KINDS: dict[str, str] = {
         observation open_book other_axis path_single_option period_ask period_reference
         precedents recorded_pending same_book same_metric same_period single_option
         skipped_not_two_periods supersede_required translated_labels translated_section
-        user_id_too_long value_and_cells value_and_formula why"""),
+        user_id_too_long value_and_cells value_and_formula why
+        model_unavailable answer_incomplete timeout claim direction truncated not_in_book part
+        no_plan unfinished unanswered wrong_question contradiction known_error absence
+        reversed_link counter_question review_skipped count swapped variant"""),
 }
 
 

@@ -161,6 +161,8 @@ class Settings(BaseSettings):
     llm_model: str = "local"
     llm_timeout_sec: float = Field(default=60, gt=0)
     llm_temperature: float = Field(default=0, ge=0, le=2)
+    # thinking.type для коротких вызовов аналитика; пусто - поле не шлём
+    llm_quick_thinking: str = ""
     host: str = "0.0.0.0"
     port: int = 8090
     checkpoint_ttl_minutes: int = Field(default=1440, ge=1)
