@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Any
 
 from finance_context_agent.settings import Settings, field_default
+
+# Срок хода по ``loop.time()``: чат ставит его в начале запроса, по нему живёт аналитик.
+TURN_DEADLINE: ContextVar[float | None] = ContextVar("turn_deadline", default=None)
+# Столько секунд до конца блокировки чата остаётся на запасной ответ и запись чекпоинта.
+_TURN_MARGIN_SEC = 30.0
+
+
+def turn_budget(settings: Settings) -> float:
+    """Сколько секунд от начала хода есть у ответа; короче дедлайна ``chat.py``."""
+    return settings.lock_ttl_sec - min(_TURN_MARGIN_SEC, settings.lock_ttl_sec / 5)
 
 
 def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
@@ -60,6 +71,17 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
         # Прошлый ход, одобренный в этом ходе (``AgentState.turn_prior``): новый ход без него.
         "turn_prior": "",
         "_continuation_periods": [],
+        # Ход аналитика (``graph.analyst_node``). ``analyst_memory`` здесь нет: она живёт между
+        # ходами и очищается только при смене книги.
+        "analyst_question": "",
+        "chosen": [],
+        "analyst_tried": False,
+        "analyst_answered": False,
+        "service": False,
+        "old_timed_out": False,
+        "pending_notice": "",
+        "pending_running": "",
+        "other_book": False,
     }
     if job_id:
         payload["job_id"] = job_id

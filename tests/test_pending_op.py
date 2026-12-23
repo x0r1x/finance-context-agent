@@ -244,16 +244,12 @@ async def test_stream_emits_stage_chunks_then_done() -> None:
         for line in body.splitlines()
         if line.startswith("data: ") and line != "data: [DONE]"
     ]
-    contents = [
-        frame["choices"][0]["delta"].get("content")
-        for frame in frames
-        if frame["choices"][0]["delta"].get("content")
-    ]
-    assert len(contents) >= 2
-    joined = "".join(contents)
-    # Итоговый кадр не начинает заново фразу, которая уже ушла как прогресс.
-    assert not any(contents[-1].startswith(earlier) for earlier in contents[:-1] if earlier)
-    assert "разбираю листы" in joined
+    deltas = [frame["choices"][0]["delta"] for frame in frames]
+    progress = [d["reasoning_content"] for d in deltas if d.get("reasoning_content")]
+    contents = [d["content"] for d in deltas if d.get("content")]
+    # Ход работы - отдельным полем, текст ответа - одним кадром без повтора хода.
+    assert len(progress) >= 1 and len(contents) == 1
+    assert "разбираю листы" in "".join(progress + contents)
     assert body.rstrip().endswith("data: [DONE]")
     assert frames[-1]["choices"][0]["finish_reason"] == "stop"
     assert "через минуту" not in body
@@ -801,17 +797,16 @@ async def test_cancel_posts_once_after_confirm_and_refuse_leaves_the_op() -> Non
     assert fas.cancel_calls == ["op-1"]
 
 
-@pytest.mark.parametrize(("lines", "final", "shown"), [
-    (["в очереди", "в очереди", "читаю файл"], "Ответ.", "в очереди\n\nчитаю файл\n\nОтвет."),
-    (["в очереди", "читаю файл"], "читаю файл. Книга a.", "в очереди\n\nчитаю файл. Книга a."),
-    (["читаю файл"], "читаю файл", "читаю файл"),
-    (["в очереди", "читаю файл"], "в очереди", "в очереди\n\nчитаю файл"),
+@pytest.mark.parametrize(("lines", "final", "progress"), [
+    (["в очереди", "в очереди", "читаю файл"], "Ответ.", "в очереди\nчитаю файл\n"),
+    (["в очереди", "читаю файл", "в очереди"], "читаю файл. Книга a.", "в очереди\nчитаю файл\n"),
+    (["читаю файл"], "читаю файл", "читаю файл\n"),
 ])
 @pytest.mark.asyncio
 async def test_progress_lines_do_not_stick_together_in_a_stream(
-    lines: list[str], final: str, shown: str
+    lines: list[str], final: str, progress: str
 ) -> None:
-    """Клиент склеивает кадры в один текст: каждая строка хода и итог идут отдельным абзацем."""
+    """Строки хода идут в ``reasoning_content`` без повторов, в тексте ответа только ответ."""
     async def turn() -> dict:
         return {"choices": [{"message": {"content": final}}]}
 
@@ -819,19 +814,20 @@ async def test_progress_lines_do_not_stick_together_in_a_stream(
     for item in [*lines[1:], end_marker()]:
         queue.put_nowait(item)
     frames = [frame async for frame in _relay(lines[0], queue, asyncio.create_task(turn()), {})]
-    texts = [
-        json.loads(frame.removeprefix("data: "))["choices"][0]["delta"].get("content", "")
+    deltas = [
+        json.loads(frame.removeprefix("data: "))["choices"][0]["delta"]
         for frame in frames
         if frame.strip() != "data: [DONE]"
     ]
-    assert "".join(texts) == shown
+    assert "".join(d.get("content", "") for d in deltas) == final
+    assert "".join(d.get("reasoning_content", "") for d in deltas) == progress
 
 
 @pytest.mark.parametrize(("delay", "fails", "shown", "status"), [
     (0.0, False, "Ответ.", 200),
-    (0.3, False, "Думаю над ответом…\n\nОтвет.", 200),
+    (0.3, False, "Ответ.", 200),
     (0.0, True, "", 503),
-    (0.3, True, "Думаю над ответом…", 200),
+    (0.3, True, "", 200),
 ])
 @pytest.mark.asyncio
 async def test_a_silent_turn_says_it_is_thinking_after_a_pause(
@@ -869,5 +865,9 @@ async def test_a_silent_turn_says_it_is_thinking_after_a_pause(
               if line.startswith("data: ") and "[DONE]" not in line]
     texts = [f["choices"][0]["delta"].get("content", "") for f in frames if f.get("choices")]
     assert "".join(texts) == shown
+    thinking = [
+        f["choices"][0]["delta"].get("reasoning_content", "") for f in frames if f.get("choices")
+    ]
+    assert ("Думаю над ответом…" in "".join(thinking)) is (delay > 0.1)
     assert ("[DONE]" in response.text) is not fails
     assert any(f.get("error") == "upstream_unavailable" for f in frames) is fails

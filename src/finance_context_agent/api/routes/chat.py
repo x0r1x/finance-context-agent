@@ -64,7 +64,7 @@ from finance_context_agent.session import (
     next_nodes,
     render_completion,
 )
-from finance_context_agent.turn import run_config
+from finance_context_agent.turn import TURN_DEADLINE, run_config, turn_budget
 
 router = APIRouter()
 logger = logging.getLogger("finance_context_agent.api")
@@ -218,6 +218,8 @@ async def _run(
     lock = request.app.state.lock
     budget = asyncio.timeout_at(deadline)
     cleanup = asyncio.timeout_at(lease_deadline)
+    # Задача стрима копирует контекст при создании, поэтому срок виден и в ней.
+    TURN_DEADLINE.set(loop.time() + turn_budget(settings))
     token: str | None = None
     handed = False
     try:
@@ -344,33 +346,31 @@ async def _relay(
     task: asyncio.Task[Any],
     base: dict[str, Any],
 ) -> AsyncIterator[str]:
-    """Передаёт прогресс. Ход сам освобождает блокировку после остановки."""
-    sent = [first]
+    """Передаёт прогресс. Ход сам освобождает блокировку после остановки.
+
+    Ход работы идёт полем ``reasoning_content``, а не текстом ответа: Open WebUI и LibreChat
+    показывают его отдельным свёрнутым блоком, клиент без этого поля получает только ответ.
+    """
+    sent = {first}
     try:
-        yield _frame(base, {"role": "assistant", "content": first}, None)
+        yield _frame(base, {"role": "assistant", "reasoning_content": f"{first}\n"}, None)
         while True:
             item = await queue.get()
             if item is end_marker():
                 break
             line = str(item)
-            if line == sent[-1]:
+            if line in sent:
                 continue
-            sent.append(line)
-            yield _frame(base, {"content": f"\n\n{line}"}, None)
+            sent.add(line)
+            yield _frame(base, {"reasoning_content": f"{line}\n"}, None)
         result = await task
         if not isinstance(result, dict):
             code = result.code if isinstance(result, _StreamError) else "upstream_unavailable"
             yield f"data: {json.dumps({'error': code}, ensure_ascii=False)}\n\n"
             return
         message = result["choices"][0]["message"]["content"]
-        # Продолжение последней строки хода дописываем к ней, остальное - с нового абзаца.
-        gap = "" if message.startswith(sent[-1]) else "\n\n"
-        for earlier in reversed(sent):
-            if earlier and message.startswith(earlier):
-                message = message[len(earlier):]
-                break
         if message:
-            yield _frame(base, {"content": gap + message}, None)
+            yield _frame(base, {"content": message}, None)
         yield _frame(base, {}, "stop")
         yield "data: [DONE]\n\n"
     finally:

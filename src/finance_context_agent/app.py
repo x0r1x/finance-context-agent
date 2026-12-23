@@ -12,6 +12,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 
+from finance_context_agent.analyst.loop import make_answer
 from finance_context_agent.api import router
 from finance_context_agent.api.auth import ApiError, api_error_handler
 from finance_context_agent.clients.fas import FasClient
@@ -22,7 +23,7 @@ from finance_context_agent.clients.openwebui import OpenWebUIClient
 from finance_context_agent.clients.parser import ParserClient
 from finance_context_agent.clients.ranker import Margins, RankerClient
 from finance_context_agent.clients.registry import RedisBookRegistry
-from finance_context_agent.graph import build_graph
+from finance_context_agent.graph import OLD_PATH_SECONDS, build_graph
 from finance_context_agent.request_id import (
     HEADER as REQUEST_ID_HEADER,
 )
@@ -92,6 +93,7 @@ async def lifespan(app: FastAPI):
         settings.llm_model,
         timeout=settings.llm_timeout_sec,
         temperature=settings.llm_temperature,
+        quick_thinking=settings.llm_quick_thinking,
         tls_context=tls_context,
     )
     ranker = RankerClient(
@@ -108,7 +110,9 @@ async def lifespan(app: FastAPI):
             api_key=settings.fas_api_key,
             timeout=settings.fas_timeout_sec,
             wait=settings.fas_wait_sec,
-            op_wait=settings.op_wait_sec,
+            # Старый путь живёт ``OLD_PATH_SECONDS``: операцию сервиса анализа клиент отпускает
+            # раньше, иначе отмена потеряет её id.
+            op_wait=min(settings.op_wait_sec, OLD_PATH_SECONDS - 10),
         )
         if settings.fas_base_url
         else None
@@ -127,6 +131,7 @@ async def lifespan(app: FastAPI):
             registry=registry,
             ranker=ranker,
             fas=fas,
+            analyst=make_answer(model, parser),
         )
         app.state.registry = registry
         app.state.ranker = ranker

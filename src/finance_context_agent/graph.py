@@ -44,6 +44,7 @@ from finance_context_agent.aggregates import (
     period_amount_projection,
     which_without_extremum,
 )
+from finance_context_agent.analyst.reply import Answer, ModelUnavailable, Previous, Reply
 from finance_context_agent.anchors import (
     Anchor,
     AnchorChoice,
@@ -447,7 +448,7 @@ from finance_context_agent.trace_words import (
     what_if_clauses_line,
     what_if_note,
 )
-from finance_context_agent.turn import new_turn_input
+from finance_context_agent.turn import TURN_DEADLINE, new_turn_input, turn_budget
 
 logger = logging.getLogger(__name__)
 # Статус парсера «явный ноль»: у такой ячейки поля value может не быть.
@@ -459,6 +460,19 @@ _TOOL_NAMES = frozenset(
 _BARE_CALL = re.compile(
     r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\)|\{\s*\})$"
 )
+# Старый путь может ждать сервис анализа минутами: дольше этого ход отдаётся аналитику.
+OLD_PATH_SECONDS = 40.0
+_OLD_TIMEOUT_GAP = "timeout:old_path"
+_NO_MODEL_TEXT = "Модель не ответила, показываю только то, что нашёл сам; повторите вопрос."
+_NOT_PARSED_TEXT = "Модель не ответила, вопрос не разобран, повторите позже."
+_DENIED_TEXT = "Модель недоступна: обратитесь к администратору."
+_UNCHECKED_TEXT = "Ниже строки книги без разбора и проверки."
+# Причины для лога, не gap: вне функций, чтобы реестр gap (coverage) их за gap не принимал.
+_NO_QUESTION, _TWO_BOOKS = "no_question", "two_books"
+_HUMAN_MENU, _UNKNOWN_MENU = "human_menu", "unknown_menu"
+_NO_TIME, _NO_REPLY, _EMPTY_TEXT = "no_time", "no_reply", "empty_text"
+_LLM_DENIED, _PENDING_RESULT = "llm_denied", "pending_result"
+_OLD_TIMEOUT_TEXT = "Не успел разобрать вопрос за отведённое время. Повторите его или спросите уже."
 NO_BOOKS = "У вас пока нет книг. Прикрепите файл Excel к сообщению."
 _OFFER = re.compile(r"\s*чем могу помочь[.!?…]*", re.IGNORECASE)
 
@@ -557,6 +571,24 @@ class AgentState(TypedDict, total=False):
     pending_op: dict[str, Any]
     # Один GET статуса на этот ход. Новый ход ставит пусто, чат записывает свежий снимок.
     pending_view: dict[str, Any]
+    # Ход аналитика. Всё, кроме ``analyst_memory``, живёт один ход (``new_turn_input``).
+    # Вопрос хода так, как его задал человек: до вырезания гипотезы и до ответа «1» на меню.
+    analyst_question: str
+    # Что человек выбрал в меню по этому вопросу (``chosen_entry``).
+    chosen: list[dict[str, Any]]
+    analyst_tried: bool
+    analyst_answered: bool
+    # Ответ старого пути не про содержание книги (приветствие, открытие книги, статус или отмена
+    # операции, ответ на меню, где решает человек): аналитик его не переписывает.
+    service: bool
+    old_timed_out: bool
+    # Разовое сообщение о закончившейся операции: ответ аналитика его не теряет.
+    pending_notice: str
+    pending_running: str
+    # Старый путь в этом ходе читал или пытался читать другую книгу: аналитик видит только одну.
+    other_book: bool
+    # ``{"job_id", "data"}``: память ответа аналитика, только для той же книги.
+    analyst_memory: dict[str, Any]
 
 
 def build_graph(
@@ -568,9 +600,12 @@ def build_graph(
     registry: Any,
     ranker: Any = None,
     fas: Any = None,
+    analyst: Answer | None = None,
 ) -> Any:
     settings = settings or Settings()
     margins = Margins.from_settings(settings)
+    if analyst is not None and fas is not None:
+        fas = _KeptFas(fas)
     # Выбор CLM опорной точки по (фраза, точки книги): общая фраза частей — один запрос.
     anchor_cache: OrderedDict[tuple[str, str, tuple[str, ...]], AnchorChoice] = OrderedDict()
 
@@ -738,10 +773,10 @@ def build_graph(
         logger.info("book gate opened via=%s only=%s", "menu" if chosen else "name", only_open)
         if not only_open:
             return state, None
-        return state, _spoken(
+        return state, {**_spoken(
             messages, f"Открыта книга «{name}». Что в ней посмотреть?", steps=state["steps"],
             job_id=state["job_id"], book_name=name,
-        )
+        ), "service": True}
 
     def _books_ask(
         state: dict[str, Any], messages: list[dict[str, Any]], books: list[dict[str, Any]],
@@ -1159,6 +1194,11 @@ def build_graph(
         ``after_decision``: пересчёт после записанного решения. Любой сбой сервиса, в том числе
         «ещё считает», уходит вызывающему: он скажет, что выбор записан, а пересчёта нет.
         """
+        if compare and any(
+            not is_open_name(name, book_name)
+            for name in [*xlsx_names(question), *(extra_books or [])]
+        ):
+            _note_other_book("compare")
         steps = list(state.get("steps") or [])
         evidence = list(state.get("evidence") or [])
         # Накопленное в ходе: предупреждения и допущения идут в каждый ответ по этому анализу.
@@ -1817,6 +1857,7 @@ def build_graph(
         чата не меняются). Книги нет: ``None``, код причины и строка для ответа. Открытая
         книга из совпадений убирается до выбора, точное имя берётся без CLM.
         """
+        _note_other_book("lookup")
         try:
             found = await find_own_book(
                 parser, registry, owner, name, ready=ready, strict=strict
@@ -1897,6 +1938,14 @@ def build_graph(
         либо ответ ``find_own_book`` без неё; подстрока имени открытой книгой не считается.
         ``ready``: список готовых книг, уже прочитанный в этом ходе; нет — читается здесь, один раз.
         """
+        if any(
+            not is_open_name(value, book_name)
+            for subject in subjects
+            for slot in (SLOT_BOOK, SLOT_BOOK_OVER)
+            for value in slots_of(rest, subject).get(slot) or []
+        ):
+            # До любого выхода: потолок, несколько книг и сбой списка тоже попытка.
+            _note_other_book("part")
         if mode:
             # «Почему» и «сравни»: названные книги — сравнение книг, а не слот частей.
             logger.info("router part book skipped reason=mode_%s", mode)
@@ -2782,6 +2831,7 @@ def build_graph(
         """
         picked = _parse_pick(text, ask)
         if picked is not None:
+            _note_chosen(ask, picked, state)
             return {**picked, "via": "code"}
         folded = _fold(text).rstrip(".!")
         if not folded or folded.isdigit():
@@ -2797,7 +2847,10 @@ def build_graph(
             settings.pick_words_floor,
             settings.pick_zero_floor,
         )
-        return None if by_words is None else {**by_words, "via": "words"}
+        if by_words is None:
+            return None
+        _note_chosen(ask, by_words, state)
+        return {**by_words, "via": "words"}
 
     async def _why_direction_reply(
         state: dict[str, Any], ask: dict[str, Any], text: str, messages: list[dict[str, Any]]
@@ -10946,6 +10999,7 @@ def build_graph(
                 )
             if answered_pending is not None:
                 answered_pending["_pending_done"] = True
+                answered_pending["service"] = True
                 return carried(answered_pending)
         # План хода: показатели и строки, которые роутер назвал сверх первой части.
         plan.add_parts(
@@ -12811,6 +12865,8 @@ def build_graph(
                 clear=False, gaps=["pending_result_missing"],
             )
         job_id = str(op["job_id"])
+        if state.get("job_id") and state.get("job_id") != job_id:
+            _note_other_book(_PENDING_RESULT)
         owner = _owner(config)
         try:
             analysis = None if loading else await fas.get_analysis(owner, job_id, analysis_id)
@@ -12891,6 +12947,7 @@ def build_graph(
             gaps=_expired_fas_gaps(decision.expired_fas, op),
             pending_metric=fas_waiting_subject(op, state.get("pending_view") or {}),
         )
+        payload["service"] = True
         if decision.clear and str((state.get("pending_view") or {}).get("status") or "") in {
             "succeeded",
             "degraded",
@@ -12918,6 +12975,14 @@ def build_graph(
                for reason in payload.get("gaps") or ()):
             logger.info("pending note skipped reason=%s", _SHARED_LOAD_OTHER_METRIC)
             return payload
+        if analyst is not None and not decision.clear:
+            if payload.get("outside"):
+                # На приветствие и чужой вопрос ход расчёта не нужен.
+                logger.info("pending note skipped reason=outside")
+                return payload
+            # Ответ аналитика собирается заново и эту строку не берёт; под строкой о сбое
+            # модели её убирает ``_unanswered``.
+            payload["pending_running"] = decision.line
         if decision.line in str(payload.get("draft") or ""):
             return payload
         if decision.line in str(payload.get("unmet_note") or ""):
@@ -12926,6 +12991,7 @@ def build_graph(
         payload["unmet_note"] = "\n".join(item for item in (old, decision.line) if item)
         if decision.clear:
             payload.setdefault("pending_op", advance_pending(op))
+            payload["pending_notice"] = decision.line
         if decision.warnings:
             payload["warnings"] = [*list(payload.get("warnings") or []), *decision.warnings]
         note_progress(decision.line)
@@ -14253,10 +14319,10 @@ def build_graph(
                     )
                 logger.info("topic scope choice=%s", scope_choice.value)
                 if scope_choice is ScopeChoice.SOCIAL:
-                    return _spoken(
+                    return {**_spoken(
                         messages, SCOPE_SOCIAL_REPLY, steps=list(state.get("steps") or []),
                         job_id=job_id, book_name=book_name,
-                    )
+                    ), "service": True}
                 if not job_id and state.get("_own_books") and not (
                     is_greeting(question) or first_xlsx(question)
                 ):
@@ -14619,6 +14685,9 @@ def build_graph(
         gaps = list(state.get("gaps") or [])
         job_id = str(state.get("job_id") or "")
         book_name = str(state.get("book_name") or "")
+        other_book = bool(state.get("other_book"))
+        # Книга, из которой этот набор вызовов уже читал: чтение до цикла уходит аналитику сразу.
+        read_from = ""
         for call in state.get("pending_tools") or []:
             name = str(call.get("name") or "")
             outcome_calc: dict[str, Any] | None = None
@@ -14643,7 +14712,12 @@ def build_graph(
                     filename = str(result.get("source_filename") or "")
                     if filename:
                         book_name = filename
+                if outcome.get("job_id") and read_from and read_from != job_id:
+                    logger.info("analyst other book noted via=tool_loop")
+                    other_book = True
                 evidence.extend(outcome.get("observations") or [])
+                if name not in _BOOK_TOOLS:
+                    read_from = job_id
                 if outcome.get("calculation"):
                     outcome_calc = outcome["calculation"]
                     calculations.append(outcome["calculation"])
@@ -14689,7 +14763,43 @@ def build_graph(
             "steps": steps,
             "gaps": gaps,
             "nudge_now": False,
+            "other_book": other_book,
         }
+
+    def _history(
+        state: dict[str, Any], *, question: str, asked: str, plan: Any,
+        steps: list[dict[str, Any]], citations: list[dict[str, Any]], satisfactory: bool,
+        replaced: bool = False, outside: bool = False,
+    ) -> dict[str, Any]:
+        """Что ход оставляет следующему. Одно место для ``check`` и ответа аналитика."""
+        kept: dict[str, Any] = {
+            "coefficient_context": (
+                (state.get("coefficient_attempt") or {}) if satisfactory
+                else (state.get("coefficient_retry_context") or {})
+            ),
+        }
+        if not settings.prior_turns:
+            return kept
+        if (replaced or outside) and state.get("prior_context"):
+            # Ход вне темы контекст диалога сбрасывает: продолжать после него нечем.
+            logger.info("prior context dropped reason=%s", "outside" if outside else "replaced")
+        kept["prior_context"] = {}
+        if not replaced and not outside:
+            kept["prior_context"] = next_context(
+                state.get("prior_context"),
+                context_of(
+                    job_id=str(state.get("job_id") or ""),
+                    question=question,
+                    asked=asked,
+                    plan=plan,
+                    steps=steps,
+                    evidence=list(state.get("evidence") or []),
+                    citations=citations,
+                    satisfactory=satisfactory,
+                    labels=_op_labels(state),
+                ),
+            )
+        return kept
 
     async def check(state: dict[str, Any]) -> dict[str, Any]:
         question = str(state.get("question") or "")
@@ -14818,37 +14928,17 @@ def build_graph(
         )
         steps.append({"kind": "verdict", "satisfactory": satisfactory, "gaps": gaps})
         messages = _publish(list(state.get("messages") or []), draft)
-        verdict_context: dict[str, Any] = {}
-        outside = bool(state.get("outside"))
-        if settings.prior_turns and (replaced or outside) and state.get("prior_context"):
-            # Ход вне темы контекст диалога сбрасывает: продолжать после него нечем.
-            logger.info("prior context dropped reason=%s", "outside" if outside else "replaced")
-        if settings.prior_turns and not replaced and not state.get("outside"):
-            actual_question, _ = _previous_exchange(messages, question)
-            verdict_context = next_context(
-                state.get("prior_context"),
-                context_of(
-                    job_id=str(state.get("job_id") or ""),
-                    question=turn_question,
-                    asked=actual_question,
-                    plan=built_plan,
-                    steps=steps,
-                    evidence=list(state.get("evidence") or []),
-                    citations=citations,
-                    satisfactory=satisfactory,
-                    labels=_op_labels(state),
-                ),
-            )
+        actual_question, _ = _previous_exchange(messages, question)
         verdict = {
             "draft": draft,
-            **({"prior_context": verdict_context} if settings.prior_turns else {}),
+            **_history(
+                state, question=turn_question, asked=actual_question, plan=built_plan,
+                steps=steps, citations=citations, satisfactory=satisfactory, replaced=replaced,
+                outside=bool(state.get("outside")),
+            ),
             "citations": citations,
             "gaps": gaps,
             "satisfactory": satisfactory,
-            "coefficient_context": (
-                (state.get("coefficient_attempt") or {}) if satisfactory
-                else (state.get("coefficient_retry_context") or {})
-            ),
             "steps": steps,
             "messages": messages,
             "turn_messages": [],
@@ -14867,7 +14957,339 @@ def build_graph(
         # Иначе warnings и assumptions не трогаем: это не текст ответа, сверка чисел их не видит.
         return verdict
 
+    def _analyst_skip(state: dict[str, Any]) -> str:
+        """Почему этот результат старого пути аналитику не отдаётся; пусто - отдаётся.
+
+        Только по явным полям состояния, не по тексту.
+        """
+        if state.get("service"):
+            return "service"
+        if not state.get("job_id"):
+            return "no_book"
+        if not str(state.get("analyst_question") or state.get("question") or "").strip():
+            return _NO_QUESTION
+        if state.get("other_book"):
+            return _TWO_BOOKS
+        if {"report_not_ready", "book_unavailable"} & set(state.get("gaps") or []):
+            return "book_unavailable"
+        ask = state.get("ask") or {}
+        if ask:
+            key = _ask_key(ask)
+            if key in HUMAN_ASKS:
+                return _HUMAN_MENU
+            if key not in ANALYST_ASKS:
+                logger.warning("analyst gate unknown ask kind=%s fallback=human", key or "-")
+                return _UNKNOWN_MENU
+            return ""
+        calls = {str(call.get("name") or "") for call in state.get("pending_tools") or []}
+        if calls:
+            if "open_book" in calls:
+                # Сначала книгу открывает старый цикл: аналитик получит вопрос уже по ней.
+                return "open_book"
+            return "book_list" if calls == {"list_books"} else ""
+        # Только показанный список книг. ``open_book`` признаком не служит: его шаг пишет и гейт
+        # книги перед содержательным вопросом; чистое открытие помечено ``service``.
+        used = {str(step.get("name") or step.get("kind")) for step in state.get("steps") or []}
+        listed = "list_books" in used and used <= _BOOK_TOOLS and not state.get("gaps")
+        return "book_list" if listed else ""
+
+    def _or_analyst(state: dict[str, Any], old: str) -> str:
+        """``old`` - куда шёл старый граф. ``model`` без ``nudge_now`` - новый ход после меню."""
+        if analyst is None or state.get("analyst_tried"):
+            return old
+        if old == "model" and not state.get("nudge_now"):
+            return old
+        reason = _analyst_skip(state)
+        if reason:
+            logger.info("analyst node outcome=skipped previous=- ms=0 reason=%s", reason)
+            return old
+        return "analyst"
+
+    def _old_path(node: Any) -> Any:
+        """Старый узел под аналитиком: срок ``OLD_PATH_SECONDS`` и поля его хода."""
+
+        async def run(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+            if analyst is None or state.get("analyst_tried"):
+                return await node(state, config)
+            question = str(state.get("question") or "")
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            left = OLD_PATH_SECONDS
+            deadline = TURN_DEADLINE.get()
+            if deadline is not None:
+                left = max(min(left, deadline - started), 0)
+            cap = asyncio.timeout(left)
+            held = _OLD_CAP.set(cap)
+            try:
+                async with cap:
+                    payload = await node(state, config)
+            except TimeoutError:
+                if not cap.expired():
+                    raise
+                logger.warning(
+                    "analyst node outcome=old_cancelled previous=timeout ms=%d reason=slow",
+                    int((loop.time() - started) * 1000),
+                )
+                payload = {
+                    "messages": [
+                        *_with_question(state),
+                        {"role": "assistant", "content": _OLD_TIMEOUT_TEXT},
+                    ],
+                    "draft": _OLD_TIMEOUT_TEXT,
+                    "gaps": [_OLD_TIMEOUT_GAP],
+                    "turn_messages": [],
+                    "pending_tools": [],
+                    "nudge_now": False,
+                    "ask": {},
+                    "user_question": "",
+                    "old_timed_out": True,
+                }
+            finally:
+                _OLD_CAP.reset(held)
+            payload = {"service": False, "old_timed_out": False, **payload}
+            if not state.get("analyst_question"):
+                payload["analyst_question"] = question
+            memory = state.get("analyst_memory") or {}
+            job_id = str(payload.get("job_id") or state.get("job_id") or "")
+            if memory and memory.get("job_id") != job_id:
+                logger.info("analyst memory dropped reason=other_book")
+                payload["analyst_memory"] = {}
+            return payload
+
+        return run
+
+    def _after_menu(node: Any) -> Any:
+        """Ответ человека на меню - новый запрос: аналитик может работать снова."""
+
+        async def run(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+            key = _ask_key(state.get("ask") or {})
+            made: list[dict[str, Any]] = []
+            held = _CHOSEN.set(made)
+            try:
+                reply = await node(state, config)
+            finally:
+                _CHOSEN.reset(held)
+            if made:
+                # Выбор прежних меню этого же вопроса не теряется; повтор ответа не дублируется.
+                chosen = list(state.get("chosen") or [])
+                chosen += [item for item in made if item not in chosen]
+                reply = {**reply, "chosen": chosen}
+            if analyst is None or "analyst_tried" in reply:
+                # ``new_turn_input`` уже сбросил поля: дальше пойдёт старый узел.
+                return reply
+            declined = any(str(gap).startswith("declined:") for gap in reply.get("gaps") or [])
+            return {
+                **reply,
+                "analyst_tried": False,
+                "old_timed_out": False,
+                "pending_notice": "",
+                "service": key in HUMAN_ASKS or declined,
+            }
+
+        return run
+
+    async def analyst_node(state: dict[str, Any]) -> dict[str, Any]:
+        """Ответ аналитика поверх старого пути. Не смог - состояние старого пути не тронуто."""
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        question = str(state.get("analyst_question") or state.get("question") or "")
+        job_id = str(state.get("job_id") or "")
+        ask = state.get("ask") or {}
+        if state.get("old_timed_out"):
+            kind = "timeout"
+        elif ask:
+            kind = "menu"
+        elif state.get("pending_tools") or state.get("nudge_now"):
+            kind = "loop"
+        elif state.get("outside"):
+            # CLM темы ошибается: «вне темы» при открытой книге перепроверяет аналитик.
+            kind = "outside"
+        else:
+            kind = "gaps" if state.get("gaps") else "answer"
+        draft = ""
+        if kind in ("answer", "gaps", "outside"):
+            draft = "\n\n".join(
+                piece for key in ("draft", "appendix") if (piece := str(state.get(key) or ""))
+            )
+        carried = [] if kind == "menu" else list(state.get("gaps") or [])
+        previous = Previous(
+            draft=draft,
+            outcome=kind,
+            options=tuple(
+                str(item.get("label") or "")
+                for item in [*(ask.get("options") or []), *(ask.get("hidden") or [])]
+                if isinstance(item, dict)
+            ),
+            evidence=tuple(state.get("evidence") or []),
+            calculations=tuple(state.get("calculations") or []),
+            gaps=tuple(carried),
+            chosen=_of_this_book(list(state.get("chosen") or []), job_id),
+        )
+        memory = state.get("analyst_memory") or {}
+        deadline = TURN_DEADLINE.get()
+        if deadline is None:
+            deadline = started + turn_budget(settings)
+        reason, where = _NO_TIME, ""
+        silent = False
+        if deadline > started:
+            cap = asyncio.timeout_at(deadline)
+            try:
+                async with cap:
+                    reply = await analyst(
+                        question=question,
+                        exchanges=_exchanges(list(state.get("messages") or []), question),
+                        memory=dict(memory.get("data") or {})
+                        if memory.get("job_id") == job_id else {},
+                        previous=previous,
+                        job_id=job_id,
+                        book_name=str(state.get("book_name") or ""),
+                        today=date.today(),
+                        deadline=deadline,
+                        progress=note_progress,
+                    )
+                if reply is None:
+                    reason = _NO_REPLY
+                elif not reply.text.strip():
+                    reason = _EMPTY_TEXT
+                else:
+                    answered = _analyst_answer(state, reply, question=question, kind=kind)
+                    logger.info(
+                        "analyst node outcome=replied previous=%s ms=%d reason=-",
+                        kind, int((loop.time() - started) * 1000),
+                    )
+                    return answered
+            except ModelUnavailable as exc:
+                reason, silent = str(exc), True
+            except Exception as exc:  # noqa: BLE001 - любой сбой ответа оставляет старый результат
+                reason = (
+                    "deadline" if isinstance(exc, TimeoutError) and cap.expired()
+                    else type(exc).__name__
+                )
+                if reason != "deadline":
+                    frame = exc.__traceback__
+                    while frame and frame.tb_next:
+                        frame = frame.tb_next
+                    # Без текста исключения и стека: в них бывают подписи и числа книги.
+                    if frame:
+                        where = f" at={frame.tb_frame.f_code.co_name}:{frame.tb_lineno}"
+        logger.warning(
+            "analyst node outcome=fallback previous=%s ms=%d reason=%s%s",
+            kind, int((loop.time() - started) * 1000), reason, where,
+        )
+        if not silent:
+            return {"analyst_tried": True}
+        # Модель недоступна: меню и обрывки старого пути - не ответ. Показываем только его
+        # готовый ответ, и всегда с честной строкой.
+        denied = reason == _LLM_DENIED
+        if kind in ("answer", "outside") and str(state.get("draft") or "").strip():
+            notice = _DENIED_TEXT if denied else _NO_MODEL_TEXT
+            if kind == "answer":
+                notice = f"{notice} {_UNCHECKED_TEXT}"
+            return _unanswered(state, notice)
+        line = Reply(
+            text=_DENIED_TEXT if denied else _NOT_PARSED_TEXT, citations=(),
+            gaps=("model_unavailable",), satisfactory=False, steps=(),
+            memory=dict(memory.get("data") or {}) if memory.get("job_id") == job_id else {},
+        )  # fmt: skip
+        return _analyst_answer(state, line, question=question, kind=kind)
+
+    def _unanswered(state: dict[str, Any], notice: str) -> dict[str, Any]:
+        """Старый ответ с честной строкой: модель не ответила."""
+        old = str(state.get("draft") or "")
+        text = f"{notice}\n\n{old}"
+        # Ход чужого расчёта под строкой о сбое не нужен: ``check`` дописал бы его из заметки.
+        running = str(state.get("pending_running") or "")
+        notes = str(state.get("unmet_note") or "").split("\n")
+        messages = list(state.get("messages") or [])
+        if messages and messages[-1] == {"role": "assistant", "content": old}:
+            messages[-1] = {"role": "assistant", "content": text}
+        else:
+            logger.warning("analyst notice not in history reason=last_message_differs")
+        gaps = list(dict.fromkeys([*(state.get("gaps") or []), "model_unavailable"]))
+        return {
+            "analyst_tried": True,
+            "draft": text,
+            "messages": messages,
+            "unmet_note": "\n".join(line for line in notes if line != running),
+            "gaps": gaps,
+            "satisfactory": False,
+            "steps": [
+                *(state.get("steps") or []),
+                {"kind": "verdict", "satisfactory": False, "gaps": gaps},
+            ],
+        }
+
+    def _analyst_answer(
+        state: dict[str, Any], reply: Reply, *, question: str, kind: str,
+    ) -> dict[str, Any]:
+        """Ответ аналитика как обычный ответ хода. Сверку чисел ``check`` он не проходит:
+        числа доказаны внутри ответа, а старая сверка выкинула бы посчитанные."""
+        text = reply.text.strip()
+        if notice := str(state.get("pending_notice") or ""):
+            text = f"{text}\n\n{notice}"
+        citations = [dict(item) for item in reply.citations]
+        gaps = list(dict.fromkeys(reply.gaps))
+        if not reply.satisfactory and not gaps:
+            gaps = ["answer_incomplete"]
+        satisfactory = satisfactory_of(gaps)
+        messages = list(state.get("messages") or [])
+        old = str(state.get("draft") or "")
+        if old and messages and messages[-1] == {"role": "assistant", "content": old}:
+            messages.pop()
+        if op := state.get("pending_op"):
+            # «Ещё считаю» к ответу аналитика не приписываем; операция остаётся в состоянии.
+            logger.info("analyst pending_op kept shown=false kind=%s", op.get("kind") or "-")
+        if not messages or messages[-1].get("role") != "user":
+            messages.append({"role": "user", "content": question})
+        messages.append({"role": "assistant", "content": text})
+        rows = dict.fromkeys(str(c.get("row_key") or "") for c in citations)
+        answered: dict[str, Any] = {
+            **_history(
+                state, question=question, asked=question, plan=None,
+                steps=[tool_step("read_cells", part=row) for row in rows if row],
+                citations=citations, satisfactory=satisfactory,
+            ),
+            "draft": text,
+            "citations": citations,
+            "gaps": gaps,
+            "satisfactory": satisfactory,
+            "steps": [
+                *(state.get("steps") or []),
+                *(dict(step) for step in reply.steps),
+                {"kind": "verdict", "satisfactory": satisfactory, "gaps": gaps},
+            ],
+            "messages": messages,
+            "analyst_memory": {
+                "job_id": str(state.get("job_id") or ""), "data": dict(reply.memory),
+            },
+            "analyst_tried": True,
+            "analyst_answered": True,
+            "turn_messages": [],
+            "pending_tools": [],
+            "nudge_now": False,
+            "ask": {},
+            "user_question": "",
+            "picked": {},
+            "appendix": "",
+            "unmet_note": "",
+            "assumptions": [],
+            "outside": False,
+            "what_if_open": False,
+        }
+        if state.get("ask"):
+            answered["asked_questions"] = []
+        if kind in ("menu", "loop", "timeout"):
+            # Старый путь не ответил: его «прошлый ход» к этому ответу не относится.
+            answered["prior_turns"] = []
+        return answered
+
     def route_model(state: dict[str, Any]) -> str:
+        return _or_analyst(state, _old_route_model(state))
+
+    def route_analyst(state: dict[str, Any]) -> str:
+        return END if state.get("analyst_answered") else _old_route_model(state)
+
+    def _old_route_model(state: dict[str, Any]) -> str:
         if state.get("ask"):
             return "ask_user"
         if state.get("pending_tools"):
@@ -14877,6 +15299,9 @@ def build_graph(
         return "check"
 
     def route_ask(state: dict[str, Any]) -> str:
+        return _or_analyst(state, _old_route_ask(state))
+
+    def _old_route_ask(state: dict[str, Any]) -> str:
         if state.get("ask"):
             return "ask_user"
         # Текст не был ответом: draft пуст, ход идёт заново через модель.
@@ -14886,8 +15311,12 @@ def build_graph(
         async def run(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
             failed: list[str] = []
             token = _CLM_FAILURES.set(failed)
+            noted: list[str] = []
+            other = _OTHER_BOOK.set(noted)
             try:
                 reply = await node(state, config)
+                if noted:
+                    reply["other_book"] = True
                 # Невыполненная часть вопроса, как и сбой CLM, не стирается причинами пути.
                 prior_faults = [
                     gap for gap in (state.get("gaps") or [])
@@ -14899,32 +15328,92 @@ def build_graph(
                     )
                 return reply
             finally:
+                _OTHER_BOOK.reset(other)
                 _CLM_FAILURES.reset(token)
 
         return run
 
     builder = StateGraph(AgentState)
-    builder.add_node("model", _record_clm_failures(model_node))
+    builder.add_node("model", _record_clm_failures(_old_path(model_node)))
     builder.add_node("tools", tools_node)
     builder.add_node("check", check)
-    builder.add_node("ask_user", _record_clm_failures(ask_user))
+    builder.add_node("ask_user", _after_menu(_record_clm_failures(ask_user)))
     builder.add_edge(START, "model")
     builder.add_conditional_edges(
         "model",
         route_model,
-        {"tools": "tools", "model": "model", "check": "check", "ask_user": "ask_user"},
+        {
+            "tools": "tools", "model": "model", "check": "check", "ask_user": "ask_user",
+            **({"analyst": "analyst"} if analyst is not None else {}),
+        },
     )
     builder.add_conditional_edges(
         "ask_user",
         route_ask,
-        {"ask_user": "ask_user", "model": "model", "check": "check"},
+        {
+            "ask_user": "ask_user", "model": "model", "check": "check",
+            **({"analyst": "analyst"} if analyst is not None else {}),
+        },
     )
+    if analyst is not None:
+        builder.add_node("analyst", analyst_node)
+        builder.add_conditional_edges(
+            "analyst", route_analyst, [END, "tools", "model", "check", "ask_user"],
+        )
     builder.add_edge("tools", "model")
     builder.add_edge("check", END)
     return builder.compile(checkpointer=checkpointer)
 
 
 _CLM_FAILURES: ContextVar[list[str] | None] = ContextVar("clm_failures", default=None)
+# Пометки узла «читал другую книгу» (``AgentState.other_book``).
+_OTHER_BOOK: ContextVar[list[str] | None] = ContextVar("other_book", default=None)
+
+
+# Срок старого узла под аналитиком (``OLD_PATH_SECONDS``).
+_OLD_CAP: ContextVar[asyncio.Timeout | None] = ContextVar("old_cap", default=None)
+
+
+def _lift_old_cap(reason: str) -> None:
+    """Старый путь занят тем, что отменять нельзя или некому подхватить: ждём до конца хода."""
+    cap = _OLD_CAP.get()
+    if cap is not None and not cap.expired():
+        cap.reschedule(TURN_DEADLINE.get())
+        logger.info("old path limit lifted reason=%s", reason)
+
+
+class _KeptFas:
+    """Сервис анализа под сроком старого пути: запись не отменяется на полпути.
+
+    Отмена во время запуска расчёта или записи решения теряет id операции и само решение.
+    """
+
+    _WRITES = frozenset(
+        {"ratios", "submit_decisions", "cancel_operation", "review_expired_decision"}
+    )
+
+    def __init__(self, fas: Any) -> None:
+        self._fas = fas
+
+    def __getattr__(self, name: str) -> Any:
+        found = getattr(self._fas, name)
+        if name not in self._WRITES:
+            return found
+
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            _lift_old_cap("fas_write")
+            return await found(*args, **kwargs)
+
+        return call
+
+
+def _note_other_book(via: str) -> None:
+    logger.info("analyst other book noted via=%s", via)
+    # Аналитик читает одну книгу и такой ход не подхватит: ждём до конца хода, как без него.
+    _lift_old_cap("two_books")
+    noted = _OTHER_BOOK.get()
+    if noted is not None:
+        noted.append(via)
 
 
 class _CutRead(Exception):
@@ -19146,6 +19635,21 @@ _COEFFICIENT_FAMILY = "coefficient_family"
 _COEFFICIENT_VARIANT = "coefficient_variant"
 
 
+# Меню, где решает только человек: отмена операции, строка для сервиса анализа (решение пишется
+# в его журнал) и выбор книги. Остальные известные меню берёт на себя аналитик. Новый вид, которого
+# нет ни там, ни там, идёт человеку (безопасная сторона) с WARNING.
+HUMAN_ASKS = frozenset({PENDING_CANCEL, "concept_pick", f"{CHOICE_ASK}:{_BOOK}"})
+ANALYST_ASKS = frozenset({
+    ROUTE_PICK, WHY_DIRECTION_ASK, ROW_VERIFY_ASK, ROW_PLACE_ASK, "metric_pick", "metric_confirm",
+    *(
+        f"{CHOICE_ASK}:{slot}" for slot in (
+            _INFLUENCE_ROW, _ROW_ASPECT, _PHRASE_ROLE, "reconcile", _COEFFICIENT_FAMILY,
+            _COEFFICIENT_VARIANT,
+        )
+    ),
+})
+# Ход, где показан список книг и кроме этих инструментов ничего не было, - не про содержимое.
+_BOOK_TOOLS = frozenset({"list_books", "open_book"})
 _ROW_ASPECT_MENU = {
     "values": "значения по периодам",
     "value_and_formula": "значения и формулы",
@@ -19280,6 +19784,91 @@ def _with_question(state: dict[str, Any]) -> list[dict[str, Any]]:
     if last.get("role") == "user" and last.get("content") == question:
         return messages
     return [*messages, {"role": "user", "content": question}]
+
+
+def _ask_key(ask: dict[str, Any]) -> str:
+    """Вид меню: ``kind``, у меню ``choice`` - вместе со слотом."""
+    kind = str(ask.get("kind") or "")
+    return f"{kind}:{ask.get('slot') or ''}" if kind == CHOICE_ASK else kind
+
+
+def _exchanges(messages: list[dict[str, Any]], question: str) -> list[dict[str, str]]:
+    """До трёх последних пар «вопрос - ответ» перед вопросом этого хода."""
+    for at in range(len(messages) - 1, -1, -1):
+        if messages[at].get("role") == "user" and messages[at].get("content") == question:
+            messages = messages[:at]
+            break
+    pairs: list[dict[str, str]] = []
+    asked = ""
+    for message in messages:
+        if message.get("role") == "user":
+            asked = str(message.get("content") or "")
+        elif message.get("role") == "assistant" and asked:
+            pairs.append({"user": asked, "assistant": str(message.get("content") or "")})
+            asked = ""
+    return pairs[-3:]
+
+
+# Что человек выбрал, отвечая на меню этого узла (``_after_menu`` заводит, ``_pick_reply`` пишет).
+_CHOSEN: ContextVar[list[dict[str, Any]] | None] = ContextVar("chosen", default=None)
+
+
+def chosen_entry(
+    ask: dict[str, Any], option: dict[str, Any], job_id: str
+) -> dict[str, Any] | None:
+    """Выбранный пункт меню полями для аналитика; отказ («нет, назову сам») выбором не считается.
+
+    ``label`` - подпись пункта; где есть - ``row``, ``sheet``, ``section``, ``row_keys`` (строки
+    книги), ``metric`` (показатель сервиса анализа).
+    """
+    if option.get("kind") == ROW_VERIFY_DECLINE:
+        return None
+    key = _ask_key(ask)
+    place = option.get("place") or {}
+    values = str(option.get("value") or "").split("\n")
+    row_keys: list[str] = []
+    if key in {f"{CHOICE_ASK}:{_INFLUENCE_ROW}", f"{CHOICE_ASK}:{_COEFFICIENT_VARIANT}"}:
+        row_keys = values[:1]
+    elif key == f"{CHOICE_ASK}:{_RECONCILE}":
+        row_keys = values[1:]  # первая строка значения - вид равенства
+    found = {
+        "kind": key,
+        "label": str(option.get("label") or ""),
+        "job_id": job_id,
+        "row": str(
+            option.get("row") or place.get("label")
+            or (ask.get("origin") if key == WHY_DIRECTION_ASK else "") or ""
+        ),
+        "sheet": str(option.get("sheet") or place.get("sheet") or ""),
+        "section": str(option.get("section") or place.get("section") or ""),
+        "row_keys": row_keys,
+        "metric": str(option.get("metric") or ""),
+    }
+    if key == WHY_DIRECTION_ASK:
+        # ``origin`` - ключ строки каталога.
+        found["row_keys"], found["row"] = [found["row"]] if found["row"] else [], ""
+    return {name: value for name, value in found.items() if value}
+
+
+def _note_chosen(ask: dict[str, Any], picked: dict[str, Any], state: dict[str, Any]) -> None:
+    made = _CHOSEN.get()
+    if made is None or picked.get("kind") != "set":
+        return
+    option = picked.get("option")
+    entry = chosen_entry(ask, option, str(state.get("job_id") or "")) if option else None
+    if entry:
+        made.append(entry)
+
+
+def _of_this_book(chosen: list[dict[str, Any]], job_id: str) -> tuple[dict[str, Any], ...]:
+    """Выбор в меню другой книги не переносится; сам выбор книги - переносится."""
+    kept = tuple(
+        item for item in chosen
+        if item.get("job_id") == job_id or item.get("kind") == f"{CHOICE_ASK}:{_BOOK}"
+    )
+    if len(kept) < len(chosen):
+        logger.info("analyst choice dropped reason=other_book count=%d", len(chosen) - len(kept))
+    return kept
 
 
 def _picked(state: dict[str, Any], slot: str) -> str:
