@@ -964,10 +964,29 @@ def _parts(book, end, by_row):
     name = end["sheet"]
     sh = book.model.by_name[name]
     reason = "остаток введён числами, формулы нет"
-    for p in reversed(list(end["cells"])):
-        formula = sh.formula(*end["cells"][p])
-        if not formula:
-            continue
+    # Самая полная формула первой: к концу ряда добавку (капитализацию стройки)
+    # из формулы убирают. Неполной считается та, где убранная строка пуста.
+    written = {p: sh.formula(*at) for p, at in end["cells"].items()}
+    reads = {p: {(t[1], t[2]) for t in signed_refs(f, name) or ()} for p, f in written.items() if f}
+    # То, что читает большинство формул, - обязательный состав: одна испорченная
+    # формула не должна объявить лишними все верные.
+    common = {x for v in reads.values() for x in v}
+    common = {x for x in common if 2 * sum(x in v for v in reads.values()) > len(reads)}
+
+    def stray(p):
+        """Формула читает строку, числа которой в другом периоде в остаток не вошли."""
+        return any(
+            sh._map.get((row, end["cells"][q][1]), (None, None))[1]
+            for q in reads
+            for sheet, row in reads[p] - reads[q]
+            if sheet == name
+        )
+
+    def rank(p):
+        return not common <= reads[p], stray(p), -len(reads[p])
+
+    for p in sorted(reversed(list(reads)), key=rank):
+        formula = written[p]
         reason = "формула остатка не разобрана"
         if not re.fullmatch(r"=?(?:SUM\()?[A-Z0-9$()+: -]+", formula) or "!" in formula:
             continue

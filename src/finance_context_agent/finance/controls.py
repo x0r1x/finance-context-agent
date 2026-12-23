@@ -12,6 +12,7 @@
 - при нехватке данных статус закрывается в сторону "не проверено", а не "ок".
 """
 
+import logging
 import re
 import statistics
 from collections import OrderedDict
@@ -36,6 +37,8 @@ from .common import (
 from .model_groups import detect_groups
 from .roles import ROLE_BY_CODE, _label_of, _lexical_score
 from .sheet_axes import _col_letters
+
+log = logging.getLogger(__name__)
 
 ratios = ContextVar("ratios", default=None)
 calculation = ContextVar("calculation", default=None)
@@ -541,13 +544,22 @@ def _implausible_signs(terms, coefs, flex_idx, scaled, periods):
             )
     return out
 
-def rollforward_check(bop, eop, flows, label):
+def rollforward_check(bop, eop, flows, label, model=None, idx=None):
     """Остаток на конец = остаток на начало + потоки, и остаток на конец периода N
     равен остатку на начало N+1."""
-    results = identity_check(eop, [("остаток на начало", bop, 1.0)] + flows, label)
+    terms = [("остаток на начало", bop, 1.0)] + flows
+    results = identity_check(eop, terms, label)
     bad, detail, evidence, periods, note = results
     if bad is None:
-        return results
+        return results, [], ""
+    extras, added = [], ""
+    # Формула остатка складывает ещё строки (капитализация, курсовая разница):
+    # состав тождества неполон, а не книга ошибается.
+    if bad and (found := _with_extras(model, idx, eop, terms, label, every_period=True)):
+        if len(found[0][0]) < len(bad):
+            (bad, detail, evidence, periods, note), names, extras, totals = found
+            note += f" с учётом строки {names} из формулы остатка"
+            added = _added_to_debt(model, idx, eop, extras, totals)
     # Непрерывность: конец N -> начало N+1.
     full = eop
     (eop, bop), order, _fold = _align(eop, bop)
@@ -563,7 +575,25 @@ def rollforward_check(bop, eop, flows, label):
         )
         bad = list(bad) + [(b, 0, 0) for b in breaks]
 
-    return bad, detail, evidence, periods, note
+    return (bad, detail, evidence, periods, note), extras, added
+
+def _added_to_debt(model, idx, eop, rows, totals):
+    """Фраза о строках сверх обычного состава долга: название, строка и сумма."""
+    names = {(rec.get("sheet"), rec.get("row")): key for key, rec in (idx or {}).items()}
+    units = f" {eop['units']}" if eop.get("units") else ""
+    parts = []
+    for (sheet, row), total in zip(rows, totals, strict=True):
+        name = names.get((sheet, row), f"{sheet}!строка {row}").split("!", 1)[-1]
+        where = "" if sheet == eop.get("sheet") else f"лист «{sheet}», "
+        parts.append(f"«{name}» ({where}стр. {row}; за все периоды {_fmt(total)}{units})")
+    one = len(parts) == 1
+    verb = "увеличивать" if all(total >= 0 for total in totals) else "менять"
+
+    return (
+        f"Долг сходится только вместе со {'строкой' if one else 'строками'} "
+        f"{', '.join(parts)}, {'она' if one else 'они'} не из обычного состава долга: "
+        f"проверьте, что {'она должна' if one else 'они должны'} {verb} долг."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -615,52 +645,126 @@ _CROSS_BLOCK_EXEMPT = frozenset({"I01"})
 _MAX_EXTRA_TERMS = 3
 
 def _formula_extras(model, target, terms):
-    """Строки, которые формула target складывает ПОМИМО слагаемых тождества.
+    """Строки, которые формула target складывает ПОМИМО слагаемых тождества:
+    {(лист, строка): {период: (значение со знаком формулы, адрес, значение)}}.
 
-    Разбираем формулу первой ячейки ряда по цепочке промежуточных итогов того
-    же столбца (как _row_covered_by). Возвращает список номеров строк-добавок
-    или None, если вывод сделать нельзя: формула не дошла до всех слагаемых,
-    ссылается на другой лист/столбец или добавок слишком много."""
-    sheet = target.get("sheet")
-    sh = model.by_name.get(sheet) if model is not None else None
-    if sh is None or any(rec.get("sheet") != sheet or rec.get("row") is None
-                         for _n, rec, _c in terms):
-        return None
-    term_rows = {rec["row"] for _n, rec, _c in terms}
-    start = next(
-        ((r, c) for r, c in (target.get("cells") or {}).values() if sh.formula(r, c)), None
-    )
-    if start is None:
-        return None
-    col = start[1]
-    reached, extras, seen = set(), [], set()
-    frontier = [start[0]]
-    for _ in range(_COVER_DEPTH):
-        nxt = []
-        for r in frontier:
-            if r in seen:
+    Разбирается формула каждого периода: промежуточный итог со слагаемыми внутри
+    раскрывается, добавки берутся только из того же столбца. Пусто, если вывод
+    сделать нельзя: формулы не читают все слагаемые или добавок слишком много."""
+    if model is None or any(rec.get("row") is None for _n, rec, _c in terms):
+        return {}
+    term_rows = {(rec.get("sheet"), rec["row"]) for _n, rec, _c in terms}
+
+    def leaves(sheet, row, col, depth):
+        sh = model.by_name.get(sheet)
+        refs = signed_refs(sh.formula(row, col), sheet) if sh is not None else None
+        if not refs or any(c != col for *_, c in refs):
+            return None
+        found = []
+        for sign, s, r, _c in refs:
+            inner = leaves(s, r, col, depth + 1) if (s, r) not in term_rows and depth < 3 else None
+            # Итог без слагаемых тождества внутри - сам по себе добавка.
+            if inner and any((s2, r2) in term_rows for _s, s2, r2 in inner):
+                found += [(sign * s1, s2, r2) for s1, s2, r2 in inner]
+            else:
+                found.append((sign, s, r))
+        return found
+
+    reached, extras = set(), {}
+    for p, (row, col) in (target.get("cells") or {}).items():
+        found = leaves(target.get("sheet"), row, col, 0) or []
+        used = [(s, r) for _sign, s, r in found if (s, r) in term_rows]
+        if len(used) != len(set(used)):
+            # Слагаемое сложено дважды - это не состав, а двойной счёт.
+            continue
+        reached.update(used)
+        for sign, s, r in found:
+            if (s, r) in term_rows or s not in model.by_name:
+                # Листа нет в книге (внешняя ссылка): добавка неизвестна.
                 continue
-            seen.add(r)
-            f = sh.formula(r, col)
-            for s, r1, c1, r2, c2 in parse_ranges(str(f), sheet, None, model.sheetnames,
-                                                  model.names_for(sheet)):
-                if s != sheet or c1 != col or c2 != col or r2 - r1 > 200:
-                    return None
-                for rr in range(r1, r2 + 1):
-                    if rr in term_rows:
-                        reached.add(rr)
-                    elif sh.formula(rr, col):
-                        if rr not in seen:
-                            nxt.append(rr)
-                    elif rr not in extras:
-                        extras.append(rr)
-        frontier = nxt
-        if not frontier:
-            break
-    if frontier or reached != term_rows or not extras or len(extras) > _MAX_EXTRA_TERMS:
-        return None
+            v = model.by_name[s].val(r, col)
+            if v is None and not model.by_name[s].formula(r, col):
+                # Пустая ячейка без формулы - ноль: строка прочитана.
+                v = 0.0
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                values = extras.setdefault((s, r), {})
+                before = values.get(p, (0.0,))[0]
+                values[p] = (before + sign * v, f"{_col_letters(col)}{r}", v)
+    if reached != term_rows or len(extras) > _MAX_EXTRA_TERMS:
+        log.info(
+            "finance check=- step=formula_extras outcome=skipped reason=%s",
+            "terms_not_read" if reached != term_rows else "too_many_rows",
+        )
+        return {}
 
     return extras
+
+def _blank(sheet, row, col):
+    """Ячейка прочитана и равна нулю или пуста. Непрочитанная нулём не считается:
+    val() называет её недостающей, и аудит дочитывает."""
+    value = sheet.val(row, col)
+    if value is None:
+        return (row, col) in sheet._map and not sheet.formula(row, col)
+    return value == 0
+
+def _with_extras(model, idx, target, terms, label, every_period=False):
+    """Та же сверка с добавками из формул target: (её результат, имена, строки,
+    суммы строк за все периоды). every_period: где формула есть, а строку не
+    читает, строка должна быть нулём или пустой."""
+    extras = _formula_extras(model, target, terms)
+    if extras and every_period:
+        sh = model.by_name[target.get("sheet")]
+        written = {p: col for p, (row, col) in target["cells"].items() if sh.formula(row, col)}
+        # Строка с числами, подцепленная в отдельных периодах, - не состав, а находка.
+        kept = {}
+        for (sheet, row), values in extras.items():
+            silent = [written[p] for p in written if p not in values]
+            # Список, а не генератор: все недостающие ячейки должны попасть в дочитывание.
+            if all([_blank(model.by_name[sheet], row, col) for col in silent]):
+                kept[sheet, row] = values
+        if len(kept) < len(extras):
+            log.info(
+                "finance check=- step=formula_extras outcome=rejected "
+                "reason=nonzero_or_unread_outside_formula rows=%d",
+                len(extras) - len(kept),
+            )
+        extras = kept
+    if not extras:
+        return None
+    names = {(rec.get("sheet"), rec.get("row")): key for key, rec in (idx or {}).items()}
+    extra_terms = []
+    for (sheet, row), values in extras.items():
+        rec = {
+            "sheet": sheet,
+            "row": row,
+            "units": target.get("units"),
+            "time_semantics": "FLOW",
+            # Где формула строку не читает, добавка - ноль, а не пропуск периода.
+            "vals": {
+                p: values.get(p, (0.0, f"{_col_letters(col)}{row}", 0.0))
+                for p, (_row, col) in (target.get("cells") or {}).items()
+            },
+            "cells": {},
+        }
+        name = names.get((sheet, row), f"{sheet}!строка {row}").split("!", 1)[-1]
+        extra_terms.append((name, rec, 1.0))
+    checked = identity_check(target, list(terms) + extra_terms, label)
+    if checked[0] is None:
+        log.info("finance check=- step=formula_extras outcome=skipped reason=not_comparable")
+        return None
+    log.info(
+        "finance check=- step=formula_extras outcome=checked rows=%d unexplained=%d",
+        len(extra_terms),
+        len(checked[0]),
+    )
+    parts = []
+    for name, rec, _c in extra_terms:
+        where = "" if rec["sheet"] == target.get("sheet") else f"лист «{rec['sheet']}», "
+        parts.append(f"«{name}» ({where}стр. {rec['row']})")
+    text = ", ".join(parts)
+    totals = [sum(v[0] for v in values.values()) for values in extras.values()]
+
+    return checked, text, list(extras), totals
 
 def _row_values(sh, row, target):
     """Значения строки row в столбцах периодов target - как ряд для identity_check."""
@@ -740,40 +844,13 @@ def _explain_by_extras(model, idx, target, terms, label):
     всех годах - это субсидии, то есть состав показателя в модели, а не ошибка
     расчёта. Возвращает пояснение или ''. Если с добавками тождество всё равно
     не сходится, пояснения нет - нарушение остаётся нарушением."""
-    extras = _formula_extras(model, target, terms)
-    if not extras:
+    found = _with_extras(model, idx, target, terms, label)
+    if not found or found[0][0] or not found[0][3]:
         return "", []
-    sh = model.by_name[target["sheet"]]
-    names = {(rec.get("sheet"), rec.get("row")): key for key, rec in (idx or {}).items()}
-    extra_terms = []
-    for row in extras:
-        vals = {}
-        for p, (_r, c) in (target.get("cells") or {}).items():
-            v = sh.val(row, c)
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                vals[p] = (float(v), f"{_col_letters(c)}{row}", v)
-        name = names.get((target["sheet"], row), f"{target['sheet']}!строка {row}")
-        extra_terms.append(
-            (
-                name,
-                {
-                    "sheet": target["sheet"],
-                    "row": row,
-                    "units": target.get("units"),
-                    "vals": vals,
-                    "cells": {},
-                },
-                None,
-            )
-        )
-    bad, _detail, _ev, periods, _note = identity_check(target, list(terms) + extra_terms, label)
-    if bad or not periods:
-        return "", []
-
-    text = (f"разница целиком равна строкам, входящим в формулу «{label}»: "
-            + ", ".join(f"«{n.split('!', 1)[-1]}» (стр. {r['row']})" for n, r, _c in extra_terms)
-            + "; проверьте, что так задумано")
-    return text, [(r["sheet"], r["row"]) for _n, r, _c in extra_terms]
+    _checked, names, rows, _totals = found
+    text = (f"разница целиком равна строкам, входящим в формулу «{label}»: {names}"
+            "; проверьте, что так задумано")
+    return text, rows
 
 # Роли одного равенства: первая - итог, остальные - слагаемые.
 EQUALITY = {
@@ -967,7 +1044,7 @@ def _continuity_only(code, title, bop, eop, note):
                    [f"остаток на конец: {_addr(eop, order[0])}",
                     f"остаток на начало: {_addr(bop, order[0])}"], order)
 
-def _rollforward_control(code, title, bop, eop, flows, label):
+def _rollforward_control(code, title, bop, eop, flows, label, model=None, idx=None):
     """Остаток на конец = остаток на начало + потоки. Если хотя бы один поток не
     определён, состав не проверяется: неполное тождество нарушено по построению."""
     if bop is None or eop is None:
@@ -990,12 +1067,25 @@ def _rollforward_control(code, title, bop, eop, flows, label):
         return _continuity_only(code, title, bop, eop,
                                 "состав не проверялся: потоки " + ", ".join(outside)
                                 + f" взяты с другого листа, чем остатки ({eop.get('sheet')})")
-    bad, detail, evidence, periods, note = rollforward_check(bop, eop, list(flows), label)
+    checked, extras, added = rollforward_check(bop, eop, list(flows), label, model, idx)
+    bad, detail, evidence, periods, note = checked
     if bad is None:
         return _result(code, title, _unchecked_status(detail), detail, evidence)
 
-    return _result(code, title, BROKEN if bad else (PARTIAL if IMPLAUSIBLE_SIGN in note else OK),
-                   (detail + " || " + note) if detail else note, evidence, periods)
+    status = BROKEN if bad else (PARTIAL if added or IMPLAUSIBLE_SIGN in note else OK)
+    text = (detail + " || " + note) if detail else note
+    if added and not bad:
+        text = f"{added} {text}"
+    res = _result(code, title, status, text, evidence, periods)
+    if added and not bad:
+        # Дальнейшие шаги не поднимают статус: пропуск опускает его снова, а
+        # explained не даёт назвать это «сходится по построению».
+        res.explained = True
+        res.gaps.append("место строки сверх обычного состава долга подтверждает человек")
+    # Для проверки двойного счёта: добавка не должна сидеть внутри слагаемого.
+    res.extras = extras
+
+    return res
 
 def _movement(prev, p, delta, expected, retained, income, div):
     if (trace := calculation.get()) is None:
@@ -1396,7 +1486,7 @@ def integrity_controls(model, idx, roles, *, only=None):
         out.append(_rollforward_control(
             "I09", "Долг: начало + выборка - погашение = конец", r("DEBT_BOP"), r("DEBT_EOP"),
             [("выборка", r("DEBT_DRAW"), 1.0), ("погашение", r("DEBT_REPAY"), None)],
-            "долг на конец"))
+            "долг на конец", model=model, idx=idx))
 
     if only is None or only == "I10":
         out.append(
