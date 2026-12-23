@@ -840,3 +840,12 @@ def test_a_constant_under_another_label_goes_to_the_review():
     for text, doubted in (("Маржа равна 12%.", 1), ("Ставка дисконтирования равна 12%.", 0)):
         doubts = []
         assert not facts.support(text, doubts=doubts)[0] and len(doubts) == doubted, text
+
+
+@pytest.mark.parametrize("need", ["conclusion", "agenda"])
+def test_a_list_of_sheets_does_not_prove_a_conclusion(need):
+    sheets = SimpleNamespace(tool="book_overview", args={}, payload={"sheets": ["Свод"]})
+    read = SimpleNamespace(tool="read_rows", args={}, payload={"rows": [{"ref": "Свод!2"}]})
+    assert proof.fitting(need, {"t1": sheets}) == []
+    assert proof.fitting(need, {"t1": sheets, "t2": read}) == ["t2"]
+    assert proof.fitting("value", {"t1": sheets}) == ["t1"]  # «какие листы есть»

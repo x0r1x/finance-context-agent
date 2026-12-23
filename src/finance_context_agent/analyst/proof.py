@@ -105,7 +105,8 @@ def _fits(need: str, record: Any) -> bool:
         return tool == "rank_rows"
     if need == "not_in_book":
         return tool in ("find_rows", "book_overview", "rank_rows", "read_rows")
-    return need in ("conclusion", "agenda")
+    # Перечень листов о содержимом ничего не говорит: вывод стоит на прочитанных данных.
+    return need in ("conclusion", "agenda") and tool != "book_overview"
 
 
 def fitting(need: str, records: Mapping[str, Any], code: str = "") -> list[str]:
