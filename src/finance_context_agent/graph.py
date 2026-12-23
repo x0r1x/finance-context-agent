@@ -472,6 +472,8 @@ _NO_QUESTION, _TWO_BOOKS = "no_question", "two_books"
 _HUMAN_MENU, _UNKNOWN_MENU = "human_menu", "unknown_menu"
 _NO_TIME, _NO_REPLY, _EMPTY_TEXT = "no_time", "no_reply", "empty_text"
 _LLM_DENIED, _PENDING_RESULT = "llm_denied", "pending_result"
+# Виды служебного ответа (``service_kind``).
+_SOCIAL, _BOOK_OPENED = "social", "book_opened"
 _OLD_TIMEOUT_TEXT = "Не успел разобрать вопрос за отведённое время. Повторите его или спросите уже."
 NO_BOOKS = "У вас пока нет книг. Прикрепите файл Excel к сообщению."
 _OFFER = re.compile(r"\s*чем могу помочь[.!?…]*", re.IGNORECASE)
@@ -776,7 +778,7 @@ def build_graph(
         return state, {**_spoken(
             messages, f"Открыта книга «{name}». Что в ней посмотреть?", steps=state["steps"],
             job_id=state["job_id"], book_name=name,
-        ), "service": True}
+        ), "service": True, "service_kind": _BOOK_OPENED}
 
     def _books_ask(
         state: dict[str, Any], messages: list[dict[str, Any]], books: list[dict[str, Any]],
@@ -12965,6 +12967,8 @@ def build_graph(
     def _attach_pending_line(
         payload: dict[str, Any], decision: Any, op: dict[str, Any],
     ) -> dict[str, Any]:
+        # Вид служебного ответа нужен только здесь, в состояние он не идёт.
+        service_kind = str(payload.pop("service_kind", ""))
         if decision is None or decision.stop or not decision.line:
             return payload
         if decision.log_verb == "expired" and decision.clear:
@@ -12976,9 +12980,9 @@ def build_graph(
             logger.info("pending note skipped reason=%s", _SHARED_LOAD_OTHER_METRIC)
             return payload
         if analyst is not None and not decision.clear:
-            if payload.get("outside"):
-                # На приветствие и чужой вопрос ход расчёта не нужен.
-                logger.info("pending note skipped reason=outside")
+            if skip := service_kind or ("outside" if payload.get("outside") else ""):
+                # Приветствие, открытие книги и чужой вопрос: ход расчёта к ним не относится.
+                logger.info("pending note skipped reason=%s", skip)
                 return payload
             # Ответ аналитика собирается заново и эту строку не берёт; под строкой о сбое
             # модели её убирает ``_unanswered``.
@@ -14322,7 +14326,7 @@ def build_graph(
                     return {**_spoken(
                         messages, SCOPE_SOCIAL_REPLY, steps=list(state.get("steps") or []),
                         job_id=job_id, book_name=book_name,
-                    ), "service": True}
+                    ), "service": True, "service_kind": _SOCIAL}
                 if not job_id and state.get("_own_books") and not (
                     is_greeting(question) or first_xlsx(question)
                 ):

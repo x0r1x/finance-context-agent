@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from typing import Any
 
 import pytest
@@ -15,6 +16,7 @@ from finance_context_agent import graph as graph_module
 from finance_context_agent.analyst.reply import ModelUnavailable, Reply
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
+from finance_context_agent.pending_op import make_op
 from finance_context_agent.scope import SCOPE_REPLY
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import new_turn_input, run_config
@@ -520,6 +522,92 @@ async def test_another_operation_status_is_not_said_to_an_off_topic_question() -
     )
     snap = await graph.aget_state(run_config("t"))
     assert SCOPE_REPLY in snap.values["draft"] and "ещё считаю" not in snap.values["draft"]
+
+
+async def _after_an_unfinished_calculation(question: str, scope: str) -> tuple[Any, Any]:
+    """Ход 1 через настоящий граф оставляет расчёт незаконченным, ход 2 - ``question``."""
+    fas = metric_fas(_analysis([_ratio("2015", 1.5)]))
+    fas.hold_op = True
+    parser = FakeParser()
+    parser.jobs = [{"job_id": JOB, "source_filename": "model.xlsx"},
+                   {"job_id": "job-2", "source_filename": "plan.xlsx"}]  # fmt: skip
+    ranker = metric_ranker()
+    graph = build_graph(
+        parser, ScriptedModel(), InMemorySaver(), Settings(_env_file=None),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB, "job-2"]}),
+        ranker=ranker, fas=fas, analyst=Scripted(reply(), None, None),
+    )
+    first = await ask(graph, QUESTION)
+    assert first.values["pending_op"]["op_id"] == "op-1"
+    if scope == "open":  # голое имя книги открывает гейт книги без запроса к CLM
+        return await ask(graph, question), fas
+    ranker.push(scope, {scope: 0.95, "books": 0.01})
+    return await ask(graph, question), fas
+
+
+@pytest.mark.parametrize(
+    ("question", "scope", "kind"),
+    [("привет", "social", "social"), ("спасибо", "social", "social"),
+     ("какая погода в Москве?", "other", "outside"),
+     ("plan.xlsx", "open", "book_opened")],
+)  # fmt: skip
+async def test_a_service_reply_does_not_carry_the_calculation_status(
+    question, scope, kind, caplog
+) -> None:
+    caplog.set_level(logging.INFO)
+    snap, _ = await _after_an_unfinished_calculation(question, scope)
+    said = snap.values["draft"]
+    assert "ещё считаю" not in said and "ещё считаю" not in str(snap.values.get("unmet_note"))
+    assert snap.values["messages"][-1]["content"] == said
+    assert snap.values["pending_op"]["op_id"] == "op-1"
+    assert f"pending note skipped reason={kind}" in caplog.text
+
+
+async def test_a_finished_operation_is_said_even_under_a_greeting() -> None:
+    fas = metric_fas(_analysis([_ratio("2015", 1.5)]))
+    fas.hold_op = True
+    ranker = metric_ranker()
+    graph = build_graph(
+        FakeParser(), ScriptedModel(), InMemorySaver(), Settings(_env_file=None),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
+        ranker=ranker, fas=fas, analyst=Scripted(reply()),
+    )
+    await ask(graph, QUESTION)
+    fas.op_status = "failed"
+    ranker.push("social", {"social": 0.95, "books": 0.01})
+    snap = await ask(graph, "привет")
+    assert snap.values["draft"].startswith("Здравствуйте")
+    assert not snap.values.get("pending_op")
+    assert "не удал" in snap.values["draft"].split("\n\n", 1)[1].lower()
+
+
+@pytest.mark.parametrize(
+    ("question", "said"),
+    [("ну что там, посчитал?", "ещё считаю"), ("отмени расчёт", "pending_cancel")],
+)
+async def test_a_question_about_the_calculation_keeps_its_line(question, said) -> None:
+    fas = metric_fas(_analysis([_ratio("2015", 1.5)]))
+    fas.hold_op = True
+    ranker = FakeRanker().push("books", {"books": 0.95, "other": 0.01}).push_route(
+        "pending", kind_probabilities={"pending": 0.9, "other": 0.05, "metric": 0.05},
+        metric="dscr", loop=False,
+    )  # fmt: skip
+    graph = build_graph(
+        FakeParser(), ScriptedModel(), InMemorySaver(),
+        Settings(_env_file=None, router_enabled=True),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
+        ranker=ranker, fas=fas, analyst=Scripted(None),
+    )
+    stored = make_op(
+        "analysis", job_id=JOB, op_id="op-1", started_at=time.time(), for_question=QUESTION
+    )
+    await graph.aupdate_state(
+        run_config("t"), {"pending_op": stored, "job_id": JOB, "book_name": "book"},
+        as_node="check",
+    )  # fmt: skip
+    snap = await ask(graph, question)
+    shown = str(snap.values.get("draft")) + str(snap.values.get("ask"))
+    assert said in shown and snap.values["pending_op"]["op_id"] == "op-1"
 
 
 NO_MODEL = "Модель не ответила"
