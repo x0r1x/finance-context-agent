@@ -78,10 +78,13 @@ from finance_context_agent.citations import (
 )
 from finance_context_agent.clients.fas import (
     FINDINGS_PAGE_SIZE,
+    PATIENCE,
+    SEND_GUARD,
     FasClient,
     FasError,
     FasOperationHeld,
     FasPending,
+    Patience,
 )
 from finance_context_agent.clients.llm import ModelError
 from finance_context_agent.clients.parser import TRACE_DIRECTIONS, ParserClient, ParserError
@@ -177,6 +180,7 @@ from finance_context_agent.path_result import (
     tool_step,
 )
 from finance_context_agent.pending_op import (
+    BOOK_READY,
     PENDING_CANCEL,
     PENDING_KIND,
     PENDING_TEXT,
@@ -190,6 +194,7 @@ from finance_context_agent.pending_op import (
     merge_pending,
     note_progress,
     same_running_analysis,
+    sole_build,
     still_working_text,
 )
 from finance_context_agent.period_ask import (
@@ -462,16 +467,28 @@ _BARE_CALL = re.compile(
 )
 # Старый путь может ждать сервис анализа минутами: дольше этого ход отдаётся аналитику.
 OLD_PATH_SECONDS = 40.0
+# Сколько старый путь под аналитиком пережидает «книга занята» на запуске расчёта.
+FAS_BUSY_SECONDS = 3.0
+# Сколько он ждёт принятую операцию; дальше отвечает аналитик, операция остаётся в ``pending_op``.
+FAS_OP_SECONDS = 10.0
+# Столько остаётся на оформление ответа после законченного расчёта, если срок уже вышел.
+_AFTER_WRITE_SECONDS = 5.0
 _OLD_TIMEOUT_GAP = "timeout:old_path"
 _NO_MODEL_TEXT = "Модель не ответила, показываю только то, что нашёл сам; повторите вопрос."
 _NOT_PARSED_TEXT = "Модель не ответила, вопрос не разобран, повторите позже."
+_FALLBACK_FAILED_TEXT = (
+    "Не получилось разобрать вопрос и запасным путём: один из сервисов не ответил. Повторите позже."
+)
 _DENIED_TEXT = "Модель недоступна: обратитесь к администратору."
 _UNCHECKED_TEXT = "Ниже строки книги без разбора и проверки."
 # Причины для лога, не gap: вне функций, чтобы реестр gap (coverage) их за gap не принимал.
 _NO_QUESTION, _TWO_BOOKS = "no_question", "two_books"
+_NOT_READY = "book_not_ready"
 _HUMAN_MENU, _UNKNOWN_MENU = "human_menu", "unknown_menu"
 _NO_TIME, _NO_REPLY, _EMPTY_TEXT = "no_time", "no_reply", "empty_text"
 _LLM_DENIED, _PENDING_RESULT = "llm_denied", "pending_result"
+# Значения ``AgentState.direct``.
+_DIRECT_PENDING, _DIRECT_MENU, _DIRECT_FALLBACK = "pending", "menu_reply", "fallback"
 # Виды служебного ответа (``service_kind``).
 _SOCIAL, _BOOK_OPENED = "social", "book_opened"
 _OLD_TIMEOUT_TEXT = "Не успел разобрать вопрос за отведённое время. Повторите его или спросите уже."
@@ -584,11 +601,19 @@ class AgentState(TypedDict, total=False):
     # операции, ответ на меню, где решает человек): аналитик его не переписывает.
     service: bool
     old_timed_out: bool
+    # Сколько секунд старый путь уже занял в этом ходе: срок ``OLD_PATH_SECONDS`` общий.
+    old_spent: float
     # Разовое сообщение о закончившейся операции: ответ аналитика его не теряет.
     pending_notice: str
     pending_running: str
     # Старый путь в этом ходе читал или пытался читать другую книгу: аналитик видит только одну.
     other_book: bool
+    # Прямой режим (``ANALYST_DIRECT``), один ход: "" - не решено, ``pending`` - вопрос идёт
+    # аналитику без старого ответа, ``menu_reply`` - ответ на меню, ``fallback`` - старый путь
+    # после несостоявшегося аналитика.
+    direct: str
+    # ``fallback``: причина молчания модели (``llm_*``), ответ старого пути её называет.
+    direct_notice: str
     # ``{"job_id", "data"}``: память ответа аналитика, только для той же книги.
     analyst_memory: dict[str, Any]
 
@@ -606,8 +631,6 @@ def build_graph(
 ) -> Any:
     settings = settings or Settings()
     margins = Margins.from_settings(settings)
-    if analyst is not None and fas is not None:
-        fas = _KeptFas(fas)
     # Выбор CLM опорной точки по (фраза, точки книги): общая фраза частей — один запрос.
     anchor_cache: OrderedDict[tuple[str, str, tuple[str, ...]], AnchorChoice] = OrderedDict()
 
@@ -1285,11 +1308,17 @@ def build_graph(
                         pending_metric=metric,
                     ),
                 )
-            analysis = (
-                prefetched
-                if prefetched is not None
-                else await fas.ratios(owner, job_id, [metric], key=ratio_key)
-            )
+            # Пересчёт после решения человека «занят» пережидает, как без аналитика.
+            patient = PATIENCE.set(None) if after_decision else None
+            try:
+                analysis = (
+                    prefetched
+                    if prefetched is not None
+                    else await fas.ratios(owner, job_id, [metric], key=ratio_key)
+                )
+            finally:
+                if patient is not None:
+                    PATIENCE.reset(patient)
         except FasOperationHeld as exc:
             if after_decision:
                 raise
@@ -13001,6 +13030,57 @@ def build_graph(
         note_progress(decision.line)
         return payload
 
+    async def _direct_skip(state: dict[str, Any], owner: str, op: dict[str, Any]) -> str:
+        """Почему ход не идёт аналитику напрямую; пусто - идёт (дальше только проверка темы)."""
+        if state.get("direct"):
+            return str(state["direct"])
+        job_id = str(state.get("job_id") or "")
+        question = str(state.get("question") or "")
+        if not job_id:
+            return "no_book"
+        if not question.strip():
+            return _NO_QUESTION
+        if op:
+            # Вопрос о статусе или отмене расчёта узнаёт только роутер старого пути.
+            return "pending_op"
+        books = state.get("_own_books")
+        if books is None or state.get("_own_books_failed"):
+            books, _ = await _read_ready_books(owner)
+        if books is None:
+            logger.warning("analyst direct book check skipped reason=books_unread")
+        elif all(str(book.get("job_id") or "") != job_id for book in books):
+            # Список несёт только succeeded: degraded и needs_input спрашиваем по самой задаче.
+            try:
+                status = str((await parser.get_job(job_id)).get("status") or "")
+            except (ParserError, *_BOOK_READ_ERRORS) as exc:
+                logger.warning(
+                    "analyst direct book check skipped reason=status_unread error=%s",
+                    type(exc).__name__,
+                )
+            else:
+                if status not in BOOK_READY:
+                    return _NOT_READY
+        names = {
+            str(book.get("job_id") or ""): str(book.get("source_filename") or "")
+            for book in books or []
+        }
+        open_name = str(state.get("book_name") or names.get(job_id) or "")
+        known = [name for name in names.values() if name]
+        _, in_question, unknown = slot_values(question, known, [], [])
+        others = [
+            name for name in [*named_books(question, known)[0], *xlsx_names(question)]
+            if not is_open_name(name, open_name)
+        ]
+        if others or other_books([*in_question, *unknown], open_name):
+            return _TWO_BOOKS
+        # Слова списка книг есть и в вопросе о данных («покажи DSCR из книги»): решает CLM.
+        if is_book_list(question) and (
+            ranker is None
+            or await _closed_choice(_BOOK_LIST, question, _BOOK_LIST_MENU) != "data"
+        ):
+            return "book_list"
+        return ""
+
     async def model_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
         _AXES_MEMO.set({})  # память осей живёт один узел хода
         state = await _ensure_pending_view(state, config)
@@ -13088,17 +13168,36 @@ def build_graph(
         limit_changed = False
         _LAST_LIMIT.set(None)
         _COVER_KEPT.set(False)
+        direct = False
         if not state.get("turn_messages") and not state.get("nudged"):
+            # Книга этого чата достроилась, а своей у него ещё нет: вопрос про неё. Названную
+            # человеком другую книгу откроет затвор ниже.
+            view = dict(state.get("pending_view") or {})
+            if not state.get("job_id") and sole_build(op, view) == "ready":
+                name = str(op.get("book_name") or "") or "книга"
+                state = {**state, "job_id": str(op["job_id"]), "book_name": name}
+                opened_book = {
+                    "job_id": state["job_id"], "book_name": name,
+                    "pending_op": advance_pending(op),
+                }  # fmt: skip
+                log_pending("closed", op, status="succeeded")
+                pending_line, op = None, {}
             before = str(state.get("job_id") or "")
             state, early = await _book_gate(state, _owner(config))
             if early is not None:
-                return _attach_pending_line(early, pending_line, op)
+                return _attach_pending_line({**opened_book, **early}, pending_line, op)
             if str(state.get("job_id") or "") != before:
-                opened_book = {key: state[key] for key in ("job_id", "book_name", "steps")}
-            asked_before = state.get("question")
-            state = await _limit_gate(state)
-            limit_changed = state.get("question") != asked_before
-        if state.get("operator_labels") is None and not state.get("turn_messages"):
+                opened_book.update({k: state[k] for k in ("job_id", "book_name", "steps")})
+            if settings.analyst_direct and analyst is not None:
+                skip = await _direct_skip(state, _owner(config), op)
+                direct = not skip
+                if skip:
+                    logger.info("analyst direct outcome=skipped reason=%s", skip)
+            if not direct:
+                asked_before = state.get("question")
+                state = await _limit_gate(state)
+                limit_changed = state.get("question") != asked_before
+        if state.get("operator_labels") is None and not state.get("turn_messages") and not direct:
             found_labels, found_metrics = await _turn_labels(state, _owner(config))
             state = {
                 **state,
@@ -13107,11 +13206,14 @@ def build_graph(
             }
         carried_labels = state.get("operator_labels")
         carried_metrics = list(state.get("operator_metrics") or [])
-        state, early = _what_if_gate(state)
+        # Прямой ход минует и эти ворота: они отвечают за показатель, а не за тему и книгу.
+        early = None
+        if not direct:
+            state, early = _what_if_gate(state)
         planned = _turn_plan(state)
-        if early is None:
+        if early is None and not direct:
             early = _subject_gate(state)
-        if early is None:
+        if early is None and not direct:
             early = _ranking_gate(state)
         if early is not None:
             early.setdefault("what_if_open", False)
@@ -13124,9 +13226,29 @@ def build_graph(
         answered: list[str] = []
         # Один план на ход: вторые части и вид операции роутера пишутся в него, а не в списки.
         turn_plan = planned if planned is not None else TurnPlan()
-        payload = await _model_step(state, config, assumed, llm_gap, answered, turn_plan)
+        payload = await _model_step(
+            state, config, assumed, llm_gap, answered, turn_plan, direct=direct,
+        )  # fmt: skip
+        # Старый путь не отвечал: прошлые ходы и требования плана не трогаем.
+        handed = payload.get("direct") == _DIRECT_PENDING
+        if direct and not handed:
+            logger.info(
+                "analyst direct outcome=old_answer reason=%s",
+                payload.get("service_kind") or ("outside" if payload.get("outside") else "topic"),
+            )
         # Цикл модели книгу в ответе не называет: открытая до него не теряется.
         payload = {**opened_book, **payload}
+        view = dict(state.get("pending_view") or {})
+        if "choice:book" in (payload.get("gaps") or []) and sole_build(op, view) == "running":
+            # Файл этого чата ещё строится: говорим о нём, а не предлагаем другие книги.
+            name = str(op.get("book_name") or "") or "книга"
+            logger.info("book menu replaced reason=pending_build job=%s", op.get("job_id"))
+            stage = str(view.get("stage") or view.get("status") or "queued")
+            line = still_working_text(stage, float(op.get("started_at") or 0), kind="book_build")
+            return _pending_spoken(
+                state, _pending_messages(state, str(state.get("question") or "")),
+                f"{line} Книга {name}.", clear=False, gaps=["book_building"],
+            )  # fmt: skip
         if limit := _LAST_LIMIT.get():
             payload["last_limit"] = {
                 **dict(zip(("subject", "op", "threshold", "cover"), limit, strict=True)),
@@ -13146,7 +13268,7 @@ def build_graph(
         payload["operator_metrics"] = carried_metrics
         # План хода: вторые части, которые роутер назвал в этом входе, уже дописаны в него.
         payload["plan"] = turn_plan.to_state() if planned is not None else None
-        if not payload.get("ask"):
+        if not payload.get("ask") and not handed:
             ensure_part_requirements(turn_plan, payload)
         if was_open:
             payload["what_if_open"] = False
@@ -13156,7 +13278,10 @@ def build_graph(
             payload["what_if"] = True
             payload["what_if_clauses"] = [str(i) for i in state.get("what_if_clauses") or []]
         row_label = str(payload.pop("row_label", "") or "")
-        if not state.get("turn_messages") and not state.get("nudged") and not payload.get("ask"):
+        if (
+            not state.get("turn_messages") and not state.get("nudged") and not payload.get("ask")
+            and not handed
+        ):
             # Первый вызов хода закончил выбор пути (или не выбрал его): пауза хода не кончает,
             # её ответ запишет ``ask_user``. Ход без пути роутера очищает список.
             entry = _prior_turn(
@@ -14119,6 +14244,8 @@ def build_graph(
         llm_gap: list[Unmet],
         answered: list[str],
         plan: TurnPlan,
+        *,
+        direct: bool = False,
     ) -> dict[str, Any]:
         owner = _owner(config)
         messages = list(state.get("messages") or [])
@@ -14136,7 +14263,7 @@ def build_graph(
         # CLM. Цикл LLM не может заменить её неподтверждённой формулой.
         # shortcut: сохраняет прежний контракт строгой формулы без роутера.
         requested = followup_calculation(question) if job_id and not turn else None
-        if requested and not state.get("nudged") and not state.get("what_if"):
+        if requested and not direct and not state.get("nudged") and not state.get("what_if"):
             kind, wants_formula = requested
             ctx = base_context(state.get("prior_context"), job_id, settings.prior_turns)
             keys = {str(v.get("period_id") or "") for v in (ctx or {}).get("values") or []} - {""}
@@ -14173,6 +14300,7 @@ def build_graph(
             return result
         if (
             settings.prior_turns
+            and not direct
             and not turn
             and not state.get("nudged")
             and not state.get("what_if")
@@ -14244,7 +14372,7 @@ def build_graph(
                 if operation:
                     plan.route_operation = plan.route_operation or operation
                 state = {**state, "route": {**forced, "operation": operation}}
-            if not forced_kind and job_id:
+            if not forced_kind and job_id and not direct:
                 identity = await _identity_turn(
                     state, messages, question=question, job_id=job_id, book_name=book_name,
                 )
@@ -14302,7 +14430,7 @@ def build_graph(
                 elif routed is not None:
                     return _unmet_answer(routed, messages, rules_gap)
             else:
-                if not router_on and job_id and wants_influence(question, ""):
+                if not router_on and job_id and not direct and wants_influence(question, ""):
                     done, catalog = await _rules_prelude(
                         state, messages, question=question, job_id=job_id, book_name=book_name,
                         owner=owner,
@@ -14371,7 +14499,7 @@ def build_graph(
                             job_id=job_id, book_name=book_name,
                             gaps=["clm_unavailable:scope_review"],
                         )
-                    if scope_choice is ScopeChoice.UNDECIDED:
+                    if scope_choice is ScopeChoice.UNDECIDED and not direct:
                         # «Хватает ли прибыли на проценты?» не называет строк книги. Решает
                         # обычный поиск показателя и строки: у него своя проверка. Не нашёл
                         # уверенно - уточняем, меню и цикл модели здесь не нужны.
@@ -14413,6 +14541,18 @@ def build_graph(
                         "nudge_now": False,
                         "outside": True,
                         "plan_required": required,
+                    }
+                if direct:
+                    logger.info(
+                        "analyst direct outcome=taken reason=topic_%s", scope_choice.value,
+                    )
+                    return {
+                        "messages": messages,
+                        "turn_messages": [],
+                        "pending_tools": [],
+                        "draft": "",
+                        "nudge_now": False,
+                        "direct": _DIRECT_PENDING,
                     }
                 if job_id:
                     # Координаты относятся к исходнику: не сворачиваем пробелы и регистр.
@@ -15009,48 +15149,50 @@ def build_graph(
             return old
         return "analyst"
 
+    def _old_failed(state: dict[str, Any], exc: Exception) -> dict[str, Any]:
+        """Сбой запасного пути: ход закрывается строкой, а не ошибкой."""
+        status = getattr(exc, "status", None)
+        logger.warning(
+            "analyst direct outcome=old_failed reason=%s status=%s",
+            type(exc).__name__, status or "-",
+        )
+        silent = isinstance(exc, ModelError)
+        if not silent and not state.get("direct_notice"):
+            return _old_line(state, _FALLBACK_FAILED_TEXT, "fallback_failed")
+        denied = state.get("direct_notice") == _LLM_DENIED or (
+            silent and status in (401, 402, 403)
+        )
+        return _model_line(state, denied)
+
     def _old_path(node: Any) -> Any:
         """Старый узел под аналитиком: срок ``OLD_PATH_SECONDS`` и поля его хода."""
 
         async def run(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
-            if analyst is None or state.get("analyst_tried"):
+            fallback = state.get("direct") == _DIRECT_FALLBACK
+            if analyst is None or (state.get("analyst_tried") and not fallback):
                 return await node(state, config)
             question = str(state.get("question") or "")
             loop = asyncio.get_running_loop()
             started = loop.time()
-            left = OLD_PATH_SECONDS
-            deadline = TURN_DEADLINE.get()
-            if deadline is not None:
-                left = max(min(left, deadline - started), 0)
-            cap = asyncio.timeout(left)
-            held = _OLD_CAP.set(cap)
+            # Срок общий на все проходы узла за ход: после открытия книги он не начинается заново.
+            spent = float(state.get("old_spent") or 0)
             try:
-                async with cap:
-                    payload = await node(state, config)
-            except TimeoutError:
-                if not cap.expired():
+                payload = await _limited(
+                    node, state, config, max(OLD_PATH_SECONDS - spent, 0),
+                    lambda: _with_question(state),
+                )  # fmt: skip
+            except Exception as exc:  # noqa: BLE001 - запасной путь не роняет ход
+                if not fallback:
                     raise
-                logger.warning(
-                    "analyst node outcome=old_cancelled previous=timeout ms=%d reason=slow",
-                    int((loop.time() - started) * 1000),
-                )
-                payload = {
-                    "messages": [
-                        *_with_question(state),
-                        {"role": "assistant", "content": _OLD_TIMEOUT_TEXT},
-                    ],
-                    "draft": _OLD_TIMEOUT_TEXT,
-                    "gaps": [_OLD_TIMEOUT_GAP],
-                    "turn_messages": [],
-                    "pending_tools": [],
-                    "nudge_now": False,
-                    "ask": {},
-                    "user_question": "",
-                    "old_timed_out": True,
-                }
-            finally:
-                _OLD_CAP.reset(held)
+                return _old_failed(state, exc)
+            if fallback and state.get("direct_notice"):
+                # Модель молчит: меню аналитика и обрывок по сроку - не ответ.
+                ask = payload.get("ask") or {}
+                if payload.get("old_timed_out") or (ask and _ask_key(ask) in ANALYST_ASKS):
+                    logger.info("analyst direct outcome=old_dropped reason=model_unavailable")
+                    return {**payload, **_model_line(state, state["direct_notice"] == _LLM_DENIED)}
             payload = {"service": False, "old_timed_out": False, **payload}
+            payload["old_spent"] = spent + (loop.time() - started)
             if not state.get("analyst_question"):
                 payload["analyst_question"] = question
             memory = state.get("analyst_memory") or {}
@@ -15059,6 +15201,53 @@ def build_graph(
                 logger.info("analyst memory dropped reason=other_book")
                 payload["analyst_memory"] = {}
             return payload
+
+        return run
+
+    async def limited_tools(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+        """Инструменты старого цикла (список и открытие книг) - под тем же сроком, что ``model``."""
+        if analyst is None or (
+            state.get("analyst_tried") and state.get("direct") != _DIRECT_FALLBACK
+        ):
+            return await tools_node(state, config)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        spent = float(state.get("old_spent") or 0)
+        try:
+            payload = await _limited(
+                tools_node, state, config, max(OLD_PATH_SECONDS - spent, 0),
+                lambda: _with_question(state),
+            )  # fmt: skip
+        except Exception as exc:  # noqa: BLE001 - запасной путь не роняет ход
+            if state.get("direct") != _DIRECT_FALLBACK:
+                raise
+            return _old_failed(state, exc)
+        return {**payload, "old_spent": spent + (loop.time() - started)}
+
+    def route_tools(state: dict[str, Any]) -> str:
+        if analyst is not None and state.get("old_timed_out"):
+            return _or_analyst(state, "check")
+        closed = {"fallback_failed", "model_unavailable"} & set(state.get("gaps") or [])
+        if state.get("direct") == _DIRECT_FALLBACK and closed:
+            return "check"  # инструменты запасного пути упали: ход уже закрыт строкой
+        return "model"
+
+    def _menu_path(node: Any) -> Any:
+        """Ответ на меню, за которым придёт аналитик, - тот же старый путь с тем же сроком.
+
+        Меню за человеком (запись решения, отмена расчёта) ждут сколько нужно.
+        """
+
+        async def run(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+            key = _ask_key(state.get("ask") or {})
+            if analyst is None or key not in ANALYST_ASKS:
+                return await node(state, config)
+
+            def history() -> list[dict[str, Any]]:
+                asked = str(state.get("user_question") or "")
+                return [*(state.get("messages") or []), {"role": "assistant", "content": asked}]
+
+            return await _limited(node, state, config, OLD_PATH_SECONDS, history)
 
         return run
 
@@ -15086,8 +15275,14 @@ def build_graph(
                 **reply,
                 "analyst_tried": False,
                 "old_timed_out": False,
+                "old_spent": 0.0,
                 "pending_notice": "",
                 "service": key in HUMAN_ASKS or declined,
+                # Выбор книги продолжает вопрос как обычно, остальные меню доводит старый путь.
+                **({
+                    "direct": "" if key == f"{CHOICE_ASK}:{_BOOK}" else _DIRECT_MENU,
+                    "direct_notice": "",
+                } if settings.analyst_direct else {}),
             }
 
         return run
@@ -15099,7 +15294,9 @@ def build_graph(
         question = str(state.get("analyst_question") or state.get("question") or "")
         job_id = str(state.get("job_id") or "")
         ask = state.get("ask") or {}
-        if state.get("old_timed_out"):
+        if state.get("direct") == _DIRECT_PENDING:
+            kind = "direct"
+        elif state.get("old_timed_out"):
             kind = "timeout"
         elif ask:
             kind = "menu"
@@ -15180,7 +15377,23 @@ def build_graph(
             "analyst node outcome=fallback previous=%s ms=%d reason=%s%s",
             kind, int((loop.time() - started) * 1000), reason, where,
         )
-        if not silent:
+        if kind == "direct":
+            # Старого ответа нет: запасной путь запускается сейчас, если на него есть время.
+            if deadline - loop.time() >= OLD_PATH_SECONDS:
+                logger.warning(
+                    "analyst direct outcome=old_path reason=analyst_failed cause=%s", reason,
+                )
+                return {
+                    "analyst_tried": True,
+                    "direct": _DIRECT_FALLBACK,
+                    "direct_notice": reason if silent else "",
+                    "plan": None,
+                    "plan_required": [],
+                    "operator_labels": None,
+                    "operator_metrics": [],
+                }
+            logger.warning("analyst direct outcome=no_fallback reason=no_time cause=%s", reason)
+        elif not silent:
             return {"analyst_tried": True}
         # Модель недоступна: меню и обрывки старого пути - не ответ. Показываем только его
         # готовый ответ, и всегда с честной строкой.
@@ -15190,12 +15403,65 @@ def build_graph(
             if kind == "answer":
                 notice = f"{notice} {_UNCHECKED_TEXT}"
             return _unanswered(state, notice)
+        said, gap = _DENIED_TEXT if denied else _NOT_PARSED_TEXT, "model_unavailable"
+        if not silent:  # прямой ход без времени на старый путь, модель при этом отвечала
+            said, gap = _OLD_TIMEOUT_TEXT, _OLD_TIMEOUT_GAP
         line = Reply(
-            text=_DENIED_TEXT if denied else _NOT_PARSED_TEXT, citations=(),
-            gaps=("model_unavailable",), satisfactory=False, steps=(),
+            text=said, citations=(),
+            gaps=(gap,), satisfactory=False, steps=(),
             memory=dict(memory.get("data") or {}) if memory.get("job_id") == job_id else {},
         )  # fmt: skip
         return _analyst_answer(state, line, question=question, kind=kind)
+
+    def _model_line(state: dict[str, Any], denied: bool) -> dict[str, Any]:
+        """Запасной путь без ответа: честная строка вместо него, дальше ``check``."""
+        said = _DENIED_TEXT if denied else _NOT_PARSED_TEXT
+        return _old_line(state, said, "model_unavailable")
+
+    def _old_line(state: dict[str, Any], said: str, gap: str) -> dict[str, Any]:
+        return {
+            "messages": [*_with_question(state), {"role": "assistant", "content": said}],
+            "draft": said,
+            "gaps": list(dict.fromkeys([*(state.get("gaps") or []), gap])),
+            "turn_messages": [],
+            "pending_tools": [],
+            "nudge_now": False,
+            "ask": {},
+            "user_question": "",
+            "direct_notice": "",
+        }
+
+    async def marked_check(state: dict[str, Any]) -> dict[str, Any]:
+        """``check``; ответ запасного пути при молчащей модели несёт ту же пометку, что обычно."""
+        verdict = await check(state)
+        notice = str(state.get("direct_notice") or "")
+        if state.get("direct") != _DIRECT_FALLBACK or not notice:
+            return verdict
+        denied = notice == _LLM_DENIED
+        merged = {**state, **verdict}
+        outside = bool(state.get("outside"))
+        # Идущий расчёт: «ещё считаю» не заменяем, строка о модели встаёт перед ним.
+        running = bool(merged.get("pending_op"))
+        kept = outside or running or not state.get("gaps")
+        if kept and str(merged.get("draft") or "").strip():
+            said = _DENIED_TEXT if denied else _NO_MODEL_TEXT
+            if not (outside or running):
+                said = f"{said} {_UNCHECKED_TEXT}"
+            logger.info("analyst direct outcome=old_marked reason=model_unavailable")
+            return {**verdict, **_unanswered(merged, said)}
+        logger.info("analyst direct outcome=old_dropped reason=model_unavailable")
+        said = _DENIED_TEXT if denied else _NOT_PARSED_TEXT
+        messages = list(verdict.get("messages") or [])
+        if messages and messages[-1].get("role") == "assistant":
+            messages[-1] = {"role": "assistant", "content": said}
+        return {
+            **verdict,
+            "draft": said,
+            "messages": messages,
+            "citations": [],
+            "gaps": list(dict.fromkeys([*(verdict.get("gaps") or []), "model_unavailable"])),
+            "satisfactory": False,
+        }
 
     def _unanswered(state: dict[str, Any], notice: str) -> dict[str, Any]:
         """Старый ответ с честной строкой: модель не ответила."""
@@ -15282,7 +15548,7 @@ def build_graph(
         }
         if state.get("ask"):
             answered["asked_questions"] = []
-        if kind in ("menu", "loop", "timeout"):
+        if kind in ("menu", "loop", "timeout", "direct"):
             # Старый путь не ответил: его «прошлый ход» к этому ответу не относится.
             answered["prior_turns"] = []
         return answered
@@ -15291,7 +15557,11 @@ def build_graph(
         return _or_analyst(state, _old_route_model(state))
 
     def route_analyst(state: dict[str, Any]) -> str:
-        return END if state.get("analyst_answered") else _old_route_model(state)
+        if state.get("analyst_answered"):
+            return END
+        if state.get("direct") == _DIRECT_FALLBACK:
+            return "model"
+        return _old_route_model(state)
 
     def _old_route_model(state: dict[str, Any]) -> str:
         if state.get("ask"):
@@ -15339,9 +15609,9 @@ def build_graph(
 
     builder = StateGraph(AgentState)
     builder.add_node("model", _record_clm_failures(_old_path(model_node)))
-    builder.add_node("tools", tools_node)
-    builder.add_node("check", check)
-    builder.add_node("ask_user", _after_menu(_record_clm_failures(ask_user)))
+    builder.add_node("tools", limited_tools)
+    builder.add_node("check", marked_check)
+    builder.add_node("ask_user", _after_menu(_record_clm_failures(_menu_path(ask_user))))
     builder.add_edge(START, "model")
     builder.add_conditional_edges(
         "model",
@@ -15364,7 +15634,14 @@ def build_graph(
         builder.add_conditional_edges(
             "analyst", route_analyst, [END, "tools", "model", "check", "ask_user"],
         )
-    builder.add_edge("tools", "model")
+    builder.add_conditional_edges(
+        "tools",
+        route_tools,
+        {
+            "model": "model", "check": "check",
+            **({"analyst": "analyst"} if analyst is not None else {}),
+        },
+    )
     builder.add_edge("check", END)
     return builder.compile(checkpointer=checkpointer)
 
@@ -15374,47 +15651,107 @@ _CLM_FAILURES: ContextVar[list[str] | None] = ContextVar("clm_failures", default
 _OTHER_BOOK: ContextVar[list[str] | None] = ContextVar("other_book", default=None)
 
 
-# Срок старого узла под аналитиком (``OLD_PATH_SECONDS``).
-_OLD_CAP: ContextVar[asyncio.Timeout | None] = ContextVar("old_cap", default=None)
+async def _limited(
+    node: Any, state: dict[str, Any], config: RunnableConfig, left: float,
+    history: Callable[[], list[dict[str, Any]]],
+) -> dict[str, Any]:  # fmt: skip
+    """Узел под сроком ``left``; не успел - ход помечен для аналитика."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    deadline = TURN_DEADLINE.get()
+    if deadline is not None:
+        left = max(min(left, deadline - started), 0)
+    timeout = asyncio.timeout(left)
+    cap = _OldCap(timeout)
+    held = (
+        _OLD_CAP.set(cap),
+        SEND_GUARD.set(cap),
+        PATIENCE.set(Patience(FAS_BUSY_SECONDS, FAS_OP_SECONDS)),
+    )
+    try:
+        async with timeout:
+            cap.base = timeout.when()
+            return await node(state, config)
+    except TimeoutError:
+        if not timeout.expired():
+            raise
+        logger.warning(
+            "analyst node outcome=old_cancelled previous=timeout ms=%d reason=slow",
+            int((loop.time() - started) * 1000),
+        )
+        return {
+            "messages": [*history(), {"role": "assistant", "content": _OLD_TIMEOUT_TEXT}],
+            "draft": _OLD_TIMEOUT_TEXT,
+            "gaps": [_OLD_TIMEOUT_GAP],
+            "turn_messages": [],
+            "pending_tools": [],
+            "nudge_now": False,
+            "ask": {},
+            "user_question": "",
+            "old_timed_out": True,
+        }
+    finally:
+        for var, token in zip((_OLD_CAP, SEND_GUARD, PATIENCE), held, strict=True):
+            var.reset(token)
 
 
-def _lift_old_cap(reason: str) -> None:
-    """Старый путь занят тем, что отменять нельзя или некому подхватить: ждём до конца хода."""
-    cap = _OLD_CAP.get()
-    if cap is not None and not cap.expired():
-        cap.reschedule(TURN_DEADLINE.get())
-        logger.info("old path limit lifted reason=%s", reason)
+class _OldCap:
+    """Срок старого узла под аналитиком (``OLD_PATH_SECONDS``); он же ``SendGuard`` клиента.
 
-
-class _KeptFas:
-    """Сервис анализа под сроком старого пути: запись не отменяется на полпути.
-
-    Отмена во время запуска расчёта или записи решения теряет id операции и само решение.
+    Отмена во время запуска расчёта или записи решения теряет id операции и само решение, а
+    после отказа, при котором ничего не записано, ждать нечего.
     """
 
-    _WRITES = frozenset(
-        {"ratios", "submit_decisions", "cancel_operation", "review_expired_decision"}
-    )
+    def __init__(self, timeout: asyncio.Timeout) -> None:
+        self.timeout, self.base, self.kept = timeout, None, False
+        self.forever = False  # ждём до конца хода, что бы дальше ни кончилось
 
-    def __init__(self, fas: Any) -> None:
-        self._fas = fas
+    def _move(self, when: float | None) -> None:
+        if not self.timeout.expired():
+            self.timeout.reschedule(when)
 
-    def __getattr__(self, name: str) -> Any:
-        found = getattr(self._fas, name)
-        if name not in self._WRITES:
-            return found
+    def lift(self, reason: str) -> None:
+        """Занят тем, что отменять нельзя или некому подхватить: ждём до конца хода."""
+        self.forever = self.forever or reason == "two_books"
+        if self.kept:
+            return
+        self.kept = True
+        self._move(TURN_DEADLINE.get())
+        logger.info("old path limit lifted reason=%s", reason)
 
-        async def call(*args: Any, **kwargs: Any) -> Any:
-            _lift_old_cap("fas_write")
-            return await found(*args, **kwargs)
+    def sending(self) -> None:
+        if not self.kept:
+            self._move(TURN_DEADLINE.get())
 
-        return call
+    def accepted(self) -> None:
+        self.lift("fas_write")
+
+    def refused(self) -> None:
+        if not self.kept:
+            self._move(self.base)
+            logger.info("old path limit restored reason=not_written")
+
+    def unfinished(self) -> None:
+        # Принято, а результата нет: id операции есть только внутри узла.
+        self.forever = self.forever or self.kept
+
+    def finished(self) -> None:
+        if self.forever or not self.kept or self.base is None:
+            return
+        self.kept = False
+        self.base = max(self.base, asyncio.get_running_loop().time() + _AFTER_WRITE_SECONDS)
+        self._move(self.base)
+        logger.info("old path limit restored reason=write_finished")
+
+
+_OLD_CAP: ContextVar[_OldCap | None] = ContextVar("old_cap", default=None)
 
 
 def _note_other_book(via: str) -> None:
     logger.info("analyst other book noted via=%s", via)
     # Аналитик читает одну книгу и такой ход не подхватит: ждём до конца хода, как без него.
-    _lift_old_cap("two_books")
+    if (cap := _OLD_CAP.get()) is not None:
+        cap.lift("two_books")
     noted = _OTHER_BOOK.get()
     if noted is not None:
         noted.append(via)
@@ -19590,6 +19927,12 @@ _LIMIT_NOTES = {
             "например «порог 1000».",
     "norm": "Много это или мало, по самой книге не решить: общего порога у показателя нет. "
             "Назовите свой, например «порог 3», и я отмечу годы выше и ниже него.",
+}
+_BOOK_LIST = "book_list_asked"
+_BOOK_LIST_MENU = {
+    "list": "Просят сами книги или файлы: какие есть, их список, открыть другую.",
+    "data": "Спрашивают о содержимом открытой книги: строках, показателях, расчётах, листах.",
+    "unclear": "Нельзя уверенно сказать.",
 }
 _CHECK_ASKED = "check_asked"
 _CHECK_ASKED_MENU = {

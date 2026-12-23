@@ -123,7 +123,8 @@ GAP_KINDS: dict[str, str] = {
         unsupported_builder_shape why_trace_pending why_trace_failed why_findings_pending
         why_findings_failed why_influence why_period_without_trace missing_trace_cells trace
         trace_chain trace_incomplete link_absent link_metric link_unresolved link_unverified
-        report_not_ready not_found not_owner not_ready not_loaded no_book no_cells no_payload
+        report_not_ready not_found not_owner not_ready book_building
+        not_loaded no_book no_cells no_payload
         brief_failed book_unavailable book_not_in_registry
         compare_failed compare_blocked input_absent
         aggregate_empty aggregate_extremum_missing aggregate_not_computed
@@ -134,7 +135,7 @@ GAP_KINDS: dict[str, str] = {
         condition_threshold_missing condition_threshold_unit"""),
     **_kinds(NOT_REQUIREMENT, """
         analysis_start_pending analysis_result_pending book_build fas_load pending_other_parts
-        pending_result_missing
+        pending_result_missing fallback_failed
         pending_result_other_book pending_result_unavailable period_anchor_failed
         fas_pending_expired fas_retry_after_shared_load
         period_anchor_unavailable period_retry result_reference_missing

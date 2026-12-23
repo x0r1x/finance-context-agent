@@ -93,10 +93,10 @@ def test_a_crooked_review_field_is_skipped_and_the_others_are_used(found, caplog
 def test_any_cut_is_marked_and_the_glue_keeps_the_proven_sentences(cuts):
     proven = "Выручка в 2019 - 36 000 млн руб."
     text = f"{SAID}\n{proven}\nВыручка в 2021 - 77 777 млн руб."
-    glued = f"{SAID}\n{proven}" if cuts == "glued" else SAID
+    glued = f"{SAID}\n{proven}\n⟦a⟧" if cuts == "glued" else SAID
     script = [START, answer(text), answer(text), OK, content(glued)]
     reply = run(Model(*script), "что там?")
-    assert proven in reply.text and loop._CUT_NOTE in reply.text and "77 777" not in reply.text
+    assert proven in reply.text and "[убрано:" in reply.text and "77 777" not in reply.text
 
 
 def test_a_shortened_text_says_so():

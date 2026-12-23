@@ -163,6 +163,8 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(default=0, ge=0, le=2)
     # thinking.type для коротких вызовов аналитика; пусто - поле не шлём
     llm_quick_thinking: str = ""
+    # Вопрос по открытой книге идёт аналитику сразу, без старых маршрутов, меню и сервиса анализа
+    analyst_direct: bool = False
     host: str = "0.0.0.0"
     port: int = 8090
     checkpoint_ttl_minutes: int = Field(default=1440, ge=1)

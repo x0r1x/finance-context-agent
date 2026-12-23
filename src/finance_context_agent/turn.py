@@ -79,9 +79,12 @@ def new_turn_input(question: str, job_id: str | None = None) -> dict[str, Any]:
         "analyst_answered": False,
         "service": False,
         "old_timed_out": False,
+        "old_spent": 0.0,
         "pending_notice": "",
         "pending_running": "",
         "other_book": False,
+        "direct": "",
+        "direct_notice": "",
     }
     if job_id:
         payload["job_id"] = job_id

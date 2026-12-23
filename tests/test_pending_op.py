@@ -476,7 +476,8 @@ async def test_an_upstream_error_after_progress_is_an_sse_error() -> None:
     parser.upload_status = "running"
 
     async def broken_get(_job_id: str) -> dict:
-        raise ParserError(502, "boom")
+        # 5xx здесь переживается повтором: ошибкой кадра кончает отказ, который не пройдёт.
+        raise ParserError(401, "unauthorized")
 
     parser.get_job = broken_get  # type: ignore[method-assign]
     app, _graph = _app(parser, ScriptedModel(), _settings())
@@ -864,10 +865,28 @@ async def test_a_silent_turn_says_it_is_thinking_after_a_pause(
     frames = [json.loads(line[6:]) for line in response.text.splitlines()
               if line.startswith("data: ") and "[DONE]" not in line]
     texts = [f["choices"][0]["delta"].get("content", "") for f in frames if f.get("choices")]
-    assert "".join(texts) == shown
+    assert "".join(texts) == (chat._FAILURE_TEXTS["upstream_unavailable"] if fails else shown)
     thinking = [
         f["choices"][0]["delta"].get("reasoning_content", "") for f in frames if f.get("choices")
     ]
     assert ("Думаю над ответом…" in "".join(thinking)) is (delay > 0.1)
     assert ("[DONE]" in response.text) is not fails
     assert any(f.get("error") == "upstream_unavailable" for f in frames) is fails
+
+
+@pytest.mark.parametrize(("age", "status"), [(1.0, "queued"), (900.0, "not_found")])
+async def test_a_young_build_the_parser_does_not_see_yet_is_still_running(
+    age: float, status: str
+) -> None:
+    from finance_context_agent.clients.parser import ParserError
+    from finance_context_agent.pending_op import load_pending_view
+
+    class Parser:
+        async def get_job(self, job_id: str) -> dict:
+            raise ParserError(404, "not_found")
+
+    op = {"kind": "book_build", "job_id": "j", "started_at": 1000.0 - age}
+    view = await load_pending_view(
+        op, parser=Parser(), fas=None, user="u", ttl_sec=86400, now=1000.0
+    )
+    assert view["status"] == status

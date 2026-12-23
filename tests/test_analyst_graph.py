@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import time
 from typing import Any
 
+import httpx
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from finance_context_agent import graph as graph_module
 from finance_context_agent.analyst.reply import ModelUnavailable, Reply
+from finance_context_agent.clients import fas as fas_module
+from finance_context_agent.clients.fas import FasClient, FasError
 from finance_context_agent.clients.registry import MemoryBookRegistry, owner_key
 from finance_context_agent.graph import build_graph
 from finance_context_agent.pending_op import make_op
@@ -25,7 +29,7 @@ from tests.fakes import FakeParser, FakeRanker, ScriptedModel, catalog_row, obse
 from tests.test_choice_menu import LABEL, _yearly_book
 from tests.test_compare_books import ASK, HEADER, A, _fas, _graph, _kind_compare
 from tests.test_metric_row import _ranker as _part_ranker
-from tests.test_metric_turn import QUESTION, _analysis, _ratio
+from tests.test_metric_turn import BOOKS, QUESTION, _analysis, _book, _ratio
 from tests.test_metric_turn import _fas as metric_fas
 from tests.test_metric_turn import _ranker as metric_ranker
 from tests.test_router import _UNSURE, _ranker, _traffic_parser
@@ -92,7 +96,7 @@ def build(
 
 def metric_graph(analyst: Scripted, fas: Any) -> Any:
     return build_graph(
-        FakeParser(), ScriptedModel(), InMemorySaver(), Settings(_env_file=None),
+        _book(), ScriptedModel().push_text("перевод"), InMemorySaver(), Settings(_env_file=None),
         registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
         ranker=metric_ranker(), fas=fas, analyst=analyst,
     )
@@ -568,7 +572,7 @@ async def test_a_finished_operation_is_said_even_under_a_greeting() -> None:
     fas.hold_op = True
     ranker = metric_ranker()
     graph = build_graph(
-        FakeParser(), ScriptedModel(), InMemorySaver(), Settings(_env_file=None),
+        _book(), ScriptedModel().push_text("перевод"), InMemorySaver(), Settings(_env_file=None),
         registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
         ranker=ranker, fas=fas, analyst=Scripted(reply()),
     )
@@ -787,55 +791,30 @@ async def test_a_choice_made_in_another_book_is_not_carried(caplog) -> None:
 
 # --- срок старого пути не теряет запись в сервис анализа ---------------------------------------
 
-WRITES = ("ratios", "submit_decisions", "cancel_operation", "review_expired_decision")
-
-
-@pytest.mark.parametrize(("method", "kept"), [*((name, True) for name in WRITES),
-                                              ("get_analysis", False)])  # fmt: skip
-async def test_a_write_to_the_analysis_service_lifts_the_old_path_limit(
-    method: str, kept: bool, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(("status", "kept"), [(200, True), (503, True), (429, False),
+                                              (403, False)])  # fmt: skip
+async def test_the_client_keeps_the_limit_only_for_what_may_be_written(
+    status: int, kept: bool
 ) -> None:
-    class Slow:
-        def __getattr__(self, name: str) -> Any:
-            async def call(*args: Any) -> str:
-                await asyncio.sleep(0.1)
-                return "done"
+    class Guard:
+        may_be_written = False
 
-            return call
+        def sending(self) -> None: ...
 
-    fas = graph_module._KeptFas(Slow())
-    done = None
-    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
-        try:
-            async with asyncio.timeout(0.02) as cap:
-                held = graph_module._OLD_CAP.set(cap)
-                try:
-                    done = await getattr(fas, method)()
-                finally:
-                    graph_module._OLD_CAP.reset(held)
-        except TimeoutError:
-            pass
-    assert (done == "done") is kept
-    assert ("old path limit lifted reason=fas_write" in caplog.text) is kept
+        def accepted(self) -> None:
+            self.may_be_written = True
 
+        def refused(self) -> None: ...
 
-async def test_a_slow_calculation_is_not_cancelled_by_the_old_path_limit(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    fas = metric_fas(_analysis([_ratio("2015", 1.88)]))
-    start = fas.ratios
-
-    async def slow(*args: Any, **kwargs: Any) -> Any:
-        await asyncio.sleep(0.6)
-        return await start(*args, **kwargs)
-
-    fas.ratios = slow
-    monkeypatch.setattr(graph_module, "OLD_PATH_SECONDS", 0.3)
-    analyst = Scripted(None)
-    with caplog.at_level(logging.INFO, logger="finance_context_agent.graph"):
-        snap = await ask(metric_graph(analyst, fas), QUESTION)
-    assert "outcome=old_cancelled" not in caplog.text
-    assert len(fas.ratio_calls) == 1 and "1.88" in snap.values["draft"]
+    guard = Guard()
+    _, client = served(Service(status), wait=0.0)
+    held = fas_module.SEND_GUARD.set(guard)
+    try:
+        with contextlib.suppress(FasError):
+            await client.cancel_operation("u", "op-1")
+    finally:
+        fas_module.SEND_GUARD.reset(held)
+    assert guard.may_be_written is kept
 
 
 async def test_a_pending_calculation_survives_the_answer_of_the_analyst(
@@ -894,3 +873,357 @@ async def test_a_refused_model_keeps_a_ready_old_answer_and_says_so() -> None:
     assert snap.values["draft"].startswith("Модель недоступна")
     assert "Старый ответ." in snap.values["draft"]
     assert "обратитесь к администратору" in snap.values["draft"]
+
+
+# --- срок старого пути и запуск расчёта, настоящий клиент на подделке сервиса -----------------
+
+
+class Service:
+    """Подделка сервиса анализа на уровне HTTP: ``POST /analyses`` отвечает по сценарию."""
+
+    def __init__(self, *script: Any, slow: float = 0.0) -> None:
+        self.script, self.slow, self.posts = list(script), slow, 0
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and "/operations/" in request.url.path:
+            if request.url.path.endswith("/events"):
+                return httpx.Response(404, json={"code": "no_events"})
+            await asyncio.sleep(0.05)
+            return httpx.Response(200, json={"status": "running"})
+        if request.method == "POST":
+            self.posts += 1
+            await asyncio.sleep(self.slow)
+            step = self.script.pop(0) if len(self.script) > 1 else self.script[0]
+            if step == 202:
+                return httpx.Response(202, json={"id": f"op-{self.posts}", "kind": "analysis"})
+            if step == 200:
+                return httpx.Response(200, json=_analysis([_ratio("2015", 1.88)]))
+            code = "book_busy" if step == 429 else "overloaded"
+            return httpx.Response(
+                step, json={"code": code, "retryable": True}, headers={"retry-after": "0.5"}
+            )
+        raise AssertionError(request.url.path)
+
+
+def served(
+    service: Service, wait: float = 30.0, op_wait: float | None = None
+) -> tuple[Any, FasClient]:
+    client = FasClient(
+        "http://fas", httpx.AsyncClient(transport=httpx.MockTransport(service)), wait=wait,
+        op_wait=op_wait,
+    )
+    fas = metric_fas()
+    fas.ratios = client.ratios
+    return fas, client
+
+
+async def run_served(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, service: Service, *,
+    old: float, busy: float, wait: float = 30.0, analyst: Any = "on",
+) -> tuple[Any, Any, float]:
+    monkeypatch.setattr(graph_module, "OLD_PATH_SECONDS", old)
+    monkeypatch.setattr(graph_module, "FAS_BUSY_SECONDS", busy)
+    scripted = Scripted(reply(), reply()) if analyst == "on" else None
+    fas, _client = served(service, wait)
+    graph = metric_graph(scripted, fas)
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO):
+        snap = await ask(graph, QUESTION)
+    return snap, scripted, time.monotonic() - started
+
+
+async def test_a_busy_book_is_given_up_fast_under_the_analyst(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    service = Service(429)
+    snap, analyst, took = await run_served(monkeypatch, caplog, service, old=20, busy=0.7)
+    assert took < 5 and service.posts <= 3
+    assert "fas_book_busy:dscr" in analyst.calls[0]["previous"].gaps
+    assert "fas busy gave up" in caplog.text and "outcome=old_cancelled" not in caplog.text
+    assert snap.values["draft"] == "Вывод аналитика."
+
+
+async def test_a_refusal_that_wrote_nothing_keeps_the_old_path_limit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    snap, analyst, took = await run_served(monkeypatch, caplog, Service(429), old=0.8, busy=30)
+    assert took < 5 and "outcome=old_cancelled" in caplog.text
+    assert analyst.calls[0]["previous"].outcome == "timeout"
+    assert "old path limit lifted" not in caplog.text
+
+
+async def test_a_calculation_accepted_after_two_refusals_is_answered(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    service = Service(429, 429, 200)
+    snap, analyst, _ = await run_served(monkeypatch, caplog, service, old=20, busy=3)
+    assert service.posts == 3 and "fas busy gave up" not in caplog.text
+    assert "1.88" in analyst.calls[0]["previous"].draft
+    assert "old path limit lifted reason=fas_write" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("script", "slow"), [((503, 503, 200), 0.0), ((200,), 0.9)], ids=["503", "in_flight"]
+)
+async def test_a_request_that_may_be_accepted_is_not_cancelled(
+    script: tuple[int, ...], slow: float, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service = Service(*script, slow=slow)
+    snap, analyst, _ = await run_served(monkeypatch, caplog, service, old=0.6, busy=0.7)
+    assert "outcome=old_cancelled" not in caplog.text
+    assert "1.88" in analyst.calls[0]["previous"].draft
+
+
+async def test_without_the_analyst_a_busy_book_is_waited_for(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    service = Service(429)
+    _, _, took = await run_served(
+        monkeypatch, caplog, service, old=20, busy=0.2, wait=1.4, analyst=None
+    )
+    assert took >= 0.9 and service.posts >= 3 and "fas busy gave up" not in caplog.text
+
+
+async def test_a_slow_reply_to_a_menu_is_cancelled_for_the_analyst(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    analyst = Scripted(None, reply())
+    parser = _traffic_parser()
+    graph = build(
+        analyst, parser=parser,
+        ranker=_ranker("metric", kind_probabilities=_UNSURE), router=True,
+    )
+    await ask(graph, "Покажи Traffic Evolution")
+
+    async def slow(*args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(30)
+
+    for name in ("search_catalog", "get_observations", "get_catalog", "get_context", "get_axes"):
+        if hasattr(parser, name):
+            monkeypatch.setattr(parser, name, slow)
+    monkeypatch.setattr(graph_module, "OLD_PATH_SECONDS", 0.3)
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO):
+        snap = await answer_menu(graph, "2")
+    assert time.monotonic() - started < 5 and "outcome=old_cancelled" in caplog.text
+    assert analyst.calls[1]["question"] == "Покажи Traffic Evolution"
+    assert analyst.calls[1]["previous"].outcome == "timeout"
+    assert snap.values["draft"] == "Вывод аналитика."
+
+
+@pytest.mark.parametrize("status", [429, 200], ids=["busy", "slow"])
+async def test_a_calculation_started_by_a_menu_reply_is_bounded_too(
+    status: int, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Выбор показателя из меню считает узел ``ask_user``: те же сроки, что у ``model``."""
+    monkeypatch.setattr(graph_module, "FAS_BUSY_SECONDS", 0.7)
+    analyst = Scripted(None, reply())
+    service = Service(status)
+    fas, _client = served(service)
+    fas.add_metric("adscr", "Средний коэффициент покрытия долга")
+    graph = build_graph(
+        _book(), ScriptedModel().push_text("перевод"), InMemorySaver(), Settings(_env_file=None),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
+        ranker=metric_ranker("dscr", {"dscr": 0.40, "icr": 0.30, "adscr": 0.26}),
+        fas=fas, analyst=analyst,
+    )  # fmt: skip
+    snap = await ask(graph, QUESTION)
+    assert snap.next == ("ask_user",)
+    if status == 200:  # медленный сосед до запроса на запись
+        start = fas.metric
+
+        async def slow(*args: Any, **kwargs: Any) -> Any:
+            await asyncio.sleep(30)
+            return await start(*args, **kwargs)
+
+        fas.metric = slow
+        monkeypatch.setattr(graph_module, "OLD_PATH_SECONDS", 0.3)
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO):
+        snap = await answer_menu(graph, "1")
+    assert time.monotonic() - started < 5 and len(analyst.calls) == 2
+    assert snap.values["draft"] == "Вывод аналитика."
+    expected = "fas busy gave up" if status == 429 else "outcome=old_cancelled"
+    assert expected in caplog.text
+
+
+@pytest.mark.parametrize(("forget", "second_waits"), [(300.0, False), (0.0, True)])
+async def test_an_operation_that_does_not_move_is_not_waited_for_twice(
+    forget: float, second_waits: bool, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """202 и вечное running: очередь сервиса занята чужой повисшей операцией."""
+    monkeypatch.setattr(graph_module, "FAS_OP_SECONDS", 0.8)
+    monkeypatch.setattr(fas_module, "_STUCK_SECONDS", forget)
+    monkeypatch.setattr(fas_module, "_STUCK_PROBE_SEC", 0.2)
+    analyst = Scripted(reply(), reply())
+    fas, _client = served(Service(202), op_wait=30)
+    ranker = metric_ranker().push("books", BOOKS).push_metric(
+        "dscr", {"dscr": 0.90, "icr": 0.05}, kind="metric"
+    )
+    graph = build_graph(
+        FakeParser(), ScriptedModel(), InMemorySaver(), Settings(_env_file=None),
+        registry=MemoryBookRegistry({owner_key("local", "local"): [JOB]}),
+        ranker=ranker, fas=fas, analyst=analyst,
+    )  # fmt: skip
+    took = []
+    with caplog.at_level(logging.INFO):
+        for thread in ("first", "second"):
+            started = time.monotonic()
+            snap = await ask(graph, QUESTION, thread=thread)
+            took.append(time.monotonic() - started)
+            assert snap.values["draft"] == "Вывод аналитика."
+            assert snap.values["pending_op"]["op_id"].startswith("op-")  # запись не брошена
+    assert 0.6 <= took[0] < 5
+    assert (took[1] >= 0.6) is second_waits
+    assert "fas_queue=stuck next=nowait" in caplog.text
+    assert ("fas operation probed once" in caplog.text) is not second_waits
+
+
+async def test_a_slow_book_tool_of_the_old_loop_is_bounded(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    analyst = Scripted(reply())
+    model = ScriptedModel().push_tools([{"name": "list_books", "arguments": {}}])
+    parser = parser_with_books("model.xlsx")
+
+    async def hangs(*args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(parser, "list_jobs", hangs)
+    monkeypatch.setattr(graph_module, "OLD_PATH_SECONDS", 0.4)
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO):
+        snap = await ask(build(analyst, model=model, parser=parser), LLM)
+    assert time.monotonic() - started < 5 and "outcome=old_cancelled" in caplog.text
+    assert analyst.calls[0]["previous"].outcome == "timeout"
+    assert [m["role"] for m in snap.values["messages"]] == ["user", "assistant"]
+
+
+# --- тихие сбои вокруг ожидания сервиса -------------------------------------------------------
+
+
+def client_of(handler: Any, **kwargs: Any) -> FasClient:
+    async def nosleep(delay: float) -> None: ...
+
+    return FasClient(
+        "http://fas", httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        wait=30, op_wait=30, sleep=nosleep, **kwargs,
+    )  # fmt: skip
+
+
+@contextlib.contextmanager
+def patient(busy: float = 3.0, op: float = 0.3) -> Any:
+    held = fas_module.PATIENCE.set(fas_module.Patience(busy, op))
+    try:
+        yield fas_module.PATIENCE.get()
+    finally:
+        fas_module.PATIENCE.reset(held)
+
+
+def queue(states: dict[str, str]) -> Any:
+    """202 на расчёт книги; операция ``op-<книга>`` стоит в названном статусе."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/events"):
+            return httpx.Response(404)
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": f"op-{path.split('/')[3]}"})
+        if "/operations/" in path:
+            status = states[path.rsplit("-", 1)[1]]
+            if status == "down":
+                return httpx.Response(503, json={"code": "down"})
+            return httpx.Response(200, json={"status": status, "result": {"analysis_id": "a1"}})
+        return httpx.Response(200, json=_analysis([_ratio("2015", 1.5)]))
+
+    return handle
+
+
+async def test_a_ready_calculation_of_another_book_is_taken_while_the_queue_is_marked() -> None:
+    client = client_of(queue({"A": "running", "B": "succeeded"}))
+    with patient():
+        with pytest.raises(fas_module.FasOperationHeld):
+            await client.ratios("u", "A", ["dscr"], key="a")
+        assert (await client.ratios("u", "B", ["dscr"], key="b"))["analysis_id"] == "a1"
+        assert not client._stuck  # успех снимает метку
+
+
+async def test_a_failed_poll_does_not_mark_the_queue(caplog: pytest.LogCaptureFixture) -> None:
+    client = client_of(queue({"A": "down"}))
+    with patient(), pytest.raises(fas_module.FasOperationHeld):
+        await client.ratios("u", "A", ["dscr"], key="a")
+    assert not client._stuck
+
+
+async def test_a_refusal_long_after_an_accepted_start_is_waited_again() -> None:
+    steps = iter([429, 200, 429, 200])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        step = next(steps)
+        if step == 429:
+            return httpx.Response(429, json={"code": "book_busy"}, headers={"retry-after": "1"})
+        return httpx.Response(200, json={"ok": 1})
+
+    client = client_of(handle)
+    with patient(busy=3) as held:
+        await client.ratios("u", "A", ["m"], key="1")
+        assert held.since is None
+        assert await client.ratios("u", "B", ["m"], key="2") == {"ok": 1}
+
+
+@pytest.mark.parametrize("status", [500, 502])
+async def test_a_server_error_on_a_write_is_not_proof_of_nothing_written(status: int) -> None:
+    said: list[str] = []
+
+    class Guard:
+        def __getattr__(self, name: str) -> Any:
+            return lambda: said.append(name)
+
+    client = client_of(lambda r: httpx.Response(status, json={"code": "x"}))
+    held = fas_module.SEND_GUARD.set(Guard())
+    try:
+        with pytest.raises(FasError):
+            await client.ratios("u", "j", ["m"], key="k")
+    finally:
+        fas_module.SEND_GUARD.reset(held)
+    assert "refused" not in said and "accepted" in said
+
+
+@pytest.mark.parametrize(("states", "bounded"), [(["succeeded"], True),
+                                                 (["running", "succeeded"], False)])  # fmt: skip
+async def test_the_limit_comes_back_after_a_finished_calculation(
+    states: list[str], bounded: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Операция, оставшаяся незаконченной, держит срок снятым: её id ещё не в состоянии."""
+    monkeypatch.setattr(graph_module, "_AFTER_WRITE_SECONDS", 0.2)
+    client = client_of(queue({"A": states[0], "B": states[-1]}))
+    jobs = ["A", "B"][: len(states)]
+
+    async def node(state: Any, config: Any) -> dict[str, Any]:
+        for job in jobs:
+            with contextlib.suppress(fas_module.FasOperationHeld):
+                await client.ratios("u", job, ["dscr"], key=job)
+        await asyncio.sleep(1.0)
+        return {}
+
+    monkeypatch.setattr(graph_module, "FAS_OP_SECONDS", 0.2)
+    done = await graph_module._limited(node, {}, {}, 0.5, list)
+    assert bool(done) is bounded  # пусто - узел доработал, срок не вернулся
+
+
+async def test_the_last_fraction_of_the_wait_is_not_spent_on_a_volley_of_polls() -> None:
+    polls: list[str] = []
+    inner = queue({"A": "running"})
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if "/operations/" in request.url.path and not request.url.path.endswith("/events"):
+            polls.append(request.url.params["wait_ms"])
+            time.sleep(0.03)
+        return inner(request)
+
+    client = client_of(handle)
+    with patient(op=0.4), pytest.raises(fas_module.FasOperationHeld):
+        await client.ratios("u", "A", ["dscr"], key="a")
+    assert polls and "0" not in polls
