@@ -987,3 +987,143 @@ async def test_several_ready_books_without_a_question_have_no_pending_reason() -
     reply = await _intake(parser, [_part("a.xlsx"), _part("b.xlsx")])
     assert reply["gaps"] == []
     assert reply["satisfactory"] is True
+
+
+# --- только что принятый файл ещё не виден парсеру; поток без пустых ответов ---------------------
+
+
+class _Late(FakeParser):
+    """Первые чтения статуса отвечают ошибкой: ``errors`` по очереди, последняя повторяется."""
+
+    def __init__(self, *errors: int | None) -> None:
+        super().__init__()
+        self.errors = list(errors)
+
+    async def get_job(self, job_id: str) -> dict[str, Any]:
+        status = self.errors.pop(0) if len(self.errors) > 1 else self.errors[0]
+        if status is not None:
+            raise ParserError(status, "not_found" if status == 404 else "boom")
+        return await super().get_job(job_id)
+
+
+def _late(*errors: int | None) -> FakeParser:
+    parser = _Late(*errors)
+    _ready(parser)
+    parser.upload_ids.update({"book.xlsx": NEW_JOB, "two.xlsx": "job-two"})
+    parser.upload_status = "queued"
+    return parser
+
+
+async def _upload(parser: FakeParser, *names: str, model: ScriptedModel | None = None, **extra):
+    model = model or ScriptedModel().push_text("Здравствуйте.")
+    app, graph = _app(parser, model, _settings(), MemoryBookRegistry())
+    content = _with_file(MODEL_QUESTION, *[_part(n) for n in names or ("book.xlsx",)])
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        return await _send(client, content, _bearer(KEY_LC), **extra), graph
+
+
+@pytest.mark.parametrize("errors", [(404, 404, None), (500, None), (502, 404, None)])
+async def test_a_job_not_yet_seen_after_it_was_accepted_is_waited_for(
+    errors: tuple, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO):
+        response, graph = await _upload(_late(*errors))
+    assert response.status_code == 200
+    assert (await _state(graph, "librechat", "alice"))["job_id"] == NEW_JOB
+    assert "intake poll retried" in caplog.text
+
+
+@pytest.mark.parametrize(("status", "unknown"), [(404, False), (503, True)])
+async def test_a_job_unseen_for_the_whole_wait_is_reported_and_remembered(
+    status: int, unknown: bool
+) -> None:
+    response, graph = await _upload(_late(status))
+    assert response.status_code == 200
+    assert _reply(response).startswith("ещё считаю")
+    assert ("узнать не получается" in _reply(response)) is unknown
+    assert (await _state(graph, "librechat", "alice"))["pending_op"]["job_id"] == NEW_JOB
+
+
+async def test_two_files_that_are_not_yet_seen_are_both_waited_for() -> None:
+    response, _graph = await _upload(_late(404, 404, None), "book.xlsx", "two.xlsx")
+    assert _reply(response) == "Загрузил книги: book.xlsx, two.xlsx. Какую открыть?"
+
+
+def _stream_text(response: httpx.Response) -> tuple[str, list[str]]:
+    frames = [
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    text = "".join(f["choices"][0]["delta"].get("content") or "" for f in frames if "choices" in f)
+    return text, [f["error"] for f in frames if "error" in f]
+
+
+@pytest.mark.parametrize(
+    "failure", [ParserError(401, "unauthorized"), RuntimeError("boom"),
+                asyncio.CancelledError()], ids=["upstream", "crash", "cancelled"]
+)  # fmt: skip
+async def test_a_stream_never_ends_without_a_message(failure: BaseException) -> None:
+    class Broken(FakeParser):
+        async def get_job(self, job_id: str) -> dict[str, Any]:
+            raise failure
+
+    parser = Broken()
+    parser.upload_status = "queued"
+    response, graph = await _upload(parser, model=ScriptedModel(), stream=True)
+    text, errors = _stream_text(response)
+    assert errors and text.startswith("Не получилось")
+    # Работа записана до ожидания: следующая реплика о книге помнит.
+    assert (await _state(graph, "librechat", "alice"))["pending_op"]["kind"] == "book_build"
+
+
+async def test_an_empty_answer_is_replaced_by_a_phrase() -> None:
+    frames = chat_routes._event_stream(
+        {"id": "1", "object": "o", "created": 0, "model": "m",
+         "choices": [{"message": {"content": ""}}]}
+    )  # fmt: skip
+    body = "".join([chunk async for chunk in frames.body_iterator])
+    assert "Не получилось" in body
+
+
+@pytest.mark.parametrize("status", ["running", "succeeded"])
+async def test_the_next_message_is_about_the_book_of_this_chat(
+    status: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    parser, registry = _old_book_and_a_slow_new_one()
+    registry = MemoryBookRegistry({owner_key("librechat", "alice"): [JOB, "job-other"]})
+    parser.jobs.append({"job_id": "job-other", "source_filename": "other.xlsx"})
+    model = ScriptedModel().push_text("Здравствуйте.")
+    app, graph = _app(parser, model, _settings(), registry)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://agent") as client:
+        await _send(client, _with_file(MODEL_QUESTION, _part("new.xlsx")), _bearer(KEY_LC))
+        parser.status_script = [status]
+        second = await _send(client, "Какой DSCR?", _bearer(KEY_LC))
+    values = await _state(graph, "librechat", "alice")
+    if status == "running":
+        assert "new.xlsx" in second.text and "other.xlsx" not in _reply(second)
+        assert "book menu replaced reason=pending_build" in caplog.text
+        assert not values.get("job_id") and values["pending_op"]["job_id"] == NEW_JOB
+    else:
+        assert values["job_id"] == NEW_JOB and values["book_name"] == "new.xlsx"
+        assert not values.get("pending_op")
+
+
+@pytest.mark.parametrize("error", [404, 503])
+async def test_a_repeat_of_the_same_file_reads_the_status_once(error: int) -> None:
+    parser = _Late(error)
+    reads: list[str] = []
+    late = parser.get_job
+
+    async def counted(job_id: str) -> dict[str, Any]:
+        reads.append(job_id)
+        return await late(job_id)
+
+    parser.get_job = counted
+    settings = _settings()
+    settings.op_wait_sec, settings.intake_poll_sec = 30, 0
+    status, _, _ = await asyncio.wait_for(
+        chat_routes._wait_for_job(parser, settings, NEW_JOB, "queued", once=True), 5
+    )
+    assert len(reads) == 1 and status == ("queued" if error == 404 else None)
