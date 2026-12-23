@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from finance_context_agent.analyst.periods import resolve
+from finance_context_agent.analyst.periods import resolve, shown
 from finance_context_agent.analyst.series import Point, Series, ToolError
 
 TODAY = date(2026, 12, 23)
@@ -250,6 +250,46 @@ def test_no_unit_means_axis_step(name, series, period, keys, words):
     got = resolve(period, series, TODAY)
     assert list(got.keys) == keys
     assert words in got.read
+
+
+# «Последние N» у ряда с прогнозом - от конца ряда, а вариант до сегодняшнего дня назван рядом.
+OTHER_END = [
+    ("years_of_quarters", Q, last(5), "2022Q1-2026Q4"),
+    ("quarters", Q, last(4, "quarter"), "2026Q1-2026Q4"),
+    ("values", Q, last(3, "value"), "2026Q2-2026Q4"),
+    ("one", years(2020, 2030), last(1), "2026"),
+    ("in_parts", years(2020, 2030), {"parts": [last(2)]}, "2025-2026"),
+    ("no_unit", years(2020, 2030), {"count": 3, "direction": "back"}, "2024-2026"),
+    ("dates", make(["2025-12-31", "2026-06-30", "2027-06-30", "2028-06-30"], grain=None),
+     {"from": "end", "count": 2, "direction": "back"}, "2025-12-31 по 2026-06-30"),
+    ("where", years(2020, 2030), {**last(3), "where": {"op": "!=", "value": 6}}, "2024, 2026"),
+]
+
+
+@pytest.mark.parametrize("name,series,period,keys", OTHER_END, ids=[c[0] for c in OTHER_END])
+def test_last_n_past_today_names_the_other_reading(name, series, period, keys):
+    got = resolve(period, series, TODAY)
+    assert got.keys[-1] == series.points[-1].key
+    note = next(n for n in got.notes if n.endswith(f"сегодняшнего дня, это {keys}"))
+    assert f"{shown(got.keys, range(len(got.keys)))}: «последние»" in note
+
+
+@pytest.mark.parametrize("series,period", [
+    (Y, last(5)),
+    (years(2010, 2020), last(5)),
+    (years(2030, 2036), last(2)),
+    (MQ, {"from": "end", "count": 2, "direction": "back"}),
+    (Q, {"from": "now", "count": 5, "direction": "back", "unit": "year"}),
+    (Q, {"from": "start", "count": 5, "unit": "year"}),
+    (Q, {**last(2), "exclusive": True}),
+    (Q, None),
+    # «Последние N» здесь лишь кусок отбора: советовать строить ответ на нём нельзя.
+    (years(2020, 2030), {"exclude": [last(2)]}),
+    (years(2020, 2030), {"parts": [last(5)], "exclude": ["2030", "2029"]}),
+    (years(2020, 2030), {"parts": [last(2), {"from": "start", "count": 2, "unit": "year"}]}),
+])
+def test_one_reading_needs_no_note(series, period):
+    assert not [n for n in resolve(period, series, TODAY).notes if "дня, это" in n]
 
 
 PHRASES = [

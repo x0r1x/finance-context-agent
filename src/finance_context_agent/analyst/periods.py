@@ -221,6 +221,7 @@ class _Resolver:
         self.values = [point.value for point in series.points]
         self.all = range(len(self.keys))
         self.notes: list[str] = []
+        self.whole_answer = False  # часть одна и без исключений: она и есть весь отбор
 
     def note(self, text: str) -> None:
         if text not in self.notes:
@@ -538,6 +539,8 @@ class _Resolver:
             self.note(f"просили {_amount(count, unit)}, в ряду есть {got}")
         edge_of_axis = (start == "end" and back) or (start == "start" and not back)
         if edge_of_axis and not exclusive and not moved:
+            if start == "end":
+                self.other_reading(part, count, unit, keep, chosen)
             if count == 1:
                 phrase = f"{_LAST[unit][0 if back else 1]} {_PLURAL[unit][0]} ряда"
             else:
@@ -555,6 +558,28 @@ class _Resolver:
             if moved:
                 phrase += f"; точка отсчёта - {moved}"
         return chosen, "; ".join([phrase, *words])
+
+    def other_reading(self, part, count, unit, keep, chosen: list[int]) -> None:
+        """«Последние N» у ряда с прогнозом: рядом с концом ряда назвать счёт от сегодня."""
+        if not self.whole_answer:
+            logger.info("analyst period reading=skipped reason=part_of_selection")
+            return
+        if self.cal.kind == "calendar":
+            begun = self.cal.spans[0][0] <= self.today.year * 12 + self.today.month - 1
+        else:
+            begun = self.cal.kind == "dates" and self.keys[0] <= self.today.isoformat()
+        if not begun:
+            return
+        twin = _Resolver(self.series, self.today, None)
+        part = {**part, "from": "now", "direction": "back"}
+        other, _ = twin.counted(part, count, None, unit, False, keep, [])
+        if other and other != chosen:
+            logger.info("analyst period reading=two unit=%s count=%d", unit, count)
+            self.note(
+                f"ответ строй на этих периодах, {shown(self.keys, chosen)}: «последние» значит "
+                f"от конца ряда. Одной фразой добавь, что если человек имел в виду счёт от "
+                f"сегодняшнего дня, это {shown(self.keys, other)}"
+            )
 
     def nearest(self, span: tuple[int, int], back: bool) -> int:
         """Крайняя точка ряда внутри отрезка отсчёта, чтобы назвать её ключом."""
@@ -608,6 +633,7 @@ class _Resolver:
             if not isinstance(parts, list) or not 0 < len(parts) <= 20:
                 raise _bad("parts - список от 1 до 20 частей.")
             chosen, words = set(), []
+            self.whole_answer = len(parts) == 1 and exclude is None
             for part in parts:
                 found, phrase = self.part(part)
                 if not found:
