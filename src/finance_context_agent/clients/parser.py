@@ -35,6 +35,11 @@ class ParserError(Exception):
         super().__init__(f"{status} {code}")
 
 
+# На каждую трассу парсер поднимает в память граф книги целиком: восемь сразу по большой
+# книге упёрлись в его потолок памяти, и он минутами не отвечал никому.
+_TRACES_IN_FLIGHT = 2
+
+
 class ParserClient:
     def __init__(
         self,
@@ -52,6 +57,7 @@ class ParserClient:
         self._owns_client = client is None
         self._bodies: dict[str, Any] = {}
         self._etags: dict[str, str] = {}
+        self._trace_gate = asyncio.Semaphore(_TRACES_IN_FLIGHT)
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -294,13 +300,14 @@ class ParserClient:
             raise ValueError(f"unknown trace direction: {direction}")
         path = f"/v1/context-jobs/{job_id}/graph/trace"
         params = [("from", origin), ("direction", direction), ("depth", str(depth))]
-        if keep:
-            body, _etag = await self._get(path, params)
-            return body
-        # Дочитывание тысяч ячеек: тело не кладём в кэш, он растёт без предела.
-        response = await self._request("GET", self._full(path, params))
-        self._raise_for_status(response)
-        return response.json()
+        async with self._trace_gate:
+            if keep:
+                body, _etag = await self._get(path, params)
+                return body
+            # Дочитывание тысяч ячеек: тело не кладём в кэш, он растёт без предела.
+            response = await self._request("GET", self._full(path, params))
+            self._raise_for_status(response)
+            return response.json()
 
     def remembers(self, path: str, params: list[tuple[str, str]]) -> bool:
         return self._full(path, params) in self._bodies

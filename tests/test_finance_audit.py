@@ -278,22 +278,6 @@ async def test_two_large_documents_never_enter_http_cache():
         await client.aclose()
 
 
-async def test_parallel_trace_limit():
-    from finance_context_agent.finance.book import _parallel
-
-    peak = active = 0
-
-    async def read(_):
-        nonlocal peak, active
-        active += 1
-        peak = max(active, peak)
-        await asyncio.sleep(0)
-        active -= 1
-
-    await _parallel(read, range(40))
-    assert peak == 8
-
-
 @pytest.mark.parametrize(
     "a,b",
     [

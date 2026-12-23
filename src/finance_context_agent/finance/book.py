@@ -815,28 +815,13 @@ class Book:
                 return address, None, None
             return address, trace, None
 
-        traces = await _parallel(read, addresses)
+        # По одной: пачка не быстрее, а второе место в очереди к парсеру нужно чужим вопросам.
+        traces = [await read(address) for address in addresses]
         building = asyncio.create_task(asyncio.to_thread(self._rebuilt, traces, after))
         fresh, rebuilt = await asyncio.shield(building)
         # Один оператор в цикле событий: новое состояние видно всем целиком.
         self.__dict__.update(fresh.__dict__)
         return rebuilt
-
-
-async def _parallel(fn, items):
-    gate = asyncio.Semaphore(8)
-
-    async def one(item):
-        async with gate:
-            return await fn(item)
-
-    tasks = [asyncio.create_task(one(x)) for x in items]
-    try:
-        return await asyncio.gather(*tasks)
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def read_book(parser, job, analysis_date=None):
