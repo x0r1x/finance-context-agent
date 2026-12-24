@@ -368,3 +368,27 @@ async def test_list_rows_never_returns_partial_catalog_with_known_total(has_tail
             with pytest.raises(ParserError, match="502 bad_catalog"):
                 await parser.list_rows("job")
     assert offsets == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_traces_of_all_users_share_a_small_gate() -> None:
+    """Трасса поднимает в парсере весь граф книги: пачка сразу съедает его память."""
+    now = peak = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal now, peak
+        now += 1
+        peak = max(peak, now)
+        await asyncio.sleep(0.01)
+        now -= 1
+        return httpx.Response(200, json={"nodes": []})
+
+    parser = ParserClient(
+        "http://parser", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    await asyncio.gather(*(
+        parser.trace(f"job-{n % 2}", f"S!A{n}", direction="precedents", keep=n % 3 == 0)
+        for n in range(9)
+    ))
+    assert peak == 2
+    await parser.aclose()
