@@ -76,7 +76,9 @@ class OpenAIChat:
         *,
         temperature: float | None = None,
         tls_context: ssl.SSLContext | None = None,
+        quick_thinking: str = "",
     ) -> None:
+        self._quick = quick_thinking.strip()
         self._url = chat_completions_url(base_url)
         self._model = model
         self._temperature = field_default("llm_temperature") if temperature is None else temperature
@@ -90,6 +92,11 @@ class OpenAIChat:
         )
         self._owns_client = client is None
 
+    @property
+    def quick(self) -> bool:
+        """Короткий вызов можно сделать без раздумий модели."""
+        return bool(self._quick)
+
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
@@ -99,6 +106,7 @@ class OpenAIChat:
         *,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        quick: bool = False,
     ) -> dict[str, Any]:
         """One chat completion. ``tool_calls`` is empty when the model returned text."""
         payload: dict[str, Any] = {
@@ -108,7 +116,18 @@ class OpenAIChat:
         }
         if tools:
             payload["tools"] = tools
+        if quick and self._quick:
+            payload["thinking"] = {"type": self._quick}
         response = await post_model(self._client, self._url, payload, self._gateway)
+        if response.status_code == 400 and "thinking" in payload:
+            del payload["thinking"]
+            response = await post_model(self._client, self._url, payload, self._gateway)
+            if response.is_success:  # причина была в поле: больше его не шлём
+                self._quick = ""
+            logger.warning(
+                "llm quick_thinking=rejected status=400 retried=%d disabled=%s",
+                response.status_code, not self._quick,
+            )  # fmt: skip
         if not response.is_success:
             raise ModelError(
                 str(response.status_code),
