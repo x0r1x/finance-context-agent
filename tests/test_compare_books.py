@@ -121,6 +121,7 @@ def _graph(
     settings: Settings | None = None,
     status: dict[str, str] | None = None,
     list_error: ParserError | None = None,
+    analyst: Any = None,
 ):
     parser = FakeParser()
     parser.rows[A] = [catalog_row("traffic", "Traffic Evolution")]
@@ -148,6 +149,7 @@ def _graph(
         registry=registry,
         ranker=ranker,
         fas=fas,
+        analyst=analyst,
     )
 
 

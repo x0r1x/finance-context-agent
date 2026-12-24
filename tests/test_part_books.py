@@ -44,7 +44,7 @@ def _books_fas() -> FakeFas:
     return fas
 
 
-def _graph(ranker, fas, *, mine: tuple[str, ...] = (JOB, SOLAR, OTHER), parser=None):
+def _graph(ranker, fas, *, mine: tuple[str, ...] = (JOB, SOLAR, OTHER), parser=None, analyst=None):
     parser = parser or _book()
     for job, name in NAMES.items():
         parser.jobs.append({"job_id": job, "source_filename": name, "status": "succeeded"})
@@ -61,6 +61,7 @@ def _graph(ranker, fas, *, mine: tuple[str, ...] = (JOB, SOLAR, OTHER), parser=N
         registry=registry,
         ranker=ranker,
         fas=fas,
+        analyst=analyst,
     )
 
 

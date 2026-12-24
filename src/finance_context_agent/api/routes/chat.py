@@ -64,7 +64,7 @@ from finance_context_agent.session import (
     next_nodes,
     render_completion,
 )
-from finance_context_agent.turn import run_config
+from finance_context_agent.turn import TURN_DEADLINE, run_config, turn_budget
 
 router = APIRouter()
 logger = logging.getLogger("finance_context_agent.api")
@@ -73,6 +73,17 @@ _TURN_LOCK_GRACE_SEC = 5.0
 # Своих строк хода у модели нет: после этой паузы говорим, что вопрос принят.
 _THINKING_AFTER_SEC = 3.0
 _THINKING = "Думаю над ответом…"
+# Поток не кончается пустым сообщением: на любой сбой человек получает фразу, код - следом.
+_FAILED_TEXT = "Не получилось ответить из-за внутренней ошибки. Повторите сообщение."
+_FAILURE_TEXTS = {
+    "upstream_unavailable": "Не получилось ответить: один из сервисов (разбор книги, расчёты или "
+    "модель) не отвечает. Повторите сообщение чуть позже.",
+    "turn_timeout": "Не получилось ответить за отведённое время. Повторите сообщение.",
+    "job_mismatch": "Не получилось ответить: этот чат привязан к другой книге. Начните новый чат.",
+}
+_STATUS_UNKNOWN = " Статус разбора сейчас узнать не получается - спросите чуть позже."
+# Повтор чтения статуса только что принятого файла: пауза не длиннее обычного опроса.
+_UNSEEN_DELAY_SEC = 0.5
 _UPSTREAM_ERRORS = (
     ModelError, ParserError, FasError, OpenWebUIError, httpx.HTTPError, RedisError,
     GraphRecursionError,
@@ -218,6 +229,8 @@ async def _run(
     lock = request.app.state.lock
     budget = asyncio.timeout_at(deadline)
     cleanup = asyncio.timeout_at(lease_deadline)
+    # Задача стрима копирует контекст при создании, поэтому срок виден и в ней.
+    TURN_DEADLINE.set(loop.time() + turn_budget(settings))
     token: str | None = None
     handed = False
     try:
@@ -297,6 +310,11 @@ async def _produce(
         except Exception:
             logger.exception("stream producer failed")
             result = _StreamError("internal_error", 500)
+        except asyncio.CancelledError:
+            if (own := asyncio.current_task()) is not None and own.cancelling():
+                raise  # клиент ушёл или процесс останавливается: читать ответ некому
+            logger.warning("stream producer failed reason=cancelled_inside")
+            result = _StreamError("internal_error", 500)
         return _as_producer_result(result)
     finally:
         try:
@@ -344,33 +362,31 @@ async def _relay(
     task: asyncio.Task[Any],
     base: dict[str, Any],
 ) -> AsyncIterator[str]:
-    """Передаёт прогресс. Ход сам освобождает блокировку после остановки."""
-    sent = [first]
+    """Передаёт прогресс. Ход сам освобождает блокировку после остановки.
+
+    Ход работы идёт полем ``reasoning_content``, а не текстом ответа: Open WebUI и LibreChat
+    показывают его отдельным свёрнутым блоком, клиент без этого поля получает только ответ.
+    """
+    sent = {first}
     try:
-        yield _frame(base, {"role": "assistant", "content": first}, None)
+        yield _frame(base, {"role": "assistant", "reasoning_content": f"{first}\n"}, None)
         while True:
             item = await queue.get()
             if item is end_marker():
                 break
             line = str(item)
-            if line == sent[-1]:
+            if line in sent:
                 continue
-            sent.append(line)
-            yield _frame(base, {"content": f"\n\n{line}"}, None)
+            sent.add(line)
+            yield _frame(base, {"reasoning_content": f"{line}\n"}, None)
         result = await task
         if not isinstance(result, dict):
             code = result.code if isinstance(result, _StreamError) else "upstream_unavailable"
+            logger.warning("stream ends with error code=%s", code)
+            yield _frame(base, {"content": _FAILURE_TEXTS.get(code, _FAILED_TEXT)}, None)
             yield f"data: {json.dumps({'error': code}, ensure_ascii=False)}\n\n"
             return
-        message = result["choices"][0]["message"]["content"]
-        # Продолжение последней строки хода дописываем к ней, остальное - с нового абзаца.
-        gap = "" if message.startswith(sent[-1]) else "\n\n"
-        for earlier in reversed(sent):
-            if earlier and message.startswith(earlier):
-                message = message[len(earlier):]
-                break
-        if message:
-            yield _frame(base, {"content": gap + message}, None)
+        yield _frame(base, {"content": _said(result)}, None)
         yield _frame(base, {}, "stop")
         yield "data: [DONE]\n\n"
     finally:
@@ -476,7 +492,7 @@ async def _run_locked(
 
         taken = await _take_files(
             request, identity, attachments, existing_op,
-            remember=remember_builds if stream else None, question=text,
+            remember=remember_builds, question=text,
         )
         if taken.ready and taken.job_id:
             await _bind_book(graph, config, taken.job_id, taken.book_name)
@@ -641,7 +657,7 @@ async def _take_files(
     attachments: list[Attachment],
     pending: dict[str, Any] | None = None,
     *,
-    remember: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    remember: Callable[[dict[str, Any]], Awaitable[None]],
     question: str = "",
 ) -> _Taken:
     """Загрузить файлы в парсер и записать в реестр владельца.
@@ -703,7 +719,7 @@ async def _take_files(
         await state.registry.add(owner, str(job["job_id"]))
         accepted.append((item.filename, str(job["job_id"]), job.get("status")))
     saved = pending
-    if remember is not None:
+    if accepted:
         # После первого кадра клиент может уйти: к этому моменту работа уже записана.
         started = time.time()
         builds: dict[str, Any] = {}
@@ -758,7 +774,8 @@ async def _take_files(
                 lines.append(f"Парсер не смог разобрать {name}.")
                 gaps.append(INTAKE_PARSE_FAILED)
             else:
-                lines.append(_building_text(name, stage, started_at))
+                unknown = "" if status else _STATUS_UNKNOWN
+                lines.append(_building_text(name, stage, started_at) + unknown)
                 gaps.append(INTAKE_BUILDING)
                 held = merge_pending(held, _book_op(job_id, name, started_at, saved))
         kind = "several" if accepted else "problem"
@@ -796,7 +813,7 @@ async def _take_files(
             settled_builds=[job_id],
         )
     return _Taken(
-        reply=_building_text(name, stage, started_at),
+        reply=_building_text(name, stage, started_at) + ("" if final else _STATUS_UNKNOWN),
         job_id=job_id,
         book_name=name,
         kind="building",
@@ -878,7 +895,7 @@ async def _read_job_events(
                 if status in _FINAL_STATUSES:
                     return status, stage
                 note_progress(still_working_text(stage or "queued", started_at, kind="book_build"))
-    except (OSError, httpx.HTTPError, TimeoutError):
+    except (OSError, httpx.HTTPError, TimeoutError, ParserError):
         logger.warning("parser events failed job_id=%s", job_id)
     return status, stage
 
@@ -891,7 +908,12 @@ async def _wait_for_job(
     *,
     once: bool = False,
 ) -> tuple[str | None, str, float]:
-    """Статус джобы к концу ``OP_WAIT_SEC``. ``once`` — только один GET, без нового ожидания."""
+    """Статус джобы к концу ``OP_WAIT_SEC``. ``once`` — только один GET, без нового ожидания.
+
+    Вызывается сразу после 202 на этот же файл, поэтому 404 здесь значит «парсер задачу ещё не
+    видит», а 5xx и обрыв - «не ответил»: читаем снова до того же срока. ``None`` вместо
+    статуса - последнее чтение не удалось.
+    """
     started_at = time.time()
     started = time.monotonic()
     deadline = started + settings.op_wait_sec
@@ -912,7 +934,22 @@ async def _wait_for_job(
     try:
         async with asyncio.timeout(max(deadline - time.monotonic(), 0)):
             while status not in _FINAL_STATUSES and time.monotonic() < deadline:
-                body = await parser.get_job(job_id)
+                try:
+                    body = await parser.get_job(job_id)
+                except (ParserError, httpx.HTTPError) as exc:
+                    code = getattr(exc, "status", None)
+                    if code is not None and code != 404 and code < 500:
+                        raise
+                    logger.warning(
+                        "intake poll retried job_id=%s status=%s reason=%s",
+                        job_id, code or "-", "not_seen_yet" if code == 404 else "unavailable",
+                    )  # fmt: skip
+                    status = status if code == 404 else None
+                    polls += 1
+                    if once:  # повтор того же файла: один GET и при неудачном ответе
+                        break
+                    await asyncio.sleep(min(settings.intake_poll_sec, _UNSEEN_DELAY_SEC))
+                    continue
                 status = body.get("status") if isinstance(body, dict) else status
                 stage = str((body.get("stage") if isinstance(body, dict) else "") or status or "")
                 if stage != shown and status not in _FINAL_STATUSES:
@@ -963,8 +1000,15 @@ async def _bind_book(graph: Any, config: dict[str, Any], job_id: str, book_name:
     )
 
 
+def _said(completion: dict[str, Any]) -> str:
+    if message := completion["choices"][0]["message"]["content"]:
+        return message
+    logger.warning("stream answer empty reason=no_content")
+    return _FAILED_TEXT
+
+
 def _event_stream(completion: dict[str, Any]) -> StreamingResponse:
-    message = completion["choices"][0]["message"]["content"]
+    message = _said(completion)
     base = {
         "id": completion["id"],
         "object": "chat.completion.chunk",

@@ -285,7 +285,7 @@ async def test_http_sse_first_event_precedes_final_and_keeps_completion_id(monke
                     first = await anext(lines)
                     assert not gate.is_set()
                     one = json.loads(first.removeprefix("data: "))
-                    assert one["choices"][0]["delta"]["content"] == "Считаю."
+                    assert one["choices"][0]["delta"]["reasoning_content"].strip() == "Считаю."
                     gate.set()
                     tail = [line async for line in lines if line]
         assert tail[-1] == "data: [DONE]"

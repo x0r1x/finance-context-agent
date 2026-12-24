@@ -116,6 +116,10 @@ def building_line(name: str, stage: str, started_at: float, now: float | None = 
     return f"{line}. Книга {name}."
 
 
+# Столько после приёма файла 404 значит «парсер задачу ещё не видит», а не «книги нет».
+_UNSEEN_BUILD_SEC = 120.0
+
+
 def expired(op: dict[str, Any], ttl_sec: float, now: float | None = None) -> bool:
     """Строго старше срока. Ровно ``PENDING_OP_TTL_SEC`` ещё не истёк."""
     started = float(op.get("started_at") or 0)
@@ -197,6 +201,17 @@ def saved_book_build(op: dict[str, Any], job_id: str) -> dict[str, Any] | None:
          if item.get("kind") == "book_build" and item.get("job_id") == job_id),
         None,
     )
+
+
+def sole_build(op: dict[str, Any], view: dict[str, Any]) -> str:
+    """Единственная сборка чата без книги: ``ready``, ``running`` или пусто (не про неё)."""
+    builds = [i for i in _pending_items(op) if i.get("kind") == "book_build"]
+    if len(builds) != 1 or op.get("kind") != "book_build":
+        return ""
+    status = str(view.get("status") or "")
+    if _ready("book_build", status):
+        return "ready"
+    return "running" if status in _RUNNING or status == "unavailable" else ""
 
 
 def parser_warning(status: str, body: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -447,6 +462,10 @@ async def load_pending_view(
     except (FasError, ParserError, httpx.HTTPError, TimeoutError) as exc:
         status = getattr(exc, "status", None)
         if status == 404:
+            age = (now if now is not None else time.time()) - float(op.get("started_at") or 0)
+            if kind == "book_build" and age < _UNSEEN_BUILD_SEC:
+                logger.info("pending status assumed=queued kind=%s reason=not_seen_yet", kind)
+                return {"status": "queued", "stage": "queued"}
             return {"status": "not_found"}
         logger.warning("pending status unavailable kind=%s error=%s", kind, type(exc).__name__)
         return {"status": "unavailable"}
