@@ -697,6 +697,7 @@ class Book:
                     rec["row_key"] = key
                     break
         self.pool = {}
+        self.model._repeats = None  # значения дочитаны - варианты блоков считаются заново
         self.candidates = resolve_roles(self.model, self.idx, pool=self.pool)
         _year_to_date(self.model, self.idx)
         for sh in self.model.sheets:

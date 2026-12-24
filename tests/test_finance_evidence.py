@@ -508,3 +508,47 @@ def test_long_period_list_is_a_range_with_a_count():
     assert evidence.period_list(["2015", "2017", "2019", "2021"]) == (
         "2015, 2017, 2019 и другие, 4 периода"
     )
+
+
+def _credit(name, balance):
+    start = [balance + 10 * x for x in (4, 3, 2, 1)]
+    return [
+        (f"{name}: остаток на начало", start),
+        (f"{name}: погашение", [-10] * 4),
+        (f"{name}: остаток на конец", [x - 10 for x in start]),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("balances", "net"), [((300, -70), "230"), ((300, 70), None), ((-300, -70), None)]
+)
+async def test_final_balances_of_both_signs_are_also_netted(balances, net):
+    rows = [*_credit("Кредит А", balances[0]), *_credit("Кредит Б", balances[1])]
+    formulas = [*row(4, "{x}2+{x}3"), *row(7, "{x}5+{x}6")]
+    detail = (await check(rows, ["I17"], formulas))["I17"]["detail"]
+    assert ("Вместе с учётом отрицательных: " + net if net else "") in detail
+    assert ("Вместе с учётом" in detail) == bool(net)
+
+
+async def test_copies_are_known_when_one_period_is_asked():
+    block = [("Поставки", [1, 2, 3, 4]), ("Монтаж", [5, 6, 7, 8]),
+             ("Прочие вложения", [2, 2, 2, 2]),
+             ("Capex", [10, 20, 30, 40])]
+    typed = [(label, [values[0], *(v + 7 for v in values[1:])]) for label, values in block]
+    formulas = [(f"{x}5", f"{x}2+{x}3") for x in COLS]
+    item = (await check([*block, *typed], ["I14"], formulas, period="2022"))["I14"]
+    assert item["status"] != c.BROKEN and "вписанный вариант" in item["detail"]
+
+
+@pytest.mark.parametrize("shift", [7, 0], ids=["differs", "equal"])
+async def test_a_divergence_of_a_typed_variant_is_not_lost(shift):
+    block = [("Поставки", [1, 2, 3, 4]), ("Монтаж", [5, 6, 7, 8]),
+             ("Прочие вложения", [2, 2, 2, 2]), ("Capex", [10, 20, 30, 40])]
+    typed = [(label, [values[0], *(v + shift for v in values[1:])]) for label, values in block]
+    rows = [*block, *typed, ("Капитальные затраты всего", [10, 20, 30, 40])]
+    formulas = [(f"{x}5", f"{x}2+{x}3") for x in COLS]
+    item = (await check(rows, ["I14"], formulas))["I14"]
+    assert "Капитальные затраты всего" in item["detail"]
+    gaps = [g for g in item["gaps"] if "расходится в 3 из 4" in g]
+    assert len(gaps) == bool(shift) and item["detail"].count("вписанный вариант") == 1
+    assert (item["status"] == c.PARTIAL) == bool(shift)

@@ -242,12 +242,13 @@ def _point(value, recs, period, scale=None, unit=None):
     )
 
 
-def _compare(series, key, left, right, lhs, rhs, scale=None, unit=None, period=None):
+def _compare(series, key, left, right, lhs, rhs, scale=None, unit=None, period=None, gap=None):
     p = period or key
     series["left"][key] = _point(left, lhs, p, scale, unit)
     series["right"][key] = _point(right, rhs, p, scale, unit)
-    series["gap"][key] = _point(left - right, lhs + rhs, p, scale, unit)
-    return abs(left - right) > tolerance(left, right)
+    gap = left - right if gap is None else gap
+    series["gap"][key] = _point(gap, lhs + rhs, p, scale, unit)
+    return abs(gap) > tolerance(left, right)
 
 
 def _extra(code, book, used, series, period):
@@ -518,7 +519,7 @@ def _total_check(book, rec, key):
             raw = str(value[2] if value and value[2] is not None else "").strip()
             if sh.formula(*at):
                 book.missing.add(f"{rec['sheet']}!{_col_letters(at[1])}{at[0]}")
-            elif blank_is_zero and raw.casefold() in _BLANK:
+            elif blank_is_zero and raw.casefold() in c._BLANK:
                 out.append(0.0)
                 continue
             return None
@@ -914,10 +915,6 @@ def _link(book, result, series):
     return keys
 
 
-# Так в книгах пишут пустую клетку.
-_BLANK = {"", "-", "–", "—", "x", "х", "n/a", "na", "н/д", "н.д."}
-
-
 def _not_numbers(book, result, used):
     """Ошибка Excel или текст вместо числа в принятой строке - период не сверен."""
     recs = {(m.rec["sheet"], m.rec["row"]): m.rec for m in used.values()}
@@ -928,7 +925,7 @@ def _not_numbers(book, result, used):
         bad = [
             f"{rec['sheet']}!{address} {raw.strip()[:20]}"
             for value, address, raw in rec["vals"].values()
-            if value is None and isinstance(raw, str) and raw.strip().casefold() not in _BLANK
+            if c._not_number(value, raw)
         ]
         if bad:
             log.warning(

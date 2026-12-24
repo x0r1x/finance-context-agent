@@ -1943,6 +1943,18 @@ def debt(book, used, result, series):
             )
             if group
         )
+        # Две суммы разных знаков без итога модель пересказывает наполовину.
+        if len({x[0] > 0 for x in open_debt}) == 2:
+            if len({x[3].get("units") for x in open_debt}) > 1:
+                _log(code, "net_total", "skipped", "units_differ")
+            elif len({x[2] for x in open_debt}) > 1:
+                _log(code, "net_total", "skipped", "periods_differ")
+            else:
+                lead += (
+                    " Вместе с учётом отрицательных: "
+                    f"{c._amount(sum(x[0] for x in open_debt), open_debt[0][3])} "
+                    f"на {open_debt[0][2]} по графикам с остатком ({len(open_debt)} из {count})."
+                )
     else:
         status = c.BROKEN if bad else c.OK
         text = "Перенос и движение остатков по графикам."

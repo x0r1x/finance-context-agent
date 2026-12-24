@@ -10,16 +10,27 @@
 
 Тот же признак - почти одинаковый набор строк - у листов сценариев (базовый /
 консервативный / оптимистичный): их строки между собой тоже не «одна величина».
+Сценарии бывают и блоками строк на одном листе - см. repeats().
 
 Семейство - листы, у которых совпадает не меньше SIMILARITY подписей строк.
 Свод - лист, формулы которого складывают несколько листов семейства сразу.
 """
+import logging
 import re
+from functools import cache
 from itertools import combinations
+
+from .common import EPS, tolerance
+
+log = logging.getLogger(__name__)
 
 SIMILARITY = 0.6          # доля общих подписей (Жаккар), чтобы считать листы одним шаблоном
 MIN_LABELS = 20           # меньше строк - совпадение подписей случайно («Итого», «Всего»)
 MIN_CONSOLIDATING = 5     # формул, складывающих несколько листов семейства, у свода
+MIN_BLOCK = 4             # разных подписей подряд, чтобы счесть участок повторённым блоком
+# shortcut: подпись чаще на листе - реестр, а не варианты (пары растут квадратично);
+# поднять, когда встретится книга с большим числом сценариев на одном листе.
+MAX_REPEATS = 20
 
 _SUFFIX_RE = re.compile(r"(?:\s*\[(?:табл|стр|стб)\.\d+\])+\s*$")
 _NAME = r"[^\s'!(),;=+\-*/<>&^:{}\[\]\"]+"
@@ -168,3 +179,111 @@ def detect_groups(model, idx):
         pass
     return groups
 
+
+def _same_block(labels, i, j, seen):
+    """(начало, конец) участка вокруг i, совпадающего с участком вокруг j (подписи
+    по порядку строк) на MIN_BLOCK и более разных подписей, или None; участки не
+    перекрываются. Найденный участок запоминается в seen на все свои позиции:
+    иначе на больших блоках он проходится заново от каждой строки."""
+    d, lo, hi = j - i, i, i
+    known = seen.setdefault(d, {})
+    if i in known:
+        return known[i]
+    while lo > 0 and i - lo < d - 1 and labels[lo - 1] == labels[lo - 1 + d]:
+        lo -= 1
+    while hi - lo < d - 1 and hi + d + 1 < len(labels) and labels[hi + 1] == labels[hi + d + 1]:
+        hi += 1
+    span = (lo, hi) if len(set(labels[lo:hi + 1])) >= MIN_BLOCK else None
+    known.update(dict.fromkeys(range(lo, hi + 1), span))
+    return span
+
+
+def _same_start(a, b):
+    """Совпадают ли ряды в первом общем периоде, где хотя бы у одного не ноль;
+    None - такого периода нет."""
+    for p in sorted(a.keys() & b.keys()):
+        if abs(a[p]) > EPS or abs(b[p]) > EPS:
+            return abs(a[p] - b[p]) <= tolerance(a[p], b[p])
+    return None
+
+
+def _starts(values):
+    """_same_start строк k и k+d с памятью: участки разных пар сильно пересекаются."""
+    return cache(lambda k, d: _same_start(values[k], values[k + d]))
+
+
+def _shared_history(found):
+    """Два участка начинаются одинаково в каждой строке. Одного совпавшего числа
+    мало: у разных кредитов часто равна первая выборка, но не проценты и остаток."""
+    return False not in found and found.count(True) >= MIN_BLOCK
+
+
+def repeats(model, idx):
+    """(пары строк-вариантов одного повторённого блока,
+    {(лист, строка) вписанной копии: строка живой}).
+
+    Словам («базовый», «стресс») не верим, признак - устройство листа: блок
+    повторён, участки начинаются одинаково (общая история), и хотя бы одна строка
+    пары вписана числами. Копия - вписанный вариант единственной живой строки.
+
+    Считается один раз по полной книге и кэшируется на модели: в суженном по
+    периоду индексе общей истории уже не видно."""
+    cached = getattr(model, "_repeats", None)
+    if cached is not None:
+        return cached
+    sheets = {}
+    for key, rec in idx.items():
+        label = rec.get("primary") or key.split("!", 1)[-1]
+        label = _SUFFIX_RE.sub("", label).strip().lower().replace("ё", "е")
+        if label and rec.get("row") is not None:
+            sheets.setdefault(rec.get("sheet"), {}).setdefault(rec["row"], (label, []))[1].append(
+                rec
+            )
+    variants, copies = set(), {}
+    for sheet, rows in sheets.items():
+        sh = (getattr(model, "by_name", None) or {}).get(sheet)
+        order = sorted(rows)
+        labels = [rows[r][0] for r in order]
+        values = [
+            {p: v[0] for rec in rows[r][1] for p, v in rec["vals"].items() if v[0] is not None}
+            for r in order
+        ]
+        live = {
+            i for i, r in enumerate(order)
+            if sh and any(sh.formula(*cell) for rec in rows[r][1] for cell in rec["cells"].values())
+        }
+        positions = {}
+        for i, label in enumerate(labels):
+            positions.setdefault(label, []).append(i)
+        shared, spans, same = {}, {}, _starts(values)
+        for found in positions.values():
+            if len(found) > MAX_REPEATS:
+                log.info(
+                    "finance step=repeated_blocks outcome=skipped reason=register rows=%d",
+                    len(found),
+                )
+                continue
+            group, pairs = {i: {i} for i in found}, []
+            for i, j in combinations(found, 2):
+                if not (span := _same_block(labels, i, j, spans)):
+                    continue
+                if group[i] is not group[j]:
+                    merged = group[i] | group[j]
+                    group.update(dict.fromkeys(merged, merged))
+                lo, hi = span
+                key = lo, hi, j - i
+                if key not in shared:
+                    shared[key] = _shared_history([same(k, j - i) for k in range(lo, hi + 1)])
+                if shared[key] and not (i in live and j in live):
+                    pairs.append((i, j))
+            variants.update(frozenset((sheet, order[i]) for i in pair) for pair in pairs)
+            for i, j in pairs:
+                alive = group[i] & live
+                if len(alive) == 1 and alive <= {i, j}:
+                    (original,), (copy,) = alive, {i, j} - alive
+                    copies[sheet, order[copy]] = order[original]
+    try:
+        model._repeats = variants, copies
+    except AttributeError:
+        pass
+    return variants, copies
