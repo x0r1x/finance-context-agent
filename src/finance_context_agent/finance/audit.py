@@ -1156,12 +1156,14 @@ def _with_tail(book, code, item, tail_view, paired, period, absent):
     selected = {k: replace(m, rec=tail_view.idx[m.key]) for k, m in paired.items()}
     tail = _run(code, tail_view, selected, period, absent)
     name = evidence.period_list(periods)
-    checked = tail["status"] in (c.OK, c.CALC, c.SIGNAL, c.BROKEN)
+    checked = tail["status"] in (c.OK, c.CALC, c.SIGNAL, c.BROKEN, c.NOT_APPLICABLE)
     log.info(
-        "finance check=%s step=tail outcome=%s periods=%d",
+        "finance check=%s step=tail outcome=%s periods=%d main_status=%s tail_status=%s",
         code,
         "checked" if checked else "not_checked",
         len(periods),
+        item["status"],
+        tail["status"],
     )
     if period is not None and not item["cells"]:
         # Запрошенный период целиком лежит в продолжении горизонта.
@@ -1182,9 +1184,11 @@ def _with_tail(book, code, item, tail_view, paired, period, absent):
     elif not checked:
         item["gaps"].append(f"отрезок {name} не проверен")
         item["detail"] += f" Не проверено: отрезок {name}."
-        if item["status"] in (c.OK, c.CALC):
+        if item["status"] in (c.OK, c.CALC, c.NOT_APPLICABLE):
             item["status"], item["reason"] = c.PARTIAL, "incomplete"
-    elif tail["status"] in (c.SIGNAL, c.BROKEN):
+    elif tail["status"] == c.NOT_APPLICABLE:
+        item["detail"] += f" В отрезке {name} проверять нечего: {tail['detail']}"
+    elif tail["status"] in (c.SIGNAL, c.BROKEN) or item["status"] == c.NOT_APPLICABLE:
         if item["status"] not in (c.SIGNAL, c.BROKEN):
             item["status"], item["reason"] = tail["status"], None
         item["detail"] = f"В отрезке {name}: {tail['detail']} || {item['detail']}"

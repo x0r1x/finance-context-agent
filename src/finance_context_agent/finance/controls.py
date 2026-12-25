@@ -1210,12 +1210,18 @@ def _dividends_control(code, title, re_rec, ni, div):
         # «Не выплачиваются» решает вся строка, а не обрезок под сверку, и неизвестное
         # значение - не ноль.
         own = _vals(whole) if whole else {}
+        # Периоды другой длины; продолжение горизонта сверяет audit._with_tail.
+        apart = {p: v for p, (_, v) in ((whole or {}).get("apart") or {}).items()
+                 if v and p not in whole["tail"]}
+        own |= {p: v[0] for p, v in apart.items() if v[0] is not None}
         elsewhere = [p for p, v in own.items() if abs(v) > NOISE]
         known = bool(own) and all(p in div_vals for _, p in pairs) and not (
-            whole.get("unknown") or any(_not_number(v, raw) for v, _, raw in whole["vals"].values())
+            whole.get("unknown")
+            or any(_not_number(v, raw) for v, _, raw in [*whole["vals"].values(), *apart.values()])
         )
         nothing = "влияние на капитал проверять не на чем"
-        status, said = CALC, f"в периодах модели дивиденды не выплачиваются - {nothing}"
+        status = CALC
+        said = f"выплат не видно, но значения дивидендов известны не за все периоды - {nothing}"
         if elsewhere:
             said = ("выплаты есть только в периодах, где сверять не с чем: "
                     + ", ".join(elsewhere[:4]) + (" и другие" if len(elsewhere) > 4 else ""))
@@ -1223,6 +1229,9 @@ def _dividends_control(code, title, re_rec, ni, div):
             status = NOT_APPLICABLE
             said = (f"в строке дивидендов за {_span_text(sorted(own))} только нули, "
                     f"выплат нет - {nothing}")
+        log.info("finance check=%s step=dividends outcome=%s reason=%s", code,
+                 "not_applicable" if status == NOT_APPLICABLE else "calculated",
+                 "paid_elsewhere" if elsewhere else "all_zero" if known else "value_unknown")
         for prev, p in pairs:
             _movement(prev, p, re_vals[p] - re_vals[prev], ni_vals[p], re_rec, ni, div)
         return _result(

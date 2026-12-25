@@ -2,6 +2,8 @@
 
 import datetime
 
+import pytest
+
 from finance_context_agent.finance import audit
 from finance_context_agent.finance import controls as c
 
@@ -542,6 +544,30 @@ async def test_years_without_parts_are_not_neighbours_of_quarters():
         [line(2, "Выручка", [1, 2, 3, 6])], [("S!E2", "SUM(B2:D2)")], periods, "I16"
     )
     assert item["status"] not in (c.BROKEN, c.SIGNAL), item["detail"]
+
+
+YEAR_LATER = [*periods_of([2024], ("Q1", "Q2", "Q3", "Q4")), "2025", "2026"]
+YEAR_BEFORE = ["2022", "2023", *periods_of([2024], ("Q1", "Q2", "Q3", "Q4"))]
+
+
+@pytest.mark.parametrize(("periods", "paid", "retained", "status", "said"), [
+    (YEAR_LATER, [0] * 6, [10, 20, 30, 40, 90, 140], c.NOT_APPLICABLE, "проверять нечего"),
+    (YEAR_LATER, [0] * 5 + [40], [10, 20, 30, 40, 90, 100], c.OK, "2026"),
+    (YEAR_LATER, [0] * 5 + [40], [10, 20, 30, 40, 90, 140], c.BROKEN, "не уменьшили остаток"),
+    (YEAR_LATER, [0] * 5 + [40], [10, 20, 30, 40, 90, 120], c.PARTIAL, "Не проверено"),
+    # В основном ряду выплаты сошлись, дальше их нет: это не пробел проверки.
+    (YEAR_LATER, [0, 5, 0, 0, 0, 0], [10, 15, 25, 35, 85, 135], c.OK, "проверять нечего"),
+    (YEAR_BEFORE, [0, 40, 0, 0, 0, 0], [50, 60, 70, 80, 90, 100], c.CALC, "сверять не с чем: 2023"),
+])
+async def test_dividends_outside_the_main_series_are_not_called_absent(
+    periods, paid, retained, status, said
+):
+    profit = [10 if "Q" in p else 50 for p in periods]
+    rows = [line(2, "Чистая прибыль", profit), line(3, "Выплата дивидендов", paid),
+            line(4, "Нераспределенная прибыль", retained)]
+    item, _ = await audit_of(rows, [], periods, "I12")
+    assert item["status"] == status and said in item["detail"], item["detail"]
+    assert ("Не проверено" in item["detail"]) == (status == c.PARTIAL)
 
 
 async def test_english_statement_labels_are_recognised():
