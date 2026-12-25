@@ -14,9 +14,10 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import quote
 
 import httpx
@@ -40,6 +41,33 @@ _JOURNAL_PAGE_SIZE = 1000
 _CATALOG_WAIT_SEC = 15.0
 # Карточек метрик в полёте разом в запасном пути каталога.
 _CARDS_IN_FLIGHT = 8
+
+
+class SendGuard(Protocol):
+    """Кто ставит срок на ход: знает, когда ``POST`` нельзя отменять."""
+
+    def sending(self) -> None: ...  # запрос уходит: отменить его сейчас - потерять ответ
+    def accepted(self) -> None: ...  # мог быть принят: не отменять и дальше
+    def refused(self) -> None: ...  # доказанно ничего не записано: срок снова действует
+    def finished(self) -> None: ...  # расчёт дошёл до конца и результат у нас
+    def unfinished(self) -> None: ...  # вызов кончился без результата: принятое терять нельзя
+
+
+@dataclass
+class Patience:
+    """Сколько старый путь ждёт сервис, когда за ним отвечает аналитик."""
+
+    busy: float  # секунд пережидать 429 на запуске расчёта, считая с первого отказа узла
+    op: float  # секунд ждать принятую операцию; саму запись это не отменяет
+    since: float | None = None
+
+
+SEND_GUARD: ContextVar[SendGuard | None] = ContextVar("fas_send_guard", default=None)
+PATIENCE: ContextVar[Patience | None] = ContextVar("fas_patience", default=None)
+# Столько помним, что операция пользователя не дошла до конца: её очередь в сервисе стоит.
+_STUCK_SECONDS = 300.0
+# Помеченную очередь всё равно проверяем одним коротким опросом: иначе успех увидеть нечем.
+_STUCK_PROBE_SEC = 1.0
 # Одна страница замечаний, максимальная у сервиса: ход «почему» читает только её.
 FINDINGS_PAGE_SIZE = 1000
 
@@ -424,6 +452,7 @@ class FasClient:
         # None: ждать операцию до дедлайна POST, как раньше. Число: часы OP_WAIT с момента 202.
         self._op_wait = None if op_wait is None else float(op_wait)
         self._sleep = sleep
+        self._stuck: dict[str, float] = {}  # пользователь -> до какого времени не ждём
         self._metric_ids: list[str] | None = None
         self._catalog: dict[str, str] | None = None
         self._metrics: dict[str, dict[str, Any]] = {}
@@ -587,6 +616,20 @@ class FasClient:
         return hashlib.sha256(f"{request_key}:after-load:{operation_id}".encode()).hexdigest()
 
     async def ratios(
+        self, user: str, job_id: str, metrics: list[str], *, key: str
+    ) -> dict[str, Any]:
+        guard = SEND_GUARD.get()
+        try:
+            found = await self._ratios(user, job_id, metrics, key=key)
+        except BaseException:
+            if guard is not None:
+                guard.unfinished()
+            raise
+        if guard is not None:
+            guard.finished()
+        return found
+
+    async def _ratios(
         self, user: str, job_id: str, metrics: list[str], *, key: str
     ) -> dict[str, Any]:
         """Анализ ``ratios`` по книге. 202 с операцией ждём до результата.
@@ -1715,6 +1758,16 @@ class FasClient:
                     notified = True
                 yield body
 
+    def _note_stuck(self, user: str, operation_id: str, started: float) -> None:
+        """Операция не дошла до конца за своё ожидание: следующие ходы её не ждут."""
+        # Уже помеченного не продлеваем: иначе проверить очередь будет некогда.
+        if PATIENCE.get() is None or self._stuck.get(user, 0) > started:
+            return
+        self._stuck[user] = time.monotonic() + _STUCK_SECONDS
+        logger.warning(
+            "fas operation unfinished id=%s fas_queue=stuck next=nowait", operation_id
+        )
+
     async def _wait_operation(
         self,
         user: str,
@@ -1734,10 +1787,18 @@ class FasClient:
         started = time.monotonic()
         started_at = 0.0
         op_deadline = deadline
+        patience = PATIENCE.get() if self._op_wait is not None else None
+        moving = False  # сервис сам сказал, что операция ещё не кончилась
         if self._op_wait is not None:
             # Часы уже принятой операции стартуют здесь, а не от начала POST.
             started_at = time.time()
             op_deadline = min(deadline, started + self._op_wait)
+            if patience is not None:
+                wait = patience.op
+                if self._stuck.get(user, 0) > started:
+                    logger.info("fas operation probed once id=%s fas_queue=stuck", operation_id)
+                    wait = min(wait, _STUCK_PROBE_SEC)
+                op_deadline = min(op_deadline, started + wait)
             updates = self._operation_events(user, path, op_deadline - reserve)
             async with aclosing(updates) as events:
                 async for event in events:
@@ -1746,6 +1807,7 @@ class FasClient:
                         observe(event)
                     status = event.get("status")
                     if status == "succeeded":
+                        self._stuck.pop(user, None)
                         return event
                     if status in _DONE:
                         # История содержит и исход предыдущей попытки после повторной постановки.
@@ -1757,20 +1819,28 @@ class FasClient:
                         break
                     if isinstance(status, str) and status:
                         last = status
+                        moving = True
                 else:
                     logger.warning(
                         "fas operation events ended without result id=%s last=%s: poll",
                         operation_id,
                         last,
                     )
+        polled = False
         while True:
             remaining = op_deadline - reserve - time.monotonic()
-            if remaining <= 0:
+            # Под коротким ожиданием просим ответить чуть раньше своего срока, чтобы успеть.
+            margin = 0.2 if patience is not None else 0.0
+            # В последнем зазоре сервис ждать уже не попросишь: повторные опросы были бы залпом.
+            if remaining <= 0 or (polled and remaining <= margin):
                 self._log_pending("GET", path, started, last)
                 if self._op_wait is not None:
+                    if moving:
+                        self._note_stuck(user, operation_id, started)
                     raise FasOperationHeld(operation_id, started_at, last)
                 raise FasPending(504, last)
-            wait_ms = min(_OPERATION_WAIT_MS, int(remaining * 1000))
+            polled = True
+            wait_ms = min(_OPERATION_WAIT_MS, int(max(remaining - margin, 0) * 1000))
             call_deadline = op_deadline if self._op_wait is not None else deadline
             try:
                 if self._op_wait is None:
@@ -1797,6 +1867,8 @@ class FasClient:
                     operation_id,
                     exc.code if isinstance(exc, FasError) else "timeout",
                 )
+                if moving and isinstance(exc, TimeoutError):  # сбой опроса очередь не метит
+                    self._note_stuck(user, operation_id, started)
                 raise FasOperationHeld(operation_id, started_at, last) from exc
             if not isinstance(body, dict):
                 raise FasError(502, "bad_operation")
@@ -1807,7 +1879,9 @@ class FasClient:
             # С op_wait в pending_op попадает живой статус опроса.
             if self._op_wait is not None and isinstance(status, str) and status:
                 last = status
+            moving = isinstance(status, str) and status not in _DONE
             if status == "succeeded":
+                self._stuck.pop(user, None)
                 return body
             if status in _DONE:
                 if return_terminal:
@@ -1889,9 +1963,22 @@ class FasClient:
             headers["Content-Type"] = "application/json"
         attempt = 0
         maybe_sent = False
+        # Все ``POST`` сервиса пишут: расчёт, решение, отмена.
+        guard = SEND_GUARD.get() if method == "POST" else None
+
+        def unwritten() -> None:
+            if guard is not None and not maybe_sent:
+                guard.refused()
+
+        def written() -> None:
+            if guard is not None:
+                guard.accepted()
+
         while True:
             attempt += 1
             started = time.monotonic()
+            if guard is not None:
+                guard.sending()
             try:
                 response = await self._client.request(
                     method, f"{self._base}{path}", headers=headers, params=params, content=content,
@@ -1904,9 +1991,11 @@ class FasClient:
                     logger.warning(
                         "fas connect failed method=%s path=%s reason=timeout", method, path
                     )
+                    unwritten()
                     raise FasConnectFailed(maybe_sent) from None
                 # Таймаут чтения или записи: запрос мог дойти.
                 maybe_sent = True
+                written()
                 if time.monotonic() >= limit:
                     self._log_pending(method, path, request_started, "timeout")
                     raise FasPending(504, "timeout") from None
@@ -1919,6 +2008,10 @@ class FasClient:
                     path,
                     type(exc).__name__,
                 )
+                if isinstance(exc, httpx.ConnectError):
+                    unwritten()
+                else:
+                    written()
                 if key is not None:
                     # Запрос с ключом: ConnectError — не дошёл, остальное — мог дойти.
                     if isinstance(exc, httpx.ConnectError):
@@ -1926,6 +2019,9 @@ class FasClient:
                     raise FasTransportError() from None
                 raise FasError(503, "unavailable", unavailable=True) from None
             if response.is_success:
+                written()
+                if path.endswith("/analyses") and (held := PATIENCE.get()) is not None:
+                    held.since = None  # сервис принял: следующий отказ пережидаем заново
                 self._log(method, path, response.status_code, started, attempt, idem=idem)
                 return response
             code, retryable, retry_after = _problem_code(response)
@@ -1934,6 +2030,11 @@ class FasClient:
                 response.status_code == 409 and code == "request_in_progress"
             ):
                 maybe_sent = True
+                written()
+            elif response.status_code >= 500:  # 500, 502: записано ли, неизвестно
+                written()
+            else:
+                unwritten()
             waiting = response.status_code == 429 or (
                 retryable
                 and (
@@ -1952,7 +2053,21 @@ class FasClient:
                 idem=idem,
             )
             if waiting:
-                if time.monotonic() + delay > limit:
+                busy = PATIENCE.get()
+                given_up = False
+                if (
+                    busy is not None and response.status_code == 429 and not maybe_sent
+                    and method == "POST" and path.endswith("/analyses")
+                ):  # fmt: skip
+                    now = time.monotonic()
+                    busy.since = now if busy.since is None else busy.since
+                    given_up = now + delay - busy.since > busy.busy
+                    if given_up:
+                        logger.warning(
+                            "fas busy gave up path=%s attempts=%d seconds=%.1f",
+                            path, attempt, busy.busy,
+                        )  # fmt: skip
+                if given_up or time.monotonic() + delay > limit:
                     last = f"{response.status_code}:{safe_code}"
                     self._log_pending(method, path, request_started, last)
                     if response.status_code == 503:
