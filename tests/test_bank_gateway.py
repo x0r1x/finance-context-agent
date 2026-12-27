@@ -6,12 +6,12 @@ import ssl
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import certifi
 import httpx
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import ValidationError
 
 import finance_context_agent.app as application
@@ -53,11 +53,12 @@ def _config() -> Settings:
 def _stub_redis(monkeypatch):
     @asynccontextmanager
     async def saver(*_, **__):
-        yield SimpleNamespace(asetup=AsyncMock())
+        checkpoint = InMemorySaver()
+        checkpoint.asetup = AsyncMock()
+        yield checkpoint
 
     monkeypatch.setattr(application.aioredis, "from_url", lambda *_, **__: AsyncMock())
     monkeypatch.setattr(application.AsyncRedisSaver, "from_conn_string", saver)
-    monkeypatch.setattr(application, "build_graph", lambda *_, **__: object())
 
 
 @pytest.mark.parametrize("configured", [True, False])
@@ -91,6 +92,9 @@ async def test_lifespan_reads_optional_settings_and_keeps_each_destination_separ
     monkeypatch.setattr(httpx, "AsyncClient", client_factory)
     app = application.create_app(settings)
     async with application.lifespan(app):
+        assert app.state.graph is not app.state.v2_graph
+        # LangGraph может оборачивать одно хранилище разными сериализаторами.
+        assert app.state.graph.checkpointer.storage is app.state.v2_graph.checkpointer.storage
         assert await app.state.parser.ready()
         assert await app.state.openwebui.file_content("f")
         assert (await app.state.model.complete(messages=[]))["content"] == "ok"

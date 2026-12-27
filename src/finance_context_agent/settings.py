@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import Field, ValidationInfo, field_validator, model_validator
@@ -163,7 +163,9 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(default=0, ge=0, le=2)
     # thinking.type для коротких вызовов аналитика; пусто - поле не шлём
     llm_quick_thinking: str = ""
-    # Вопрос по открытой книге идёт аналитику сразу, без старых маршрутов, меню и сервиса анализа
+    # Назначение только новым диалогам. В существующем выбор хранится в чекпоинте.
+    agent_engine: Literal["legacy", "v2"] = "legacy"
+    # Только legacy: вопрос по открытой книге можно передать аналитику сразу.
     analyst_direct: bool = False
     host: str = "0.0.0.0"
     port: int = 8090

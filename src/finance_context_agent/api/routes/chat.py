@@ -28,6 +28,7 @@ from finance_context_agent.api.schemas import (
     last_user_text,
     prior_dialogue,
 )
+from finance_context_agent.chat_engines import select_session
 from finance_context_agent.citations import gap_kinds
 from finance_context_agent.clients.fas import FasError
 from finance_context_agent.clients.llm import ModelError
@@ -76,6 +77,7 @@ _THINKING = "Думаю над ответом…"
 # Поток не кончается пустым сообщением: на любой сбой человек получает фразу, код - следом.
 _FAILED_TEXT = "Не получилось ответить из-за внутренней ошибки. Повторите сообщение."
 _FAILURE_TEXTS = {
+    "incompatible_session": "Версия диалога несовместима. Начните новый чат.",
     "upstream_unavailable": "Не получилось ответить: один из сервисов (разбор книги, расчёты или "
     "модель) не отвечает. Повторите сообщение чуть позже.",
     "turn_timeout": "Не получилось ответить за отведённое время. Повторите сообщение.",
@@ -475,15 +477,19 @@ async def _run_locked(
         client=identity.client,
         user_id=identity.user_id,
     )
-    graph = request.app.state.graph
+    session = await select_session(
+        request.app.state.graph, request.app.state.v2_graph, config, settings.agent_engine,
+    )
+    if session is None:
+        return error(409, "incompatible_session")
+    graph, config, snapshot = session.graph, session.config, session.snapshot
     completion: dict[str, Any] | None = None
-    existing_op: dict[str, Any] = {}
+    existing_op = dict(snapshot.values.get("pending_op") or {})
     taken: _Taken | None = None
-    if attachments or text.strip() == "":
-        peeked = await graph.aget_state(config)
-        existing_op = dict((getattr(peeked, "values", None) or {}).get("pending_op") or {})
-        if not attachments and not existing_op:
-            return error(400, "user_message_required")
+    if not attachments and not text.strip() and not existing_op:
+        return error(400, "user_message_required")
+    await session.pin()
+    logger.info("chat session engine=%s", session.engine)
     if attachments:
         async def remember_builds(builds: dict[str, Any]) -> None:
             nonlocal existing_op
@@ -503,7 +509,8 @@ async def _run_locked(
             if taken.warnings:
                 warning = taken.warnings[0]
                 note = f" Предупреждение парсера: {warning.get('message') or warning.get('code')}."
-            taken.reply = f"Книга {taken.book_name} загружена. Что хотите узнать?{note}"
+            prompt = " Что хотите узнать?" if session.engine == "legacy" else ""
+            taken.reply = f"Книга {taken.book_name} загружена.{prompt}{note}"
             taken.kind = "loaded"
         for settled_job in taken.settled_builds:
             if build := saved_book_build(existing_op, settled_job):
@@ -530,15 +537,21 @@ async def _run_locked(
             if taken.warnings:
                 completion["warnings"] = list(taken.warnings)
             return _respond(completion, stream)
+        snapshot = await graph.aget_state(config)
+    if session.engine == "v2":
+        try:
+            ensure_same_job(snapshot, job_id)
+        except JobMismatchError:
+            return error(409, "job_mismatch")
     if job_id:
         # Книга пользователя попадает в реестр, как только он прислал её job_id.
         await request.app.state.registry.add(
             owner_key(identity.client, identity.user_id), job_id
         )
-    snapshot = await graph.aget_state(config)
     stored_question = str((getattr(snapshot, "values", None) or {}).get("question") or "")
     repeat_pause = (
-        derived
+        session.engine == "legacy"
+        and derived
         and not follow_up
         and bool(interrupts_of(snapshot))
         and text.strip() == stored_question.strip()
@@ -547,14 +560,19 @@ async def _run_locked(
         if repeat_pause:
             ensure_same_job(snapshot, job_id)
         else:
-            if abandoned_turn(snapshot, text):
-                # Оборванный ход закрываем, как при привязке книги.
-                # У check одно ребро в END.
-                await graph.aupdate_state(
-                    config, {"ask": {}, "user_question": ""}, as_node="check"
-                )
-                logger.info("turn abandoned: new question replaces the unfinished one")
-            payload = decide_input(snapshot, text, job_id, history)
+            if session.engine == "v2":
+                payload = {"question": text, "pending_view": {}, "warnings": []}
+                if job_id:
+                    payload["job_id"] = job_id
+            else:
+                if abandoned_turn(snapshot, text):
+                    # Оборванный ход закрываем, как при привязке книги.
+                    # У check одно ребро в END.
+                    await graph.aupdate_state(
+                        config, {"ask": {}, "user_question": ""}, as_node="check"
+                    )
+                    logger.info("turn abandoned: new question replaces the unfinished one")
+                payload = decide_input(snapshot, text, job_id, history)
             if taken is not None and taken.warnings and isinstance(payload, dict):
                 payload["warnings"] = [
                     *list(payload.get("warnings") or []),

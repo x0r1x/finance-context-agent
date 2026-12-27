@@ -189,3 +189,28 @@ async def test_live_redis_keeps_the_book_and_the_lock(redis_url: str) -> None:
         await lock.release("thread-redis", again)
     finally:
         await client.aclose()
+
+
+async def test_live_redis_pins_both_engines_across_restarts(redis_url: str) -> None:
+    from langgraph.checkpoint.redis.aio import AsyncRedisSaver
+
+    from tests.test_chat_engines import _app, _send
+
+    ttl = Settings(_env_file=None).saver_ttl()
+    async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
+        await saver.asetup()
+        app, model = _app("legacy", saver)
+        assert (await _send(app, thread="original", job_id="job-1")).status_code == 200
+        assert model.seen
+    async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
+        await saver.asetup()
+        app, model = _app("v2", saver)
+        assert (await _send(app, thread="original")).status_code == 200 and model.seen
+        result = await _send(app, thread="new", job_id="job-1")
+        assert result.json()["gaps"] == ["v2:analysis_unavailable"]
+    async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
+        await saver.asetup()
+        app, model = _app("legacy", saver)
+        assert (await _send(app, thread="new")).json()["gaps"] == result.json()["gaps"]
+        assert (await _send(app, thread="new", job_id="different")).status_code == 409
+        assert not model.seen
