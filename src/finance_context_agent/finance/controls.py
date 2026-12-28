@@ -1210,14 +1210,13 @@ def _dividends_control(code, title, re_rec, ni, div):
         # «Не выплачиваются» решает вся строка, а не обрезок под сверку, и неизвестное
         # значение - не ноль.
         own = _vals(whole) if whole else {}
-        # Периоды другой длины; продолжение горизонта сверяет audit._with_tail.
-        apart = {p: v for p, (_, v) in ((whole or {}).get("apart") or {}).items()
-                 if v and p not in whole["tail"]}
-        own |= {p: v[0] for p, v in apart.items() if v[0] is not None}
+        beside = (whole or {}).get("beside") or {}
+        own |= {p: v[0] for p, v in beside.items() if v[0] is not None}
         elsewhere = [p for p, v in own.items() if abs(v) > NOISE]
         known = bool(own) and all(p in div_vals for _, p in pairs) and not (
             whole.get("unknown")
-            or any(_not_number(v, raw) for v, _, raw in [*whole["vals"].values(), *apart.values()])
+            or whole.get("beside_unknown")
+            or any(_not_number(v, raw) for v, _, raw in [*whole["vals"].values(), *beside.values()])
         )
         nothing = "влияние на капитал проверять не на чем"
         status = CALC

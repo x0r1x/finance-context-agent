@@ -1072,6 +1072,9 @@ def _run(code, book, selected, period, absent=()):
         for key in accepted:
             if key in book.idx:
                 book.missing.update(book.idx[key].get("unknown", {}).values())
+        if code == "I12" and (paid := used.get("DIVIDENDS")):
+            # «Выплат нет» решает вся строка, а не только основной ряд.
+            book.missing.update(paid.rec.get("beside_unknown", {}).values())
     except Exception as exc:
         failed = True
         result = c.ControlResult(code, code, c.NO_DATA, "Сбой проверки " + type(exc).__name__)
@@ -1133,6 +1136,7 @@ def _tail_view(book):
         row["vals"] = {p: rec["apart"][p][1] for p in tail if rec["apart"][p][1]}
         row["unknown"] = view._unknown(row)
         row["totals"], row["apart"], row["tail"] = {}, {}, []
+        row["beside"], row["beside_unknown"] = {}, {}
     view.alternatives = {}
     view.pool = {
         role: [replace(m, rec=view.idx[m.key]) for m in matches]
@@ -1250,7 +1254,7 @@ def _period_view(book, period):
     for key, rec in book.idx.items():
         view.idx[key] = dict(rec)
         view.idx[key]["tail"] = [p for p in rec.get("tail") or () if p[:4] == str(period)[:4]]
-        for field in ("vals", "cells", "period_class", "unknown"):
+        for field in ("vals", "cells", "period_class", "unknown", "beside", "beside_unknown"):
             view.idx[key][field] = {
                 p: v for p, v in rec[field].items() if p == str(period) or p[:4] == str(period)
             }

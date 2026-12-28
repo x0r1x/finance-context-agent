@@ -570,6 +570,61 @@ async def test_dividends_outside_the_main_series_are_not_called_absent(
     assert ("Не проверено" in item["detail"]) == (status == c.PARTIAL)
 
 
+@pytest.mark.parametrize(("periods", "hole", "formula", "value", "status"), [
+    # Год до кварталов: формула без значения - неизвестно, а не ноль.
+    (YEAR_BEFORE, 1, True, None, c.PARTIAL),
+    (YEAR_BEFORE, 1, False, None, c.NOT_APPLICABLE),
+    (YEAR_BEFORE, 1, True, 0, c.NOT_APPLICABLE),
+    # Тот же пробел в продолжении горизонта.
+    (YEAR_LATER, 4, True, None, c.PARTIAL),
+])
+async def test_a_dividend_formula_without_a_value_apart_from_the_series_is_not_zero(
+    periods, hole, formula, value, status
+):
+    paid = [0] * 6
+    paid[hole] = value
+    rows = [line(2, "Чистая прибыль", [10] * 6), line(3, "Выплата дивидендов", paid),
+            line(4, "Нераспределенная прибыль", [10, 20, 30, 40, 50, 60])]
+    links = [(f"S!{'BCDEFG'[hole]}3", "A1*0")] if formula else []
+    item, _ = await audit_of(rows, links, periods, "I12")
+    assert item["status"] == status, item["detail"]
+    if hole == 1 and status == c.PARTIAL:
+        assert "известны не за все периоды" in item["detail"], item["detail"]
+
+
+@pytest.mark.parametrize(("periods", "total", "status", "said"), [
+    # Итог года, в котором ряд видит не все кварталы: остальное может лежать в них.
+    (["2024", "2024 Q4", "2025 Q1", "2025 Q2"], 40, c.CALC, "сверять не с чем: 2024"),
+    (["2024", "2024 Q4", "2025 Q1", "2025 Q2"], None, c.PARTIAL, "известны не за все периоды"),
+    (["2024", "2024 Q4", "2025 Q1", "2025 Q2"], 0, c.NOT_APPLICABLE, "только нули"),
+    # Все кварталы известны и нулевые: непрочитанный итог ничего не добавляет.
+    (["2024", *YEAR_LATER[:4]], None, c.NOT_APPLICABLE, "только нули"),
+])
+async def test_a_year_total_with_missing_quarters_can_hide_dividends(periods, total, status, said):
+    n = len(periods)
+    rows = [line(2, "Чистая прибыль", [10] * n),
+            line(3, "Выплата дивидендов", [total] + [0] * (n - 1)),
+            line(4, "Нераспределенная прибыль", [10 * (i + 1) for i in range(n)])]
+    item, _ = await audit_of(rows, [("S!B3", "A1*0")], periods, "I12")
+    assert item["status"] == status and said in item["detail"], item["detail"]
+
+
+async def test_an_unknown_dividend_beside_the_series_is_read_again():
+    class Traced(Parser):
+        async def trace(self, job, address, **kwargs):
+            asked.append(address)
+            return {"nodes": []}
+
+    asked = []
+    rows = [line(2, "Чистая прибыль", [10] * 6),
+            line(3, "Выплата дивидендов", [0, None, 0, 0, 0, 0]),
+            line(4, "Нераспределенная прибыль", [10, 20, 30, 40, 50, 60])]
+    audit._cache.clear()
+    parser = Traced(rows, [("S!C3", "A1*0")], YEAR_BEFORE)
+    out = await audit.check(parser=parser, llm=None, job_id="p", codes=["I12"])
+    assert "S!C3" in asked and "S!C3" in out["checks"][0]["unknown"]
+
+
 async def test_english_statement_labels_are_recognised():
     rows = [
         line(2, "Operating cash flow", [1, 2, 3, 4]),
