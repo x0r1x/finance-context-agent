@@ -34,7 +34,7 @@ from .common import (
     unit_scale,
     zero_input,
 )
-from .model_groups import detect_groups
+from .model_groups import detect_groups, repeats
 from .roles import ROLE_BY_CODE, _label_of, _lexical_score
 from .sheet_axes import _col_letters
 
@@ -1176,6 +1176,15 @@ def _retained_control(code, title, re_rec, ni, div, focus="", model=None, idx=No
     result.explained, result.extras = bool(lead), extras
     return result
 
+# Так в книгах пишут пустую клетку.
+_BLANK = {"", "-", "–", "—", "x", "х", "n/a", "na", "н/д", "н.д."}
+
+
+def _not_number(value, raw):
+    """Вместо числа ошибка Excel или текст."""
+    return value is None and isinstance(raw, str) and raw.strip().casefold() not in _BLANK
+
+
 def _dividends_control(code, title, re_rec, ni, div):
     """Дивиденды уменьшают нераспределённую прибыль - только в периодах выплат.
 
@@ -1190,7 +1199,7 @@ def _dividends_control(code, title, re_rec, ni, div):
     cur = _currency_conflict(re_rec, ni, div)
     if cur:
         return _result(code, title, PARTIAL, f"{cur} - не сверялось")
-    full = re_rec
+    full, whole = re_rec, div
     (re_rec, ni), div, periods, fold = _align_optional((re_rec, ni), div)
     pairs = _pairs(periods, full)
     if not pairs:
@@ -1198,14 +1207,37 @@ def _dividends_control(code, title, re_rec, ni, div):
     re_vals, ni_vals, div_vals = _scaled_vals(re_rec, ni, div)
     paid = [(prev, p) for prev, p in pairs if abs(div_vals.get(p, 0.0)) > NOISE]
     if not paid:
+        # «Не выплачиваются» решает вся строка, а не обрезок под сверку, и неизвестное
+        # значение - не ноль.
+        own = _vals(whole) if whole else {}
+        beside = (whole or {}).get("beside") or {}
+        own |= {p: v[0] for p, v in beside.items() if v[0] is not None}
+        elsewhere = [p for p, v in own.items() if abs(v) > NOISE]
+        known = bool(own) and all(p in div_vals for _, p in pairs) and not (
+            whole.get("unknown")
+            or whole.get("beside_unknown")
+            or any(_not_number(v, raw) for v, _, raw in [*whole["vals"].values(), *beside.values()])
+        )
+        nothing = "влияние на капитал проверять не на чем"
+        status = CALC
+        said = f"выплат не видно, но значения дивидендов известны не за все периоды - {nothing}"
+        if elsewhere:
+            said = ("выплаты есть только в периодах, где сверять не с чем: "
+                    + ", ".join(elsewhere[:4]) + (" и другие" if len(elsewhere) > 4 else ""))
+        elif known:
+            status = NOT_APPLICABLE
+            said = (f"в строке дивидендов за {_span_text(sorted(own))} только нули, "
+                    f"выплат нет - {nothing}")
+        log.info("finance check=%s step=dividends outcome=%s reason=%s", code,
+                 "not_applicable" if status == NOT_APPLICABLE else "calculated",
+                 "paid_elsewhere" if elsewhere else "all_zero" if known else "value_unknown")
         for prev, p in pairs:
             _movement(prev, p, re_vals[p] - re_vals[prev], ni_vals[p], re_rec, ni, div)
         return _result(
             code,
             title,
-            CALC,
-            "в периодах модели дивиденды не выплачиваются - влияние на капитал проверять не на чем"
-            + (f" || {fold}" if fold else ""),
+            status,
+            said + (f" || {fold}" if fold else ""),
             [f"дивиденды: {_addr(div, periods[0])}"],
             periods,
         )
@@ -1848,7 +1880,7 @@ def _precedent_rows(model, rec, depth=_PRECEDENT_DEPTH):
     return out
 
 def _cross_report_control(code, title, anchor, others, empty_note, single_note, model=None,
-                          groups=None):
+                          groups=None, repeated=((), {})):
     """Одна величина в разных отчётах должна совпадать.
 
     Опорная строка - та, что определена ролью; сравниваем со ВСЕМИ остальными
@@ -1859,6 +1891,7 @@ def _cross_report_control(code, title, anchor, others, empty_note, single_note, 
         return _result(code, title, NOT_APPLICABLE, empty_note)
     anchor_key, anchor_rec = anchor
     compared, bad, evidence, used, notes = [], [], [], [], []
+    gaps = []
     leads = []
     components = _breakdown_components([anchor_key] + [k for k, _r in others]) - {anchor_key}
     # Строки, из которых формула опоры собирает итог: компания «CAPEX =
@@ -1876,6 +1909,21 @@ def _cross_report_control(code, title, anchor, others, empty_note, single_note, 
         if groups and groups.same_template(anchor_rec.get("sheet"), rec.get("sheet")):
             notes.append(f"«{key}» - лист другой компании или сценария того же шаблона "
                          f"(«{rec.get('sheet')}»), а не та же величина - не сверялась")
+            continue
+        variants, copies = repeated
+        spot, here = ((r.get("sheet"), r.get("row")) for r in (rec, anchor_rec))
+        if spot != here and (spot in copies or frozenset((spot, here)) in variants):
+            log.info("finance check=%s step=rows outcome=skipped reason=typed_variant", code)
+            (first, second), periods, _fold = _align(anchor_rec, rec)
+            differ = sum(not _values_match(first, second, p) for p in periods)
+            variant = f"«{key}» - вписанный вариант того же блока строк"
+            if differ:
+                # Расхождение - не «сошлось»: пропуск опускает статус до частичного.
+                gaps.append(f"{variant}, расходится в {differ} из {len(periods)} периодов, "
+                            f"не сверялся")
+            else:
+                said = "совпадает" if periods else "общих периодов нет"
+                notes.append(f"{variant}, а не та же величина - не сверялась ({said})")
             continue
         if (rec.get("sheet"), rec.get("row")) in parts and not _same_values(anchor_rec, rec):
             notes.append(f"«{key}» входит в формулу «{anchor_key}» (слагаемое или исходные данные "
@@ -1944,10 +1992,12 @@ def _cross_report_control(code, title, anchor, others, empty_note, single_note, 
         compared.append(key)
         if (trace := calculation.get()) is not None:
             for p in periods:
-                other = _rescale(anchor_cmp, rec_cmp, _vals(rec_cmp)[p])[0]
+                value, other = _vals(anchor_cmp)[p], _rescale(anchor_cmp, rec_cmp,
+                                                              _vals(rec_cmp)[p])[0]
+                # Расход с минусом - та же величина; сами числа сторон остаются как в ячейках.
                 trace[f"{key} / {p}"] = (
-                    _vals(anchor_cmp)[p], other, [anchor_cmp], [rec_cmp],
-                    _scale_of(anchor_cmp), None, p,
+                    value, other, [anchor_cmp], [rec_cmp], _scale_of(anchor_cmp), None, p,
+                    value + other if value * other < 0 else value - other,
                 )
         _v, scale_note = _rescale(anchor_cmp, rec_cmp, _vals(rec_cmp)[periods[0]])
         if scale_note:
@@ -1961,10 +2011,12 @@ def _cross_report_control(code, title, anchor, others, empty_note, single_note, 
                                    f"{_fmt(_rescale(anchor_cmp, rec_cmp, _vals(rec_cmp)[p])[0])}"
                                    for p in diff[:3]))
     if not compared:
-        head = (single_note.format(key=anchor_key) if not notes else
+        head = (single_note.format(key=anchor_key) if not notes and not gaps else
                 f"одноимённые с «{anchor_key}» строки есть, но ни одна не является той же "
                 f"величиной - сверять не с чем")
-        return _result(code, title, PARTIAL, " || ".join([head] + notes), [f"{anchor_key}"])
+        res = _result(code, title, PARTIAL, " || ".join([head] + notes), [f"{anchor_key}"])
+        res.gaps = gaps
+        return res
     # used[] может содержать метку свёрнутого года, которой в исходном
     # (несвёрнутом) ряду опоры нет - тогда берём первый её собственный период.
     anchor_period = (
@@ -1984,6 +2036,7 @@ def _cross_report_control(code, title, anchor, others, empty_note, single_note, 
     # Сверяемые строки найдены по подписи, а не через роль: без явного списка
     # профиль о них не узнает, и LLM получит "НАРУШЕНО" без обеих сторон.
     res.rows = [anchor_key] + compared
+    res.gaps = gaps
 
     return res
 
@@ -2023,7 +2076,7 @@ def _da_control(code, title, idx, roles, model=None):
     return _cross_report_control(code, title, anchor, others,
                                  "строки амортизации не найдены",
                                  "амортизация найдена только в «{key}» - сверять не с чем", model,
-                                 _groups(model, idx))
+                                 _groups(model, idx), repeats(model, idx))
 
 
 def _nwc_control(code, title, idx, roles):
@@ -2487,7 +2540,7 @@ def _capex_control(code, title, idx, roles, model=None):
                                  "строки капитальных затрат не найдены",
                                  "капитальные затраты найдены только в «{key}» - "
                                  "сверить с графиком инвестиций нечем", model,
-                                 _groups(model, idx))
+                                 _groups(model, idx), repeats(model, idx))
 
 
 # ---------------------------------------------------------------------------

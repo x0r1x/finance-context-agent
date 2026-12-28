@@ -1,7 +1,7 @@
 """Каталог обязательных проверок: статус есть всегда, ложных нарушений нет."""
 import pytest
 
-from finance_context_agent.finance import controls
+from finance_context_agent.finance import audit, controls
 
 
 def _rec(sheet="S", row=1, sem="FLOW", units="тыс. руб.", classes=None, **vals):
@@ -1005,3 +1005,165 @@ def test_wider_window_does_not_hide_what_was_visible_after_today():
     ebitda = _rec(classes=classes, y1=10.0, y2=10.0, y3=10.0, y4=14.0, y5=10.5)
     f02 = _signal("F02", _roles(REVENUE=revenue, EBITDA=ebitda))
     assert f02.status == controls.SIGNAL
+
+
+def _integrity(code, idx, roles, model=None):
+    return next(r for r in controls.integrity_controls(model or _Model(), idx, roles)
+                if r.code == code)
+
+
+@pytest.mark.parametrize(("dividends", "status"), [
+    ({"2023": 0.0, "2024": 0.0, "2025": 0.0}, "NOT_APPLICABLE"),
+    ({"2023": 0.0, "2024": None, "2025": 0.0}, "CALC"),
+    ({"2023": 0.0, "2024": 0.0, "2025": 40.0}, "OK"),
+    (None, "NOT_APPLICABLE"),
+])
+def test_zero_dividends_are_nothing_to_check_only_when_every_value_is_known(dividends, status):
+    retained = _rec(sem="EOP", **{"2023": 100.0, "2024": 150.0, "2025": 180.0})
+    profit = _rec(**{"2023": 40.0, "2024": 50.0, "2025": 70.0})
+    roles = _roles(RETAINED_EARNINGS=retained, NET_INCOME=profit)
+    if dividends is not None:
+        roles |= _roles(DIVIDENDS=_rec(row=4, **dividends))
+    result = _integrity("I12", {}, roles)
+    assert result.status == getattr(controls, status)
+
+
+@pytest.mark.parametrize("live", [0, 2])
+def test_typed_scenario_blocks_do_not_take_the_role_or_argue_with_the_live_one(live):
+    from finance_context_agent.finance import roles as R
+    from tests.test_model_groups import _blocks, _rows
+
+    kinds = ["copy"] * 3
+    kinds[live] = "live"
+    model, idx = _blocks(kinds, start=60)
+    best = R.resolve_roles(model, idx)["CAPEX"][0]
+    assert best.rec["row"] == _rows(60, live)[3]
+    result = _integrity("I14", idx, {"CAPEX": best}, model)
+    assert result.status != controls.BROKEN
+    assert " ".join([result.detail, *result.gaps]).count("вписанный вариант") == 2
+    # Настоящее расхождение с другим листом при сценариях остаётся.
+    idx["Отчёт!Capex"] = _rec(sheet="Отчёт", row=4, **{"2024": 90.0, "2025": 95.0})
+    result = _integrity("I14", idx, {"CAPEX": best}, model)
+    assert result.status == controls.BROKEN and "Отчёт!Capex" in result.rows
+
+
+def test_one_label_repeated_without_its_block_is_compared_as_before():
+    first = _rec(row=3, **{"2025": 500.0})
+    second = _rec(row=40, **{"2025": 620.0})
+    idx = {"S!Capex [стр.3]": first, "S!Capex [стр.40]": second}
+    assert _integrity("I14", idx, _roles(CAPEX=first)).status == controls.BROKEN
+
+
+def test_equal_credit_blocks_stay_tranches():
+    from finance_context_agent.finance import roles as R
+    from tests.test_model_groups import _blocks
+
+    model, idx = _blocks(["live", "other", "other"])
+    for rec in idx.values():
+        rec["time_semantics"] = "EOP" if "на конец" in rec["primary"] else "FLOW"
+    assert R.resolve_roles(model, idx)["DEBT_EOP"][0].tranches == 3
+
+
+@pytest.mark.parametrize(("other", "gap", "status"), [
+    ({"2024": -10.0, "2025": -20.0}, [0.0, 0.0], "OK"),
+    ({"2024": -10.0, "2025": -23.0}, [0.0, -3.0], "BROKEN"),
+])
+def test_gap_of_reports_with_mirrored_signs_is_not_doubled(other, gap, status):
+    anchor = _rec(sheet="A", **{"2024": 10.0, "2025": 20.0})
+    idx = {"A!Capex": anchor, "B!Capex": _rec(sheet="B", **other)}
+    trace = {}
+    token = controls.calculation.set(trace)
+    try:
+        result = _integrity("I14", idx, _roles(CAPEX=anchor))
+    finally:
+        controls.calculation.reset(token)
+    series = {side: {} for side in ("left", "right", "gap")}
+    for key, args in trace.items():
+        audit._compare(series, key, *args)
+    assert result.status == getattr(controls, status)
+    assert [p["value"] for p in series["gap"].values()] == gap
+    assert [p["value"] for p in series["right"].values()] == list(other.values())
+
+
+def test_credits_that_start_alike_in_every_row_stay_tranches():
+    """Терять транш опаснее, чем сложить сценарии одного долга."""
+    from finance_context_agent.finance import roles as R
+    from tests.test_model_groups import _blocks
+
+    model, idx = _blocks(["live", "copy", "copy"])
+    for rec in idx.values():
+        rec["time_semantics"] = "EOP" if "на конец" in rec["primary"] else "FLOW"
+    assert R.resolve_roles(model, idx)["DEBT_EOP"][0].tranches == 3
+
+
+def test_credits_with_one_equal_drawdown_stay_tranches():
+    from finance_context_agent.finance import roles as R
+    from tests.test_model_groups import _credits
+
+    model, idx = _credits()
+    for rec in idx.values():
+        rec["time_semantics"] = "EOP" if "на конец" in rec["primary"] else "FLOW"
+    assert R.resolve_roles(model, idx)["DEBT_EOP"][0].tranches == 3
+
+
+@pytest.mark.parametrize(("kinds", "status", "said"), [
+    (("copy", "copy"), "PARTIAL", "расходится в 1 из 2"),
+    (("live", "live"), "BROKEN", None),
+    (("live", "other"), "BROKEN", None),
+    (("copy", "other"), "BROKEN", None),
+])
+def test_only_typed_variants_with_shared_history_are_not_compared(kinds, status, said):
+    from tests.test_model_groups import _blocks, _rows, _set
+
+    model, idx = _blocks(list(kinds))
+    first, second = (idx[f"Расчёт!Capex [стр.{_rows(10, n)[3]}]"] for n in (0, 1))
+    if second["vals"]["2025"][0] == first["vals"]["2025"][0]:
+        _set(second, "2025", 99.0)
+    if "other" in kinds:  # та же величина по порядку, но история другая
+        _set(second, "2024", 60.0)
+        _set(second, "2025", 99.0)
+    result = _integrity("I14", idx, _roles(CAPEX=first), model)
+    assert result.status == getattr(controls, status)
+    text = " ".join([result.detail, *result.gaps])
+    assert ("вписанный вариант" in text) == bool(said)
+    assert (said or "") in text
+
+
+@pytest.mark.parametrize(("values", "status", "said"), [
+    ({"2023": 40.0, "2024": 0.0, "2025": 0.0}, "CALC", "сверять не с чем: 2023"),
+    ({"2023": "#REF!", "2024": 0.0, "2025": 0.0}, "CALC", "известны не за все периоды"),
+    ({"2023": "", "2024": 0.0, "2025": 0.0}, "NOT_APPLICABLE", "за 2024–2025 только нули"),
+    ({"2023": 0.0, "2024": 0.0, "2025": 0.0}, "NOT_APPLICABLE", "за 2023–2025 только нули"),
+])
+def test_the_whole_dividend_row_decides_that_nothing_was_paid(values, status, said):
+    retained = _rec(sem="EOP", **{"2023": 100.0, "2024": 150.0, "2025": 220.0})
+    profit = _rec(**{"2023": 40.0, "2024": 50.0, "2025": 70.0})
+    dividends = _rec(row=4, **values)
+    for period, (value, cell, raw) in dividends["vals"].items():
+        if isinstance(value, str):
+            dividends["vals"][period] = (None, cell, raw)
+    roles = _roles(RETAINED_EARNINGS=retained, NET_INCOME=profit, DIVIDENDS=dividends)
+    result = _integrity("I12", {}, roles)
+    assert result.status == getattr(controls, status) and said in result.detail
+
+
+def test_a_penalised_copy_is_logged_once_per_role(caplog):
+    from finance_context_agent.finance import roles as R
+    from tests.test_model_groups import _blocks
+
+    model, idx = _blocks(["live", "copy", "copy"])
+    with caplog.at_level("INFO", logger="finance_context_agent"):
+        R.resolve_roles(model, idx)
+    lines = [m for m in caplog.messages if "step=typed_copy" in m and "role=CAPEX " in m]
+    assert len(lines) == 1
+
+
+def test_a_typed_block_right_under_the_live_one_is_named_not_broken():
+    from finance_context_agent.finance import roles as R
+    from tests.test_model_groups import _packed, _packed_block, _stray
+
+    model, idx = _packed([_packed_block(True), _packed_block(False), _stray("Монтаж")])
+    best = R.resolve_roles(model, idx)["CAPEX"][0]
+    result = _integrity("I14", idx, {"CAPEX": best}, model)
+    assert result.status != controls.BROKEN
+    assert "вписанный вариант" in " ".join([result.detail, *result.gaps])

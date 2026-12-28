@@ -690,6 +690,15 @@ class Book:
         _split_periods(self.alternatives, self.spans)
         for rec in (*self.idx.values(), *self.alternatives.values()):
             rec["unknown"] = self._unknown(rec)
+            # Периоды вне ряда, где может лежать то, чего в ряду не видно: другой длины и
+            # итоги с неполными частями. Продолжение горизонта сверяет audit._with_tail.
+            # Отдельно от unknown: тот читают как периоды самого ряда.
+            beside = {p: v for p, v in (rec.get("apart") or {}).items() if p not in rec["tail"]}
+            beside |= {p: t[:2] for p, t in (rec.get("totals") or {}).items() if len(t[2]) < t[3]}
+            rec["beside"] = {p: v for p, (_, v) in beside.items() if v}
+            rec["beside_unknown"] = self._unknown(
+                {"sheet": rec["sheet"], "cells": {p: at for p, (at, _) in beside.items()}}
+            )
         for rec in self.idx.values():
             sh = self.model.by_name[rec["sheet"]]
             for aid in sh.axis_ids[rec["table_id"]]:
@@ -697,6 +706,7 @@ class Book:
                     rec["row_key"] = key
                     break
         self.pool = {}
+        self.model._repeats = None  # значения дочитаны - варианты блоков считаются заново
         self.candidates = resolve_roles(self.model, self.idx, pool=self.pool)
         _year_to_date(self.model, self.idx)
         for sh in self.model.sheets:

@@ -15,14 +15,17 @@
 код.
 """
 
+import logging
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from functools import cache, lru_cache
 
 from .common import EPS, currency_of, parse_ranges, tolerance, unit_scale
-from .model_groups import detect_groups
+from .model_groups import detect_groups, repeats
 from .model_index import get as index_get
+
+log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Каталог ролей
@@ -1367,7 +1370,7 @@ ZERO_ROW_SIGNAL = "все значения ряда нулевые"
 # Сигналы-штрафы: сами по себе не подтверждают роль (см. _confidence).
 _NEGATIVE_SIGNALS = ("не соответству", "противоречит", "строка-ссылка", ZERO_ROW_SIGNAL,
                      "лист отдельной компании", "прежнее значение", "сопроводительный",
-                     "скользящая сумма", "анализа чувствительности")
+                     "скользящая сумма", "анализа чувствительности", "вписанная копия")
 
 MIN_GAP = 15
 # Совпадение оценок само по себе не означает неоднозначность: в нормальной
@@ -1703,6 +1706,7 @@ def resolve_roles(model, idx, max_candidates=4, *, pool=None):
     """{роль: [кандидаты по убыванию оценки]}. Пустой список - роль не найдена."""
     ctx = {"semantics": _semantics_by_row(idx), "by_row": _index_by_row(idx)}
     groups = detect_groups(model, idx)
+    _variants, copies = repeats(model, idx)
     out, full = {}, {}
     for spec in ROLES:
         found = []
@@ -1713,6 +1717,7 @@ def resolve_roles(model, idx, max_candidates=4, *, pool=None):
         if not found:
             found = _structural_candidates(model, idx, spec, ctx)
         _apply_group(found, groups)
+        _apply_copies(found, copies, spec.code)
         # При равных оценках опорной берётся строка отчёта, а не приложения:
         # "Амортизация" в ОПУ - тот же показатель, что в графике ОС, но именно
         # ОПУ является отчётной формой. Без этого победитель определялся
@@ -2051,6 +2056,20 @@ def _prefer_same_loan(out):
         out[role] = [same] + rest
 
     return out
+
+# Как штраф скрытого листа: решает только ничью с живой строкой того же блока.
+COPY_PENALTY = 10
+COPY_SIGNAL = "вписанная копия блока строк, формулы - в строке {row}"
+
+def _apply_copies(found, copies, role):
+    penalized = 0
+    for m in found:
+        if row := copies.get(((m.rec or {}).get("sheet"), (m.rec or {}).get("row"))):
+            m.score -= COPY_PENALTY
+            m.signals = list(m.signals) + [COPY_SIGNAL.format(row=row)]
+            penalized += 1
+    if penalized:
+        log.info("finance role=%s step=typed_copy outcome=penalized rows=%d", role, penalized)
 
 GROUP_ENTITY_PENALTY = 50
 GROUP_CONSOLIDATED_BONUS = 25
