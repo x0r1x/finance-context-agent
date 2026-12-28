@@ -1777,15 +1777,19 @@ class Toolbox:
 
         def build(level: int) -> dict[str, Any]:
             result = f"t{self._count + 1}"  # номер даёт run() сразу после сборки, без await
-            listed, passed, partly, brief = [], [], {}, {}
+            listed, passed, partly, brief, calculated = [], [], {}, {}, {}
             for check in checks:
                 code = check["code"]
                 # «Объяснено» самой проверкой - не то же, что сошлось: называем отдельно.
                 explained = check.get("explained")
                 if len(checks) > 5 and check["status"] in _PASSED and not explained:
-                    if skipped := _split_detail(check)[1]:
-                        partly[code] = _counted(skipped, 1, 80)
-                        partly[code] = " ".join(partly[code])
+                    skipped = _split_detail(check)[1]
+                    said = _counted(skipped, 1, 80)
+                    if check["status"] != "ПРОВЕРЕНО":
+                        # Иначе модель называет «сошлось» то, что ни с чем не сверялось.
+                        calculated[code] = " ".join([_NOT_COMPARED, *said])
+                    elif skipped:
+                        partly[code] = " ".join(said)
                     else:
                         passed.append(code)
                     continue
@@ -1796,6 +1800,7 @@ class Toolbox:
                     said = [check["status"].split(" - ")[0]]
                     said += [check["reason"]] if check.get("reason") else []
                     said += ["объяснено самой проверкой"] if explained else []
+                    said += [_clip(body, 90)] if check["status"] == "НЕ ПРИМЕНИМО" else []
                     brief[code] = " ".join([*said, *_counted(skipped, 1, 40)])
                     continue
                 # Периоды и размах несёт mismatch: на его длину detail короче.
@@ -1852,6 +1857,7 @@ class Toolbox:
                 "checks": listed,
                 **({"passed": passed} if passed else {}),
                 **({"passed_partly": partly} if partly else {}),
+                **({"calculated_not_compared": calculated} if calculated else {}),
                 **({"other_checks": brief} if brief else {}),
                 **(
                     {"unread_cells": {"count": len(unread), "cells": unread[: (8, 6, 3, 3)[level]]}}
@@ -2389,6 +2395,7 @@ def _short_read(
 # --- проверки ---------------------------------------------------------------------------------
 
 _PASSED = ("ПРОВЕРЕНО", "РАССЧИТАНО")
+_NOT_COMPARED = "только посчитано, не сверялось"
 _BROKEN = "НАРУШЕНО"
 _NO_DATA = "НЕ ПРОВЕРЕНО - НЕДОСТАТОЧНО ДАННЫХ"
 _SIDES = ("gap", "ratio", "left", "right")
