@@ -242,12 +242,13 @@ def _point(value, recs, period, scale=None, unit=None):
     )
 
 
-def _compare(series, key, left, right, lhs, rhs, scale=None, unit=None, period=None):
+def _compare(series, key, left, right, lhs, rhs, scale=None, unit=None, period=None, gap=None):
     p = period or key
     series["left"][key] = _point(left, lhs, p, scale, unit)
     series["right"][key] = _point(right, rhs, p, scale, unit)
-    series["gap"][key] = _point(left - right, lhs + rhs, p, scale, unit)
-    return abs(left - right) > tolerance(left, right)
+    gap = left - right if gap is None else gap
+    series["gap"][key] = _point(gap, lhs + rhs, p, scale, unit)
+    return abs(gap) > tolerance(left, right)
 
 
 def _extra(code, book, used, series, period):
@@ -518,7 +519,7 @@ def _total_check(book, rec, key):
             raw = str(value[2] if value and value[2] is not None else "").strip()
             if sh.formula(*at):
                 book.missing.add(f"{rec['sheet']}!{_col_letters(at[1])}{at[0]}")
-            elif blank_is_zero and raw.casefold() in _BLANK:
+            elif blank_is_zero and raw.casefold() in c._BLANK:
                 out.append(0.0)
                 continue
             return None
@@ -914,10 +915,6 @@ def _link(book, result, series):
     return keys
 
 
-# Так в книгах пишут пустую клетку.
-_BLANK = {"", "-", "–", "—", "x", "х", "n/a", "na", "н/д", "н.д."}
-
-
 def _not_numbers(book, result, used):
     """Ошибка Excel или текст вместо числа в принятой строке - период не сверен."""
     recs = {(m.rec["sheet"], m.rec["row"]): m.rec for m in used.values()}
@@ -928,7 +925,7 @@ def _not_numbers(book, result, used):
         bad = [
             f"{rec['sheet']}!{address} {raw.strip()[:20]}"
             for value, address, raw in rec["vals"].values()
-            if value is None and isinstance(raw, str) and raw.strip().casefold() not in _BLANK
+            if c._not_number(value, raw)
         ]
         if bad:
             log.warning(
@@ -1075,6 +1072,9 @@ def _run(code, book, selected, period, absent=()):
         for key in accepted:
             if key in book.idx:
                 book.missing.update(book.idx[key].get("unknown", {}).values())
+        if code == "I12" and (paid := used.get("DIVIDENDS")):
+            # «Выплат нет» решает вся строка, а не только основной ряд.
+            book.missing.update(paid.rec.get("beside_unknown", {}).values())
     except Exception as exc:
         failed = True
         result = c.ControlResult(code, code, c.NO_DATA, "Сбой проверки " + type(exc).__name__)
@@ -1136,6 +1136,7 @@ def _tail_view(book):
         row["vals"] = {p: rec["apart"][p][1] for p in tail if rec["apart"][p][1]}
         row["unknown"] = view._unknown(row)
         row["totals"], row["apart"], row["tail"] = {}, {}, []
+        row["beside"], row["beside_unknown"] = {}, {}
     view.alternatives = {}
     view.pool = {
         role: [replace(m, rec=view.idx[m.key]) for m in matches]
@@ -1159,12 +1160,14 @@ def _with_tail(book, code, item, tail_view, paired, period, absent):
     selected = {k: replace(m, rec=tail_view.idx[m.key]) for k, m in paired.items()}
     tail = _run(code, tail_view, selected, period, absent)
     name = evidence.period_list(periods)
-    checked = tail["status"] in (c.OK, c.CALC, c.SIGNAL, c.BROKEN)
+    checked = tail["status"] in (c.OK, c.CALC, c.SIGNAL, c.BROKEN, c.NOT_APPLICABLE)
     log.info(
-        "finance check=%s step=tail outcome=%s periods=%d",
+        "finance check=%s step=tail outcome=%s periods=%d main_status=%s tail_status=%s",
         code,
         "checked" if checked else "not_checked",
         len(periods),
+        item["status"],
+        tail["status"],
     )
     if period is not None and not item["cells"]:
         # Запрошенный период целиком лежит в продолжении горизонта.
@@ -1185,9 +1188,11 @@ def _with_tail(book, code, item, tail_view, paired, period, absent):
     elif not checked:
         item["gaps"].append(f"отрезок {name} не проверен")
         item["detail"] += f" Не проверено: отрезок {name}."
-        if item["status"] in (c.OK, c.CALC):
+        if item["status"] in (c.OK, c.CALC, c.NOT_APPLICABLE):
             item["status"], item["reason"] = c.PARTIAL, "incomplete"
-    elif tail["status"] in (c.SIGNAL, c.BROKEN):
+    elif tail["status"] == c.NOT_APPLICABLE:
+        item["detail"] += f" В отрезке {name} проверять нечего: {tail['detail']}"
+    elif tail["status"] in (c.SIGNAL, c.BROKEN) or item["status"] == c.NOT_APPLICABLE:
         if item["status"] not in (c.SIGNAL, c.BROKEN):
             item["status"], item["reason"] = tail["status"], None
         item["detail"] = f"В отрезке {name}: {tail['detail']} || {item['detail']}"
@@ -1249,7 +1254,7 @@ def _period_view(book, period):
     for key, rec in book.idx.items():
         view.idx[key] = dict(rec)
         view.idx[key]["tail"] = [p for p in rec.get("tail") or () if p[:4] == str(period)[:4]]
-        for field in ("vals", "cells", "period_class", "unknown"):
+        for field in ("vals", "cells", "period_class", "unknown", "beside", "beside_unknown"):
             view.idx[key][field] = {
                 p: v for p, v in rec[field].items() if p == str(period) or p[:4] == str(period)
             }

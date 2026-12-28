@@ -794,8 +794,10 @@ def test_a_crowded_audit_names_every_check_and_counts_its_gaps():
                        detail="Пояснение. " * 80) for i in range(1, 15)]  # fmt: skip
     for check in partial:
         check.update(gaps=["нет строки выручки", "нет строки долга"], edges=[])
-    payload = reported([*broken, *partial])
+    absent = finding(code="I12", status="НЕ ПРИМЕНИМО", detail="Премии не начисляются.")
+    payload = reported([*broken, *partial, absent])
     brief = payload["other_checks"]
+    assert "Премии не начисляются" in brief.pop("I12")
     assert set(brief) == {c["code"] for c in partial}
     assert all("ещё 1" in text for text in brief.values())
 
@@ -890,3 +892,23 @@ def test_a_ratio_counted_otherwise_in_most_periods_is_not_called_a_defect(pairs,
     found = defects.from_checks([ratios(*pairs)])
     assert [d.kind for d in found] == kinds
     assert all(d.stands is not None and d.expected is not None for d in found)
+
+
+def test_only_checked_codes_are_listed_as_passed():
+    checks = [finding(code=f"I{i:02d}", status="ПРОВЕРЕНО", detail="Всё сходится.")
+              for i in range(1, 5)]  # fmt: skip
+    checks += [finding(code="I12", status="РАССЧИТАНО", detail="Посчитано.", gaps=[], edges=[]),
+               finding(code="I13", status="РАССЧИТАНО", detail="Посчитано.",
+                       gaps=["нет строки долга"], edges=[]),
+               finding(code="I14", status="НЕ ПРИМЕНИМО", detail="дивиденды не выплачиваются")]
+    payload = reported(checks)
+    assert payload["passed"] == ["I01", "I02", "I03", "I04"]
+    assert "passed_partly" not in payload
+    calculated = payload["calculated_not_compared"]
+    assert set(calculated) == {"I12", "I13"}
+    assert all(t.startswith(tools._NOT_COMPARED) for t in calculated.values())
+    assert "нет строки долга" in calculated["I13"]
+    (inapplicable,) = payload["checks"]
+    assert inapplicable["code"] == "I14" and "не выплачиваются" in inapplicable["detail"]
+    record = type("R", (), {"tool": "audit", "payload": payload})
+    assert proof._has_code(record, "reconcile", "I12")

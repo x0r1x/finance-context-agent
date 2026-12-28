@@ -117,12 +117,16 @@ def fitting(need: str, records: Mapping[str, Any], code: str = "") -> list[str]:
     ]  # fmt: skip
 
 
+# Проверки, названные в итоге аудита одним кодом, без записи в checks.
+_SHORT = ("passed", "passed_partly", "calculated_not_compared")
+
+
 def _has_code(record: Any, need: str, code: str) -> bool:
     if need != "reconcile" or not code or record.tool not in ("check", "audit"):
         return True
     payload = record.payload
     codes = [c.get("code") for c in payload.get("checks") or []]
-    return code in [*codes, *(payload.get("passed") or []), *(payload.get("passed_partly") or {})]
+    return code in [*codes, *(c for key in _SHORT for c in payload.get(key) or ())]
 
 
 def close(plan: Plan, records: Mapping[str, Any], old: set[str], claims: Any) -> list[Part]:
@@ -143,7 +147,7 @@ def close(plan: Plan, records: Mapping[str, Any], old: set[str], claims: Any) ->
         ids = part.results if claims is not None else (*records, "t0")
         # Аудит - про всю книгу: чужого быть не может, имя результата модель могла перепутать.
         audited = part.need == "audit" and any(
-            r.tool == "audit" and (r.payload.get("checks") or r.payload.get("passed"))
+            r.tool == "audit" and any(r.payload.get(key) for key in ("checks", *_SHORT))
             for r in records.values()
         )
         part.closed = not claim.get("unanswered") and (
