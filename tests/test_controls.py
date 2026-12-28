@@ -1156,3 +1156,14 @@ def test_a_penalised_copy_is_logged_once_per_role(caplog):
         R.resolve_roles(model, idx)
     lines = [m for m in caplog.messages if "step=typed_copy" in m and "role=CAPEX " in m]
     assert len(lines) == 1
+
+
+def test_a_typed_block_right_under_the_live_one_is_named_not_broken():
+    from finance_context_agent.finance import roles as R
+    from tests.test_model_groups import _packed, _packed_block, _stray
+
+    model, idx = _packed([_packed_block(True), _packed_block(False), _stray("Монтаж")])
+    best = R.resolve_roles(model, idx)["CAPEX"][0]
+    result = _integrity("I14", idx, {"CAPEX": best}, model)
+    assert result.status != controls.BROKEN
+    assert "вписанный вариант" in " ".join([result.detail, *result.gaps])

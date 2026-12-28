@@ -300,3 +300,97 @@ def test_many_big_repeated_blocks_are_parsed_quickly():
     variants, _copies = repeats(None, idx)
     assert time.perf_counter() - started < 2
     assert len(variants) == 200 * 45
+
+
+def _packed(blocks, sheet="Расчёт"):
+    """Блоки строк вплотную, без пустых строк. Строка: (подпись, история, прогноз,
+    на формуле)."""
+    idx, formulas = {}, []
+    for row, (label, history, forecast, live) in enumerate(
+            (line for block in blocks for line in block), 10):
+        idx[f"{sheet}!{label} [стр.{row}]"] = {
+            "sheet": sheet, "row": row, "units": "тыс. руб.", "time_semantics": "FLOW",
+            "period_class": {}, "percent": False, "primary": label,
+            "cells": {"2024": (row, 3), "2025": (row, 4)},
+            "vals": {"2024": (history, f"C{row}", history),
+                     "2025": (forecast, f"D{row}", forecast)}}
+        if live:
+            formulas.append([row, 4, "=A1", 0])
+    data = {"name": sheet, "state": "visible", "role": "calc", "max_row": 100, "max_col": 4,
+            "hidden_rows": [], "hidden_cols": [], "merged": [], "comments": [], "cells": formulas}
+    return common.Model({"file": "книга", "iterative": False, "sheets": [data]}), idx
+
+
+PACKED = ["Монтаж", "Поставки", "Прочие", "Capex"]
+
+
+def _packed_block(live, changed=()):
+    """changed - номера строк с другой историей."""
+    return [(label, 10.0 * (i + 1) + (500 if i in changed else 0),
+             (20.0 if live else 40.0) if label == "Capex" else 7.0, live)
+            for i, label in enumerate(PACKED)]
+
+
+def _stray(label):
+    return [(label, 999.0, 999.0, False)]
+
+
+@pytest.mark.parametrize(("before", "typed", "after"), [
+    ([], 1, _stray("Монтаж")),
+    (_stray("Capex"), 1, []),
+    (_stray("Capex"), 1, _stray("Монтаж")),
+    ([], 2, []),
+    ([], 2, _stray("Монтаж")),
+    (_stray("Capex"), 2, _stray("Монтаж")),
+])
+def test_copies_of_blocks_without_gaps_do_not_depend_on_the_extra_rows(before, typed, after):
+    blocks = [_packed_block(True), *[_packed_block(False)] * typed]
+    model, idx = _packed([before, *blocks, after])
+    first = 10 + len(before)
+    assert repeats(model, idx)[1] == {
+        ("Расчёт", first + 4 * n + i): first + i
+        for n in range(1, typed + 1) for i in range(4)}
+
+
+@pytest.mark.parametrize("odd", [0, 1, 2])
+def test_a_packed_block_with_another_history_is_not_a_variant(odd):
+    blocks = [_packed_block(n == 0) for n in range(3)]
+    blocks[odd] = _packed_block(odd == 0, changed=(1, 2))
+    model, idx = _packed(blocks)
+    variants, _copies = repeats(model, idx)
+    rows = {row for pair in variants for _, row in pair}
+    assert rows == {10 + 4 * n + i for n in range(3) if n != odd for i in range(4)}
+
+
+def test_a_chain_does_not_join_rows_that_start_differently():
+    """Средний блок без первого года совпадает с обоими соседями, а они между собой - нет."""
+    model, idx = _packed([_packed_block(True), _packed_block(False),
+                          _packed_block(False, changed=range(4))])
+    for rec in idx.values():
+        _set(rec, "2025", 7.0)
+        if rec["row"] in range(14, 18):
+            _set(rec, "2024", None)
+    variants, _copies = repeats(model, idx)
+    pairs = {tuple(sorted(row for _, row in pair)) for pair in variants}
+    assert pairs == {(r, r + 4) for r in range(10, 18)}
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    (_stray("Capex"), []), ([], _stray("Монтаж")), (_stray("Capex"), _stray("Монтаж"))])
+@pytest.mark.parametrize("changed", [0, 1, 2, 3])
+def test_extra_rows_do_not_hide_a_block_with_another_history(before, after, changed):
+    typed = _packed_block(False, changed=(changed,))
+    model, idx = _packed([before, _packed_block(True), typed, typed, after])
+    variants, copies = repeats(model, idx)
+    first = 10 + len(before)
+    live = {("Расчёт", first + i) for i in range(4)}
+    assert variants and not any(pair & live for pair in variants) and copies == {}
+
+
+def test_a_blank_extra_row_does_not_cut_the_block():
+    labels = [*PACKED, "Аренда"]
+    block = [(label, 10.0 * (i + 1), 7.0, False) for i, label in enumerate(labels)]
+    live = [(*line[:3], True) for line in block]
+    model, idx = _packed([live, block, [("Монтаж", None, None, False)]])
+    copies = repeats(model, idx)[1]
+    assert copies.items() >= {("Расчёт", 15 + i): 10 + i for i in range(5)}.items()

@@ -17,8 +17,7 @@
 """
 import logging
 import re
-from functools import cache
-from itertools import combinations
+from itertools import accumulate, combinations
 
 from .common import EPS, tolerance
 
@@ -180,24 +179,6 @@ def detect_groups(model, idx):
     return groups
 
 
-def _same_block(labels, i, j, seen):
-    """(начало, конец) участка вокруг i, совпадающего с участком вокруг j (подписи
-    по порядку строк) на MIN_BLOCK и более разных подписей, или None; участки не
-    перекрываются. Найденный участок запоминается в seen на все свои позиции:
-    иначе на больших блоках он проходится заново от каждой строки."""
-    d, lo, hi = j - i, i, i
-    known = seen.setdefault(d, {})
-    if i in known:
-        return known[i]
-    while lo > 0 and i - lo < d - 1 and labels[lo - 1] == labels[lo - 1 + d]:
-        lo -= 1
-    while hi - lo < d - 1 and hi + d + 1 < len(labels) and labels[hi + 1] == labels[hi + d + 1]:
-        hi += 1
-    span = (lo, hi) if len(set(labels[lo:hi + 1])) >= MIN_BLOCK else None
-    known.update(dict.fromkeys(range(lo, hi + 1), span))
-    return span
-
-
 def _same_start(a, b):
     """Совпадают ли ряды в первом общем периоде, где хотя бы у одного не ноль;
     None - такого периода нет."""
@@ -207,15 +188,48 @@ def _same_start(a, b):
     return None
 
 
-def _starts(values):
-    """_same_start строк k и k+d с памятью: участки разных пар сильно пересекаются."""
-    return cache(lambda k, d: _same_start(values[k], values[k + d]))
+def _same_block(labels, values, i, d, seen):
+    """Строка i - вариант строки i+d; None - повторённого блока здесь нет.
 
-
-def _shared_history(found):
-    """Два участка начинаются одинаково в каждой строке. Одного совпавшего числа
-    мало: у разных кредитов часто равна первая выборка, но не проценты и остаток."""
-    return False not in found and found.count(True) >= MIN_BLOCK
+    Берётся весь отрезок, где подписи повторяются со сдвигом d, а не окно вокруг
+    строки: иначе ответ зависел бы от того, с какой строки начали. Отрезок
+    замощается блоками по size строк; где первый блок, известно с точностью до
+    остатка. Берётся начало, при котором общую историю имеет больше строк, а при
+    равенстве - только то, что верно при каждом из них: иначе сдвинутый блок обошёл
+    бы расхождение на своём краю. История общая, когда совпала каждая строка блока:
+    одного числа мало, у разных кредитов часто равна первая выборка, но не проценты
+    и остаток. Ответ запоминается на весь отрезок."""
+    known = seen.setdefault(d, {})
+    if i in known:
+        return known[i]
+    lo = hi = i
+    while lo > 0 and labels[lo - 1] == labels[lo - 1 + d]:
+        lo -= 1
+    while hi + d + 1 < len(labels) and labels[hi + 1] == labels[hi + d + 1]:
+        hi += 1
+    n = hi - lo + 1
+    size = min(d, n)
+    if len(set(labels[lo:lo + size])) < MIN_BLOCK:
+        known.update(dict.fromkeys(range(lo, hi + 1)))
+        return None
+    found = [_same_start(values[k], values[k + d]) for k in range(lo, hi + 1)]
+    differ = [0, *accumulate(x is False for x in found)]
+    equal = [0, *accumulate(x is True for x in found)]
+    if not differ[-1] and equal[-1] >= MIN_BLOCK:
+        known.update(dict.fromkeys(range(lo, hi + 1), True))  # граница не важна
+        return True
+    tilings = [
+        [a for a in range(start, n - size + 1, size)
+         if differ[a + size] == differ[a] and equal[a + size] - equal[a] >= MIN_BLOCK]
+        for start in range(n % size + 1)
+    ]
+    scores = [sum(equal[a + size] - equal[a] for a in tiles) for tiles in tilings]
+    alike = set.intersection(*(
+        {lo + a + k for a in tiles for k in range(size)}
+        for tiles, score in zip(tilings, scores, strict=True) if score == max(scores)
+    ))
+    known.update((k, k in alike) for k in range(lo, hi + 1))
+    return known[i]
 
 
 def repeats(model, idx):
@@ -239,7 +253,7 @@ def repeats(model, idx):
             sheets.setdefault(rec.get("sheet"), {}).setdefault(rec["row"], (label, []))[1].append(
                 rec
             )
-    variants, copies = set(), {}
+    variants, copies, different = set(), {}, 0
     for sheet, rows in sheets.items():
         sh = (getattr(model, "by_name", None) or {}).get(sheet)
         order = sorted(rows)
@@ -255,7 +269,7 @@ def repeats(model, idx):
         positions = {}
         for i, label in enumerate(labels):
             positions.setdefault(label, []).append(i)
-        shared, spans, same = {}, {}, _starts(values)
+        seen = {}
         for found in positions.values():
             if len(found) > MAX_REPEATS:
                 log.info(
@@ -263,25 +277,32 @@ def repeats(model, idx):
                     len(found),
                 )
                 continue
-            group, pairs = {i: {i} for i in found}, []
+            group, alike = {i: {i} for i in found}, {i: {i} for i in found}
             for i, j in combinations(found, 2):
-                if not (span := _same_block(labels, i, j, spans)):
+                shared = _same_block(labels, values, i, j - i, seen)
+                if shared is None:
                     continue
-                if group[i] is not group[j]:
-                    merged = group[i] | group[j]
-                    group.update(dict.fromkeys(merged, merged))
-                lo, hi = span
-                key = lo, hi, j - i
-                if key not in shared:
-                    shared[key] = _shared_history([same(k, j - i) for k in range(lo, hi + 1)])
-                if shared[key] and not (i in live and j in live):
-                    pairs.append((i, j))
+                different += not shared
+                for sets in (group, alike) if shared else (group,):
+                    if sets[i] is not sets[j]:
+                        merged = sets[i] | sets[j]
+                        sets.update(dict.fromkeys(merged, merged))
+            # Вариант варианта - вариант: через два блока отрезок короче сдвига и
+            # может захватить постороннюю строку. Сами строки при этом не расходятся.
+            pairs = [(i, j) for i, j in combinations(found, 2)
+                     if alike[i] is alike[j] and not (i in live and j in live)
+                     and _same_start(values[i], values[j]) is not False]
             variants.update(frozenset((sheet, order[i]) for i in pair) for pair in pairs)
             for i, j in pairs:
                 alive = group[i] & live
                 if len(alive) == 1 and alive <= {i, j}:
                     (original,), (copy,) = alive, {i, j} - alive
                     copies[sheet, order[copy]] = order[original]
+    if variants or different:
+        log.info(
+            "finance step=repeated_blocks outcome=parsed variants=%d copies=%d other_history=%d",
+            len(variants), len(copies), different,
+        )
     try:
         model._repeats = variants, copies
     except AttributeError:
