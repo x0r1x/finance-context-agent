@@ -55,8 +55,7 @@ class ParserClient:
         self._timeout = float(seconds)
         self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(self._timeout))
         self._owns_client = client is None
-        self._bodies: dict[str, Any] = {}
-        self._etags: dict[str, str] = {}
+        self._bodies: dict[str, tuple[Any, str]] = {}
         self._trace_gate = asyncio.Semaphore(_TRACES_IN_FLIGHT)
 
     async def aclose(self) -> None:
@@ -314,20 +313,24 @@ class ParserClient:
 
     async def _get(self, path: str, params: list[tuple[str, str]]) -> tuple[Any, str]:
         url = self._full(path, params)
-        headers: dict[str, str] = {}
-        cached_etag = self._etags.get(url)
-        if url in self._bodies and cached_etag:
-            headers["If-None-Match"] = cached_etag
+        # A concurrent 200 can replace this URL while we await our own 304.
+        cached = self._bodies.get(url)
+        etag = cached[1] if cached else ""
+        headers = {"If-None-Match": etag} if etag else {}
         response = await self._request("GET", url, headers=headers)
         if response.status_code == 304:
-            return self._bodies[url], cached_etag or ""
+            if (
+                cached is None
+                or not etag
+                or response.request.headers.get("if-none-match") != etag
+                or response.headers.get("etag", etag) != etag
+            ):
+                raise ParserError(502, "bad_not_modified")
+            return cached
         self._raise_for_status(response)
-        body = response.json()
-        etag = response.headers.get("etag") or ""
-        self._bodies[url] = body
-        if etag:
-            self._etags[url] = etag
-        return body, etag
+        result = response.json(), response.headers.get("etag") or ""
+        self._bodies[url] = result
+        return result
 
     def _full(self, path: str, params: list[tuple[str, str]]) -> str:
         query = urlencode(params)
