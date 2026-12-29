@@ -11,6 +11,8 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any, Protocol
 
+from langgraph.checkpoint.base import get_checkpoint_id
+
 from finance_context_agent.agent.domain import (
     Calculation,
     Fact,
@@ -23,6 +25,7 @@ from finance_context_agent.agent.domain import (
     Request,
 )
 from finance_context_agent.agent.memory.history import Journal, Pending, Turn
+from finance_context_agent.agent.memory.publication import JournalWrite
 from finance_context_agent.agent.memory.scenario import Conflict, Version
 from finance_context_agent.agent.tools.book import Book
 from finance_context_agent.agent.verify.claims import Draft, Plan, verify_claims
@@ -97,8 +100,13 @@ class ScenarioMemory:
             raise PermissionError("publication unavailable")
         if not await self._reader.allowed(self.scope, ref) or expired():
             raise PermissionError("publication unavailable")
+        turn = self._active_turn
+        if turn is None:
+            raise Conflict("inactive turn")
+        turn._check()
+        turn._sources.add(ref)
 
-    async def _read(self) -> Journal:
+    async def _read(self) -> tuple[Journal, str]:
         snapshot = await self._graph.aget_state(self._config)
         if (
             snapshot.values.get("session_binding") != {"engine": "v2", "schema": "1"}
@@ -108,7 +116,10 @@ class ScenarioMemory:
         journal = Journal.read(snapshot.values.get("journal"))
         self._check_dialog(journal)
         journal.restore()
-        return journal
+        checkpoint_id = get_checkpoint_id(snapshot.config)
+        if not checkpoint_id:
+            raise Conflict("missing checkpoint version")
+        return journal, checkpoint_id
 
     async def _authorize_history(self, journal: Journal) -> None:
         # A full history can expose earlier inputs as well as the active one.
@@ -127,17 +138,22 @@ class ScenarioMemory:
             if token is None:
                 raise Conflict("thread busy")
             try:
-                journal = await self._read()
-                await self._authorize_history(journal)
-                turn = AnalysisTurn(self, journal, deadline)
+                journal, checkpoint_id = await self._read()
+                turn = AnalysisTurn(self, journal, deadline, token, checkpoint_id)
                 self._active_turn = turn
                 try:
+                    await self._authorize_history(journal)
+                    turn._check()
                     yield turn
                 finally:
                     if self._active_turn is turn:
                         self._active_turn = None
             finally:
-                await self._lock.release(self._key, token)
+                released = await self._lock.release(self._key, token)
+            # Even a replay without a write must not escape on a lost lease.
+            if not released:
+                raise Conflict("lost lease")
+            turn._check_expiry()
 
     @asynccontextmanager
     async def _locked(self) -> AsyncIterator[Journal]:
@@ -161,10 +177,21 @@ class ScenarioMemory:
         # Serialization and replay above are synchronous and can consume the budget.
         if self._active_turn is None:
             raise Conflict("inactive turn")
-        self._active_turn._check()
-        await self._graph.aupdate_state(self._config, {"journal": encoded}, as_node="check")
-        if await self._read() != restored:
+        turn = self._active_turn
+        turn._check()
+        writer = JournalWrite(
+            self._graph.checkpointer, self._lock, self._key, turn._token,
+            turn._checkpoint_id, turn._recheck,
+        )
+        result = await self._graph.aupdate_state(
+            writer.config(self._config), {"journal": encoded}, as_node="check",
+        )
+        current, checkpoint_id = await self._read()
+        if checkpoint_id != get_checkpoint_id(result) or current != restored:
             raise Conflict("checkpoint changed during write")
+        turn._checkpoint_id = checkpoint_id
+        turn._journal = restored
+        await turn._recheck()
 
     async def history(self) -> Journal:
         async with self._locked() as journal:
@@ -274,10 +301,16 @@ class ScenarioMemory:
 class AnalysisTurn:
     """Task-bound access to one read-only intent inside ScenarioMemory.analysis_turn()."""
 
-    def __init__(self, memory: ScenarioMemory, journal: Journal, deadline: float) -> None:
+    def __init__(
+        self, memory: ScenarioMemory, journal: Journal, deadline: float,
+        token: str, checkpoint_id: str,
+    ) -> None:
         self._memory = memory
         self._journal = journal
         self._deadline = deadline
+        self._token = token
+        self._checkpoint_id = checkpoint_id
+        self._sources: set[Publication] = set()
         self._owner = asyncio.current_task()
         self._request: Request | None = None
 
@@ -289,6 +322,18 @@ class AnalysisTurn:
         # A synchronous calculation may have run past the deadline without yielding.
         if asyncio.get_running_loop().time() >= self._deadline:
             raise TimeoutError("analysis turn expired")
+        self._check_expiry()
+
+    def _check_expiry(self) -> None:
+        now = self._memory._clock()
+        if any(ref.expires_at is not None and now >= ref.expires_at for ref in self._sources):
+            raise PermissionError("publication unavailable")
+
+    async def _recheck(self) -> None:
+        self._check()
+        for ref in self._sources:
+            await self._memory._authorize(ref)
+        self._check()
 
     async def history(self) -> Journal:
         self._check()
@@ -316,14 +361,14 @@ class AnalysisTurn:
         previous = self._journal.find(turn.request)
         updated = self._journal if previous else self._journal.append(turn)
         await self.history()
-        if await self._memory._read() != self._journal:
+        if await self._memory._read() != (self._journal, self._checkpoint_id):
             raise Conflict("checkpoint changed during analysis")
         self._check()
         self._request = turn.request
         if previous:
+            await self._recheck()
             return previous
         await self._memory._save(updated)
-        self._journal = updated
         self._check()
         return turn
 
