@@ -81,8 +81,18 @@ def render(report: Report, *, request: Request | None = None) -> Reply:
         points = [sources[c.left] for c in report.accepted
                   if c.operation == "value" and c.left in sources]
         shown = tuple(p.period for p in points)
-        if (len(points) == len(report.accepted) and len({p.row_key for p in points}) == 1
-                and len(set(shown)) == len(shown)):
+        refs = tuple(p.reference for p in points if p.reference)
+        # Only the checked direct values are an unambiguous ordered list. Use the
+        # actual rendered line order, not the link, binding or catalogue order.
+        if (refs and len(refs) == len(report.accepted) and len(set(refs)) == len(refs)):
+            display = Display(
+                selection=Selection(
+                    version=report.plan.origin.version, periods=shown, references=refs,
+                ),
+                shown=shown, shown_references=refs, last_row=points[-1].row_key,
+            )
+        elif (not refs and len(points) == len(report.accepted)
+                and len({p.row_key for p in points}) == 1 and len(set(shown)) == len(shown)):
             display = Display(
                 selection=Selection(version=report.plan.origin.version, periods=shown),
                 shown=shown, last_row=points[0].row_key,

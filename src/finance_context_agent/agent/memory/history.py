@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 from uuid import uuid4
 
-from finance_context_agent.agent.domain import Amend, Fact, Open, Record, Reply, Request
+from finance_context_agent.agent.domain import Amend, Fact, Open, Record, Reply, Request, fact_index
 from finance_context_agent.agent.memory.scenario import Conflict, State
 from finance_context_agent.agent.verify.claims import Report
 from finance_context_agent.agent.verify.obligations import Coverage, coverage
@@ -99,6 +99,8 @@ class Journal(Record):
             ):
                 raise Conflict("invalid publication reservation")
             state.check_parent(self.pending.request)
+            if self.pending.preview:
+                fact_index(self.pending.request.action.publication, self.pending.preview)
         return state
 
     def append(self, turn: Turn, proposed: tuple[Fact, ...] | None = None) -> Journal:

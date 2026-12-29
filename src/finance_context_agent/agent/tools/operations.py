@@ -4,7 +4,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field, StrictBool, ValidationError
 
-from finance_context_agent.agent.domain import Name, Record
+from finance_context_agent.agent.domain import FactReference, Name, PositionID, Publication, Record
 from finance_context_agent.agent.tools.book import (
     book_overview,
     find_rows,
@@ -32,11 +32,28 @@ class Find(Record):
     offset: int = Field(default=0, ge=0, strict=True)
 
 
+class Selector(Record):
+    """Only the caller's authorized catalogue can supply publication scope."""
+
+    position_id: PositionID
+    binding_id: PositionID
+
+    def bind(self, publication: Publication | None) -> FactReference:
+        if not publication or not publication.key:
+            raise ValueError("no pinned positions available")
+        return FactReference(
+            publication=publication.key, position_id=self.position_id, binding_id=self.binding_id,
+        )
+
+
 class Read(Record):
     """Читай выбранные строки. Без periods запроси все периоды. Получи ссылки s1, s2 и т. д."""
 
     row_keys: tuple[Name, ...] = Field(min_length=1)
     periods: tuple[Name, ...] | None = Field(default=None, min_length=1)
+    references: tuple[Selector, ...] | None = Field(
+        default=None, min_length=1, description="Для точного выбора передай ID позиции и связи.",
+    )
 
 
 class Rank(Record):
@@ -46,6 +63,10 @@ class Rank(Record):
     period: Name
     descending: StrictBool = True
     limit: Positive = 10
+    references: tuple[Selector, ...] | None = Field(
+        default=None, min_length=1,
+        description="При совпадении года укажи ID всех сравниваемых позиций и связей.",
+    )
 
 
 class Calculate(Record):
@@ -129,18 +150,23 @@ async def execute(run: Investigation, tool: Record) -> dict[str, Any]:
         recovery = {}
         if "unknown sheet" in hits.gaps:
             recovery = {"available_sheets": book_overview(book).sheets}
+        excluded: dict[str, Any] = {"publication": True}
+        if not book.publication or book.publication.key is None:
+            excluded["rows"] = {"__all__": {"positions"}}
         return {
             **recovery,
-            **hits.model_dump(mode="json", exclude={"publication"}),
+            **hits.model_dump(mode="json", exclude=excluded),
             "terms": sorted(set(search_terms(tool.query or ""))), "sheet": tool.sheet,
         }
-    if isinstance(tool, Read):
-        answer = run.observe(read_rows(book, run.version, **tool.model_dump()))
+    if isinstance(tool, Read | Rank):
+        read = read_rows if isinstance(tool, Read) else rank_rows
+        refs = tuple(r.bind(book.publication) for r in tool.references) if tool.references else None
+        answer = run.observe(read(
+            book, run.version, references=refs, **tool.model_dump(exclude={"references"}),
+        ))
         if any(g.startswith(("unknown row ", "unknown period ")) for g in answer["gaps"]):
             answer["retry"] = "Copy full row_key from find_rows and periods from book_overview"
         return answer
-    if isinstance(tool, Rank):
-        return run.observe(rank_rows(book, run.version, **tool.model_dump()))
     if isinstance(tool, Calculate):
         return await run.calculate(**tool.model_dump())
     if isinstance(tool, Commitments):

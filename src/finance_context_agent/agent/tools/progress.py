@@ -40,8 +40,20 @@ def observation(
     rows = set(tool.row_keys)
     periods = (tool.period,) if isinstance(tool, Rank) else tool.periods
     wanted = set(periods) if periods else None
-    slots = sorted((row.row_key, p) for row in run.book.rows if row.row_key in rows
-                   for p in row.periods if wanted is None or p in wanted)
+    requested = {(r.position_id, r.binding_id) for r in tool.references or ()}
+    slots = []
+    for row in run.book.rows:
+        if row.row_key not in rows:
+            continue
+        if not (positions := row.positions):
+            slots.extend((row.row_key, p) for p in row.periods if wanted is None or p in wanted)
+        else:
+            slots.extend(
+                (row.row_key, p.period, p.position_id, p.binding_id) for p in positions
+                if (wanted is None or p.period in wanted)
+                and (not requested or (p.position_id, p.binding_id) in requested)
+            )
+    slots.sort()
     points = [item["id"] for item in result["observations"]]
     if isinstance(tool, Rank):
         return ("rank", slots, tool.descending, points)

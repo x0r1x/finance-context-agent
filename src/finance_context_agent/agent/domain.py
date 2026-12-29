@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from decimal import Decimal, Inexact, localcontext
 from typing import Annotated, Literal
 
@@ -23,6 +24,22 @@ class Record(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
 
+type JobID = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+type PublicationKey = tuple[Name, Name, Name, JobID, Name]
+type PositionID = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")]
+
+
+class FactReference(Record, from_attributes=True):
+    """A financial fact requires a binding even when the physical cell is known."""
+
+    publication: PublicationKey
+    position_id: PositionID
+    binding_id: PositionID
+
+
+type FactKey = FactReference | tuple[str, str]
+
+
 class Publication(Record):
     publisher: Name
     publication_id: Name
@@ -30,6 +47,17 @@ class Publication(Record):
     job_id: Name
     schema_version: Name
     expires_at: int | None = None
+    session: Name | None = None
+    book_id: Name | None = None
+    producer_version: Name | None = None
+
+    @property
+    def key(self) -> PublicationKey | None:
+        if self.schema_version != "positions-1":
+            return None
+        if self.session is None or self.book_id is None:
+            raise ValueError("incomplete publication scope")
+        return self.publisher, self.session, self.book_id, self.job_id, self.publication_id
 
 
 class Position(Record):
@@ -42,10 +70,16 @@ class Position(Record):
     axis: str = ""
     owner: str = ""
     basis: str = ""
+    reference: FactReference | None = None
+
+    @property
+    def key(self) -> FactKey:
+        """Only pre-positions controlled books identify a fact by its two filter fields."""
+        return self.reference or (self.row_key, self.period)
 
     @model_validator(mode="after")
     def stable_key(self) -> Position:
-        if self.row_key.startswith("r") and self.row_key[1:].isdigit():
+        if not self.reference and self.row_key.startswith("r") and self.row_key[1:].isdigit():
             raise ValueError("temporary row reference")
         return self
 
@@ -55,7 +89,31 @@ class Fact(Record):
     value: Number
 
 
+def fact_index(publication: Publication, facts: Iterable[Fact]) -> dict[FactKey, Fact]:
+    """Keep bindings distinct, but require one physical address per position and vice versa."""
+    index: dict[FactKey, Fact] = {}
+    addresses = {}
+    identifiers = {}
+    scope = publication.key
+    for fact in facts:
+        pos = fact.source
+        ref = pos.reference
+        if (ref.publication if ref else None) != scope:
+            raise ValueError("missing or foreign publication reference")
+        if pos.key in index:
+            raise ValueError("duplicate point")
+        if ref:
+            address = pos.sheet, pos.cell
+            if (addresses.setdefault(ref.position_id, address) != address
+                    or identifiers.setdefault(address, ref.position_id) != ref.position_id):
+                raise ValueError("conflicting physical position")
+        index[pos.key] = fact
+    return index
+
+
 class Change(Record):
+    """The operation is in the stored (raw) unit and preserves the exact source."""
+
     source: Position
     operation: Literal["set", "add"]
     amount: Number
@@ -92,6 +150,7 @@ class Fork(Record):
     kind: Literal["fork"] = "fork"
     branch: Name
     rows: tuple[Name, ...] = Field(min_length=1)
+    references: tuple[FactReference, ...] = ()
 
 
 class Navigate(Record):
@@ -114,6 +173,7 @@ class Requirement(Record):
     # across two periods, the ordered periods determine the roles.
     source_sets: tuple[tuple[Name, ...], ...] = ()
     comparator: Literal["lt", "le", "eq", "ge", "gt"] | None = None
+    references: tuple[FactReference, ...] = ()
 
 
 class Request(Record):
@@ -135,18 +195,25 @@ class Predicate(Record):
     scale: Number = Field(gt=0)
     comparison: Literal["lt", "le", "eq", "ge", "gt"]
     threshold: Number
+    # An explicit domain is distinct from matching the entire row in the snapshot.
+    references: tuple[FactReference, ...] = ()
 
 
 class Selection(Record):
     version: int
     periods: tuple[Name, ...]
     predicate: Predicate | None = None
+    references: tuple[FactReference, ...] = ()
+    # The original domain, including hidden points and non-matches, for re-evaluation.
+    scope: tuple[FactReference, ...] = ()
 
 
 class Display(Record):
     selection: Selection
     shown: tuple[Name, ...]
     last_row: Name
+    shown_references: tuple[FactReference, ...] = ()
+    hidden_references: tuple[FactReference, ...] = ()
 
 
 class Evidence(Record):

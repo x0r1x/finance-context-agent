@@ -5,11 +5,14 @@ from __future__ import annotations
 import operator
 from dataclasses import dataclass, field
 
+from pydantic import model_validator
+
 from finance_context_agent.agent.domain import (
     Amend,
     Display,
     Evidence,
     Fact,
+    FactReference,
     Fork,
     Name,
     Navigate,
@@ -20,6 +23,7 @@ from finance_context_agent.agent.domain import (
     Reply,
     Request,
     Selection,
+    fact_index,
 )
 from finance_context_agent.agent.verify.arithmetic import operand_names, verify_calculation
 
@@ -36,23 +40,87 @@ class Version(Record):
     publication: Publication
     facts: tuple[Fact, ...]
 
-    def point(self, row_key: str, period: str) -> Fact:
-        for fact in self.facts:
-            if (fact.source.row_key, fact.source.period) == (row_key, period):
-                return fact
-        raise ValueError("point outside snapshot")
+    @model_validator(mode="after")
+    def check_points(self) -> Version:
+        fact_index(self.publication, self.facts)
+        return self
+
+    def resolve(self, reference: FactReference) -> Fact:
+        if (not isinstance(reference, FactReference)
+                or reference.publication != self.publication.key):
+            raise ValueError("wrong publication reference")
+        matches = [f for f in self.facts if f.source.reference == reference]
+        if len(matches) != 1:
+            raise ValueError("missing or ambiguous point in snapshot")
+        return matches[0]
+
+    def point(
+        self, row_key: str, period: str, reference: FactReference | None = None,
+    ) -> Fact:
+        candidates = (self.resolve(reference),) if reference is not None else self.facts
+        matches = [
+            f for f in candidates if (f.source.row_key, f.source.period) == (row_key, period)
+        ]
+        if len(matches) > 1:
+            raise ValueError("ambiguous point, supply an explicit reference")
+        if not matches:
+            raise ValueError("point outside snapshot")
+        return matches[0]
+
+    def _ordered(self, references: tuple[FactReference, ...]) -> tuple[Fact, ...]:
+        if len(references) != len(set(references)):
+            raise ValueError("duplicate selection reference")
+        index = fact_index(self.publication, self.facts)
+        if any(ref not in index for ref in references):
+            raise ValueError("selection outside snapshot")
+        return tuple(index[ref] for ref in references)
+
+    def explicit(self, references: tuple[FactReference, ...]) -> Selection:
+        """An explicit list carries no inferred predicate."""
+        if not references or self.publication.key is None:
+            raise ValueError("expected bound positions")
+        return Selection(
+            version=self.number, references=references,
+            periods=tuple(f.source.period for f in self._ordered(references)),
+        )
+
+    def reuse(self, selection: Selection) -> tuple[Fact, ...]:
+        """Keep original membership and order, using the values of this version."""
+        if self.publication.key is None or (not selection.references and not selection.scope):
+            raise ValueError("missing position references")
+        facts = self._ordered(selection.references)
+        if tuple(f.source.period for f in facts) != selection.periods:
+            raise ValueError("wrong selection periods")
+        return facts
+
+    def reselect(self, selection: Selection) -> Selection:
+        if not selection.predicate:
+            raise ValueError("explicit list, supply a selection condition")
+        current = self.select(selection.predicate)
+        if current.scope != selection.scope:
+            raise ValueError("selection scope changed")
+        return current
 
     def select(self, rule: Predicate) -> Selection:
         compare = {"lt": operator.lt, "le": operator.le, "eq": operator.eq,
                    "ge": operator.ge, "gt": operator.gt}[rule.comparison]
-        row = [f for f in self.facts if f.source.row_key == rule.row_key]
+        row = self._ordered(rule.references) if rule.references else tuple(
+            f for f in self.facts if f.source.row_key == rule.row_key
+        )
+        if not rule.references and len({f.source.sheet for f in row}) > 1:
+            raise ValueError("ambiguous row, supply explicit references")
+        expected = rule.row_key, rule.unit, rule.scale
         if not row or any(
-            (f.source.unit, f.source.scale) != (rule.unit, rule.scale) for f in row
+            (f.source.row_key, f.source.unit, f.source.scale) != expected
+            for f in row
         ):
             raise ValueError("incompatible selection")
+        selected = tuple(f.source for f in row if compare(f.value, rule.threshold))
         return Selection(
             version=self.number, predicate=rule,
-            periods=tuple(f.source.period for f in row if compare(f.value, rule.threshold)),
+            periods=tuple(p.period for p in selected),
+            references=tuple(p.reference for p in selected if p.reference),
+            scope=tuple(f.source.reference for f in row if f.source.reference),
         )
 
 
@@ -82,17 +150,23 @@ class State:
 
     def shown_point(self, ordinal: int) -> Fact:
         """One-based reference into the actual presentation, independent of sheet order."""
-        if not self.display or not 1 <= ordinal <= len(self.display.shown):
+        if (not self.display or type(ordinal) is not int
+                or not 1 <= ordinal <= len(self.display.shown)):
             raise ValueError("no such displayed period")
+        version = self.version(self.displayed_at)
+        if version.publication.key is not None:
+            if not self.display.shown_references:
+                raise ValueError("unknown display order")
+            return version.resolve(self.display.shown_references[ordinal - 1])
         period = self.display.shown[ordinal - 1]
-        return self.version(self.displayed_at).point(self.display.last_row, period)
+        return version.point(self.display.last_row, period)
 
     def _create(self, branch: str, publication: Publication, facts: tuple[Fact, ...],
                 *, new_branch: bool) -> None:
         if new_branch and any(v.branch == branch for v in self.versions.values()):
             raise Conflict("branch already exists")
-        if not facts or len({(f.source.row_key, f.source.period) for f in facts}) != len(facts):
-            raise ValueError("empty or ambiguous snapshot")
+        if not facts:
+            raise ValueError("empty snapshot")
         version = Version(
             number=self.revision, parent=self.active, branch=branch,
             first=self.revision if new_branch else self.current.first,
@@ -103,11 +177,12 @@ class State:
 
     def _amend(self, edit: Amend) -> None:
         parent = self.current
-        changes = {c.source: c for c in edit.changes}
+        changes = {c.source.key: c for c in edit.changes}
         if len(changes) != len(edit.changes):
             raise ValueError("duplicate change")
         facts = tuple(
-            changes.pop(f.source).apply(f) if f.source in changes else f for f in parent.facts
+            changes.pop(f.source.key).apply(f) if f.source.key in changes else f
+            for f in parent.facts
         )
         if changes:
             raise ValueError("unknown change operand")
@@ -122,16 +197,36 @@ class State:
             raise ValueError("selection from another publication")
         if not any(f.source.row_key == view.last_row for f in target.facts):
             raise ValueError("unknown displayed row")
-        if selected.predicate and origin.select(selected.predicate) != selected:
+        if selected.predicate and origin.reselect(selected) != selected:
             raise ValueError("wrong selection")
-        for periods in (selected.periods, view.shown):
-            if len(periods) != len(set(periods)):
-                raise ValueError("duplicate periods")
-        if not set(view.shown).issubset(selected.periods):
-            raise ValueError("display outside selection")
-        for period in selected.periods:
-            origin.point(view.last_row, period)
-            target.point(view.last_row, period)
+        if target.publication.key is not None:
+            if not selected.predicate and selected.scope:
+                raise ValueError("unexpected predicate scope")
+            original = origin.reuse(selected)
+            current = target.reuse(selected)
+            if tuple(f.source for f in current) != tuple(f.source for f in original):
+                raise ValueError("changed selection source")
+            displayed = view.shown_references + view.hidden_references
+            if (len(displayed) != len(set(displayed))
+                    or not set(displayed).issubset(selected.references)):
+                raise ValueError("display outside selection")
+            positions = {f.source.reference: f.source for f in current}
+            shown = [positions[ref] for ref in view.shown_references]
+            if (not shown or tuple(p.period for p in shown) != view.shown
+                    or shown[-1].row_key != view.last_row):
+                raise ValueError("unknown display order or labels")
+        else:
+            if (selected.references or selected.scope
+                    or view.shown_references or view.hidden_references):
+                raise ValueError("unbound display references")
+            for periods in (selected.periods, view.shown):
+                if len(periods) != len(set(periods)):
+                    raise ValueError("duplicate periods")
+            if not set(view.shown).issubset(selected.periods):
+                raise ValueError("display outside selection")
+            for period in selected.periods:
+                origin.point(view.last_row, period)
+                target.point(view.last_row, period)
         self.display = view
         self.displayed_at = target.number
 
@@ -140,7 +235,7 @@ class State:
         version = self.version(item.version)
         if version.publication != self.version(self.viewed).publication:
             raise ValueError("evidence from another publication")
-        if version.point(source.row_key, source.period) != item.fact:
+        if version.point(source.row_key, source.period, source.reference) != item.fact:
             raise ValueError("wrong source or value")
 
     def advance(self, request: Request, reply: Reply, root: tuple[Fact, ...]) -> None:
@@ -158,6 +253,15 @@ class State:
             rows = set(action.rows)
             parent = self.current
             facts = tuple(f for f in parent.facts if f.source.row_key in rows)
+            groups = {(f.source.sheet, f.source.row_key) for f in facts}
+            if action.references:
+                requested = parent._ordered(action.references)
+                members = {(f.source.sheet, f.source.row_key) for f in requested}
+                facts = tuple(f for f in facts if (f.source.sheet, f.source.row_key) in members)
+                if set(facts) != set(requested):
+                    raise ValueError("incomplete branch rows")
+            elif len(groups) > len(rows):
+                raise ValueError("ambiguous branch rows, supply explicit references")
             if len(rows) != len(action.rows) or {f.source.row_key for f in facts} != rows:
                 raise ValueError("unknown or duplicate branch row")
             self._create(action.branch, parent.publication, facts, new_branch=True)

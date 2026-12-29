@@ -108,6 +108,13 @@ def calculate(
         raise ValueError("unused operand")
     if len({item.version for item in operands.values()}) != 1:
         raise ValueError("mixed scenario versions")
+    positions = [item.fact.source.reference for item in operands.values()]
+    if len({ref.publication if ref else None for ref in positions}) != 1:
+        raise ValueError("mixed publication references")
+    bindings_by_cell = {}
+    for ref in positions:
+        if ref and bindings_by_cell.setdefault(ref.position_id, ref.binding_id) != ref.binding_id:
+            raise ValueError("alternative bindings of the same cell")
     periods = {name: item.fact.source.period for name, item in operands.items()}
     if expected_periods is None:
         if len(set(periods.values())) != 1:

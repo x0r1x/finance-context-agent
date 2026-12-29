@@ -8,7 +8,7 @@ from typing import Protocol
 
 from pydantic import Field
 
-from finance_context_agent.agent.domain import Fact, Name, Publication, Record
+from finance_context_agent.agent.domain import Fact, FactKey, Name, Publication, Record, fact_index
 from finance_context_agent.agent.memory.checkpoint import Scope
 from finance_context_agent.agent.memory.scenario import Conflict
 
@@ -73,7 +73,7 @@ class PagedReader:
     async def collect(self, scope: Scope, ref: Publication) -> Page:
         """Stop at the first explicit gap. Never infer an offset across missing data."""
         facts: list[Fact] = []
-        seen: set[tuple[str, str]] = set()
+        seen: set[FactKey] = set()
         total = None
         if not await self.allowed(scope, ref):
             raise PermissionError("publication unavailable")
@@ -89,12 +89,15 @@ class PagedReader:
             if page.total != total or page.offset != offset or offset + len(page.facts) > total:
                 raise InvalidPage("inconsistent pagination")
             for fact in page.facts:
-                key = (fact.source.row_key, fact.source.period)
-                if key in seen:
+                if fact.source.key in seen:
                     raise InvalidPage("duplicate point")
-                seen.add(key)
+                seen.add(fact.source.key)
                 facts.append(fact)
             if page.gaps or len(facts) == total:
+                try:
+                    fact_index(ref, facts)
+                except ValueError as exc:
+                    raise InvalidPage(str(exc)) from exc
                 return Page(
                     scope=page.scope, publication=page.publication, offset=0,
                     total=total, facts=tuple(facts), gaps=page.gaps,

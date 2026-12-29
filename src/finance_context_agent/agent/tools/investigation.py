@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from finance_context_agent.agent.analysis import calculate_for_turn
-from finance_context_agent.agent.domain import Calculation, Evidence, Position, Request
+from finance_context_agent.agent.domain import Calculation, Evidence, FactKey, Request
 from finance_context_agent.agent.memory.checkpoint import AnalysisTurn
 from finance_context_agent.agent.memory.scenario import Version
 from finance_context_agent.agent.tools.book import Book, Reading
@@ -36,7 +36,7 @@ class Investigation:
         self.request = request
         self.book = book
         self.version = version
-        self._positions: dict[Position, str] = {}
+        self._positions: dict[FactKey, str] = {}
         self.sources: dict[str, Source] = {}
         self.citations: dict[str, Citation] = {}
         self.executions: dict[str, Execution] = {}
@@ -50,15 +50,20 @@ class Investigation:
     def _register(self, item: Evidence) -> dict[str, Any]:
         pos = item.fact.source
         amount = base_value(item.fact)
-        if pos not in self._positions:
+        if pos.key not in self._positions:
             citation = cite(self.book, self.version, item)
             key = f"s{len(self.sources) + 1}"
             self.sources[key] = Source(key=key, position=pos, label=citation.label)
             self.citations[key] = citation
-            self._positions[pos] = key
-        key = self._positions[pos]
+            self._positions[pos.key] = key
+        key = self._positions[pos.key]
+        if self.citations[key].evidence != item:
+            raise ValueError("observation changed for an existing reference")
+        visible = pos.model_dump(
+            mode="json", exclude={"reference": {"publication"}}, exclude_none=True,
+        )
         return {
-            "id": key, "label": self.sources[key].label, "position": pos.model_dump(mode="json"),
+            "id": key, "label": self.sources[key].label, "position": visible,
             "stored_value": str(item.fact.value), "value": str(amount), "unit": pos.unit,
         }
 
@@ -98,7 +103,7 @@ class Investigation:
                 self.turn, self.request, self.book, version=self.version.number,
                 expression=invocation.expression, execution_id=invocation.execution_id,
                 method_version=invocation.method_version, expected_periods=expected_periods,
-                positions={name: (pos.row_key, pos.period) for name, pos in positions.items()},
+                positions={name: pos.key for name, pos in positions.items()},
             )
             self.executions[invocation.execution_id] = invocation
             self.calculations[invocation.execution_id] = calc
