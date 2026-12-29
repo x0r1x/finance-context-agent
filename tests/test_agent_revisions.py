@@ -263,7 +263,10 @@ async def test_forbidden_or_wrong_metric_never_reaches_the_answer(example, const
         await run_analysis(restart(saver, books), changed, book, ScriptedModel())
 
 
-async def test_rebind_swapped_inputs_and_do_not_restore_disputed_value(example):
+@pytest.mark.parametrize("extra", [
+    {"key": "extra"}, {"key": "bad key"}, {"unit": ["RUB"]},
+])
+async def test_rebind_swapped_inputs_and_do_not_restore_disputed_value(example, extra):
     memory, book, req, saver, books = example
     other = dict(key="second", left="s2")
     fixed = [other, SOURCE]
@@ -272,7 +275,7 @@ async def test_rebind_swapped_inputs_and_do_not_restore_disputed_value(example):
         ("plan_claims", dict(claims=[dict(SOURCE, left="s2"), dict(other, left="s1")])),
         ("revise_claims", dict(revision=1, reason="wrong_reference", claims=fixed)),
         ("finish", dict(drafts=[draft("s1", 23000000), draft("s2", 0, "second")])),
-        ("finish", dict(drafts=[draft("s2", 5000000), draft("s1", 1, "extra")])),
+        ("finish", dict(drafts=[draft("s2", 5000000), dict(draft("s1", 1, "extra"), **extra)])),
         ("finish", dict(drafts=[draft("s2", 5000000, "second")])),
         ("stop", dict(reason="ambiguous")),
     )
@@ -351,3 +354,32 @@ async def test_reordering_alone_is_not_a_revision(example):
     saved = await run_analysis(memory, req, book, model)
     assert "repeated plan" in model.seen[-1]["messages"][-1]["content"]
     assert saved.verification is None and not saved.reply.evidence
+
+
+@pytest.mark.parametrize("periods", [("2047",), ("2048", "2047")])
+async def test_subtraction_roles_survive_reordering_of_sources(example, periods):
+    memory, book, req, saver, books = example
+    same_row = len(periods) == 2
+    required = Requirement(
+        key="delta", kind="difference", periods=periods,
+        source_sets=(("inflow",),) if same_row else (("inflow", "outflow"),),
+    )
+    question = "Сборы 2048 минус сборы 2047" if same_row else "Receipts minus returns"
+    req = req.model_copy(update={"requirements": (required,), "question": question})
+    rows = ["inflow"] if same_row else ["outflow", "inflow"]
+    initial = dict(key="delta", left="s1", right="s2", operation="difference")
+    corrected = dict(initial, left="s2", right="s1")
+    value = "-4000000" if same_row else "18000000"
+    model = script(
+        ("read_rows", dict(row_keys=rows, periods=sorted(periods))),
+        ("plan_claims", dict(claims=[dict(initial, cross_period=same_row)])),
+        ("revise_claims", dict(revision=1, reason="wrong_reference",
+                               claims=[dict(corrected, cross_period=same_row)])),
+        ("finish", dict(drafts=[dict(corrected, value=value, unit="RUB",
+                                     direction="lower" if same_row else "higher")])),
+    )
+    first = await run_analysis(memory, req, book, model)
+    assert "wrong operand" in model.seen[2]["messages"][-1]["content"]
+    assert first.request_coverage == "contract_met"
+    assert value in first.reply.text
+    assert await run_analysis(restart(saver, books), req, book, ScriptedModel()) == first

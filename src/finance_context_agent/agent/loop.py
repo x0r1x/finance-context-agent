@@ -174,6 +174,11 @@ async def _investigate(
             if trace is not None:
                 trace.model_ms += _elapsed(start)
         calls = reply.get("tool_calls") or []
+        # Withdraw disputed values even when another argument or call makes
+        # the entire message invalid. Only a valid finish may grant acceptance.
+        for call in calls:
+            if call.get("name") == "finish":
+                run.withdraw(call.get("arguments"))
         if not calls or len({c["id"] for c in calls}) != len(calls):
             if progress.stalled([{"error": "invalid message"}]):
                 return "no_progress"

@@ -42,6 +42,7 @@ class Investigation:
         self.executions: dict[str, Execution] = {}
         self.calculations: dict[str, Calculation] = {}
         self.plan: Plan | None = None
+        self._rejected_proposal = False
         self.disputed = False
         self._accepted: dict[str, Draft] = {}
         self.submission: tuple[Draft, ...] = ()
@@ -134,7 +135,7 @@ class Investigation:
                 for rev in (*old.revisions, old)
             ):
                 raise ValueError("repeated plan")
-        elif revision is not None:
+        elif revision is not None and not (self._rejected_proposal and revision == 1):
             raise ValueError("call plan_claims first")
         refs = {s for c in claims for s in (c.left, c.right) if s is not None}
         if refs - self.sources.keys() - self.executions.keys():
@@ -153,11 +154,34 @@ class Investigation:
             sources=tuple(s for k, s in self.sources.items() if k in refs), executions=runs,
             revisions=previous, render_version=2,
         )
+        # A rejected initial hypothesis is never publishable. The next
+        # proposal can still be sent as a correction of that first attempt.
+        self._rejected_proposal = old is None
         check_plan(self.request, proposal)
+        self._rejected_proposal = False
         self.plan = proposal
         self.disputed = False
         self._accepted.clear()
         self.submission = ()
+
+    def withdraw(self, arguments: object) -> None:
+        """An invalid batch cannot validate new data or revive a disputed value."""
+        if not self._accepted:
+            return
+        drafts = arguments.get("drafts") if isinstance(arguments, dict) else None
+        if not isinstance(drafts, (list, tuple)):
+            self._accepted.clear()
+        else:
+            for item in drafts:
+                key = item.get("key") if isinstance(item, dict) else None
+                if isinstance(key, str) and key in self._accepted:
+                    try:
+                        if Draft.model_validate(item) == self._accepted[key]:
+                            continue
+                    except ValueError:
+                        pass
+                    del self._accepted[key]
+        self.submission = self.accepted
 
     def check(self, drafts: tuple[Draft, ...]) -> Report:
         if self.plan is None:
@@ -166,12 +190,6 @@ class Investigation:
             raise ValueError("unresolved change of plan; revise_claims or stop")
         allowed = {c.key for c in self.plan.claims}
         if any(d.key not in allowed for d in drafts):
-            # Do not admit anything from an invalid batch. An explicit
-            # contradiction still withdraws the previous value for that key.
-            for draft in drafts:
-                if draft != self._accepted.get(draft.key):
-                    self._accepted.pop(draft.key, None)
-            self.submission = self.accepted
             raise ValueError("unrequested statement")
         # A correction may contain only the disputed part. Recheck the resulting
         # whole answer now so a complete repair never needs another model call.

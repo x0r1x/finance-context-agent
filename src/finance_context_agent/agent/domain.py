@@ -109,9 +109,11 @@ class Requirement(Record):
     key: Name
     kind: Literal["source", "calculation", "difference", "comparison"]
     periods: tuple[Name, ...] = ()
-    # Each alternative is a complete set of input row identities, bound by
-    # the caller for this version. The claim key itself has no financial meaning.
+    # Alternatives are complete inputs for a calculation, or ordered
+    # (left, right) row identities for a binary statement. For a single row
+    # across two periods, the ordered periods determine the roles.
     source_sets: tuple[tuple[Name, ...], ...] = ()
+    comparator: Literal["lt", "le", "eq", "ge", "gt"] | None = None
 
 
 class Request(Record):

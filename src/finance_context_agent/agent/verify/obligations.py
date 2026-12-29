@@ -44,8 +44,29 @@ def check_plan(request: Request, plan: Plan) -> None:
         periods = {sources[key].period for key in inputs}
         if item.kind != kind or (item.periods and periods != set(item.periods)):
             raise ValueError("wrong type of result or periods for requested key")
-        if item.source_sets and not any(rows == set(option) for option in item.source_sets):
-            raise ValueError("wrong source set for requested key")
+        if item.comparator is not None:
+            symbol = {"lt": "<", "le": "<=", "eq": "=", "ge": ">=", "gt": ">"}
+            if claim.operation != symbol[item.comparator]:
+                raise ValueError("wrong comparison for requested key")
+        if not item.source_sets:
+            continue
+        if claim.right is None:
+            if not any(rows == set(option) for option in item.source_sets):
+                raise ValueError("wrong source set for requested key")
+            continue
+        # A union of the operands cannot prove a direction. An expression
+        # on either side requires a richer role contract than two row IDs.
+        if claim.left not in sources or claim.right not in sources:
+            raise ValueError("explicit operand roles required")
+        left, right = sources[claim.left], sources[claim.right]
+        ordered = (left.row_key, right.row_key)
+        if left.row_key == right.row_key and len(periods) > 1 and not item.periods:
+            raise ValueError("ordered periods required for the same source")
+        single = (left.row_key,) if left.row_key == right.row_key else None
+        if ordered not in item.source_sets and single not in item.source_sets:
+            raise ValueError("wrong operand roles for requested key")
+        if len(item.periods) > 1 and item.periods != (left.period, right.period):
+            raise ValueError("wrong operand periods for requested key")
 
 
 def coverage(request: Request, report: Report | None) -> Coverage:
