@@ -16,7 +16,7 @@ from decimal import (
     Subnormal,
 )
 
-from finance_context_agent.agent.domain import Calculation, Evidence
+from finance_context_agent.agent.domain import Calculation, Evidence, Fact
 
 type _Token = str | Decimal | ast.operator | ast.unaryop
 type _Quantity = tuple[Decimal, str]
@@ -76,6 +76,15 @@ def operand_names(expression: str) -> tuple[str, ...]:
     return _parse(expression)[0]
 
 
+def base_value(fact: Fact) -> Decimal:
+    """Apply the confirmed storage scale once, using the replay precision limits."""
+    exact = _context()
+    try:
+        return exact.multiply(exact.plus(fact.value), exact.plus(fact.source.scale))
+    except DecimalException as exc:
+        raise ValueError("decimal_range_or_precision") from exc
+
+
 def _replay(program: list[_Token], inputs: Mapping[str, Evidence]) -> _Quantity:
     exact = _context()
     division = exact.copy()
@@ -83,8 +92,7 @@ def _replay(program: list[_Token], inputs: Mapping[str, Evidence]) -> _Quantity:
     values: dict[str, _Quantity] = {}
     for name, item in inputs.items():
         fact = item.fact
-        amount = exact.multiply(exact.plus(fact.value), exact.plus(fact.source.scale))
-        values[name] = amount, fact.source.unit
+        values[name] = base_value(fact), fact.source.unit
 
     stack: list[_Quantity] = []
     for token in program:

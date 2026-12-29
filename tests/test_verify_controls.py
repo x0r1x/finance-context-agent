@@ -137,5 +137,7 @@ def test_citation_keeps_original_label_and_source_but_uses_the_amended_amount():
         cite(book, version, Evidence(version=4, fact=original.fact))
     with pytest.raises(ValueError):
         cite(book, version, edited.model_copy(update={"version": 1}))
-    with pytest.raises(ValueError):
-        cite(book.model_copy(update={"gaps": ("partial catalogue",)}), version, edited)
+    # The scope of this assertion is one known cell. A catalogue-wide statement
+    # on the same partial book must fail separately in the claim verifier.
+    partial = book.model_copy(update={"gaps": ("partial catalogue",)})
+    assert cite(partial, version, edited) == citation

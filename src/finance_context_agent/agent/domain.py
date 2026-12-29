@@ -138,6 +138,15 @@ class Evidence(Record):
     fact: Fact
 
 
+class Origin(Record):
+    """Bound by the server to one authenticated turn and one scenario."""
+
+    dialog_id: Name
+    request_key: Name
+    publication: Publication
+    version: int = Field(gt=0, strict=True)
+
+
 class Calculation(Record):
     execution_id: Name
     method_version: Name
@@ -146,6 +155,8 @@ class Calculation(Record):
     operands: tuple[Evidence, ...] = Field(min_length=1)
     result: Number
     unit: Name
+    # Offline calculations and pre-verification journals have no server-issued origin.
+    origin: Origin | None = None
 
 
 class Reply(Record):

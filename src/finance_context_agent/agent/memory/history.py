@@ -7,6 +7,8 @@ from uuid import uuid4
 
 from finance_context_agent.agent.domain import Amend, Fact, Open, Record, Reply, Request
 from finance_context_agent.agent.memory.scenario import Conflict, State
+from finance_context_agent.agent.verify.claims import Report
+from finance_context_agent.agent.verify.rendering import render
 from finance_context_agent.request_id import current_request_id
 
 
@@ -15,6 +17,7 @@ class Turn(Record):
     job_id: str | None
     request_id: str | None = None
     reply: Reply
+    verification: Report | None = None
     root: tuple[Fact, ...] = ()
     status: Literal["committed", "cancelled"] = "committed"
     delivery: Literal["unknown", "confirmed"] = "unknown"
@@ -59,6 +62,15 @@ class Journal(Record):
             action = request.action
             if isinstance(action, Open) and action.publication.job_id != turn.job_id:
                 raise ValueError("wrong book in history")
+            if report := turn.verification:
+                origin = report.plan.origin
+                if (action is not None or turn.status != "committed"
+                        or origin.request_key != request.key
+                        or origin.publication.job_id != turn.job_id):
+                    raise ValueError("wrong verified turn")
+                report.validate_saved(state.version(state.viewed))
+                if render(report) != turn.reply:
+                    raise ValueError("verified reply changed")
             if turn.status == "cancelled":
                 state.check_parent(request)
                 state.revision += 1

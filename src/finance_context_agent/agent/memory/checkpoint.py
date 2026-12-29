@@ -7,13 +7,27 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any, Protocol
 
-from finance_context_agent.agent.domain import Fact, Name, Open, Publication, Record, Reply, Request
+from finance_context_agent.agent.domain import (
+    Calculation,
+    Fact,
+    Name,
+    Open,
+    Origin,
+    Publication,
+    Record,
+    Reply,
+    Request,
+)
 from finance_context_agent.agent.memory.history import Journal, Pending, Turn
-from finance_context_agent.agent.memory.scenario import Conflict
+from finance_context_agent.agent.memory.scenario import Conflict, Version
+from finance_context_agent.agent.tools.book import Book
+from finance_context_agent.agent.verify.claims import Draft, Plan, verify_claims
+from finance_context_agent.agent.verify.evidence import Citation
+from finance_context_agent.agent.verify.rendering import render
 from finance_context_agent.session import dialog_key
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import run_config, turn_budget
@@ -56,12 +70,26 @@ class ScenarioMemory:
         self._reader = reader
         self._clock = clock
 
+    def origin(self, request: Request, version: Version) -> Origin:
+        return Origin(
+            dialog_id=self._key, request_key=request.key, publication=version.publication,
+            version=version.number,
+        )
+
+    def _check_dialog(self, journal: Journal) -> None:
+        for turn in journal.turns:
+            if turn.verification and turn.verification.plan.origin.dialog_id != self._key:
+                raise PermissionError("wrong verification owner")
+            if any(c.origin and c.origin.dialog_id != self._key for c in turn.reply.calculations):
+                raise PermissionError("wrong calculation owner")
+
     async def _authorize(self, ref: Publication) -> None:
-        if (
-            ref.job_id != self.scope.job_id
-            or (ref.expires_at is not None and self._clock() >= ref.expires_at)
-            or not await self._reader.allowed(self.scope, ref)
-        ):
+        def expired() -> bool:
+            return ref.expires_at is not None and self._clock() >= ref.expires_at
+
+        if ref.job_id != self.scope.job_id or expired():
+            raise PermissionError("publication unavailable")
+        if not await self._reader.allowed(self.scope, ref) or expired():
             raise PermissionError("publication unavailable")
 
     async def _read(self) -> Journal:
@@ -72,6 +100,7 @@ class ScenarioMemory:
         ):
             raise PermissionError("inactive session or book")
         journal = Journal.read(snapshot.values.get("journal"))
+        self._check_dialog(journal)
         journal.restore()
         return journal
 
@@ -95,6 +124,7 @@ class ScenarioMemory:
                 await self._lock.release(self._key, token)
 
     async def _save(self, journal: Journal) -> None:
+        self._check_dialog(journal)
         encoded = journal.model_dump_json()
         restored = Journal.read(encoded)
         if restored != journal or restored.restore() != journal.restore():
@@ -180,6 +210,35 @@ class ScenarioMemory:
                     raise ValueError("confirmed inputs differ from preview")
             turn = Turn(request=request, job_id=self.scope.job_id, reply=reply, root=root)
             await self._save(journal.append(turn, proposed))
+            return turn
+
+    async def commit_verified(
+        self, request: Request, *, plan: Plan, book: Book, citations: Mapping[str, Citation],
+        calculations: tuple[Calculation, ...], drafts: tuple[Draft, ...],
+    ) -> Turn:
+        """Check and persist an analytical turn under the same lease. No new source reads."""
+        async with self._locked() as journal:
+            if previous := journal.find(request):
+                if not previous.verification or previous.verification.plan != plan:
+                    raise Conflict("verification plan changed")
+                return previous
+            if request.action is not None or journal.pending:
+                raise Conflict("expected read-only turn")
+            state = journal.restore()
+            state.check_parent(request)
+            selected = state.version(state.viewed)
+            if self.origin(request, selected) != plan.origin:
+                raise Conflict("wrong verification origin")
+            report = verify_claims(
+                plan, book=book, version=selected, citations=citations,
+                calculations=calculations, drafts=drafts,
+            )
+            turn = Turn(
+                request=request, job_id=self.scope.job_id,
+                verification=report, reply=render(report),
+            )
+            await self._authorize(selected.publication)
+            await self._save(journal.append(turn))
             return turn
 
     async def acknowledge(self, request: Request) -> None:

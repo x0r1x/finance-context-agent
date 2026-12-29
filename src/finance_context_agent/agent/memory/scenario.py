@@ -21,6 +21,7 @@ from finance_context_agent.agent.domain import (
     Request,
     Selection,
 )
+from finance_context_agent.agent.verify.arithmetic import operand_names, verify_calculation
 
 
 class Conflict(Exception):
@@ -174,3 +175,22 @@ class State:
         for calculation in reply.calculations:
             for operand in calculation.operands:
                 self._evidence(operand)
+            if calculation.evaluator_version == "calc/1" and calculation.origin is None:
+                # Historical pre-tool entries used display units. They cannot certify a claim.
+                continue
+            selected = self.version(self.viewed)
+            origin = calculation.origin
+            if origin is not None and (
+                origin.version != selected.number or origin.request_key != request.key
+                or origin.publication != selected.publication
+            ):
+                raise ValueError("wrong calculation origin")
+            if any(o.version != selected.number for o in calculation.operands):
+                raise ValueError("wrong calculation scenario")
+            # This only proves arithmetic. A claim also needs the original named bindings.
+            names = operand_names(calculation.expression)
+            inputs = dict(zip(names, calculation.operands, strict=True))
+            verify_calculation(
+                calculation, inputs,
+                expected_periods={n: e.fact.source.period for n, e in inputs.items()},
+            )

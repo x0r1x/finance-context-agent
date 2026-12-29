@@ -23,8 +23,8 @@ async def calculate_for_turn(
 ) -> Calculation:
     """Resolve (row_key, period) references. No caller-supplied values enter arithmetic.
 
-    The caller attaches the result to Reply.calculations. ScenarioMemory.commit checks
-    the same parent, revision and permissions again before recording the whole reply.
+    Pass the result to ScenarioMemory.commit_verified with the independent plan
+    and draft. A raw Reply.calculations record alone does not certify any statement.
     """
     journal = await memory.history()
     if journal.pending or request.action is not None or journal.find(request):
@@ -43,7 +43,8 @@ async def calculate_for_turn(
         if len(point.evidence) != 1:
             raise ValueError("unconfirmed operand")
         bindings[name] = point.evidence[0]
-    return calculate(
+    result = calculate(
         expression, bindings, execution_id=execution_id, method_version=method_version,
         expected_periods=expected_periods,
     )
+    return result.model_copy(update={"origin": memory.origin(request, selected)})
