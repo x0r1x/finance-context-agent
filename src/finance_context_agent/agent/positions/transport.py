@@ -14,8 +14,8 @@ from typing import Protocol, Self
 import httpx
 from pydantic import TypeAdapter
 
-from .reading import Assignment, Reading, Route
-from .schema import Coverage, Limit, PositionQuery, Query, Response, parse
+from .reading import Assignment, Reading, Route, matches
+from .schema import Coverage, Decision, Limit, Position, PositionQuery, Query, Response, parse
 
 _HEADER = "FCB-Publication"
 _LIMIT = TypeAdapter(Limit)
@@ -28,11 +28,24 @@ class Registry(Protocol):
 
     async def commit(self, assignment: Assignment, parent: int) -> bool: ...
 
+    async def bind_producer(self, expected: Assignment, bound: Assignment) -> bool:
+        """Atomically fill the first producer on the live assignment, or match that exact result."""
+        ...
+
     async def allowed(self, route: Route, assignment: Assignment | None) -> bool: ...
 
 
 class PublicationUnavailable(RuntimeError):
     """Abort the dependent read. Never reopen implicitly."""
+
+
+def _endpoint(http: httpx.AsyncClient) -> str:
+    return hashlib.sha256(str(http.base_url).encode()).hexdigest()
+
+
+def _check_route(http: httpx.AsyncClient, expected: str) -> None:
+    if _endpoint(http) != expected:
+        raise PublicationUnavailable("trusted route changed")
 
 
 def _publication(response: httpx.Response) -> str:
@@ -77,6 +90,33 @@ class _Traversal:
     retried: bool = False
 
 
+@dataclass(frozen=True)
+class _Observation:
+    digest: bytes
+    # Only the filter keys are needed after the cached page is evicted.
+    keys: tuple[tuple[Decision[str], Decision[str]], ...]
+
+    @classmethod
+    def capture(cls, point: Position) -> Self:
+        return cls(
+            hashlib.sha256(point.identity().encode()).digest(),
+            tuple((b.row_key, b.period_id) for b in point.bindings),
+        )
+
+
+def _check_excluded(
+    query: Query, known: dict[str, _Observation], included: set[str],
+) -> None:
+    """A complete selection can omit only proven non-matches."""
+    if isinstance(query, PositionQuery):
+        if query.position_id in known and query.position_id not in included:
+            raise PublicationUnavailable("saved position unavailable")
+        return
+    for key, point in known.items():
+        if key not in included and any(matches(query, *pair) is not False for pair in point.keys):
+            raise PublicationUnavailable("inconsistent complete selection")
+
+
 class PinnedPositions:
     """No global cache. A restored reader has an empty cache and never acquires another P."""
 
@@ -85,14 +125,12 @@ class PinnedPositions:
         *, now: Callable[[], float] = time.time,
     ) -> None:
         self._http = http
-        self._base_url = http.base_url
         self._registry = registry
         self._pin = assignment
         self._now = now
         self._cache: OrderedDict[bytes, _Entry] = OrderedDict()
-        self._producer: str | None = None
         self._selections: dict[Query, tuple[str, Coverage]] = {}
-        self._seen: dict[str, bytes] = {}
+        self._seen: dict[str, _Observation] = {}
         self._addresses: dict[tuple[str, str], str] = {}
 
     @classmethod
@@ -101,9 +139,11 @@ class PinnedPositions:
         now: Callable[[], float] = time.time,
     ) -> Self:
         """New opening only. Reservation cleanup and compare-and-set belong to the store."""
+        endpoint = _endpoint(http)
         await _check(registry, route, None, now)
         async with registry.reserve(route, parent):
             await _check(registry, route, None, now)
+            _check_route(http, endpoint)
             request = http.build_request("HEAD", f"/v1/context-jobs/{route.job_id}/catalog")
             request.headers.pop("If-None-Match", None)
             request.headers.pop(_HEADER, None)
@@ -113,11 +153,14 @@ class PinnedPositions:
                 raise PublicationUnavailable("unconditional HEAD required")
             pin = Assignment(
                 route=route, publication_id=_publication(response), revision=parent + 1,
+                endpoint_sha256=endpoint, schema_version="positions-1", producer_version=None,
             )
             await _check(registry, route, None, now)
+            _check_route(http, endpoint)
             if not await registry.commit(pin, parent):
                 raise PublicationUnavailable("assignment lost")
         await _check(registry, route, pin, now)
+        _check_route(http, endpoint)
         return cls(http, registry, pin, now=now)
 
     @property
@@ -126,8 +169,7 @@ class PinnedPositions:
 
     async def authorize(self) -> None:
         await _check(self._registry, self._pin.route, self._pin, self._now)
-        if self._http.base_url != self._base_url:
-            raise PublicationUnavailable("trusted route changed")
+        _check_route(self._http, self._pin.endpoint_sha256)
 
     async def _page(
         self, query: Query, offset: int, limit: int, traversal: _Traversal,
@@ -135,7 +177,7 @@ class PinnedPositions:
     ) -> Response:
         pin = self._pin
         params = {
-            "schema_version": "positions-1", **query.model_dump(exclude_none=True),
+            "schema_version": pin.schema_version, **query.model_dump(exclude_none=True),
             "offset": offset, "limit": limit,
         }
         path = f"/v1/context-jobs/{pin.route.job_id}/positions"
@@ -173,7 +215,14 @@ class PinnedPositions:
     async def read(
         self, query: Query, *, limit: int = 48,
         expected_slots: frozenset[tuple[str, int]] = frozenset(),
+        expected_position: Position | None = None,
     ) -> Reading:
+        """When recovering a display, compare the saved position before publishing any state."""
+        if expected_position is not None and (
+            not isinstance(query, PositionQuery)
+            or expected_position.position_id != query.position_id
+        ):
+            raise ValueError("wrong recovery target")
         limit = _LIMIT.validate_python(limit)
         updates = {}
         traversal = _Traversal()
@@ -210,12 +259,21 @@ class PinnedPositions:
                 raise ValueError("unexpected continuation")
             if next_offset is None:
                 break
+        if self._pin.producer_version not in (None, pub.producer_version):
+            raise PublicationUnavailable("producer changed")
+        bound = self._pin.model_copy(update={"producer_version": pub.producer_version})
         reading = Reading(
-            schema_version=first.schema_version, assignment=self._pin, publication=pub,
+            schema_version=first.schema_version, assignment=bound, publication=pub,
             coverage=first.coverage, selection=query, positions=tuple(positions),
             members_sha256=first.page.members_sha256,
         )
         reading.check_slots(expected_slots)
+        if expected_position is not None:
+            if not reading.positions:
+                raise PublicationUnavailable("saved position unavailable")
+            if reading.positions[0].identity() != expected_position.identity():
+                raise PublicationUnavailable("saved evidence changed")
+        await self._bind(bound)
         await self.authorize()
         # No awaits between validating the prior observations and committing a successful read.
         self._remember(reading)
@@ -229,26 +287,42 @@ class PinnedPositions:
                 self._cache.popitem(last=False)
         return reading
 
-    def _remember(self, reading: Reading) -> None:
-        if self._producer is not None and self._producer != reading.publication.producer_version:
+    async def _bind(self, bound: Assignment) -> None:
+        if self._pin.producer_version is None:
+            await self.authorize()
+            # A concurrent traversal may already have filled the producer during authorization.
+            if self._pin.producer_version is None:
+                if not await self._registry.bind_producer(self._pin, bound):
+                    raise PublicationUnavailable("assignment or producer changed")
+                self._pin = bound
+        if self._pin != bound:
             raise PublicationUnavailable("producer changed")
+
+    def _remember(self, reading: Reading) -> None:
         selection = reading.selection
         members = reading.members_sha256, reading.coverage
         if self._selections.get(selection, members) != members:
             raise PublicationUnavailable("selection changed")
-        if isinstance(selection, PositionQuery) and not reading.positions:
-            if selection.position_id in self._seen:
-                raise PublicationUnavailable("saved position unavailable")
-        digests = {}
+        if reading.coverage.state == "complete":
+            _check_excluded(selection, self._seen, {p.position_id for p in reading.positions})
+        unseen = {}
         addresses = {}
         for point in reading.positions:
             address, key = (point.sheet, point.cell), point.position_id
-            digest = hashlib.sha256(point.identity().encode()).digest()
-            if self._addresses.get(address, key) != key or self._seen.get(key, digest) != digest:
+            observed = _Observation.capture(point)
+            if (
+                self._addresses.get(address, key) != key
+                or self._seen.get(key, observed) != observed
+            ):
                 raise PublicationUnavailable("position changed")
-            digests[key] = digest
+            if key not in self._seen:
+                unseen[key] = observed
             addresses[address] = key
-        self._producer = reading.publication.producer_version
+        # Conversely, a newly discovered point was absent from every earlier traversal.
+        if unseen:
+            for previous, (_, coverage) in self._selections.items():
+                if coverage.state == "complete":
+                    _check_excluded(previous, unseen, set())
         self._selections[selection] = members
-        self._seen.update(digests)
+        self._seen.update(unseen)
         self._addresses.update(addresses)

@@ -1,5 +1,6 @@
 """Resolution starts from the actual display, including its order and hidden subset."""
 
+import asyncio
 from copy import deepcopy
 
 import httpx
@@ -124,6 +125,61 @@ async def test_no_rebinding_after_restart(tmp_path, fault):
         with pytest.raises(PermissionError if fault == "time" else PublicationUnavailable):
             await restore(reader, saved, response_id="result", ordinal=2)
         assert len(calls) == (0 if fault in {"time", "issuer"} else 1)
+
+
+@pytest.mark.parametrize("order", ["cold", "warm", "concurrent"])
+@pytest.mark.parametrize("fault", ["unit", "missing", "evidence", "producer"])
+async def test_failed_restore_never_publishes_its_body_or_validator(tmp_path, order, fault):
+    points = [position(), position(1), position(2, "EUR")]
+    await save(tmp_path, points, order=(0, 2))
+    store = Store()
+    store.pin = assignment(tmp_path)
+    saved = (tmp_path / "display").read_bytes()
+    direct = PositionQuery(position_id="id-2")
+    tags = []
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def handle(request):
+        assert request.url.params["position_id"] == direct.position_id
+        tags.append(request.headers.get("If-None-Match"))
+        doc = document(points[-1:], direct)
+        if len(tags) == (2 if order == "warm" else 1):
+            if order == "concurrent":
+                waiting.set()
+                await release.wait()
+            if fault == "producer":
+                doc["publication"]["producer_version"] = "other"
+            elif fault == "missing":
+                doc = document([], direct)
+            elif fault == "unit":
+                doc = document([position(2, "USD")], direct)
+            else:
+                doc = deepcopy(doc)
+                doc["positions"][0]["evidence"][3]["cell"] = "C19"
+            return httpx.Response(200, headers={**PIN, "etag": '"rejected"'}, json=doc)
+        if tags[-1]:
+            return httpx.Response(304, headers={**PIN, "etag": tags[-1]})
+        return httpx.Response(200, headers={**PIN, "etag": '"valid"'}, json=doc)
+
+    async with httpx.AsyncClient(
+        base_url="https://example.invalid", transport=httpx.MockTransport(handle),
+    ) as client:
+        reader = PinnedPositions(client, store, store.pin, now=lambda: 150)
+        if order == "warm":
+            await reader.read(direct)
+        attempt = asyncio.create_task(restore(reader, saved, response_id="result", ordinal=2))
+        if order == "concurrent":
+            await asyncio.wait_for(waiting.wait(), timeout=3)
+            await reader.read(direct)
+            release.set()
+        with pytest.raises(PublicationUnavailable):
+            await attempt
+        current = await reader.read(direct)
+        assert current.point("id-2").selected().measure.numerator.value.code == "EUR"
+        _, restored = await restore(reader, saved, response_id="result", ordinal=2)
+        assert restored == current.point("id-2")
+        assert tags[-2:] == [None if order == "cold" else '"valid"', '"valid"']
+        assert '"rejected"' not in tags
 
 
 @pytest.mark.parametrize("threshold", ["9", "10"])

@@ -2,7 +2,7 @@
 
 import json
 from copy import deepcopy
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 import httpx
 import pytest
@@ -28,7 +28,10 @@ def reading(doc):
     response = parse(Response, raw)
     return Reading(
         schema_version=response.schema_version,
-        assignment=Assignment(route=ROUTE, publication_id="edition-one", revision=1),
+        assignment=Assignment(
+            route=ROUTE, publication_id="edition-one", revision=1, endpoint_sha256="e" * 64,
+            schema_version="positions-1", producer_version="test-v2",
+        ),
         publication=response.publication, selection=response.selection, coverage=response.coverage,
         members_sha256=response.page.members_sha256, positions=response.positions,
     )
@@ -283,3 +286,150 @@ def test_denominator_family_code_and_role(kind, family, code, valid):
     else:
         with pytest.raises(ValueError):
             page.base(ref, UNITS)
+
+
+@pytest.mark.parametrize("key", ["row_key", "period_id"])
+def test_uncertain_alternative_can_only_support_a_partial_answer(key):
+    p = position()
+    alternative = deepcopy(p["bindings"][0])
+    alternative.update(binding_id="alternative")
+    alternative[key] = absent()
+    p["bindings"].append(alternative)
+    doc = document([p])
+    with pytest.raises(ValueError, match="uncertain binding"):
+        reading(doc)
+    doc["coverage"].update(state="partial", exclusions=["unresolved alternative"])
+    page = reading(doc)
+    assert page.base(page.reference("id-0"), UNITS) == Decimal("8.50")
+    assert page.positions[0].matched == ("bind_0",)
+    if key == "period_id":
+        alternative["row_key"]["value"] = "Оплата за вычетом НДС"
+    else:
+        alternative["period_id"]["value"] = "2038"
+    assert reading(document([p])).coverage.state == "complete"
+
+
+@pytest.mark.parametrize("header", [1, 2])
+@pytest.mark.parametrize("text", ["", "  \t\u00a0", None])
+def test_blank_signature_does_not_confirm_a_header(header, text):
+    p = position()
+    p["evidence"][header]["text"] = text
+    with pytest.raises(ValueError, match="header"):
+        reading(document([p]))
+
+
+@pytest.mark.parametrize("field", ["kind", "numerator", "denominator", "storage_multiplier"])
+@pytest.mark.parametrize("refs", [["year"], ["format"], ["unit", "label"]])
+def test_period_label_or_format_is_not_unit_evidence(field, refs):
+    p = position()
+    p["bindings"][0]["measure"][field]["refs"] = refs
+    page = reading(document([p, position(1, "EUR")]))
+    ref = page.reference("id-0")
+    assert page.resolve(ref).source.raw == "8.50"
+    with pytest.raises(ValueError, match="measure evidence"):
+        page.base(ref, UNITS)
+    assert page.base(page.reference("id-1"), UNITS) == Decimal("8.50")
+
+
+@pytest.mark.parametrize("text", [None, " ", "долл. США"])
+def test_rule_alone_does_not_establish_the_unit(text):
+    p = position()
+    tag = p["evidence"][3]
+    tag.update(text=text, kind="rule" if text is None else "unit")
+    page = reading(document([p]))
+    if text and text.strip():
+        assert page.base(page.reference("id-0"), UNITS) == Decimal("8.50")
+    else:
+        with pytest.raises(ValueError, match="evidence"):
+            page.base(page.reference("id-0"), UNITS)
+
+
+@pytest.mark.parametrize(("sheet", "caption", "other"), [
+    ("Аренда", "  Арендные платежи без НДС  ", "Я"), ("Ops", "  Rent net of VAT  ", "Units"),
+])
+@pytest.mark.parametrize(("kind", "complete", "error"), [
+    ("local", None, None), ("local", False, None), ("declared", True, None),
+    ("declared", False, None), ("foreign", True, "absent"), ("foreign", False, "established"),
+    ("rule", True, "absent"), ("base", True, "absent"),
+])
+async def test_measure_evidence_is_scoped_to_the_known_sheets(
+    sheet, caption, other, kind, complete, error,
+):
+    p = position(raw="17.25")
+    p["sheet"] = sheet
+    for item in p["evidence"]:
+        item["sheet"] = sheet
+    p["evidence"][1]["text"] = caption
+    unit = p["evidence"][3]
+    unit.update(sheet=other if kind in {"declared", "foreign"} else sheet, text="USD 000")
+    rule = {**unit, "id": "scale", "kind": "rule", "text": None, "rule": "local-scale-v1"}
+    if kind in {"rule", "base"}:
+        rule["sheet"] = other
+    p["evidence"].append(rule)
+    measure = p["bindings"][0]["measure"]
+    measure["storage_multiplier"] = confirmed("1000", "unit" if kind == "base" else "scale")
+    measure["base"] = confirmed("17250", "source", "unit", "scale")
+    order = (sheet, other) if kind == "declared" else (sheet,)
+    route = ROUTE.model_copy(update={"sheet_order": order, "sheets_complete": complete})
+    direct = PositionQuery(position_id=p["position_id"])
+
+    async def handle(request):
+        query = direct if "position_id" in request.url.params else QUERY
+        return httpx.Response(200, headers=PIN, json=document([p], query))
+
+    async with opened(handle, route=route) as reader:
+        for query in (QUERY, direct):
+            page = await reader.read(query)
+            ref = page.reference("id-0")
+            assert page.resolve(ref).source.raw == "17.25"
+            assert page.resolve(ref).evidence[1].text == caption
+            if error:
+                with pytest.raises(ValueError, match=error):
+                    page.base(ref, UNITS)
+            else:
+                assert page.base(ref, UNITS) == Decimal("17250")
+
+
+@pytest.mark.parametrize("case", [
+    "unknown", "label", "year", "neighbour", "sheet", "empty", "outside", "local", "covered",
+])
+def test_unproved_format_never_changes_the_independent_base(case):
+    p = position()
+    measure = p["bindings"][0]["measure"]
+    divisor = confirmed("1000", "format")
+    tag = p["evidence"][4]
+    tag["text"] = "#,##0,"
+    if case == "unknown":
+        divisor = absent()
+    elif case in {"label", "year"}:
+        divisor["refs"] = [case]
+    elif case == "neighbour":
+        tag["cell"] = "E9"
+    elif case == "sheet":
+        tag["sheet"] = "Other"
+    elif case == "empty":
+        tag["text"] = "   "
+    elif case in {"outside", "covered"}:
+        tag.update(cell="C8", range="C8:E9" if case == "covered" else "C8:E8")
+    measure["display_divisor"] = divisor
+    page = reading(document([p]))
+    ref = page.reference("id-0")
+    assert page.base(ref, UNITS) == Decimal("8.50")
+    if case in {"local", "covered"}:
+        assert page.display_divisor(ref) == 1000
+    else:
+        with pytest.raises(ValueError, match="divisor"):
+            page.display_divisor(ref)
+
+
+@pytest.mark.parametrize("raw", ["1e-500", "-9e-1000", "5.321e1000"])
+def test_base_product_is_independent_of_callers_exponent_bounds(raw):
+    with localcontext() as outer:
+        outer.prec, outer.Emin, outer.Emax = 2, -128, 128
+        p = position(raw=raw)
+        page = reading(document([p]))
+        assert page.base(page.reference("id-0"), UNITS) == Decimal(raw)
+        p["bindings"][0]["measure"]["base"]["value"] = "0"
+        bad = reading(document([p]))
+        with pytest.raises(ValueError, match="incorrect base"):
+            bad.base(bad.reference("id-0"), UNITS)

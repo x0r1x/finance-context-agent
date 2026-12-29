@@ -5,9 +5,118 @@ import asyncio
 import httpx
 import pytest
 
-from finance_context_agent.agent.positions.schema import PositionQuery, RowQuery
+from finance_context_agent.agent.positions.reading import Assignment
+from finance_context_agent.agent.positions.schema import PositionQuery, RowQuery, parse
 from finance_context_agent.agent.positions.transport import PinnedPositions, PublicationUnavailable
-from tests.positions_cases import PIN, QUERY, ROUTE, Store, document, opened, position
+from tests.positions_cases import PIN, QUERY, ROUTE, Store, absent, document, opened, position
+
+
+@pytest.mark.parametrize("stage", ["head", "commit"])
+async def test_change_of_publisher_during_open_never_sends_data_request(stage):
+    waiting, release = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    async def wait_for_switch(phase):
+        if stage == phase:
+            waiting.set()
+            await release.wait()
+
+    class DelayedStore(Store):
+        async def commit(self, assignment, parent):
+            await wait_for_switch("commit")
+            return await super().commit(assignment, parent)
+
+    async def handle(request):
+        sent.append((request.method, request.url.path))
+        await wait_for_switch("head")
+        return httpx.Response(200, headers=PIN)
+
+    store = DelayedStore()
+    async with httpx.AsyncClient(
+        base_url="https://example.invalid/one/", transport=httpx.MockTransport(handle),
+    ) as client:
+        task = asyncio.create_task(
+            PinnedPositions.open(client, store, ROUTE, parent=0, now=lambda: 100)
+        )
+        await asyncio.wait_for(waiting.wait(), timeout=3)
+        client.base_url = "https://example.invalid/two/"
+        release.set()
+        with pytest.raises(PublicationUnavailable, match="route"):
+            await task
+        if stage == "head":
+            assert store.pin is None
+        else:
+            resumed = PinnedPositions(client, store, store.pin, now=lambda: 100)
+            with pytest.raises(PublicationUnavailable, match="route"):
+                await resumed.read(QUERY)
+        assert sent == [("HEAD", f"/one/v1/context-jobs/{ROUTE.job_id}/catalog")]
+
+
+async def test_producer_bound_only_on_success_and_rechecked_on_new_question_after_restart():
+    store = Store()
+    doc = document([position()])
+
+    async def serve(request):
+        assert request.method == "GET" and "If-None-Match" not in request.headers
+        return httpx.Response(200, headers={**PIN, "etag": '"v1"'}, json=doc)
+
+    async with opened(serve, store) as reader:
+        doc["publication"]["producer_version"] = "rejected"
+        with pytest.raises(ValueError, match="slot"):
+            await reader.read(QUERY, expected_slots=frozenset({("axis", 2)}))
+        assert store.pin.producer_version is None
+        doc["publication"]["producer_version"] = "test-v2"
+        first = await reader.read(QUERY)
+        assert store.pin == reader.assignment == first.assignment
+        persisted = store.pin.model_dump_json().encode()
+
+    pin = parse(Assignment, persisted)
+    assert (pin.schema_version, pin.producer_version) == ("positions-1", "test-v2")
+    async with httpx.AsyncClient(
+        base_url="https://example.invalid", transport=httpx.MockTransport(serve),
+    ) as client:
+        resumed = PinnedPositions(client, store, pin, now=lambda: 150)
+        direct = PositionQuery(position_id="id-1")
+        doc = document([position(1)], direct)
+        doc["publication"]["producer_version"] = "different"
+        with pytest.raises(PublicationUnavailable, match="producer"):
+            await resumed.read(direct)
+        doc["publication"]["producer_version"] = "test-v2"
+        assert (await resumed.read(direct)).assignment == pin
+
+
+async def test_concurrent_first_reads_bind_only_the_winning_producer():
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    class Registry(Store):
+        async def bind_producer(self, expected, bound):
+            if bound.producer_version == "late":
+                waiting.set()
+                await release.wait()
+            return await super().bind_producer(expected, bound)
+
+    store = Registry()
+    calls = []
+
+    async def handle(request):
+        calls.append(request.headers.get("If-None-Match"))
+        doc = document([position()])
+        if len(calls) == 1:
+            doc["publication"]["producer_version"] = "late"
+        tag = '"lost"' if len(calls) == 1 else '"ok"'
+        return httpx.Response(200, headers={**PIN, "etag": tag}, json=doc)
+
+    async with opened(handle, store) as reader:
+        delayed = asyncio.create_task(reader.read(QUERY))
+        await asyncio.wait_for(waiting.wait(), timeout=3)
+        winner = await reader.read(QUERY)
+        release.set()
+        with pytest.raises(PublicationUnavailable, match="producer"):
+            await delayed
+        assert winner.assignment == store.pin == reader.assignment
+        assert winner.assignment.producer_version == "test-v2"
+        assert await reader.read(QUERY) == winner
+        assert calls == [None, None, '"ok"']
 
 
 @pytest.mark.parametrize("limit", [1, 48])
@@ -264,3 +373,59 @@ async def test_same_publication_must_keep_membership_across_page_sizes(fault):
                 await reader.read(PositionQuery(position_id="id-0"))
             else:
                 await reader.read(QUERY, limit=1)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize(("case", "conflict"), [
+    ("omitted_period", True), ("omitted_row", True), ("negative_id", True),
+    ("partial_row", False), ("partial_id", False), ("partial_found", True),
+    ("unknown_period", True), ("unknown_row", True), ("different_period", False),
+    ("different_row", False), ("alternate", True), ("consistent", False),
+])
+async def test_complete_selection_consistent_with_other_filters_in_both_orders(
+    case, conflict, reverse,
+):
+    a, b = position(), position(1)
+    binding = b["bindings"][0]
+    row = RowQuery(row_key=QUERY.row_key, period_id=None)
+    direct = PositionQuery(position_id=b["position_id"])
+    if case == "unknown_period":
+        binding["period_id"] = absent()
+    if case == "unknown_row":
+        binding["row_key"] = absent()
+    if case == "different_period":
+        binding["period_id"]["value"] = "2036"
+    if case == "different_row":
+        binding["row_key"]["value"] = "other"
+    if case == "alternate":
+        b["bindings"].append({**binding, "binding_id": "second"})
+        b["matched"].append("second")
+        binding["row_key"] = {**binding["row_key"], "value": "another"}
+    if case in {"negative_id", "partial_id"}:
+        first, second = document([a, b], row), document([], direct)
+    elif case in {"omitted_period", "partial_row", "consistent"}:
+        first = document([a, b], row)
+        second = document([a, b] if case == "consistent" else [a])
+    else:
+        first, second = document([b], direct), document([])
+    if case in {"partial_row", "partial_id", "partial_found"}:
+        incomplete = first if case == "partial_found" else second
+        incomplete["coverage"].update(state="partial", exclusions=["hidden block"])
+    docs = [first, second]
+    if reverse:
+        docs.reverse()
+
+    async def handle(request):
+        return httpx.Response(200, headers=PIN, json=docs.pop(0))
+
+    selectors = [
+        direct if "position_id" in doc["selection"] else RowQuery(**doc["selection"])
+        for doc in docs
+    ]
+    async with opened(handle) as reader:
+        await reader.read(selectors[0])
+        if conflict:
+            with pytest.raises(PublicationUnavailable):
+                await reader.read(selectors[1])
+        else:
+            await reader.read(selectors[1])

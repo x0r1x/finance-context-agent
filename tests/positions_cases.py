@@ -106,6 +106,16 @@ class Store:
         self.pin = assignment
         return True
 
+    async def bind_producer(self, expected, bound):
+        assert expected.producer_version is None and bound.producer_version
+        assert bound.model_copy(update={"producer_version": None}) == expected
+        if self.revoked or self.clock >= expected.route.expires_at:
+            return False
+        if self.pin not in (expected, bound):
+            return False
+        self.pin = bound
+        return True
+
     async def allowed(self, route, assignment):
         return not self.revoked and (assignment is None or self.pin == assignment)
 

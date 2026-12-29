@@ -5,12 +5,12 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Mapping
-from decimal import Decimal, localcontext
+from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal, Inexact, InvalidOperation, Overflow
 from functools import cached_property
 from types import MappingProxyType
 from typing import Literal, Self
 
-from pydantic import model_validator
+from pydantic import StrictBool, model_validator
 
 from finance_context_agent.agent.domain import Name, Record
 
@@ -19,12 +19,14 @@ from .schema import (
     Coverage,
     Decision,
     Digest,
+    Evidence,
     Id,
     Index,
     Position,
     PositionQuery,
     Publication,
     Query,
+    RowQuery,
     Unit,
     coordinates,
 )
@@ -47,12 +49,28 @@ class Route(Record):
     source_sha256: Digest
     expires_at: Index
     sheet_order: tuple[Name, ...] = ()
+    # Legacy routes supplied either the complete order or no catalogue at all.
+    sheets_complete: StrictBool | None = None
+
+    @property
+    def complete_catalogue(self) -> bool:
+        return bool(self.sheet_order) if self.sheets_complete is None else self.sheets_complete
+
+    def check_sheet(self, sheet: str, local: str) -> None:
+        if sheet not in self.sheet_order:
+            if self.complete_catalogue:
+                raise ValueError("sheet absent from complete catalogue")
+            if sheet != local:
+                raise ValueError("external sheet not established")
 
 
 class Assignment(Record):
     route: Route
+    endpoint_sha256: Digest
     publication_id: Name
     revision: Index
+    schema_version: Literal["positions-1"]
+    producer_version: Name | None  # Unbound only between HEAD and the first verified traversal.
 
     @property
     def key(self) -> PublicationKey:
@@ -66,7 +84,7 @@ class Reference(Record):
     binding_id: Id | None  # None is a physical cell only.
 
 
-def _check_evidence(point: Position) -> None:
+def _check_evidence(point: Position, route: Route) -> None:
     evidence = {e.id: e for e in point.evidence}
     if len(evidence) != len(point.evidence):
         raise ValueError("duplicate evidence")
@@ -97,29 +115,47 @@ def _check_evidence(point: Position) -> None:
     for binding in point.bindings:
         if not evidence.keys() >= set(binding.header_refs):
             raise ValueError("dangling header")
+        for key in binding.header_refs:
+            header = evidence[key]
+            route.check_sheet(header.sheet, point.sheet)
+            if header.kind in {"label", "period"} and not (header.text or "").strip():
+                raise ValueError("empty header evidence")
         for record in (binding, binding.measure):
             for _, field in record:
                 if isinstance(field, Decision):
                     check(field)
         for tag, kind in ((binding.row_key, "label"), (binding.period_id, "period")):
             if tag.value is not None and not any(
-                key in binding.header_refs and evidence[key].kind == kind
-                and evidence[key].text is not None for key in tag.refs
+                key in binding.header_refs and evidence[key].kind == kind for key in tag.refs
             ):
                 raise ValueError("missing header evidence")
 
 
-def _check_matches(point: Position, query: Query) -> None:
+def matches(query: RowQuery, row: Decision[str], period: Decision[str]) -> bool | None:
+    """None is a possible match. A known mismatch in either key rules it out."""
+    if row.state == "not_applicable" or row.value not in (None, query.row_key):
+        return False
+    if query.period_id is not None:
+        if period.state == "not_applicable" or period.value not in (None, query.period_id):
+            return False
+        if period.value is None:
+            return None
+    return True if row.value is not None else None
+
+
+def _check_matches(point: Position, query: Query, complete: bool) -> None:
     if isinstance(query, PositionQuery):
         if point.position_id != query.position_id:
             raise ValueError("unexpected position")
         matched = {b.binding_id for b in point.bindings}
     else:
-        matched = {
-            b.binding_id for b in point.bindings
-            if b.row_key.value == query.row_key
-            and (query.period_id is None or b.period_id.value == query.period_id)
-        }
+        matched = set()
+        for b in point.bindings:
+            match = matches(query, b.row_key, b.period_id)
+            if match is None and complete:
+                raise ValueError("uncertain binding in complete selection")
+            if match:
+                matched.add(b.binding_id)
         if not matched:
             raise ValueError("outside row selection")
     if matched != set(point.matched):
@@ -139,15 +175,18 @@ class Reading(Record):
     def consistent(self) -> Self:
         route = self.assignment.route
         pub = self.publication
-        if (pub.publication_id, pub.job_id, pub.source_sha256) != (
+        if (pub.publication_id, pub.job_id, pub.source_sha256, pub.producer_version) != (
             self.assignment.publication_id, route.job_id, route.source_sha256,
+            self.assignment.producer_version,
         ):
             raise ValueError("wrong publication")
         scope = "position" if isinstance(self.selection, PositionQuery) else "row"
         if self.coverage.scope != scope:
             raise ValueError("wrong coverage scope")
         order = {name: i for i, name in enumerate(route.sheet_order)}
-        if not order and self.positions:
+        if len(order) != len(route.sheet_order):
+            raise ValueError("duplicate sheet in catalogue")
+        if not route.complete_catalogue and len({p.sheet for p in self.positions}) == 1:
             order[self.positions[0].sheet] = 0
         seen = set()
         previous = None
@@ -160,8 +199,8 @@ class Reading(Record):
                 raise ValueError("duplicate or unordered position")
             previous = address
             seen.add(point.position_id)
-            _check_evidence(point)
-            _check_matches(point, self.selection)
+            _check_evidence(point, route)
+            _check_matches(point, self.selection, self.coverage.state == "complete")
             if point.source.origin == "unread" and self.coverage.state == "complete":
                 raise ValueError("unread slot in complete selection")
             member = f"{point.position_id}:{','.join(sorted(point.matched))}\n"
@@ -204,10 +243,13 @@ class Reading(Record):
 
     def display_divisor(self, ref: Reference) -> Decimal:
         point = self.resolve(ref)
-        value = point.selected().measure.display_divisor.value
-        if ref.binding_id is None or value is None or Decimal(value) <= 0:
+        divisor = point.selected().measure.display_divisor
+        if (
+            ref.binding_id is None or divisor.value is None or Decimal(divisor.value) <= 0
+            or any(not _format_covers(e, point) for e in point.evidence if e.id in divisor.refs)
+        ):
             raise ValueError("unproved display divisor")
-        return Decimal(value)
+        return Decimal(divisor.value)
 
     def base(self, ref: Reference, dictionaries: Dictionaries) -> Decimal:
         """Validate a single local numeric input. No inference of financial compatibility."""
@@ -222,21 +264,58 @@ class Reading(Record):
             raise ValueError("unsupported producer dictionary")
         _check_units(binding, dictionary)
         measure = binding.measure
-        if not any(
-            e.kind == "cell" and e.id in measure.base.refs
-            and (e.sheet, e.cell) == (point.sheet, point.cell)
-            for e in point.evidence
-        ):
-            raise ValueError("no source cell for the base")
+        _check_measure_evidence(point, binding, self.assignment.route)
         multiplier = measure.storage_multiplier.value
         if multiplier is None or Decimal(multiplier) <= 0 or measure.base.value is None:
             raise ValueError("unproved base or multiplier")
         base = Decimal(measure.base.value)
-        with localcontext() as ctx:
-            ctx.prec = 256  # two profile operands of at most 128 digits each
-            if Decimal(point.source.raw) * Decimal(multiplier) != base:
-                raise ValueError("incorrect base")
+        # Two profile operands of at most 128 digits. Never inherit caller exponent limits.
+        ctx = Context(
+            prec=256, Emin=MIN_EMIN, Emax=MAX_EMAX, traps=[InvalidOperation, Inexact, Overflow],
+        )
+        if ctx.multiply(Decimal(point.source.raw), Decimal(multiplier)) != base:
+            raise ValueError("incorrect base")
         return base
+
+
+def _format_covers(item: Evidence, point: Position) -> bool:
+    if item.kind != "format" or item.sheet != point.sheet:
+        return False
+    if item.text is not None and not item.text.strip():
+        return False
+    if not item.range:
+        return item.cell == point.cell
+    start_row, start_col = coordinates(item.cell)
+    end_row, end_col = coordinates(item.range.partition(":")[2])
+    row, col = coordinates(point.cell)
+    return start_row <= row <= end_row and start_col <= col <= end_col
+
+
+def _check_measure_evidence(point: Position, binding: Binding, route: Route) -> None:
+    """Check the known literal profile without interpreting unit text or guessing a scale."""
+    evidence = {e.id: e for e in point.evidence}
+    measure = binding.measure
+    has_unit = False
+    for field in (measure.kind, measure.numerator, measure.denominator, measure.storage_multiplier):
+        for key in field.refs:
+            item = evidence[key]
+            route.check_sheet(item.sheet, point.sheet)
+            if item.kind == "unit" and (item.text or "").strip():
+                has_unit = True
+            elif item.kind != "rule":
+                raise ValueError("invalid measure evidence")
+    if not has_unit:
+        raise ValueError("no explicit unit evidence")
+    has_cell = False
+    for key in measure.base.refs:
+        item = evidence[key]
+        route.check_sheet(item.sheet, point.sheet)
+        if item.kind == "cell":
+            if (item.sheet, item.cell) != (point.sheet, point.cell):
+                raise ValueError("wrong source cell for the base")
+            has_cell = True
+    if not has_cell:
+        raise ValueError("no source cell for the base")
 
 
 def _check_units(binding: Binding, dictionary: frozenset[tuple[str, str]]) -> None:

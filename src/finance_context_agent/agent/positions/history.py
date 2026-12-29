@@ -104,11 +104,7 @@ async def restore(
     if original.assignment != reader.assignment:
         raise PublicationUnavailable("different assignment")
     ref = display.at(ordinal, row=row)
-    fresh = await reader.read(PositionQuery(position_id=ref.position_id))
-    if original.publication != fresh.publication or not fresh.positions:
-        raise PublicationUnavailable("saved position unavailable")
-    point = fresh.resolve(ref)
-    if point.identity() != original.resolve(ref).identity():
-        raise PublicationUnavailable("saved evidence changed")
-    await reader.authorize()
-    return display, point
+    fresh = await reader.read(
+        PositionQuery(position_id=ref.position_id), expected_position=original.resolve(ref),
+    )
+    return display, fresh.resolve(ref)
