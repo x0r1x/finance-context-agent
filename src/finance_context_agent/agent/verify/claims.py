@@ -161,7 +161,8 @@ def _amount(citation: Citation, key: str) -> _Measure:
     source = fact.source
     # Use the original decimal, never the display string or a normalized cache.
     return _Measure(
-        value=base_value(fact), unit=source.unit, periods={source.period}, sources=(key,),
+        value=base_value(fact, publication=citation.publication),
+        unit=source.unit, periods={source.period}, sources=(key,),
     )
 
 

@@ -229,7 +229,7 @@ class PositionProof(Record):
             fact = link.citation.evidence.fact
             if (
                 fact.source != original.source or link.citation.label != label
-                or base_value(fact) != value
+                or base_value(fact, publication=self.origin.publication) != value
             ):
                 raise ValueError("position, citation or scenario value mismatch")
 

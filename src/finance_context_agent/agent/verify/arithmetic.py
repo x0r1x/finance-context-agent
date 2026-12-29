@@ -16,7 +16,7 @@ from decimal import (
     Subnormal,
 )
 
-from finance_context_agent.agent.domain import Calculation, Evidence, Fact
+from finance_context_agent.agent.domain import Calculation, Evidence, Fact, Publication
 
 type _Token = str | Decimal | ast.operator | ast.unaryop
 type _Quantity = tuple[Decimal, str]
@@ -76,11 +76,32 @@ def operand_names(expression: str) -> tuple[str, ...]:
     return _parse(expression)[0]
 
 
-def base_value(fact: Fact) -> Decimal:
-    """Apply the confirmed storage scale once, using the replay precision limits."""
+def _calculation_base(fact: Fact) -> Decimal:
+    """Keep the original agent-calc/1 limits for every operand, including positions."""
     exact = _context()
     try:
         return exact.multiply(exact.plus(fact.value), exact.plus(fact.source.scale))
+    except DecimalException as exc:
+        raise ValueError("decimal_range_or_precision") from exc
+
+
+def base_value(fact: Fact, *, publication: Publication | None = None) -> Decimal:
+    """Quote a direct observation in its source profile, independent of agent-calc/1."""
+    positional = (
+        publication.schema_version == "positions-1" if publication is not None
+        else getattr(fact.source, "reference", None) is not None
+    )
+    if not positional:
+        return _calculation_base(fact)
+    # The reader checked both lexemes. Each has at most 128 characters and
+    # an explicit exponent of at most +/-1000. Bound even an edited product.
+    extent = 2 * (1000 + 128)
+    exact = Context(
+        prec=2 * 128, Emin=-extent, Emax=extent,
+        traps=[Clamped, Inexact, InvalidOperation, Overflow, Subnormal],
+    )
+    try:
+        return exact.multiply(fact.value, fact.source.scale)
     except DecimalException as exc:
         raise ValueError("decimal_range_or_precision") from exc
 
@@ -92,7 +113,7 @@ def _replay(program: list[_Token], inputs: Mapping[str, Evidence]) -> _Quantity:
     values: dict[str, _Quantity] = {}
     for name, item in inputs.items():
         fact = item.fact
-        values[name] = base_value(fact), fact.source.unit
+        values[name] = _calculation_base(fact), fact.source.unit
 
     stack: list[_Quantity] = []
     for token in program:

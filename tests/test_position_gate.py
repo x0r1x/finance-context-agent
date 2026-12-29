@@ -11,6 +11,7 @@ import pytest
 
 from finance_context_agent.agent.domain import (
     Amend,
+    Calculation,
     Change,
     Evidence,
     Open,
@@ -24,6 +25,7 @@ from finance_context_agent.agent.positions.schema import PositionQuery, RowQuery
 from finance_context_agent.agent.positions.transport import PinnedPositions, PublicationUnavailable
 from finance_context_agent.agent.tools.book import Book, Row
 from finance_context_agent.agent.tools.calculate import calculate
+from finance_context_agent.agent.verify.arithmetic import base_value, verify_calculation
 from finance_context_agent.agent.verify.claims import (
     Binding,
     Claim,
@@ -489,3 +491,28 @@ async def test_unknown_dictionary_and_changed_policy_cannot_recertify_an_old_ans
             with pytest.raises(ValueError, match="policy"):
                 await bad.verify(checked, journal=saved, book=book, replay=True)
         assert service.calls == ["id-0"]
+
+
+@pytest.mark.parametrize("raw", ["1" * 128, "1e1000", "1e-1000"])
+async def test_literal_profile_is_wider_than_legacy_and_calculator_operands(raw):
+    with localcontext() as ctx:
+        ctx.prec = 256
+        item = point(0, "R15", raw, row="net")
+        async with scenario([item]) as (_, gate):
+            book, journal = catalogue(gate, "id-0")
+            _, report = proposal(book, journal)
+            ctx.prec = 2
+            checked = await gate.verify(report, book=book, journal=journal)
+            assert checked.accepted[0].value == Decimal(raw)
+            assert checked.position_proof.inputs[0].point.source.raw == raw
+            evidence = checked.links[0].citation.evidence
+            old = book.publication.model_copy(update={"schema_version": "legacy"})
+            with pytest.raises(ValueError, match="decimal_range_or_precision"):
+                base_value(evidence.fact, publication=old)
+            claimed = Calculation(
+                expression="x", operands=(evidence,), result=raw, unit="USD",
+                execution_id="x", method_version="local-expression/1",
+                evaluator_version="agent-calc/1",
+            )
+            with pytest.raises(ValueError, match="decimal_range_or_precision"):
+                verify_calculation(claimed, {"x": evidence})
