@@ -1,0 +1,142 @@
+"""Per-turn references for observations and calculations on an authorized snapshot."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from finance_context_agent.agent.analysis import calculate_for_turn
+from finance_context_agent.agent.domain import Calculation, Evidence, Position, Request
+from finance_context_agent.agent.memory.checkpoint import AnalysisTurn
+from finance_context_agent.agent.memory.scenario import Version
+from finance_context_agent.agent.tools.book import Book, Reading
+from finance_context_agent.agent.tools.calculate import EVALUATOR_VERSION
+from finance_context_agent.agent.verify.arithmetic import base_value
+from finance_context_agent.agent.verify.claims import (
+    Binding,
+    Claim,
+    Draft,
+    Execution,
+    Plan,
+    Report,
+    Source,
+    verify_claims,
+)
+from finance_context_agent.agent.verify.evidence import Citation, cite
+
+# This identifies a user-turn expression, never an approved bank methodology.
+_LOCAL_METHOD = "local-expression/1"
+
+
+class Investigation:
+    def __init__(self, turn: AnalysisTurn, request: Request, book: Book, version: Version):
+        self.turn = turn
+        self.request = request
+        self.book = book
+        self.version = version
+        self._positions: dict[Position, str] = {}
+        self.sources: dict[str, Source] = {}
+        self.citations: dict[str, Citation] = {}
+        self.executions: dict[str, Execution] = {}
+        self.calculations: dict[str, Calculation] = {}
+        self.plan: Plan | None = None
+        self._accepted: dict[str, Draft] = {}
+        self.submission: tuple[Draft, ...] = ()
+
+    def _register(self, item: Evidence) -> dict[str, Any]:
+        pos = item.fact.source
+        amount = base_value(item.fact)
+        if pos not in self._positions:
+            citation = cite(self.book, self.version, item)
+            key = f"s{len(self.sources) + 1}"
+            self.sources[key] = Source(key=key, position=pos, label=citation.label)
+            self.citations[key] = citation
+            self._positions[pos] = key
+        key = self._positions[pos]
+        return {
+            "id": key, "label": self.sources[key].label, "position": pos.model_dump(mode="json"),
+            "stored_value": str(item.fact.value), "value": str(amount), "unit": pos.unit,
+        }
+
+    def observe(self, reading: Reading) -> dict[str, Any]:
+        points = []
+        gaps = list(reading.gaps)
+        for item in reading.evidence:
+            try:
+                points.append(self._register(item))
+            except ValueError as exc:
+                gaps.append(str(exc))
+        return {"observations": points, "gaps": gaps}
+
+    async def calculate(
+        self, expression: str, bindings: dict[str, str], expected_periods: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        if not bindings or any(ref not in self.sources for ref in bindings.values()):
+            raise ValueError("bind each name to an observation from read_rows or rank_rows")
+        inputs = tuple(Binding(name=k, source=v) for k, v in sorted(bindings.items()))
+        positions = {b.name: self.sources[b.source].position for b in inputs}
+        periods = {name: pos.period for name, pos in positions.items()}
+        if len(set(periods.values())) > 1 and not expected_periods:
+            raise ValueError("explicit periods required")
+        if expected_periods is not None and periods != expected_periods:
+            raise ValueError("unexpected operand period")
+        expression = expression.strip()
+        for record in self.executions.values():
+            if (record.expression, record.inputs) == (expression, inputs):
+                calc = self.calculations[record.execution_id]
+                break
+        else:
+            invocation = Execution(
+                execution_id=f"c{len(self.executions) + 1}", expression=expression,
+                method_version=_LOCAL_METHOD, evaluator_version=EVALUATOR_VERSION, inputs=inputs,
+            )
+            calc = await calculate_for_turn(
+                self.turn, self.request, self.book, version=self.version.number,
+                expression=invocation.expression, execution_id=invocation.execution_id,
+                method_version=invocation.method_version, expected_periods=expected_periods,
+                positions={name: (pos.row_key, pos.period) for name, pos in positions.items()},
+            )
+            self.executions[invocation.execution_id] = invocation
+            self.calculations[invocation.execution_id] = calc
+        return {
+            "id": calc.execution_id, "value": str(calc.result), "unit": calc.unit,
+            "inputs": sorted(bindings.values()),
+        }
+
+    def bind(self, claims: tuple[Claim, ...]) -> None:
+        """Freeze references before the draft. The model cannot submit positions or receipts."""
+        refs = {s for c in claims for s in (c.left, c.right) if s is not None}
+        if refs - self.sources.keys() - self.executions.keys():
+            raise ValueError("unknown reference for this turn")
+        if any((c.operation == "value") != (c.right is None) for c in claims):
+            raise ValueError("a comparison or difference needs two references, a value one")
+        if self.plan is not None:
+            if self.plan.claims != claims:
+                raise ValueError("commitment already recorded; keep every key and reference")
+            return
+        runs = tuple(e for k, e in self.executions.items() if k in refs)
+        refs.update(b.source for e in runs for b in e.inputs)
+        self.plan = Plan(
+            origin=self.turn.origin(self.request, self.version), claims=claims,
+            sources=tuple(s for k, s in self.sources.items() if k in refs), executions=runs,
+        )
+
+    def check(self, drafts: tuple[Draft, ...]) -> Report:
+        if self.plan is None:
+            raise ValueError("call plan_claims before finish")
+        # A correction may contain only the disputed part. Recheck the resulting
+        # whole answer now so a complete repair never needs another model call.
+        keys = {d.key for d in drafts}
+        drafts += tuple(d for d in self.accepted if d.key not in keys)
+        report = verify_claims(
+            self.plan, book=self.book, version=self.version, citations=self.citations,
+            calculations=tuple(self.calculations.values()), drafts=drafts,
+        )
+        # Keep only independently derived values on repair. Missing or changed
+        # statements are never a way to replace a previously checked result.
+        self._accepted.update((item.key, item) for item in report.accepted)
+        self.submission = self.accepted + tuple(d for d in drafts if d.key not in self._accepted)
+        return report
+
+    @property
+    def accepted(self) -> tuple[Draft, ...]:
+        return tuple(self._accepted.values())

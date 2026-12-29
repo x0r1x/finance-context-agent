@@ -3,14 +3,14 @@
 from collections.abc import Mapping
 
 from finance_context_agent.agent.domain import Calculation, Evidence, Request
-from finance_context_agent.agent.memory.checkpoint import ScenarioMemory
+from finance_context_agent.agent.memory.checkpoint import AnalysisTurn, ScenarioMemory
 from finance_context_agent.agent.memory.scenario import Conflict
 from finance_context_agent.agent.tools.book import Book, read_rows
 from finance_context_agent.agent.tools.calculate import calculate
 
 
 async def calculate_for_turn(
-    memory: ScenarioMemory,
+    memory: ScenarioMemory | AnalysisTurn,
     request: Request,
     book: Book,
     *,

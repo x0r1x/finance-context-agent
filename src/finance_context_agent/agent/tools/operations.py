@@ -1,0 +1,141 @@
+"""Tool schemas and dispatch for read-only analysis. No tool can mutate a scenario."""
+
+from typing import Annotated, Any, Literal
+
+from pydantic import Field, StrictBool, ValidationError
+
+from finance_context_agent.agent.domain import Name, Record
+from finance_context_agent.agent.tools.book import (
+    book_overview,
+    find_rows,
+    rank_rows,
+    read_rows,
+    search_terms,
+)
+from finance_context_agent.agent.tools.investigation import Investigation
+from finance_context_agent.agent.verify.claims import Claim, Draft, Statement
+
+type Key = Annotated[str, Field(pattern=r"^[\w.-]+$")]
+type Positive = Annotated[int, Field(gt=0, strict=True)]
+
+
+class Overview(Record):
+    """Обзор листов, периодов, объёма и пробелов текущей книги."""
+
+
+class Find(Record):
+    """Ищи кандидатов по словам. Без query перечисли строки. Учитывай next_offset."""
+
+    query: str | None = None
+    sheet: Name | None = None
+    limit: Positive = 20
+    offset: int = Field(default=0, ge=0, strict=True)
+
+
+class Read(Record):
+    """Читай выбранные строки. Без periods запроси все периоды. Получи ссылки s1, s2 и т. д."""
+
+    row_keys: tuple[Name, ...] = Field(min_length=1)
+    periods: tuple[Name, ...] | None = Field(default=None, min_length=1)
+
+
+class Rank(Record):
+    """Сравни сопоставимые строки за один период. Укажи всю рассматриваемую выборку."""
+
+    row_keys: tuple[Name, ...] = Field(min_length=1)
+    period: Name
+    descending: StrictBool = True
+    limit: Positive = 10
+
+
+class Calculate(Record):
+    """Вычисли выражение по ссылкам на наблюдения. Для разных лет укажи год каждого имени."""
+
+    expression: Name
+    bindings: dict[Name, Name] = Field(min_length=1, description='Например {"a":"s1","b":"s2"}')
+    expected_periods: dict[Name, Name] | None = None
+
+
+class Intent(Statement):
+    key: Key
+    require_full_scope: StrictBool = False
+    cross_period: StrictBool = False
+
+
+class Commitments(Record):
+    """До черновика зафиксируй все тезисы, операции и ранее полученные ссылки. Без чисел."""
+
+    claims: tuple[Intent, ...] = Field(min_length=1)
+
+
+class Finish(Record):
+    """Верни черновик по зафиксированным тезисам. Десятичные значения передавай строкой."""
+
+    drafts: tuple[Draft, ...] = Field(min_length=1)
+
+
+class Stop(Record):
+    """Остановись при недостатке данных, неоднозначности или отсутствии нужного инструмента."""
+
+    reason: Literal["insufficient_data", "ambiguous", "unsupported"]
+
+
+_OPERATIONS: dict[str, type[Record]] = {
+    "book_overview": Overview, "find_rows": Find, "read_rows": Read, "rank_rows": Rank,
+    "calculate": Calculate, "plan_claims": Commitments, "finish": Finish, "stop": Stop,
+}
+
+
+def schemas() -> list[dict[str, Any]]:
+    tools = []
+    for name, model in _OPERATIONS.items():
+        parameters = model.model_json_schema()
+        tools.append({"type": "function", "function": {
+            "name": name, "description": parameters.pop("description"), "parameters": parameters,
+        }})
+    return tools
+
+
+def parse(name: str, arguments: Any) -> Record:
+    if name not in _OPERATIONS:
+        raise ValueError("unknown tool")
+    try:
+        result = _OPERATIONS[name].model_validate(arguments)
+    except ValidationError as exc:
+        issue = exc.errors(include_input=False, include_url=False)[0]
+        location = ".".join(str(k) for k in issue["loc"])
+        raise ValueError(f"invalid arguments {location} ({issue['type']})") from exc
+    return result
+
+
+async def execute(run: Investigation, tool: Record) -> dict[str, Any]:
+    book = run.book
+    if isinstance(tool, Overview):
+        return book_overview(book).model_dump(mode="json", exclude={"publication"})
+    if isinstance(tool, Find):
+        hits = find_rows(book, **tool.model_dump())
+        return {
+            **hits.model_dump(mode="json", exclude={"publication"}),
+            "terms": sorted(set(search_terms(tool.query or ""))), "sheet": tool.sheet,
+        }
+    if isinstance(tool, Read):
+        return run.observe(read_rows(book, run.version, **tool.model_dump()))
+    if isinstance(tool, Rank):
+        return run.observe(rank_rows(book, run.version, **tool.model_dump()))
+    if isinstance(tool, Calculate):
+        return await run.calculate(**tool.model_dump())
+    if isinstance(tool, Commitments):
+        run.bind(tuple(Claim(**item.model_dump()) for item in tool.claims))
+        return {"planned": [c.key for c in tool.claims]}
+    if isinstance(tool, Finish):
+        report = run.check(tool.drafts)
+        return {
+            "checked": [item.key for item in report.accepted],
+            "problems": [
+                d.model_dump(mode="json", exclude={"checked"})
+                for d in report.decisions if d.checked is None
+            ],
+        }
+    if isinstance(tool, Stop):
+        return {"stop": tool.reason}
+    raise ValueError("unknown tool")

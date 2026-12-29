@@ -90,26 +90,28 @@ def book_overview(book: Book) -> Overview:
     )
 
 
-def _words(text: str) -> list[str]:
+def search_terms(text: str) -> list[str]:
     return re.findall(r"[^\W_]+", text.casefold().replace("ё", "е"))
 
 
 def find_rows(
-    book: Book, query: str, *, sheet: str | None = None, limit: int = 20, offset: int = 0,
+    book: Book, query: str | None, *, sheet: str | None = None, limit: int = 20, offset: int = 0,
 ) -> Matches:
     """Lexical candidates only. The total covers this filter on the available index."""
-    terms = _words(query)
-    if not terms or limit < 1 or offset < 0:
+    terms = search_terms(query) if query is not None else []
+    if (query is not None and not terms) or limit < 1 or offset < 0:
         raise ValueError("invalid search or page")
     scope = [r for r in book.rows if sheet is None or r.sheet == sheet]
     gaps = book.gaps
     if sheet is not None and not scope:
         gaps += ("unknown sheet",)
-    matches = []
-    for row in scope:
-        words = _words(" ".join((row.label, *row.path, row.sheet)))
-        if all(any(word.startswith(term) for word in words) for term in terms):
-            matches.append(row)
+    matches = scope
+    if terms:
+        matches = []
+        for row in scope:
+            words = search_terms(" ".join((row.label, *row.path, row.sheet)))
+            if all(any(word.startswith(term) for word in words) for term in terms):
+                matches.append(row)
     page = matches[offset:offset + limit]
     if len(page) < len(matches):
         gaps += ("partial page",)
