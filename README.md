@@ -369,6 +369,11 @@ Keep `AGENT_ENGINE=legacy` for financial questions. In `v2` a question returns `
 
 One run at a time holds a thread. A second request receives 409 `thread_busy` and does not cancel the first. A run that dies releases the thread within 15 minutes (`LOCK_TTL_SEC`).
 
+The new engine lives in `finance_context_agent.agent`. Keep the `v2` setting and existing
+checkpoint keys. Its journal records completed turns starting with this release. The internal
+scenario API is exercised with a controlled publication reader. The public chat still handles
+only intake and status on this engine. See [scenario memory](docs/agent-memory.md).
+
 ## Checks
 
 ```bash

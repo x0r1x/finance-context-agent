@@ -20,6 +20,8 @@ from langgraph.errors import GraphInterrupt, GraphRecursionError
 from redis.exceptions import RedisError
 from starlette.types import Receive, Scope, Send
 
+from finance_context_agent.agent.memory.history import Journal, record_reply
+from finance_context_agent.agent.memory.scenario import Conflict
 from finance_context_agent.api.auth import LOCAL, Identity, require_identity
 from finance_context_agent.api.schemas import (
     ChatRequest,
@@ -483,6 +485,14 @@ async def _run_locked(
     if session is None:
         return error(409, "incompatible_session")
     graph, config, snapshot = session.graph, session.config, session.snapshot
+    if session.engine == "v2" and "journal" in snapshot.values:
+        try:
+            journal = Journal.read(snapshot.values["journal"])
+            journal.restore()
+        except (Conflict, ValueError):
+            return error(409, "incompatible_session")
+        if journal.pending:
+            return error(409, "thread_busy")
     completion: dict[str, Any] | None = None
     existing_op = dict(snapshot.values.get("pending_op") or {})
     taken: _Taken | None = None
@@ -536,6 +546,13 @@ async def _run_locked(
             )
             if taken.warnings:
                 completion["warnings"] = list(taken.warnings)
+            if session.engine == "v2":
+                journal = record_reply(
+                    snapshot.values.get("journal"), question=text,
+                    job_id=taken.job_id or snapshot.values.get("job_id"),
+                    text=taken.reply, gaps=taken.gaps,
+                )
+                await graph.aupdate_state(config, {"journal": journal}, as_node="check")
             return _respond(completion, stream)
         snapshot = await graph.aget_state(config)
     if session.engine == "v2":

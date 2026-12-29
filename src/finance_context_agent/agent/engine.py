@@ -6,11 +6,13 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from finance_context_agent.agent.memory.history import record_reply
 from finance_context_agent.pending_op import BOOK_READY, advance_pending, decide_pending, sole_build
 
 
 class SessionState(TypedDict, total=False):
     session_binding: dict[str, str]
+    journal: str
     job_id: str
     book_name: str
     pending_op: dict[str, Any]
@@ -46,7 +48,12 @@ def _answer(state: SessionState) -> SessionState:
     if state["question"].strip():
         lines.append("В этом чате доступна загрузка книг. Финансовый анализ v2 пока недоступен.")
         gaps.append("v2:analysis_unavailable")
-    update.update(draft="\n".join(lines), satisfactory=not gaps, gaps=gaps)
+    draft = "\n".join(lines)
+    update.update(draft=draft, satisfactory=not gaps, gaps=gaps)
+    update["journal"] = record_reply(
+        state.get("journal"), question=state["question"],
+        job_id=update.get("job_id", state.get("job_id")), text=draft, gaps=gaps,
+    )
     return update
 
 
