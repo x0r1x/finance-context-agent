@@ -87,7 +87,11 @@ class Threshold(Record):
 
 
 class Edit(Record):
-    """The originating T0 edit, retained separately from the book citation."""
+    """One target of an accepted T0 request in the authorized scenario log.
+
+    A key groups changes by one author. Each (key, ref) may occur once in the
+    entire log, even if a retry changes the operation, amount or parent.
+    """
 
     key: Name
     author: Name
@@ -132,6 +136,8 @@ class Result(Record):
 def _replay_edits(request: Request, sources: tuple[Citation, ...]) -> tuple[Operand, ...]:
     original = {source.ref: source for source in sources}
     values = {ref: source.base for ref, source in original.items()}
+    authors: dict[str, str] = {}
+    applied: set[tuple[str, Reference]] = set()
     exact = exact_context()
     for edit in request.edits:
         if edit.ref not in original or edit.dimension != original[edit.ref].dimension:
@@ -146,6 +152,10 @@ def _replay_edits(request: Request, sources: tuple[Citation, ...]) -> tuple[Oper
             after = exact.multiply(after, source.multiplier)
         if before != values[edit.ref]:
             raise ValueError("edit_parent")
+        event = edit.key, edit.ref
+        if event in applied or authors.setdefault(edit.key, edit.author) != edit.author:
+            raise ValueError("edit_key_conflict")
+        applied.add(event)
         values[edit.ref] = after
     return tuple(Operand(source=s, base=values[s.ref]) for s in sources)
 
@@ -290,7 +300,7 @@ def evaluate(
     if request.scope is not None or request.threshold is not None:
         raise ValueError("unexpected_selection")
 
-    exact = exact_context()
+    exact = exact_context(len(operands))
     dimension = sources[0].dimension
     if request.operation == "value":
         value = operands[0].base

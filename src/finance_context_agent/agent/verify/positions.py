@@ -7,17 +7,21 @@ again in the assigned publication. Neither a row key nor a number identifies it.
 import json
 import re
 from collections.abc import Mapping
-from decimal import Context, Decimal, Inexact, InvalidOperation, Overflow
+from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal, Inexact, InvalidOperation, Overflow
 from typing import Annotated, Any, Literal, Self
 
-from pydantic import Field
+from pydantic import Field, StrictBool
 
 from finance_context_agent.agent.domain import Name, Number, Record
+from finance_context_agent.agent.tools.range import _coordinates
 
 type Unit = tuple[Literal["currency", "physical", "count", "one"], Name]
 type Dictionaries = Mapping[str, frozenset[Unit]]
 type _Object = dict[str, Any]
 type _Hash = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+_MAX_LEXEME = 128
+_MAX_EXPONENT = 1000
 
 
 class Release(Record):
@@ -26,12 +30,25 @@ class Release(Record):
     key: tuple[Name, Name, Name, _Hash, Name]
     source_sha256: _Hash
     producer_version: Name
+    sheet_order: tuple[Name, ...] = ()
+    # A nonempty order defaults to the whole workbook. Mark a partial list
+    # explicitly. Without a list, only the observed sheet is established.
+    sheets_complete: StrictBool | None = None
+
+    def require_sheet(self, sheet: str, *, observed: str) -> None:
+        if sheet in self.sheet_order:
+            return
+        complete = bool(self.sheet_order) if self.sheets_complete is None else self.sheets_complete
+        if complete:
+            raise ValueError("sheet_contradiction")
+        if sheet != observed:
+            raise ValueError("sheet_unconfirmed")
 
 
 class Reference(Record):
     release: Release
     position_id: Name
-    binding_id: Name
+    binding_id: Name | None  # None can authorize a physical quote only.
 
 
 class Snapshot(Record):
@@ -42,7 +59,7 @@ class Snapshot(Record):
     content: str
 
     @classmethod
-    def capture(cls, release: Release, position: _Object, binding_id: str) -> Self:
+    def capture(cls, release: Release, position: _Object, binding_id: str | None) -> Self:
         body = dict(position)
         matched = body.pop("matched")
         return cls(
@@ -62,6 +79,29 @@ class Witness(Record):
     range: Name | None
     text: str | None
     rule: Name
+
+    def covers(self, cell: str) -> bool:
+        """A merged-cell witness names its top-left anchor."""
+        top, left = _coordinates(self.cell)
+        if self.range is None:
+            return self.cell == cell
+        anchor, colon, end = self.range.partition(":")
+        if not colon or anchor != self.cell:
+            return False
+        bottom, right = _coordinates(end)
+        row, col = _coordinates(cell)
+        return top <= row <= bottom and left <= col <= right
+
+
+class RawCitation(Record):
+    """A cached literal at a physical address, without any financial interpretation."""
+
+    release: Release
+    position_id: Name
+    sheet: Name
+    cell: Name
+    raw: str
+    scope: Literal["raw_only"] = "raw_only"
 
 
 class Dimension(Record):
@@ -103,23 +143,28 @@ class Citation(Record):
     multiplier: Number
     base: Number
     display_divisor: Number | None
+    display_sources: tuple[Witness, ...] = ()
     dimension: Dimension
 
 
 def decimal_value(text: str) -> Decimal:
     """The wire profile bounds the written exponent, not Decimal.adjusted()."""
-    if not isinstance(text, str) or len(text) > 128:
+    if not isinstance(text, str) or len(text) > _MAX_LEXEME:
         raise ValueError("decimal_profile")
     match = re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE]([+-]?[0-9]+))?", text)
-    if not match or abs(int(match[1] or 0)) > 1000:
+    if not match or abs(int(match[1] or 0)) > _MAX_EXPONENT:
         raise ValueError("decimal_profile")
     return Decimal(text)
 
 
-def exact_context() -> Context:
-    # One wire value occupies at most 128 places either side of an exponent
-    # in [-1000, 1000]. Include both tails for sums and a carry. Never round.
-    return Context(prec=2 * (1000 + 128) + 1, traps=[Inexact, InvalidOperation, Overflow])
+def exact_context(terms: int = 2) -> Context:
+    # Each wire operand spans at most +/- (1000 + 128) places. A raw edit
+    # times its multiplier can reach twice that on *either* side of zero.
+    # Reserve carry digits for every term of a sum of such products.
+    precision = 4 * (_MAX_EXPONENT + _MAX_LEXEME) + len(str(terms))
+    return Context(
+        prec=precision, Emin=MIN_EMIN, Emax=MAX_EMAX, traps=[Inexact, InvalidOperation, Overflow],
+    )
 
 
 def _confirmed(tag: _Object, field: str) -> Any:
@@ -165,23 +210,61 @@ def _dimension(measure: _Object, dictionary: frozenset[Unit]) -> Dimension:
     return Dimension(kind=kind, numerator=num, denominator=den)
 
 
-def _display(tag: _Object) -> Decimal | None:
-    # An unusable display format is independent of a proven base value.
-    if tag["state"] != "confirmed":
-        return None
+def _display(
+    tag: _Object, evidence: dict[str, Witness], point: RawCitation,
+) -> tuple[Decimal | None, tuple[Witness, ...]]:
+    # Format evidence is cell-specific. A valid unit header can be remote,
+    # but even a valid neighbouring format cannot authorize this divisor.
     try:
         value = decimal_value(_confirmed(tag, "display_divisor"))
+        refs = tuple(evidence[key] for key in tag["refs"])
+        if value > 0 and all(
+            w.kind == "format" and w.sheet == point.sheet and w.covers(point.cell)
+            and (w.text is None or w.text.strip())
+            for w in refs
+        ):
+            return value, refs
     except ValueError:
-        return None
-    return value if value > 0 else None
+        pass
+    return None, ()
+
+
+def _literal(saved: Snapshot, resolved: Snapshot) -> tuple[RawCitation, _Object]:
+    if saved.ref != resolved.ref or saved.content != resolved.content:
+        raise ValueError("position_changed")
+    position = json.loads(saved.content)
+    source = position["source"]
+    if position["position_id"] != saved.ref.position_id:
+        raise ValueError("position_changed")
+    if source["type"] != "number" or source["cache"] != "cached":
+        raise ValueError("numeric_source_required")
+    # This verifier has no trace proof for formula-derived measures yet.
+    if source["origin"] != "literal" or source["formula"] is not None:
+        raise ValueError("literal_source_required")
+    decimal_value(source["raw"])
+    point = RawCitation(
+        release=saved.ref.release, position_id=saved.ref.position_id,
+        sheet=position["sheet"], cell=position["cell"], raw=source["raw"],
+    )
+    point.release.require_sheet(point.sheet, observed=point.sheet)
+    _coordinates(point.cell)
+    return point, position
+
+
+def verify_raw(saved: Snapshot, resolved: Snapshot) -> RawCitation:
+    """Recheck the physical literal only. Never imply a unit, scale, label or period."""
+    try:
+        point, _ = _literal(saved, resolved)
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("malformed_position") from exc
+    return point
 
 
 def _binding(saved: Snapshot, resolved: Snapshot, position: _Object) -> _Object:
     wanted = saved.ref.binding_id
     bindings = {item["binding_id"]: item for item in position["bindings"]}
     if (
-        position["position_id"] != saved.ref.position_id
-        or len(bindings) != len(position["bindings"])
+        wanted is None or len(bindings) != len(position["bindings"])
         or _confirmed(position["primary"], "primary") != wanted
         or wanted not in saved.matched
         or len(saved.matched) != len(set(saved.matched))
@@ -194,47 +277,61 @@ def _binding(saved: Snapshot, resolved: Snapshot, position: _Object) -> _Object:
 
 
 def _sources(
-    position: _Object, binding: _Object,
+    point: RawCitation, position: _Object, binding: _Object, evidence: dict[str, Witness],
 ) -> tuple[tuple[Witness, ...], tuple[Witness, ...]]:
-    witnesses = tuple(Witness.model_validate(w) for w in position["evidence"])
-    by_id = {w.id: w for w in witnesses}
     measure = binding["measure"]
-    tags = [position["primary"], *measure.values()]
-    tags.extend(v for k, v in binding.items() if k not in {"binding_id", "header_refs", "measure"})
-    if len(by_id) != len(witnesses) or any(not set(t["refs"]) <= by_id.keys() for t in tags):
+    attributes = [
+        v for k, v in binding.items() if k not in {"binding_id", "header_refs", "measure"}
+    ]
+    tags = [position["primary"], *attributes, *measure.values()]
+    if any(not set(t["refs"]) <= evidence.keys() for t in tags):
         raise ValueError("witness_reference")
-    headers = tuple(by_id[key] for key in binding["header_refs"])
+
+    def supported(key: str) -> Witness:
+        witness = evidence[key]
+        point.release.require_sheet(witness.sheet, observed=point.sheet)
+        # The merged range describes the witness itself, not the extent of
+        # the unit rule. The producer can explicitly cite a different sheet.
+        if not witness.covers(witness.cell):
+            raise ValueError("witness_anchor")
+        return witness
+
+    headers = tuple(supported(key) for key in binding["header_refs"])
+    if any(w.kind in {"label", "period"} and not (w.text and w.text.strip()) for w in headers):
+        raise ValueError("header_source")
     for field, kind in (("row_key", "label"), ("period_id", "period")):
-        if not any(w.kind == kind and w.id in binding[field]["refs"] and w.text for w in headers):
+        if not any(w.kind == kind and w.id in binding[field]["refs"] for w in headers):
             raise ValueError("header_source")
-    if not any(
-        w.kind == "cell" and w.sheet == position["sheet"] and w.cell == position["cell"]
-        and w.id in measure["base"]["refs"] and w.text in (None, position["source"]["raw"])
-        for w in witnesses
+    for tag in (position["primary"], *attributes):
+        if tag["state"] == "confirmed":
+            for key in tag["refs"]:
+                supported(key)
+
+    base_refs = [supported(key) for key in measure["base"]["refs"]]
+    cells = [w for w in base_refs if w.kind == "cell"]
+    if not cells or any(
+        w.sheet != point.sheet or w.cell != point.cell or w.text not in (None, point.raw)
+        for w in cells
     ):
         raise ValueError("value_source")
+
     unit_ids = set()
     for field in ("kind", "numerator", "denominator", "storage_multiplier"):
         refs = measure[field]["refs"]
-        if not any(by_id[key].kind in {"unit", "rule"} for key in refs):
+        if not refs or any(supported(key).kind not in {"unit", "rule"} for key in refs):
             raise ValueError("unit_source")
         unit_ids.update(refs)
-    return headers, tuple(w for w in witnesses if w.id in unit_ids)
+    sources = tuple(w for key, w in evidence.items() if key in unit_ids)
+    units = [w for w in sources if w.kind == "unit"]
+    if not units or any(not w.text or not w.text.strip() for w in units):
+        raise ValueError("unit_source")
+    return headers, sources
 
 
 def _derive(saved: Snapshot, resolved: Snapshot, dictionaries: Dictionaries) -> Citation:
-    if saved.ref != resolved.ref or saved.content != resolved.content:
-        raise ValueError("position_changed")
-    position = json.loads(saved.content)
+    point, position = _literal(saved, resolved)
     binding = _binding(saved, resolved, position)
-    source = position["source"]
-    if source["type"] != "number" or source["cache"] != "cached":
-        raise ValueError("numeric_source_required")
-    # This verifier has no trace proof for formula-derived measures yet.
-    if source["origin"] != "literal" or source["formula"] is not None:
-        raise ValueError("literal_source_required")
-    raw = decimal_value(source["raw"])
-    dictionary = dictionaries.get(saved.ref.release.producer_version)
+    dictionary = dictionaries.get(point.release.producer_version)
     if dictionary is None:
         raise ValueError("producer_dictionary_missing")
     measure = binding["measure"]
@@ -243,16 +340,20 @@ def _derive(saved: Snapshot, resolved: Snapshot, dictionaries: Dictionaries) -> 
     if multiplier <= 0:
         raise ValueError("storage_multiplier")
     base = decimal_value(_confirmed(measure["base"], "base"))
-    if exact_context().multiply(raw, multiplier) != base:
+    evidence = {w.id: w for w in map(Witness.model_validate, position["evidence"])}
+    if len(evidence) != len(position["evidence"]):
+        raise ValueError("witness_reference")
+    headers, unit_sources = _sources(point, position, binding, evidence)
+    if exact_context().multiply(Decimal(point.raw), multiplier) != base:
         raise ValueError("base_mismatch")
-    headers, unit_sources = _sources(position, binding)
+    divisor, formats = _display(measure["display_divisor"], evidence, point)
     required = ("owner_id", "series_id", "row_key", "axis_id", "slot", "period_id")
     context = ("time", "role", "scenario", "perimeter", "basis", "concept")
     return Citation(
-        ref=saved.ref, sheet=position["sheet"], cell=position["cell"],
-        headers=headers, unit_sources=unit_sources, raw=source["raw"],
+        ref=saved.ref, sheet=point.sheet, cell=point.cell,
+        headers=headers, unit_sources=unit_sources, raw=point.raw,
         multiplier=multiplier, base=base, dimension=dimension,
-        display_divisor=_display(measure["display_divisor"]),
+        display_divisor=divisor, display_sources=formats,
         **{key: _confirmed(binding[key], key) for key in required},
         **{
             k: _confirmed(binding[k], k) if binding[k]["state"] == "confirmed" else None

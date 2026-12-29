@@ -1,4 +1,5 @@
 import hashlib
+from copy import deepcopy
 from datetime import date
 from decimal import Decimal, localcontext
 
@@ -15,6 +16,7 @@ from finance_context_agent.agent.verify.position_operations import (
     evaluate,
     verify_result,
 )
+from finance_context_agent.agent.verify.positions import Snapshot, verify_raw
 from tests.test_verify_positions import (
     DICTIONARIES,
     EUR,
@@ -153,6 +155,127 @@ def test_recover_edited_point_without_inventing_calendar_or_changing_book():
     request, kwargs = inputs("value", item, capture(position()))
     with pytest.raises(ValueError, match="single_point_required"):
         evaluate(request, **kwargs)
+
+
+@pytest.mark.parametrize("label, sheet, col", [
+    ("  Сбор за перевозку, без НДС  ", "Восток", "AK"),
+    ("Inbound freight net of VAT", "West", "S"),
+])
+def test_rule_scope_is_rechecked_before_authorizing_a_scaled_result(label, sheet, col):
+    body = position(col, "47.60", multiplier="100", base="4760")
+    body["sheet"] = sheet
+    for witness in body["evidence"]:
+        witness["sheet"] = sheet
+    body["evidence"][1]["text"] = label
+    unit = body["evidence"][3]
+    unit.update(sheet="U", text="100 EUR", cell="G4", range="G4:L4")
+    rule = dict(unit, id="scale", kind="rule", rule="scaling/2", text=None)
+    body["evidence"].append(rule)
+    measure = body["bindings"][0]["measure"]
+    measure["storage_multiplier"]["refs"] = ["scale"]
+    measure["base"]["refs"].append("scale")
+    release = RELEASE.model_copy(update={"sheet_order": (sheet, "U")})
+    item = capture(body, release)
+    request, kwargs = inputs("value", item)
+    result = Result.model_validate_json(evaluate(request, **kwargs).model_dump_json())
+    checked = verify_result(result, expected=request, **kwargs)
+    assert checked.value == 4760 and checked.operands[0].source.headers[0].text == label
+    assert {w.sheet for w in checked.operands[0].source.unit_sources} == {"U"}
+    listed = release.model_copy(update={"sheets_complete": False})
+    assert check(body, release=listed).base == 4760
+    for complete, status in [(True, "sheet_contradiction"), (False, "sheet_unconfirmed")]:
+        scoped = release.model_copy(update={"sheet_order": (sheet,), "sheets_complete": complete})
+        evidence = capture(body, scoped)
+        restricted, args = inputs("value", evidence)
+        with pytest.raises(ValueError, match=status):
+            evaluate(restricted, **args)
+        assert verify_raw(evidence, evidence).raw == "47.60"
+
+    # Both the archived row and the ID response make the same false statement.
+    # Neither a valid unit nor a matching arithmetical result repairs this rule.
+    rule["sheet"] = "Other"
+    kwargs.update(saved=(capture(body, release),), resolved=(capture(deepcopy(body), release),))
+    with pytest.raises(ValueError, match="sheet_contradiction"):
+        verify_result(result, expected=request, **kwargs)
+    assert verify_raw(kwargs["saved"][0], kwargs["resolved"][0]).raw == "47.60"
+
+
+def test_display_evidence_is_part_of_replay_even_at_equal_base():
+    body = position("T", "400")
+    request, kwargs = inputs("value", capture(body))
+    valid = evaluate(request, **kwargs)
+    body["evidence"][4]["cell"] = "U23"
+    kwargs.update(saved=(capture(body),), resolved=(capture(deepcopy(body)),))
+    limited = evaluate(request, **kwargs)
+    assert limited.value == valid.value == 400
+    assert limited.operands[0].source.display_divisor is None
+    assert verify_result(limited, expected=request, **kwargs) == limited
+    with pytest.raises(ValueError, match="result_or_citation_mismatch"):
+        verify_result(valid, expected=request, **kwargs)
+
+
+def test_one_retry_key_per_target_and_author_across_the_entire_scenario_log():
+    first, second = capture(position("C", "44")), capture(position("Z", "44"))
+    edit = Edit(
+        key="turn-a", author="owner", ref=first.ref, space="base", dimension=MONEY,
+        operation="add", before="44", amount="6", after="50",
+    )
+    peer = edit.model_copy(update={"ref": second.ref})
+    next_edit = edit.model_copy(update={"key": "turn-b", "before": "50", "after": "56"})
+    request, kwargs = inputs("sum", first, second, edits=(edit, peer, next_edit))
+    result = evaluate(request, **kwargs)
+    assert result.value == 106
+    replay = Request.model_validate_json(request.model_dump_json())
+    restored = Result.model_validate_json(result.model_dump_json())
+    kwargs["saved"] = tuple(
+        Snapshot.model_validate_json(i.model_dump_json()) for i in (first, second)
+    )
+    assert verify_result(restored, expected=replay, **kwargs) == result
+    retry = next_edit.model_copy(update={"key": "turn-a"})
+    noop = edit.model_copy(update={"amount": "0", "after": "44"})
+    for edits in (
+        (edit, retry),
+        (edit, peer, retry),
+        (edit, next_edit, retry.model_copy(update={"before": "56", "after": "62"})),
+        (edit, peer, retry.model_copy(update={"operation": "set", "amount": "56"})),
+        (edit, peer.model_copy(update={"author": "stranger"})),
+        (noop, noop),
+    ):
+        bad = replay.model_copy(update={"edits": edits})
+        with pytest.raises(ValueError, match="edit_key_conflict"):
+            evaluate(bad, **kwargs)
+        forged = restored.model_copy(update={"request": bad})
+        with pytest.raises(ValueError, match="edit_key_conflict"):
+            verify_result(forged, expected=bad, **kwargs)
+        with pytest.raises(ValueError, match="request_mismatch"):
+            verify_result(forged, expected=replay, **kwargs)
+
+
+@pytest.mark.parametrize("operation", ["sum", "difference"])
+def test_decimal_span_includes_both_raw_edit_products(operation):
+    def edited(col, value):
+        point = capture(position(col, "0", multiplier=value, base="0"))
+        edit = Edit(
+            key="set", author="owner", ref=point.ref, space="raw", dimension=MONEY,
+            operation="set", before="0", amount=value, after=value,
+        )
+        return point, edit
+
+    high, left = edited("BR", "1e1000")
+    low, right = edited("CM", "1e-1000")
+    request, kwargs = inputs(operation, high, low, edits=(left, right))
+    expected = (
+        "1" + "0" * 2000 + "." + "0" * 1999 + "1"
+        if operation == "sum" else "9" * 2000 + "." + "9" * 2000
+    )
+    with localcontext() as ctx:
+        ctx.prec, ctx.Emax, ctx.Emin = 2, 8, -8
+        answer = evaluate(request, **kwargs)
+        restored = Result.model_validate_json(answer.model_dump_json())
+        assert verify_result(restored, expected=request, **kwargs).value == Decimal(expected)
+        with pytest.raises(ValueError, match="result_or_citation_mismatch"):
+            rounded = answer.model_copy(update={"value": Decimal("1e2000")})
+            verify_result(rounded, expected=request, **kwargs)
 
 
 def test_annual_and_monthly_flows_and_forged_duration():

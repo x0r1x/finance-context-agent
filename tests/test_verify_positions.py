@@ -8,6 +8,7 @@ from finance_context_agent.agent.verify.positions import (
     Release,
     Snapshot,
     verify_position,
+    verify_raw,
 )
 
 RELEASE = Release(
@@ -217,6 +218,106 @@ def test_display_divisor_does_not_change_the_base():
     fraction = position(raw="0.15", kind="fraction", unit=("one", "1"))
     fraction["bindings"][0]["measure"]["display_divisor"] = tag("0.01", "format")
     assert check(fraction).base == Decimal("0.15")
+
+
+@pytest.mark.parametrize("refs, change, supported", [
+    (["format"], {}, True),
+    (["format"], {"cell": "Z21", "range": "Z21:AB24"}, True),
+    (["format"], {"cell": "AA23", "text": None}, True),
+    (["format"], {"text": " \t "}, False),
+    (["format"], {"cell": "AB23"}, False),
+    (["format"], {"sheet": "Data"}, False),
+    (["format"], {"cell": "Z21", "range": "Z21:Z24"}, False),
+    (["format"], {"cell": "AA23", "range": "Z21:AB24"}, False),
+    (["format"], {"cell": "Z21", "range": "Z21:XFE24"}, False),
+    (["format"], {"cell": "Z21", "range": "not an area"}, False),
+    (["format", "date"], {}, False),
+    (["date"], {}, False),
+    (["label"], {}, False),
+    (["units"], {}, False),
+])
+def test_format_proof_is_local_and_independent_of_base(refs, change, supported):
+    body = position("AA", "5678000")
+    body["evidence"][4].update(text="#,##0,")
+    body["evidence"][4].update(change)
+    body["bindings"][0]["measure"]["display_divisor"] = tag("1000", *refs)
+    release = RELEASE.model_copy(update={"sheet_order": ("Data", body["sheet"])})
+    citation = check(body, release=release)
+    assert citation.base == 5678000 and citation.multiplier == 1
+    assert citation.display_divisor == (1000 if supported else None)
+    assert tuple(w.id for w in citation.display_sources) == (("format",) if supported else ())
+
+
+@pytest.mark.parametrize("index", [1, 2])
+def test_an_empty_header_cannot_support_a_quote_but_the_literal_can_be_cited(index):
+    body = position("Z", "-0.00")
+    body["evidence"][index]["text"] = " \u00a0\t"
+    saved = capture(body)
+    resolved = capture(deepcopy(body))
+    with pytest.raises(ValueError, match="header_source"):
+        verify_position(saved, resolved, dictionaries=DICTIONARIES)
+    point = verify_raw(saved, resolved)
+    assert point.scope == "raw_only" and point.raw == "-0.00"
+    assert (point.sheet, point.cell) == ("Сезон", "Z23")
+    assert (point.release, point.position_id) == (RELEASE, body["position_id"])
+    interpreted = {"multiplier", "base", "dimension", "binding_id", "headers"}
+    assert interpreted.isdisjoint(point.model_dump())
+    body["source"]["raw"] = "0"
+    with pytest.raises(ValueError, match="position_changed"):
+        verify_raw(saved, capture(body))
+
+
+@pytest.mark.parametrize("field", ["kind", "numerator", "denominator", "storage_multiplier"])
+def test_an_unrelated_witness_cannot_join_a_valid_measure(field):
+    body = position("XFD")
+    measure = body["bindings"][0]["measure"]
+    measure[field]["refs"].append("date")
+    with pytest.raises(ValueError, match="unit_source"):
+        check(body)
+    measure[field]["refs"].pop()
+    assert check(body).base == 26
+
+
+@pytest.mark.parametrize("change", [
+    {"text": "  "}, {"kind": "rule"}, {"cell": "XFE1"}, {"range": "B1:B2"},
+])
+def test_unit_needs_a_real_source_even_if_every_reference_resolves(change):
+    body = position()
+    body["evidence"][3].update(change)
+    with pytest.raises(ValueError, match="unit_source|witness_anchor|outside Excel"):
+        check(body)
+
+
+def test_other_cell_cannot_be_co_cited_as_the_origin_of_the_same_number():
+    body = position()
+    body["evidence"].append(dict(body["evidence"][0], id="other", cell="D24"))
+    body["bindings"][0]["measure"]["base"]["refs"].append("other")
+    with pytest.raises(ValueError, match="value_source"):
+        check(body)
+
+
+def test_the_observed_sheet_itself_cannot_contradict_the_pinned_inventory():
+    body = position()
+    partial = RELEASE.model_copy(update={"sheet_order": ("Ops",), "sheets_complete": False})
+    complete = partial.model_copy(update={"sheets_complete": True})
+    assert check(body, release=partial).base == 26
+    with pytest.raises(ValueError, match="sheet_contradiction"):
+        verify_raw(capture(body, complete), capture(body, complete))
+    with pytest.raises(ValueError, match="position_changed"):
+        verify_raw(capture(body, partial), capture(body, complete))
+
+
+def test_physical_id_without_an_interpretation_is_a_quote_only():
+    body = position("AF", "12.30")
+    body.update(bindings=[], primary=tag(None, state="unknown"), matched=[])
+    physical = capture(body, binding_id=None)
+    assert verify_raw(physical, physical).raw == "12.30"
+    with pytest.raises(ValueError, match="binding_selection"):
+        verify_position(physical, physical, dictionaries=DICTIONARIES)
+    body["source"]["type"] = "text"
+    changed = capture(body, binding_id=None)
+    with pytest.raises(ValueError, match="numeric_source_required"):
+        verify_raw(changed, changed)
 
 
 def test_dictionary_is_pinned_to_producer_and_both_unit_roles():
