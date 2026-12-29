@@ -3,11 +3,11 @@
 import grimp
 
 
-def test_v2_has_no_path_to_the_legacy_planners():
+def test_agent_has_no_path_to_the_legacy_planners():
     imports = grimp.build_graph("finance_context_agent", cache_dir=None)
-    assert "finance_context_agent.v2.engine" in imports.modules
+    assert "finance_context_agent.agent.engine" in imports.modules
     for target in ("graph", "analyst.loop"):
         chain = imports.find_shortest_chain(
-            "finance_context_agent.v2", f"finance_context_agent.{target}", as_packages=True,
+            "finance_context_agent.agent", f"finance_context_agent.{target}", as_packages=True,
         )
         assert chain is None, " -> ".join(chain)
