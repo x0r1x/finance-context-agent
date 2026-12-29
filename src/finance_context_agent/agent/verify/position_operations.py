@@ -193,9 +193,15 @@ def _compatible(request: Request, sources: tuple[Citation, ...], policy: Policy)
         ):
             raise ValueError("incompatible_context")
         if request.across_periods:
-            if request.operation not in {"maximum", "filter"} or (
-                first.time.model_dump(exclude={"start", "end"})
-                != source.time.model_dump(exclude={"start", "end"})
+            # A per-slot threshold compares each observation to the supplied
+            # limit, including a valid leap year. Ranking compares observations
+            # with each other, so equal duration remains necessary there.
+            if (
+                request.operation not in {"maximum", "filter"}
+                or first.time.kind != source.time.kind
+                or first.time.calendar != source.time.calendar
+                or first.time.frequency != source.time.frequency
+                or (request.operation == "maximum" and first.time.days != source.time.days)
             ):
                 raise ValueError("incompatible_periods")
         elif source.time != first.time:

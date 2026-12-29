@@ -1,4 +1,5 @@
 import hashlib
+from datetime import date
 from decimal import Decimal, localcontext
 
 import pytest
@@ -308,3 +309,37 @@ def test_explicit_raw_threshold_is_scaled_once_and_never_confused_with_base():
     assert evaluate(changed, **kwargs).selected == ()
     with pytest.raises(ValueError, match="request_mismatch"):
         verify_result(result, expected=changed, **kwargs)
+
+
+def test_per_period_threshold_accepts_a_leap_year_but_checks_each_duration_and_frequency():
+    bodies = []
+    for col, year, value in (("D", 2031, "-4"), ("F", 2032, "2"), ("J", 2033, "-8")):
+        body = position(col, value)
+        start, end = date(year, 1, 1), date(year + 1, 1, 1)
+        binding = body["bindings"][0]
+        binding["time"]["value"].update(
+            start=start.isoformat(), end=end.isoformat(), days=(end - start).days,
+        )
+        binding["period_id"]["value"] = body["evidence"][2]["text"] = str(year)
+        bodies.append(body)
+    items = tuple(map(capture, bodies))
+    scope = row_scope(*items).model_copy(update={"period_id": None})
+    predicate = Threshold(operator="lt", threshold="0", space="base", dimension=MONEY)
+    request, kwargs = inputs(
+        "filter", *items, scope=scope, threshold=predicate, across_periods=True,
+    )
+    assert evaluate(request, **kwargs).selected == (items[0].ref, items[2].ref)
+    with pytest.raises(ValueError, match="incompatible_periods"):
+        evaluate(request.model_copy(update={"across_periods": False}), **kwargs)
+    maximum, rank = inputs("maximum", *items, scope=scope, across_periods=True)
+    with pytest.raises(ValueError, match="incompatible_periods"):
+        evaluate(maximum, **rank)
+    leap = bodies[1]["bindings"][0]["time"]["value"]
+    for change, error in [
+        ({"days": 365}, "time_bounds"),
+        ({"days": 31, "end": "2032-02-01", "frequency": "monthly"}, "incompatible_periods"),
+    ]:
+        leap.update(change)
+        kwargs["saved"] = kwargs["resolved"] = tuple(map(capture, bodies))
+        with pytest.raises(ValueError, match=error):
+            evaluate(request, **kwargs)
