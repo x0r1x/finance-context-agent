@@ -15,9 +15,10 @@ from finance_context_agent.agent.adapters.analyst import (
     assistant,
     conversation,
     encode,
+    visible,
 )
 from finance_context_agent.agent.domain import Reply, Request
-from finance_context_agent.agent.memory.checkpoint import ScenarioMemory
+from finance_context_agent.agent.memory.checkpoint import FALLBACK, ScenarioMemory
 from finance_context_agent.agent.memory.history import Turn
 from finance_context_agent.agent.memory.scenario import Conflict
 from finance_context_agent.agent.tools.book import Book
@@ -33,13 +34,6 @@ from finance_context_agent.agent.tools.operations import (
     schemas,
 )
 from finance_context_agent.agent.tools.progress import observation
-
-_FALLBACK = {
-    "ambiguous": "Уточните, какой из вариантов в книге использовать.",
-    "insufficient_data": "Для подтверждения ответа недостаточно данных.",
-    "unsupported": "Для такого вывода нужны дополнительные инструменты или условия.",
-    "no_progress": "Не удалось подтвердить вывод. Повторная проверка не дала новых сведений.",
-}
 
 
 @dataclass(frozen=True)
@@ -99,7 +93,11 @@ class _Progress:
                     signals.add("unknown sheet")
                 else:
                     signals.add(_digest(("search", result["terms"], result["sheet"])))
-                signals.update(f"row:{row['row_key']}" for row in result["rows"])
+                for row in result["rows"]:
+                    identities = sorted(
+                        (p["position_id"], p["binding_id"]) for p in row.get("positions", ())
+                    )
+                    signals.add(_digest(("row", row.get("sheet"), row["row_key"], identities)))
             elif "observation" in result:
                 signals.add(_digest(result["observation"]))
             elif "planned" in result:
@@ -208,7 +206,7 @@ async def run_analysis(
     """Run outside any existing chat lease, after opening a pinned publication.
 
     Transport errors and cancellation propagate. Retrying the same request retrieves
-    the committed turn before asking the model or re-reading any observations.
+    the committed turn without asking the model. Pinned evidence is revalidated.
     """
     if request.action is not None:
         raise Conflict("analysis requires a read-only request")
@@ -222,9 +220,10 @@ async def run_analysis(
                     raise Conflict("wrong publication for replay")
             elif not any(
                 previous.reply == Reply(text=text, gaps=(code,))
-                for code, text in _FALLBACK.items()
+                for code, text in FALLBACK.items()
             ):
                 raise Conflict("not an analytical receipt")
+            await turn.check_replay(previous, book)
             if trace is not None:
                 trace.outcome = "replayed"
                 trace.request_coverage = previous.request_coverage
@@ -234,11 +233,12 @@ async def run_analysis(
         selected = state.version(state.viewed)
         if book.publication is None or book.publication != selected.publication:
             raise Conflict("wrong or unbound publication")
+        turn.check_catalogue(book)
         run = Investigation(turn, request, book, selected)
         messages = conversation(journal, selected, request.question)
         if request.requirements:
             messages[0]["content"] += "\nОбязательные результаты запроса " + encode(
-                [r.model_dump(mode="json") for r in request.requirements]
+                [visible(r.model_dump(mode="json")) for r in request.requirements]
             )
         if request.excluded_rows or request.unresolved_conditions:
             messages[0]["content"] += "\nОграничения запроса " + encode({
@@ -256,7 +256,7 @@ async def run_analysis(
                 calculations=tuple(run.calculations.values()), drafts=run.submission,
             )
         else:
-            saved = await turn.commit(request, Reply(text=_FALLBACK[reason], gaps=(reason,)))
+            saved = await turn.commit(request, Reply(text=FALLBACK[reason], gaps=(reason,)))
         if trace is not None:
             trace.outcome = reason
             trace.request_coverage = saved.request_coverage

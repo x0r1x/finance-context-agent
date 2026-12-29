@@ -13,6 +13,7 @@ from typing import Any, Protocol
 
 from langgraph.checkpoint.base import get_checkpoint_id
 
+from finance_context_agent.agent.adapters.positions import PositionBooks
 from finance_context_agent.agent.domain import (
     Calculation,
     Fact,
@@ -34,6 +35,17 @@ from finance_context_agent.agent.verify.rendering import render
 from finance_context_agent.session import dialog_key
 from finance_context_agent.settings import Settings
 from finance_context_agent.turn import run_config, turn_budget
+
+FALLBACK = {
+    "ambiguous": "Уточните, какой из вариантов в книге использовать.",
+    "insufficient_data": "Для подтверждения ответа недостаточно данных.",
+    "unsupported": "Для такого вывода нужны дополнительные инструменты или условия.",
+    "no_progress": "Не удалось подтвердить вывод. Повторная проверка не дала новых сведений.",
+}
+
+
+def _is_fallback(reply: Reply) -> bool:
+    return any(reply == Reply(text=text, gaps=(code,)) for code, text in FALLBACK.items())
 
 
 class Scope(Record):
@@ -85,8 +97,29 @@ class ScenarioMemory:
             version=version.number,
         )
 
+    def _positions(self, ref: Publication) -> PositionBooks | None:
+        if ref.schema_version != "positions-1":
+            return None
+        if not isinstance(self._reader, PositionBooks):
+            raise PermissionError("pinned position verifier required")
+        return self._reader
+
     def _check_dialog(self, journal: Journal) -> None:
+        pinned = False
         for turn in journal.turns:
+            action = turn.request.action
+            if isinstance(action, Open) and turn.status == "committed":
+                if positions := self._positions(action.publication):
+                    pinned = True
+                    item = positions.require(action.publication, branch=action.branch)
+                    if turn.root != item.facts:
+                        raise Conflict("pinned root facts changed")
+            if pinned and turn.status == "committed" and not turn.verification:
+                # A pre-open intake message is allowed. Once a positional book is
+                # active, restoring arbitrary text would bypass the write guard.
+                safe = turn.reply == Reply(text="") if action else _is_fallback(turn.reply)
+                if not safe:
+                    raise Conflict("unverified position history")
             if turn.verification and turn.verification.plan.origin.dialog_id != self._key:
                 raise PermissionError("wrong verification owner")
             if any(c.origin and c.origin.dialog_id != self._key for c in turn.reply.calculations):
@@ -96,6 +129,7 @@ class ScenarioMemory:
         def expired() -> bool:
             return ref.expires_at is not None and self._clock() >= ref.expires_at
 
+        self._positions(ref)
         if ref.job_id != self.scope.job_id or expired():
             raise PermissionError("publication unavailable")
         if await self._reader.allowed(self.scope, ref) is not True or expired():
@@ -215,6 +249,8 @@ class ScenarioMemory:
         if not isinstance(action, Open):
             raise ValueError("expected publication")
         ref = action.publication
+        if positions := self._positions(ref):
+            positions.require(ref, branch=action.branch)
         async with self._locked() as journal:
             await self._authorize(ref)
             if existing := journal.find(request):
@@ -265,7 +301,15 @@ class ScenarioMemory:
             if previous := journal.find(request):
                 if previous.status == "cancelled":
                     raise Conflict("cancelled intent")
+                if previous.verification and self._positions(
+                    previous.verification.plan.origin.publication,
+                ):
+                    raise Conflict("replay through analytical verification")
                 return previous
+            if isinstance(self._reader, PositionBooks) and (
+                request.action is None or reply != Reply(text="")
+            ):
+                raise Conflict("position analysis requires verification")
             root: tuple[Fact, ...] = ()
             if isinstance(request.action, Open):
                 pending = journal.pending
@@ -283,7 +327,7 @@ class ScenarioMemory:
         self, request: Request, *, plan: Plan, book: Book, citations: Mapping[str, Citation],
         calculations: tuple[Calculation, ...], drafts: tuple[Draft, ...],
     ) -> Turn:
-        """Check and persist an analytical turn under the same lease. No new source reads."""
+        """Check and persist an analytical turn under the same lease, rechecking pinned inputs."""
         # A previous receipt may still be replayed while a new book is pending.
         async with self._leased_turn() as turn:
             return await turn.commit_verified(
@@ -364,6 +408,21 @@ class AnalysisTurn:
         if self._request is not None and request != self._request:
             raise Conflict("another intent in analysis turn")
 
+    def check_catalogue(self, book: Book) -> None:
+        """Before the first model call, check labels and scope as well as the pin."""
+        self._check()
+        if book.publication and (positions := self._memory._positions(book.publication)):
+            positions.require(book.publication, book=book)
+
+    async def check_replay(self, previous: Turn, book: Book) -> None:
+        self._check()
+        if previous.verification:
+            ref = previous.verification.plan.origin.publication
+            if positions := self._memory._positions(ref):
+                positions.require(ref, book=book)
+                await positions.verify(previous.verification, self._journal, replay=True)
+                await self._recheck()
+
     async def _finish(self, turn: Turn) -> Turn:
         previous = self._journal.find(turn.request)
         updated = self._journal if previous else self._journal.append(turn)
@@ -384,6 +443,13 @@ class AnalysisTurn:
         self._check_request(request)
         if reply != Reply(text=reply.text, gaps=reply.gaps):
             raise ValueError("financial reply requires verification")
+        if isinstance(self._memory._reader, PositionBooks) and not _is_fallback(reply):
+            raise ValueError("only server fallback allowed without position proof")
+        if previous := self._journal.find(request):
+            if previous.verification and self._memory._positions(
+                previous.verification.plan.origin.publication,
+            ):
+                raise Conflict("replay through analytical verification")
         return await self._finish(Turn(
             request=request, job_id=self._memory.scope.job_id, reply=reply,
         ))
@@ -396,6 +462,7 @@ class AnalysisTurn:
         if previous := self._journal.find(request):
             if not previous.verification or previous.verification.plan != plan:
                 raise Conflict("verification plan changed")
+            await self.check_replay(previous, book)
             return await self._finish(previous)
         if self._journal.pending:
             raise Conflict("expected read-only turn")
@@ -404,10 +471,14 @@ class AnalysisTurn:
         selected = state.version(state.viewed)
         if self._memory.origin(request, selected) != plan.origin:
             raise Conflict("wrong verification origin")
+        self.check_catalogue(book)
         report = verify_claims(
             plan, book=book, version=selected, citations=citations,
             calculations=calculations, drafts=drafts,
         )
+        if positions := self._memory._positions(selected.publication):
+            report = await positions.verify(report, self._journal, replay=False)
+            await self._recheck()
         return await self._finish(Turn(
             request=request, job_id=self._memory.scope.job_id,
             verification=report, reply=render(report, request=request),

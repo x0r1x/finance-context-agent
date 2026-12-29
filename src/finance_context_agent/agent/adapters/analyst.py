@@ -71,6 +71,18 @@ def _prior_methods(previous: Turn) -> list[Message]:
     ]
 
 
+def visible(value: Any) -> Any:
+    """Remove the trusted routing tuple from nested fact references in model context."""
+    if isinstance(value, dict):
+        return {
+            key: visible(item) for key, item in value.items()
+            if key != "publication" or "position_id" not in value
+        }
+    if isinstance(value, (tuple, list)):
+        return [visible(item) for item in value]
+    return value
+
+
 def conversation(
     journal: Journal, version: Version, question: str,
 ) -> list[Message]:
@@ -97,7 +109,7 @@ def conversation(
             context["action"] = request.action.model_dump(mode="json")
         if previous.reply.display:
             context["display"] = previous.reply.display.model_dump(mode="json")
-        messages.append({"role": "assistant", "content": encode(context)})
+        messages.append({"role": "assistant", "content": encode(visible(context))})
     scope = {"branch": version.branch, "version": version.number, "parent": version.parent}
     messages[0]["content"] += "\nВерсия для исследования " + encode(scope)
     messages.append({"role": "user", "content": question})
