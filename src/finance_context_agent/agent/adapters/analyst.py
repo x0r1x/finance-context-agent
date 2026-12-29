@@ -30,7 +30,9 @@ _SYSTEM = """Ты финансовый аналитик. Исследуй воп
 Если источников достаточно, вызови plan_claims отдельно до finish. Сразу включи все
 тезисы, которые нужно проверить. Назначь каждому уникальный key, left и для бинарных
 операций right. Это ссылки s или c. Укажи require_full_scope для вывода по всей книге,
-cross_period для явного сравнения разных периодов. Проверь соответствие каждого тезиса
+cross_period для явного сравнения разных периодов. Не используй исключённые строки даже в расчёте.
+Если заданы source_sets, выбери один полный набор исходных строк.
+Ключ тезиса сам по себе не подтверждает выбор показателя. Проверь соответствие каждого тезиса
 вопросу. Не выдавай исходное значение вместо запрошенного расчёта. Копируй полные
 идентификаторы строк, листы и годы. При ошибке вернись к обзору и каталогу.
 Для исправления привязки вызови revise_claims отдельно с текущим номером revision,
@@ -79,10 +81,13 @@ def conversation(
             messages.append({"role": "user", "content": request.question})
         # Previous results provide context only. Reissue references on each turn.
         context: Message = {"text": previous.reply.text, "gaps": previous.reply.gaps}
+        if previous.verification:
+            context["request_coverage"] = previous.request_coverage
         if previous.verification and previous.verification.plan.render_version == 1:
             # Legacy gaps could include arbitrary, unverified statement keys.
             context["gaps"] = ["incomplete"] if previous.reply.gaps else []
-        if methods := _prior_methods(previous):
+        if (context.get("request_coverage") != "unresolved"
+                and (methods := _prior_methods(previous))):
             context["previous_calculations"] = methods
         if isinstance(request.action, Open):
             context["opened_branch"] = request.action.branch

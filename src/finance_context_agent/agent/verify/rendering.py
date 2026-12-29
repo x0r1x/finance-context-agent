@@ -3,9 +3,10 @@
 import ast
 from decimal import Decimal
 
-from finance_context_agent.agent.domain import Display, Reply, Selection
+from finance_context_agent.agent.domain import Display, Reply, Request, Selection
 from finance_context_agent.agent.verify.arithmetic import base_value
 from finance_context_agent.agent.verify.claims import Draft, Report
+from finance_context_agent.agent.verify.obligations import coverage
 
 _DIRECTION = {"higher": "выше", "lower": "ниже", "equal": "равны"}
 
@@ -54,7 +55,7 @@ def _expression(expression: str, labels: dict[str, str]) -> str:
     return show(ast.parse(expression.strip(), mode="eval").body)
 
 
-def render(report: Report) -> Reply:
+def render(report: Report, *, request: Request | None = None) -> Reply:
     labels = {}
     amounts = {}
     for link in report.links:
@@ -93,6 +94,15 @@ def render(report: Report) -> Reply:
     if report.plan.stopped:
         gaps += (report.plan.stopped,)
         lines.append("Частичный ответ. Не все условия подтверждены.")
+    if request is not None and coverage(request, report) == "unresolved":
+        gaps += ("unconfirmed_request",)
+        # Addresses let the caller confirm the candidates without presenting
+        # an unbound amount, or making it the next turn's default selection.
+        lines = ["Уточните выбор источников. Соответствие вопросу не подтверждено."]
+        for link in report.links:
+            pos = link.citation.evidence.fact.source
+            lines.append(f"{pos.sheet}!{pos.cell} ({pos.period})")
+        display = None
     return Reply(
         text="\n".join(lines), gaps=gaps, display=display,
         evidence=tuple(link.citation.evidence for link in report.links),

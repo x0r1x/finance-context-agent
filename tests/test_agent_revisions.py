@@ -5,10 +5,13 @@ import json
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
-from finance_context_agent.agent.domain import Reply, Requirement
+from finance_context_agent.agent.domain import Evidence, Reply, Requirement
 from finance_context_agent.agent.loop import Trace, run_analysis
+from finance_context_agent.agent.memory.history import Journal
 from finance_context_agent.agent.memory.scenario import Conflict
 from finance_context_agent.agent.tools.book import Book, Row
+from finance_context_agent.agent.verify.claims import Claim, Draft, Plan, Source
+from finance_context_agent.agent.verify.evidence import cite
 from tests.agent_cases import A, Books, command, initial, restart, series
 from tests.fakes import ScriptedModel
 
@@ -203,3 +206,148 @@ async def test_equal_results_are_not_identical_methods(example):
     same = script(read("2047"), formula("2 * a"), formula("a * 2.000"))
     other = command((await memory.history()).restore(), "cosmetic")
     assert (await run_analysis(memory, other, book, same)).reply.gaps == ("no_progress",)
+
+
+@pytest.mark.parametrize("explicit", ["free", "unbound", "unresolved", "bound"])
+async def test_facts_do_not_establish_request_coverage(example, explicit):
+    memory, book, req, saver, books = example
+    target = Requirement(key="result", kind="source", periods=("2047",),
+                         source_sets=() if explicit == "unbound" else (("inflow",),))
+    req = req.model_copy(update={
+        "question": "Только сборы, возвраты не включай.",
+        "requirements": () if explicit == "free" else (target,),
+        "unresolved_conditions": ("method",) if explicit == "unresolved" else (),
+    })
+    ref, amount = ("s2", 5000000) if explicit == "unbound" else ("s1", 23000000)
+    model = script(read("2047"), ("plan_claims", dict(claims=[dict(SOURCE, left=ref)])),
+                   ("finish", dict(drafts=[draft(ref, amount)])))
+    trace = Trace()
+    t = await run_analysis(memory, req, book, model, trace=trace)
+    assert trace.outcome == "claims_verified"
+    expected = {"bound": "contract_met", "free": "unassessed"}.get(explicit, "unresolved")
+    assert t.request_coverage == trace.request_coverage == expected
+    if expected == "unresolved":
+        assert t.reply.gaps == ("unconfirmed_request",) and t.reply.display is None
+        assert str(amount) not in t.reply.text and "Уточните" in t.reply.text
+    else:
+        assert str(amount) in t.reply.text and not t.reply.gaps
+    replay = Trace()
+    assert await run_analysis(restart(saver, books), req, book, ScriptedModel(), trace=replay) == t
+    assert replay.request_coverage == expected
+
+
+@pytest.mark.parametrize("constraint", ["positive", "negative", "operand"])
+async def test_forbidden_or_wrong_metric_never_reaches_the_answer(example, constraint):
+    memory, book, req, saver, books = example
+    allowed = (("inflow",),) if constraint == "positive" else (("outflow",), ("inflow",))
+    target = Requirement(key="result", kind="source", periods=("2047",),
+                         source_sets=allowed)
+    req = req.model_copy(update={
+        "question": "Show only receipts for 2047. Exclude returns.",
+        "requirements": (target,),
+        "excluded_rows": () if constraint == "positive" else ("outflow",),
+    })
+    bad = RESULT if constraint == "operand" else dict(SOURCE, left="s2")
+    model = script(
+        read("2047"), CALC, ("plan_claims", dict(claims=[bad])),
+        ("plan_claims", dict(claims=[SOURCE])),
+        ("finish", dict(drafts=[draft("s1", 23000000)])),
+    )
+    saved = await run_analysis(memory, req, book, model)
+    error = json.loads(model.seen[3]["messages"][-1]["content"])["error"]
+    assert ("wrong source" if constraint == "positive" else "excluded source") in error
+    assert "23000000" in saved.reply.text and "Returns" not in saved.reply.text
+    assert saved.request_coverage == "contract_met"
+    changed = req.model_copy(update={"excluded_rows": ("inflow",)})
+    with pytest.raises(Conflict):
+        await run_analysis(restart(saver, books), changed, book, ScriptedModel())
+
+
+async def test_rebind_swapped_inputs_and_do_not_restore_disputed_value(example):
+    memory, book, req, saver, books = example
+    other = dict(key="second", left="s2")
+    fixed = [other, SOURCE]
+    model = script(
+        read("2047"),
+        ("plan_claims", dict(claims=[dict(SOURCE, left="s2"), dict(other, left="s1")])),
+        ("revise_claims", dict(revision=1, reason="wrong_reference", claims=fixed)),
+        ("finish", dict(drafts=[draft("s1", 23000000), draft("s2", 0, "second")])),
+        ("finish", dict(drafts=[draft("s2", 5000000), draft("s1", 1, "extra")])),
+        ("finish", dict(drafts=[draft("s2", 5000000, "second")])),
+        ("stop", dict(reason="ambiguous")),
+    )
+    saved = await run_analysis(memory, req, book, model)
+    assert [d.key for d in saved.verification.accepted] == ["second"]
+    assert saved.request_coverage == "partial"
+    assert "23000000" not in saved.reply.text and "5000000" in saved.reply.text
+    assert await run_analysis(restart(saver, books), req, book, ScriptedModel()) == saved
+
+
+async def test_contract_at_direct_commit_and_restore(example):
+    memory, book, req, _, _ = example
+    source = Requirement(key="result", kind="source", periods=("2047",),
+                         source_sets=(("inflow",),))
+    valid = req.model_copy(update={"requirements": (source,)})
+    state = (await memory.history()).restore().current
+    point = state.point("inflow", "2047")
+    link = cite(book, state, Evidence(version=state.number, fact=point))
+    plan = Plan(origin=memory.origin(valid, state), render_version=2, claims=[Claim(**SOURCE)],
+                sources=[Source(key="s1", position=point.source, label=link.label)])
+    supplied = dict(plan=plan, book=book, citations={"s1": link},
+                    calculations=(), drafts=(Draft(**draft("s1", 23000000)),))
+    for changes in [
+        {"periods": ("2048",)}, {"kind": "calculation"}, {"source_sets": (("outflow",),)},
+        {"key": "unrelated"},
+    ]:
+        bad = valid.model_copy(update={"requirements": (source.model_copy(update=changes),)})
+        with pytest.raises(ValueError):
+            await memory.commit_verified(bad, **supplied)
+    missing = source.model_copy(update={"key": "second"})
+    incomplete = valid.model_copy(update={"requirements": (source, missing)})
+    with pytest.raises(ValueError, match="every requested key"):
+        await memory.commit_verified(incomplete, **supplied)
+    kept = await memory.commit_verified(valid, **supplied)
+    assert kept.request_coverage == "contract_met"
+    journal = (await memory.history()).model_dump(mode="json")
+    request = journal["turns"][-1]["request"]
+    request["requirements"][0]["periods"] = ["2048"]
+    with pytest.raises(ValueError, match="periods"):
+        Journal.read(json.dumps(journal)).restore()
+    request["requirements"][0]["periods"] = ["2047"]
+    del request["excluded_rows"], request["unresolved_conditions"]
+    del request["requirements"][0]["source_sets"]
+    old = Journal.read(json.dumps(journal))
+    old.restore()
+    assert old.turns[-1].request_coverage == "unresolved"
+    assert "23000000" not in old.turns[-1].reply.text
+    assert Journal.read(old.model_dump_json()) == old
+
+
+async def test_permitted_alternative_inputs_keep_the_calculation(example):
+    memory, book, req, saver, books = example
+    target = Requirement(
+        key="result", kind="calculation", periods=("2047",),
+        source_sets=(("settled",), ("outflow", "inflow")),
+    )
+    req = req.model_copy(update={"requirements": (target,)})
+    model = script(
+        read("2047"), CALC, ("plan_claims", dict(claims=[RESULT])),
+        ("finish", dict(drafts=[draft("c1", 41000000)])),
+    )
+    saved = await run_analysis(memory, req, book, model)
+    assert saved.request_coverage == "contract_met"
+    assert "41000000" in saved.reply.text and not saved.reply.gaps
+    assert saved == await run_analysis(restart(saver, books), req, book, ScriptedModel())
+
+
+async def test_reordering_alone_is_not_a_revision(example):
+    memory, book, req, *_ = example
+    other = dict(key="second", left="s2")
+    model = script(
+        read("2047"), ("plan_claims", dict(claims=[SOURCE, other])),
+        ("revise_claims", dict(revision=1, reason="wrong_reference", claims=[other, SOURCE])),
+        ("stop", dict(reason="ambiguous")),
+    )
+    saved = await run_analysis(memory, req, book, model)
+    assert "repeated plan" in model.seen[-1]["messages"][-1]["content"]
+    assert saved.verification is None and not saved.reply.evidence

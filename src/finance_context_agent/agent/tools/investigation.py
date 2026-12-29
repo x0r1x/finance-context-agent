@@ -24,6 +24,7 @@ from finance_context_agent.agent.verify.claims import (
     verify_claims,
 )
 from finance_context_agent.agent.verify.evidence import Citation, cite
+from finance_context_agent.agent.verify.obligations import check_plan
 
 # This identifies a user-turn expression, never an approved bank methodology.
 _LOCAL_METHOD = "local-expression/1"
@@ -105,29 +106,6 @@ class Investigation:
             "inputs": sorted(bindings.values()),
         }
 
-    def _requirements(self, claims: tuple[Claim, ...]) -> None:
-        if not self.request.requirements:
-            return
-        required = {item.key: item for item in self.request.requirements}
-        if (len(required) != len(self.request.requirements)
-                or required.keys() != {c.key for c in claims}):
-            raise ValueError("cover every requested key exactly once")
-        for c in claims:
-            item = required[c.key]
-            if c.operation == "value":
-                kind = "source" if c.left in self.sources else "calculation"
-            else:
-                kind = "difference" if c.operation == "difference" else "comparison"
-            periods = set()
-            for ref in (c.left, c.right):
-                if ref in self.sources:
-                    periods.add(self.sources[ref].position.period)
-                elif ref in self.executions:
-                    periods.update(self.sources[b.source].position.period
-                                   for b in self.executions[ref].inputs)
-            if item.kind != kind or (item.periods and periods != set(item.periods)):
-                raise ValueError("wrong type of result or periods for requested key")
-
     def bind(
         self, claims: tuple[Claim, ...], *, revision: int | None = None,
         reason: RevisionReason | None = None,
@@ -151,7 +129,10 @@ class Investigation:
                         or new.require_full_scope != c.require_full_scope
                         or new.cross_period != c.cross_period):
                     raise ValueError("retain every obligation and its operation and scope")
-            if claims == old.claims or any(r.claims == claims for r in old.revisions):
+            if any(
+                {c.key: c for c in rev.claims} == revised
+                for rev in (*old.revisions, old)
+            ):
                 raise ValueError("repeated plan")
         elif revision is not None:
             raise ValueError("call plan_claims first")
@@ -160,7 +141,6 @@ class Investigation:
             raise ValueError("unknown reference for this turn")
         if any((c.operation == "value") != (c.right is None) for c in claims):
             raise ValueError("a comparison or difference needs two references, a value one")
-        self._requirements(claims)
         previous = ()
         if old and reason:
             previous = (*old.revisions, Revision(
@@ -168,11 +148,13 @@ class Investigation:
             ))
         runs = tuple(e for k, e in self.executions.items() if k in refs)
         refs.update(b.source for e in runs for b in e.inputs)
-        self.plan = Plan(
+        proposal = Plan(
             origin=self.turn.origin(self.request, self.version), claims=claims,
             sources=tuple(s for k, s in self.sources.items() if k in refs), executions=runs,
             revisions=previous, render_version=2,
         )
+        check_plan(self.request, proposal)
+        self.plan = proposal
         self.disputed = False
         self._accepted.clear()
         self.submission = ()
@@ -184,6 +166,12 @@ class Investigation:
             raise ValueError("unresolved change of plan; revise_claims or stop")
         allowed = {c.key for c in self.plan.claims}
         if any(d.key not in allowed for d in drafts):
+            # Do not admit anything from an invalid batch. An explicit
+            # contradiction still withdraws the previous value for that key.
+            for draft in drafts:
+                if draft != self._accepted.get(draft.key):
+                    self._accepted.pop(draft.key, None)
+            self.submission = self.accepted
             raise ValueError("unrequested statement")
         # A correction may contain only the disputed part. Recheck the resulting
         # whole answer now so a complete repair never needs another model call.

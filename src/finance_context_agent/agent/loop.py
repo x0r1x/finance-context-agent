@@ -59,6 +59,7 @@ class Trace:
     model_ms: int = 0
     events: list[ToolEvent] = field(default_factory=list)
     outcome: str = ""
+    request_coverage: str = "unassessed"
 
 
 def _digest(data: Any) -> str:
@@ -87,10 +88,10 @@ class _Progress:
                     error = error.rsplit("(", 1)[-1]
                 signals.add("invalid:" + error)
             elif "problems" in result:
-                signals.add(_digest(("review", [
+                signals.add(_digest(("review", sorted(
                     (d["key"], bool(d["binding"]), bool(d["value"]), bool(d["coverage"]))
                     for d in result["problems"]
-                ])))
+                ))))
                 signals.update(f"checked:{key}" for key in result["checked"])
             elif "rows" in result:
                 # An empty result for a different query is an alternative checked.
@@ -148,7 +149,10 @@ async def _step(
         elif "planned" in result and run.plan:
             result["_progress"] = {
                 "planned": True,
-                "bindings": [(c.left, c.operation, c.right) for c in run.plan.claims],
+                "bindings": sorted(
+                    (c.key, c.left, c.operation, c.right, c.cross_period, c.require_full_scope)
+                    for c in run.plan.claims
+                ),
             }
     return result, outcome
 
@@ -218,6 +222,7 @@ async def run_analysis(
                 raise Conflict("not an analytical receipt")
             if trace is not None:
                 trace.outcome = "replayed"
+                trace.request_coverage = previous.request_coverage
             return previous
         state = journal.restore()
         state.check_parent(request)
@@ -230,6 +235,11 @@ async def run_analysis(
             messages[0]["content"] += "\nОбязательные результаты запроса " + encode(
                 [r.model_dump(mode="json") for r in request.requirements]
             )
+        if request.excluded_rows or request.unresolved_conditions:
+            messages[0]["content"] += "\nОграничения запроса " + encode({
+                "excluded_rows": request.excluded_rows,
+                "unresolved_conditions": request.unresolved_conditions,
+            })
         reason = await _investigate(run, model, messages, trace)
         if run.plan is not None and run.accepted and not run.disputed:
             if reason != "claims_verified":
@@ -244,4 +254,5 @@ async def run_analysis(
             saved = await turn.commit(request, Reply(text=_FALLBACK[reason], gaps=(reason,)))
         if trace is not None:
             trace.outcome = reason
+            trace.request_coverage = saved.request_coverage
         return saved

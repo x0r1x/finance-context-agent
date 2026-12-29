@@ -358,5 +358,5 @@ class AnalysisTurn:
         )
         return await self._finish(Turn(
             request=request, job_id=self._memory.scope.job_id,
-            verification=report, reply=render(report),
+            verification=report, reply=render(report, request=request),
         ))

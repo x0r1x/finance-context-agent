@@ -109,6 +109,9 @@ class Requirement(Record):
     key: Name
     kind: Literal["source", "calculation", "difference", "comparison"]
     periods: tuple[Name, ...] = ()
+    # Each alternative is a complete set of input row identities, bound by
+    # the caller for this version. The claim key itself has no financial meaning.
+    source_sets: tuple[tuple[Name, ...], ...] = ()
 
 
 class Request(Record):
@@ -118,6 +121,8 @@ class Request(Record):
     parent: int | None
     action: Action | None = None
     requirements: tuple[Requirement, ...] = ()
+    excluded_rows: tuple[Name, ...] = ()
+    unresolved_conditions: tuple[Name, ...] = ()
 
 
 class Predicate(Record):
