@@ -189,3 +189,71 @@ async def test_live_redis_keeps_the_book_and_the_lock(redis_url: str) -> None:
         await lock.release("thread-redis", again)
     finally:
         await client.aclose()
+
+
+async def test_live_redis_pins_both_engines_across_restarts(redis_url: str) -> None:
+    from langgraph.checkpoint.redis.aio import AsyncRedisSaver
+
+    from tests.test_chat_engines import _app, _send
+
+    ttl = Settings(_env_file=None).saver_ttl()
+    async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
+        await saver.asetup()
+        app, model = _app("legacy", saver)
+        assert (await _send(app, thread="original", job_id="job-1")).status_code == 200
+        assert model.seen
+    async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
+        await saver.asetup()
+        app, model = _app("v2", saver)
+        assert (await _send(app, thread="original")).status_code == 200 and model.seen
+        result = await _send(app, thread="new", job_id="job-1")
+        assert result.json()["gaps"] == ["v2:analysis_unavailable"]
+    async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
+        await saver.asetup()
+        app, model = _app("legacy", saver)
+        assert (await _send(app, thread="new")).json()["gaps"] == result.json()["gaps"]
+        assert (await _send(app, thread="new", job_id="different")).status_code == 409
+        assert not model.seen
+
+
+async def test_live_redis_recovers_a_pinned_read_and_committed_delta(redis_url: str) -> None:
+    from langgraph.checkpoint.redis.aio import AsyncRedisSaver
+
+    from finance_context_agent.agent.domain import Amend, Open, Reply
+    from tests.agent_cases import A, Books, change, command, memory, series
+    from tests.test_chat_engines import _app, _send
+
+    ttl = Settings(_env_file=None).saver_ttl()
+    books = Books(series([-5, 2, -1]))
+    async with aioredis.from_url(redis_url, decode_responses=True) as redis:
+        async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
+            await saver.asetup()
+            app, _ = _app("v2", saver)
+            app.state.lock = RedisThreadLock(redis)
+            assert (await _send(app, job_id="book")).status_code == 200
+            session = memory(app, books)
+            state = (await session.history()).restore()
+            root = command(state, "root", Open(publication=A, branch="base"))
+            await session.preview(root)
+
+        async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
+            await saver.asetup()
+            app, _ = _app("legacy", saver)
+            app.state.lock = RedisThreadLock(redis)
+            session = memory(app, books)
+            await session.commit(root, Reply(text="База"), proposed=series([-5, 2, -1]))
+            state = (await session.history()).restore()
+            action = Amend(changes=(change(state.current.facts[1], -5),))
+            edit = command(state, "edit", action)
+            turn = await session.commit(edit, Reply(text="Изменено"), proposed=series([-5, -3, -1]))
+
+        async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
+            await saver.asetup()
+            app, _ = _app("legacy", saver)
+            app.state.lock = RedisThreadLock(redis)
+            session = memory(app, books)
+            assert await session.commit(edit, Reply(text="retry")) == turn
+            restored = (await session.history()).restore()
+            assert restored.revision == state.revision + 1
+            assert restored.current.point("EBITDA", "2028").value == -3
+            assert books.reads == [A]

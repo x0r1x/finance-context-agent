@@ -497,6 +497,8 @@ _OFFER = re.compile(r"\s*чем могу помочь[.!?…]*", re.IGNORECASE)
 
 
 class AgentState(TypedDict, total=False):
+    # У диалогов до введения выбора движка этого поля нет.
+    session_binding: dict[str, str]
     question: str
     job_id: str
     book_name: str

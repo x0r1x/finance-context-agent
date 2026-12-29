@@ -1,0 +1,211 @@
+"""Internal, read-only analytical turn. The caller supplies an authorized fixed catalogue."""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from pydantic import ValidationError
+
+from finance_context_agent.agent.adapters.analyst import (
+    Message,
+    Model,
+    assistant,
+    conversation,
+    encode,
+)
+from finance_context_agent.agent.domain import Reply, Request
+from finance_context_agent.agent.memory.checkpoint import ScenarioMemory
+from finance_context_agent.agent.memory.history import Turn
+from finance_context_agent.agent.memory.scenario import Conflict
+from finance_context_agent.agent.tools.book import Book
+from finance_context_agent.agent.tools.investigation import Investigation
+from finance_context_agent.agent.tools.operations import Finish, Stop, execute, parse, schemas
+
+_FALLBACK = {
+    "ambiguous": "Уточните, какой из вариантов в книге использовать.",
+    "insufficient_data": "Для подтверждения ответа недостаточно данных.",
+    "unsupported": "Для такого вывода нужны дополнительные инструменты или условия.",
+    "no_progress": "Не удалось подтвердить вывод. Повторная проверка не дала новых сведений.",
+}
+
+
+@dataclass(frozen=True)
+class ToolEvent:
+    """Optional local telemetry, without account data, raw values or model prose."""
+
+    name: str
+    version: int
+    arguments_digest: str
+    result_digest: str
+    took_ms: int
+
+
+@dataclass
+class Trace:
+    model_calls: int = 0
+    model_ms: int = 0
+    events: list[ToolEvent] = field(default_factory=list)
+    outcome: str = ""
+
+
+def _digest(data: Any) -> str:
+    return hashlib.sha256(encode(data).encode()).hexdigest()
+
+
+def _elapsed(start: float) -> int:
+    return round((time.monotonic() - start) * 1000)
+
+
+class _Progress:
+    """Changing a call ID, order of arguments or unsupported text is not progress."""
+
+    def __init__(self) -> None:
+        self.found: set[str] = set()
+        self.since_change: set[str] = set()
+
+    def stalled(self, results: list[Message]) -> bool:
+        # Use stable fact and calculation handles. Discard arbitrary draft values
+        # and changing error strings so noise cannot keep a failed search alive.
+        signals: set[str] = set()
+        for result in results:
+            if "error" in result:
+                signals.add("invalid")
+            elif "problems" in result:
+                signals.add("review")
+                signals.update(f"checked:{key}" for key in result["checked"])
+            elif "rows" in result:
+                # An empty result for a different query is an alternative checked.
+                signals.add(_digest(("search", result["terms"], result["sheet"])))
+                signals.update(f"row:{row['row_key']}" for row in result["rows"])
+            elif "observations" in result:
+                signals.add("read")
+                signals.update(item["id"] for item in result["observations"])
+            elif "id" in result:
+                # Renaming input variables or changing whitespace creates a new
+                # receipt, but is not a new result on the same observations.
+                signals.add(_digest((result["inputs"], result["value"], result["unit"])))
+            elif "planned" in result:
+                signals.add("planned")
+            else:
+                signals.add("overview")
+        signature = _digest(sorted(signals))
+        if signals - self.found:
+            self.found.update(signals)
+            self.since_change.clear()
+        elif signature in self.since_change:
+            return True
+        self.since_change.add(signature)
+        return False
+
+
+async def _step(
+    run: Investigation, call: Message, single: bool, trace: Trace | None,
+) -> tuple[Message, str | None]:
+    start = time.monotonic()
+    name = call["name"]
+    outcome = None
+    arguments = call.get("arguments")
+    try:
+        if call.get("error"):
+            raise ValueError("invalid tool arguments")
+        tool = parse(name, arguments)
+        if not single and name in {"plan_claims", "finish", "stop"}:
+            raise ValueError("call plan_claims, finish or stop in a separate message")
+        arguments = tool.model_dump(mode="json")
+        result = await execute(run, tool)
+        if isinstance(tool, Finish) and not result["problems"]:
+            outcome = "verified"
+        if isinstance(tool, Stop):
+            outcome = tool.reason
+    except ValidationError:
+        result = {"error": "invalid or duplicate references"}
+    except ValueError as exc:
+        result = {"error": str(exc)}
+    if trace is not None:
+        trace.events.append(ToolEvent(
+            name, run.version.number, _digest(arguments), _digest(result), _elapsed(start),
+        ))
+    return result, outcome
+
+
+async def _investigate(
+    run: Investigation, model: Model, messages: list[Message], trace: Trace | None,
+) -> str:
+    tools = schemas()
+    progress = _Progress()
+    while True:
+        # Check the lease and current permission again before exposing more data.
+        await run.turn.history()
+        start = time.monotonic()
+        if trace is not None:
+            trace.model_calls += 1
+        try:
+            reply = await model.complete(messages=list(messages), tools=tools)
+        finally:
+            if trace is not None:
+                trace.model_ms += _elapsed(start)
+        calls = reply.get("tool_calls") or []
+        if not calls or len({c["id"] for c in calls}) != len(calls):
+            if progress.stalled([{"error": "invalid message"}]):
+                return "no_progress"
+            messages.append({
+                "role": "user",
+                "content": "Используй инструменты с уникальными id. Для отказа вызови stop.",
+            })
+            continue
+        messages.append(assistant(calls))
+        results = []
+        for call in calls:
+            result, outcome = await _step(run, call, len(calls) == 1, trace)
+            if outcome is not None:
+                return outcome
+            results.append(result)
+            messages.append({
+                "role": "tool", "tool_call_id": call["id"], "content": encode(result),
+            })
+        if progress.stalled(results):
+            return "no_progress"
+
+
+async def run_analysis(
+    memory: ScenarioMemory, request: Request, book: Book, model: Model, *,
+    trace: Trace | None = None,
+) -> Turn:
+    """Run outside any existing chat lease, after opening a pinned publication.
+
+    Transport errors and cancellation propagate. Retrying the same request retrieves
+    the committed turn before asking the model or re-reading any observations.
+    """
+    if request.action is not None:
+        raise Conflict("analysis requires a read-only request")
+    async with memory.analysis_turn() as turn:
+        journal = await turn.history()
+        if previous := journal.find(request):
+            if previous.status != "committed":
+                raise Conflict("cancelled request")
+            if trace is not None:
+                trace.outcome = "replayed"
+            return previous
+        state = journal.restore()
+        state.check_parent(request)
+        selected = state.version(state.viewed)
+        if book.publication is None or book.publication != selected.publication:
+            raise Conflict("wrong or unbound publication")
+        run = Investigation(turn, request, book, selected)
+        messages = conversation(journal, selected, request.question)
+        reason = await _investigate(run, model, messages, trace)
+        if run.plan is not None and run.accepted:
+            # Verify once more at the write boundary. The committed text and citations
+            # come from checked fields, never from the model's message.
+            saved = await turn.commit_verified(
+                request, plan=run.plan, book=book, citations=run.citations,
+                calculations=tuple(run.calculations.values()), drafts=run.submission,
+            )
+        else:
+            saved = await turn.commit(request, Reply(text=_FALLBACK[reason], gaps=(reason,)))
+        if trace is not None:
+            trace.outcome = reason
+        return saved

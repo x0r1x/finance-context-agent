@@ -16,6 +16,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "grimp>=3.20",
     "pytest>=8.3",
     "pytest-asyncio>=0.25",
     "ruff>=0.8",

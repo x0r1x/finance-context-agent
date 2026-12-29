@@ -12,6 +12,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 
+from finance_context_agent.agent.engine import build_graph as build_agent_graph
 from finance_context_agent.analyst.loop import make_answer
 from finance_context_agent.api import router
 from finance_context_agent.api.auth import ApiError, api_error_handler
@@ -123,6 +124,7 @@ async def lifespan(app: FastAPI):
     ) as checkpointer:
         await checkpointer.asetup()
         registry = RedisBookRegistry(redis)
+        app.state.v2_graph = build_agent_graph(checkpointer)
         app.state.graph = build_graph(
             parser,
             model,
@@ -167,6 +169,7 @@ def create_app(
     app.state.settings = settings or Settings()
     if graph is not None:
         app.state.graph = graph
+        app.state.v2_graph = build_agent_graph(graph.checkpointer)
         app.state.lock = lock
         app.state.registry = registry
         app.state.parser = parser

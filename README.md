@@ -111,6 +111,7 @@ client credentials are not forwarded and redirects are not followed.
 | `REDIS_URL` | `redis://localhost:6379/0` | Dialog checkpoints. An unset value in Compose is `redis://:devpassword@agent-redis:6379/0`; the shell variable `REDIS_PASSWORD` changes that password |
 | `HOST` | `0.0.0.0` | Bind address of the process. Compose always sets `0.0.0.0` |
 | `PORT` | `8090` | Bind port of the process |
+| `AGENT_ENGINE` | `legacy` | Server choice for new dialogs, either `legacy` or `v2`. The experimental `v2` currently handles uploads and their status only. |
 | `CHECKPOINT_TTL_MINUTES` | `1440` | Idle lifetime of a checkpoint, at least 1 minute |
 | `CHECKPOINT_REFRESH_ON_READ` | `true` | Reading a thread resets that lifetime |
 | `LOCK_TTL_SEC` | `900` | How long a dead run holds a thread, at least 1 second |
@@ -362,7 +363,18 @@ A greeting is one CLM choice of `books` or `other`, then one Gemma chat. A named
 
 One `thread_id` is one dialog. Threads do not share citations or the chosen book. Every agent replica reads the same Redis, so another process can continue a dialog. A checkpoint lives for 24 hours of idle time (`CHECKPOINT_TTL_MINUTES`) and the timer resets when the thread is read (`CHECKPOINT_REFRESH_ON_READ`). Memory does not cross threads.
 
+The server pins the engine and schema to the checkpoint under the dialog lock, scoped by client, user and thread. An older checkpoint without a binding stays on `legacy`. Changing `AGENT_ENGINE` affects dialogs without a stored checkpoint, including after expiry. The request body cannot override this choice. `ANALYST_DIRECT` only affects routing within `legacy`.
+
+Keep `AGENT_ENGINE=legacy` for financial questions. In `v2` a question returns `satisfactory=false` and the gap `v2:analysis_unavailable`. A failure never retries the question with a different engine. To stop assigning new dialogs to v2, set the default back to `legacy` on all replicas. Keep a version that understands both engines running for existing sessions. Conflicting checkpoints or an unsupported binding return HTTP 409 `incompatible_session`.
+
 One run at a time holds a thread. A second request receives 409 `thread_busy` and does not cancel the first. A run that dies releases the thread within 15 minutes (`LOCK_TTL_SEC`).
+
+The new engine lives in `finance_context_agent.agent`. Keep the `v2` setting and existing
+checkpoint keys. Its journal records completed turns starting with this release. The internal
+scenario API is exercised with a controlled publication reader. The public chat still handles
+only intake and status on this engine. See [scenario memory](docs/agent-memory.md),
+[internal workbook tools](docs/agent-tools.md), [claim verification](docs/agent-verification.md)
+and the [internal analytical loop](docs/agent-loop.md).
 
 ## Checks
 
