@@ -79,6 +79,43 @@ async def test_queue_does_not_promote_last_member_or_undo_a_later_choice(single)
     assert (await _send(app, "")).status_code == 400
 
 
+@pytest.mark.parametrize("prior", ["empty", "selected", "scenario"])
+@pytest.mark.parametrize("poll_first", [False, True])
+async def test_later_explicit_selection_survives_pending_upload(prior, poll_first):
+    saver = InMemorySaver()
+    app, _ = _app("v2", saver, op_wait_sec=0.02, intake_poll_sec=0.01)
+    if prior == "scenario":
+        await initial(saver, Books(series([17])))
+    elif prior == "selected":
+        assert (await _send(app, job_id=A.job_id)).status_code == 200
+    parser = app.state.parser
+    parser.upload_ids["Поток.xlsx"] = "cash-flow"
+    parser.upload_status = "running"
+    parser.status_script = ["running"]
+    assert (await _send(app, [_part("Поток.xlsx")])).status_code == 200
+
+    app, _ = _app("legacy", saver)
+    if poll_first:
+        app.state.parser.status_script = ["running"]
+    response = await _send(app, "Which book is active?", job_id=A.job_id)
+    assert response.status_code == 200
+    assert (await _saved(app))[0] == A.job_id
+    if poll_first:
+        app, _ = _app("legacy", saver)
+        response = await _send(app, "")
+        assert response.status_code == 200
+    assert "готова" in response.text
+    fresh, _ = _app("legacy", saver)
+    active, journal = await _saved(fresh)
+    assert active == A.job_id
+    assert journal.turns[-1].job_id == "cash-flow"
+    if prior == "scenario":
+        assert "новый чат" in response.text
+        assert journal.restore().current.publication == A
+    assert (await _send(fresh, "Покажи сводку", job_id=A.job_id)).status_code == 200
+    assert (await _send(fresh, job_id="cash-flow")).status_code == 409
+
+
 @pytest.mark.parametrize("stream", [False, True])
 async def test_lease_lost_after_http_commit_blocks_reply(monkeypatch, stream):
     saver = InMemorySaver()

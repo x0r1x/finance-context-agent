@@ -58,8 +58,15 @@ async def answer_status(graph: Any, config: dict[str, Any], payload: SessionStat
     # The graph computes a single service reply. Intermediate input checkpoints
     # and pending node writes must never reach the shared journal.
     snapshot = await graph.aget_state(config)
+    state = {**snapshot.values, **payload}
+    selected = payload.get("job_id")
+    op = state.get("pending_op")
+    if selected and op and op.get("kind") == "book_build" and op["job_id"] != selected:
+        # A later explicit choice supersedes the upload, even if its status
+        # is still running. Keep the pending job for polling and its receipt.
+        state["pending_op"] = {**op, "activate": False}
     local = {**config, "configurable": {**config["configurable"], CONFIG_KEY_CHECKPOINTER: None}}
-    result = await graph.ainvoke({**snapshot.values, **payload}, local)
+    result = await graph.ainvoke(state, local)
     if not result or result.get("journal") == snapshot.values.get("journal"):
         raise Conflict("missing intake receipt")
     await graph.aupdate_state(config, result, as_node="check")
@@ -112,13 +119,13 @@ def _answer(state: SessionState) -> SessionState:
             activate = op.get("activate")
             if activate is None:
                 activate = not state.get("job_id") and sole_build(op, view) == "ready"
-            if activate and view.get("status") in BOOK_READY:
+            if view.get("status") in BOOK_READY:
                 binding = ready_book(state, op["job_id"], op.get("book_name", ""))
-                if binding:
-                    update.update(binding)
-                else:
+                if not binding:
                     lines.append(NEW_CHAT)
                     gaps.append(SWITCH_BLOCKED)
+                elif activate:
+                    update.update(binding)
         if status.warnings:
             update["warnings"] = [*state["warnings"], *status.warnings]
         if view.get("status") not in BOOK_READY:
