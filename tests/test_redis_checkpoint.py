@@ -205,12 +205,14 @@ async def test_live_redis_pins_both_engines_across_restarts(redis_url: str) -> N
     async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
         await saver.asetup()
         app, model = _app("v2", saver)
+        app.state.lock = RedisThreadLock(saver._redis)
         assert (await _send(app, thread="original")).status_code == 200 and model.seen
         result = await _send(app, thread="new", job_id="job-1")
         assert result.json()["gaps"] == ["v2:analysis_unavailable"]
     async with AsyncRedisSaver.from_conn_string(redis_url, ttl=ttl) as saver:
         await saver.asetup()
         app, model = _app("legacy", saver)
+        app.state.lock = RedisThreadLock(saver._redis)
         assert (await _send(app, thread="new")).json()["gaps"] == result.json()["gaps"]
         assert (await _send(app, thread="new", job_id="different")).status_code == 409
         assert not model.seen

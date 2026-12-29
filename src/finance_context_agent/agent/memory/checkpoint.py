@@ -92,14 +92,17 @@ class ScenarioMemory:
             if any(c.origin and c.origin.dialog_id != self._key for c in turn.reply.calculations):
                 raise PermissionError("wrong calculation owner")
 
-    async def _authorize(self, ref: Publication) -> None:
+    async def _check_access(self, ref: Publication) -> None:
         def expired() -> bool:
             return ref.expires_at is not None and self._clock() >= ref.expires_at
 
         if ref.job_id != self.scope.job_id or expired():
             raise PermissionError("publication unavailable")
-        if not await self._reader.allowed(self.scope, ref) or expired():
+        if await self._reader.allowed(self.scope, ref) is not True or expired():
             raise PermissionError("publication unavailable")
+
+    async def _authorize(self, ref: Publication) -> None:
+        await self._check_access(ref)
         turn = self._active_turn
         if turn is None:
             raise Conflict("inactive turn")
@@ -153,7 +156,11 @@ class ScenarioMemory:
             # Even a replay without a write must not escape on a lost lease.
             if not released:
                 raise Conflict("lost lease")
-            turn._check_expiry()
+            # Release can itself block. Check the exact publications this turn
+            # touched, even if another turn has since acquired the same thread.
+            for ref in turn._sources:
+                await self._check_access(ref)
+            turn._check_deadline()
 
     @asynccontextmanager
     async def _locked(self) -> AsyncIterator[Journal]:
@@ -317,14 +324,14 @@ class AnalysisTurn:
     def _check(self) -> None:
         if self._memory._active_turn is not self or self._owner is not asyncio.current_task():
             raise Conflict("inactive analysis turn")
+        self._check_deadline()
+
+    def _check_deadline(self) -> None:
         if self._owner is not None and self._owner.cancelling():
             raise asyncio.CancelledError
         # A synchronous calculation may have run past the deadline without yielding.
         if asyncio.get_running_loop().time() >= self._deadline:
             raise TimeoutError("analysis turn expired")
-        self._check_expiry()
-
-    def _check_expiry(self) -> None:
         now = self._memory._clock()
         if any(ref.expires_at is not None and now >= ref.expires_at for ref in self._sources):
             raise PermissionError("publication unavailable")

@@ -154,16 +154,18 @@ async def test_model_suppressing_cancellation_cannot_write_a_reply():
 @pytest.mark.parametrize("verified", [True, False])
 async def test_revoked_history_blocks_tools_and_final_write(verified):
     books, session, request, _, data = await sample(InMemorySaver())
-    async with session.analysis_turn() as turn:
-        original = await turn.history()
-        books.denied.add(A)
-        with pytest.raises(PermissionError):
-            await turn.history()
-        with pytest.raises(PermissionError):
-            if verified:
-                await turn.commit_verified(request, **data)
-            else:
-                await turn.commit(request, Reply(text="Нет данных"))
+    # The caller cannot return earlier data by suppressing an inner refusal.
+    with pytest.raises(PermissionError, match="publication unavailable"):
+        async with session.analysis_turn() as turn:
+            original = await turn.history()
+            books.denied.add(A)
+            with pytest.raises(PermissionError):
+                await turn.history()
+            with pytest.raises(PermissionError):
+                if verified:
+                    await turn.commit_verified(request, **data)
+                else:
+                    await turn.commit(request, Reply(text="Нет данных"))
     books.denied.clear()
     assert await session.history() == original
 

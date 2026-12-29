@@ -9,7 +9,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Annotated, Any
 
 import httpx
@@ -20,6 +20,7 @@ from langgraph.errors import GraphInterrupt, GraphRecursionError
 from redis.exceptions import RedisError
 from starlette.types import Receive, Scope, Send
 
+from finance_context_agent.agent import engine
 from finance_context_agent.agent.memory.history import Journal, record_reply
 from finance_context_agent.agent.memory.scenario import Conflict
 from finance_context_agent.api.auth import LOCAL, Identity, require_identity
@@ -209,6 +210,13 @@ class _TurnStreamResponse(StreamingResponse):
             await _stop_stream_turn(self.turn_task)
 
 
+@dataclass
+class _Lease:
+    lock: Any
+    token: str = field(repr=False)
+    fenced: bool = False
+
+
 async def _run(
     request: Request,
     *,
@@ -235,28 +243,33 @@ async def _run(
     cleanup = asyncio.timeout_at(lease_deadline)
     # Задача стрима копирует контекст при создании, поэтому срок виден и в ней.
     TURN_DEADLINE.set(loop.time() + turn_budget(settings))
-    token: str | None = None
+    lease: _Lease | None = None
     handed = False
+    completed = False
     try:
         try:
             async with budget:
                 token = await lock.acquire(thread_key)
                 if token is None:
                     return error(409, "thread_busy")
+                lease = _Lease(lock, token)
                 if loop.time() >= deadline:
                     return _turn_timeout()
                 if not stream:
-                    return await _run_locked(
+                    response = await _run_locked(
                         request, identity=identity, chat_id=chat_id, thread_key=thread_key,
+                        lease=lease,
                         job_id=job_id, text=text, derived=derived, follow_up=follow_up,
                         stream=stream, history=history, attachments=attachments,
                     )
+                    completed = True
+                    return response
                 queue: asyncio.Queue = asyncio.Queue()
                 base = _chunk_base(message_completion("", thread_id=chat_id))
                 task = asyncio.create_task(
                     _produce(
                         queue, request, deadline=deadline, lease_deadline=lease_deadline,
-                        lock=lock, token=token, identity=identity, chat_id=chat_id,
+                        lease=lease, identity=identity, chat_id=chat_id,
                         thread_key=thread_key,
                         job_id=job_id, text=text, derived=derived, follow_up=follow_up,
                         stream=stream, history=history, attachments=attachments,
@@ -279,9 +292,13 @@ async def _run(
             return _TurnStreamResponse(_relay(first, queue, task, base), task)
         finally:
             # Если SET успел на сервере, но клиент не получил токен, ключ снимется по TTL.
-            if token is not None and not handed:
+            if lease is not None and not handed:
                 async with cleanup:
-                    await lock.release(thread_key, token)
+                    released = await lease.lock.release(thread_key, lease.token)
+                    if lease.fenced and completed and not released:
+                        raise Conflict("lost lease")
+    except Conflict:
+        return error(409, "thread_busy")
     except TimeoutError:
         if not (budget.expired() or cleanup.expired()):
             raise
@@ -293,14 +310,17 @@ async def _run(
 
 async def _produce(
     queue: asyncio.Queue, request: Request, *, deadline: float, lease_deadline: float,
-    lock: Any, token: str, thread_key: str, **kwargs: Any,
+    lease: _Lease, thread_key: str, **kwargs: Any,
 ) -> Any:
     progress = bind_progress(queue)
+    released = False
     try:
         budget = asyncio.timeout_at(deadline)
         try:
             async with budget:
-                result = await _run_locked(request, thread_key=thread_key, **kwargs)
+                result = await _run_locked(request, thread_key=thread_key, lease=lease, **kwargs)
+        except Conflict:
+            result = _StreamError("thread_busy", 409)
         except TimeoutError as exc:
             if budget.expired():
                 logger.warning("chat turn deadline exceeded")
@@ -319,16 +339,18 @@ async def _produce(
                 raise  # клиент ушёл или процесс останавливается: читать ответ некому
             logger.warning("stream producer failed reason=cancelled_inside")
             result = _StreamError("internal_error", 500)
-        return _as_producer_result(result)
     finally:
         try:
             async with asyncio.timeout_at(lease_deadline):
-                await lock.release(thread_key, token)
+                released = await lease.lock.release(thread_key, lease.token)
         except (TimeoutError, RedisError) as exc:
             logger.warning("stream lock release failed error=%s", type(exc).__name__)
         finally:
             unbind_progress(progress)
             queue.put_nowait(end_marker())
+    if lease.fenced and not released and isinstance(result, dict):
+        return _StreamError("thread_busy", 409)
+    return _as_producer_result(result)
 
 
 def _as_producer_result(result: Any) -> Any:
@@ -464,6 +486,7 @@ async def _run_locked(
     identity: Identity,
     chat_id: str,
     thread_key: str,
+    lease: _Lease,
     job_id: str | None,
     text: str,
     derived: bool,
@@ -484,11 +507,22 @@ async def _run_locked(
     )
     if session is None:
         return error(409, "incompatible_session")
+    if session.engine == "v2":
+        lease.fenced = True
+        session = replace(session, config=engine.intake_config(
+            session.graph, session.config, session.snapshot, lease.lock, thread_key, lease.token,
+        ))
     graph, config, snapshot = session.graph, session.config, session.snapshot
     if session.engine == "v2" and "journal" in snapshot.values:
         try:
             journal = Journal.read(snapshot.values["journal"])
-            journal.restore()
+            state = journal.restore()
+            if state.active is not None and (
+                state.current.publication.job_id != snapshot.values.get("job_id")
+            ):
+                return error(409, "incompatible_session")
+            if state.active is not None and job_id and job_id != snapshot.values.get("job_id"):
+                return error(409, "job_mismatch")
         except (Conflict, ValueError):
             return error(409, "incompatible_session")
         if journal.pending:
@@ -503,18 +537,28 @@ async def _run_locked(
     if attachments:
         async def remember_builds(builds: dict[str, Any]) -> None:
             nonlocal existing_op
-            existing_op = merge_pending(builds, existing_op)
+            if session.engine == "v2":
+                existing_op = engine.upload_queue(builds, existing_op, single=len(attachments) == 1)
+            else:
+                existing_op = merge_pending(builds, existing_op)
             await graph.aupdate_state(config, {"pending_op": existing_op}, as_node="check")
 
         taken = await _take_files(
             request, identity, attachments, existing_op,
             remember=remember_builds, question=text,
         )
-        if taken.ready and taken.job_id:
+        update: dict[str, Any] = {}
+        if taken.ready and taken.job_id and session.engine == "v2":
+            update.update(engine.ready_book(snapshot.values, taken.job_id, taken.book_name))
+            existing_op = remove_book_build(existing_op, taken.job_id)
+            if not update:
+                taken.reply = f"Книга {taken.book_name} загружена. {engine.NEW_CHAT}"
+                taken.gaps.append(engine.SWITCH_BLOCKED)
+        elif taken.ready and taken.job_id:
             await _bind_book(graph, config, taken.job_id, taken.book_name)
             job_id = taken.job_id
-        if taken.reply is None and not text.strip():
-            # Вопроса нет: граф не запускаем, спрашиваем, что узнать о книге.
+        if taken.reply is None and (not text.strip() or session.engine == "v2"):
+            # В v2 файл и квитанция публикуются вместе, без финансового анализа.
             note = ""
             if taken.warnings:
                 warning = taken.warnings[0]
@@ -526,7 +570,12 @@ async def _run_locked(
             if build := saved_book_build(existing_op, settled_job):
                 log_pending("closed", build, reason="intake_finished")
                 existing_op = remove_book_build(existing_op, settled_job)
-        if taken.pending_op:
+        if session.engine == "v2":
+            if taken.pending_op or taken.ready or taken.settled_builds:
+                update["pending_op"] = engine.upload_queue(
+                    taken.pending_op, existing_op, single=len(attachments) == 1,
+                )
+        elif taken.pending_op:
             await _store_pending(graph, config, taken.pending_op, existing_op, text)
         elif taken.settled_builds:
             await graph.aupdate_state(config, {"pending_op": existing_op}, as_node="check")
@@ -547,12 +596,12 @@ async def _run_locked(
             if taken.warnings:
                 completion["warnings"] = list(taken.warnings)
             if session.engine == "v2":
-                journal = record_reply(
+                update["journal"] = record_reply(
                     snapshot.values.get("journal"), question=text,
                     job_id=taken.job_id or snapshot.values.get("job_id"),
                     text=taken.reply, gaps=taken.gaps,
                 )
-                await graph.aupdate_state(config, {"journal": journal}, as_node="check")
+                await graph.aupdate_state(config, update, as_node="check")
             return _respond(completion, stream)
         snapshot = await graph.aget_state(config)
     if session.engine == "v2":
@@ -600,15 +649,18 @@ async def _run_locked(
                 payload["pending_view"] = await _pending_view(request, identity, op)
             logger.info("turn input kind=%s", input_kind(payload))
             try:
-                if stream and progress_queue() is not None:
+                if session.engine == "v2":
+                    await engine.answer_status(graph, config, payload)
+                elif stream and progress_queue() is not None:
                     async for _chunk in graph.astream(
                         payload, config, stream_mode="custom", durability="sync"
                     ):
                         pass
                 else:
                     await graph.ainvoke(payload, config, durability="sync")
-            except GraphInterrupt:
-                pass
+            except GraphInterrupt as exc:
+                if session.engine == "v2":
+                    raise Conflict("incomplete intake") from exc
             snapshot = await graph.aget_state(config)
     except JobMismatchError:
         return error(409, "job_mismatch")
@@ -845,7 +897,7 @@ async def _take_files(
     if final in _BOOK_FAILED:
         return _Taken(
             reply=f"Парсер не смог разобрать {name}.", kind="failed", gaps=[INTAKE_PARSE_FAILED],
-            settled_builds=[job_id],
+            job_id=job_id, settled_builds=[job_id],
         )
     return _Taken(
         reply=_building_text(name, stage, started_at) + ("" if final else _STATUS_UNKNOWN),

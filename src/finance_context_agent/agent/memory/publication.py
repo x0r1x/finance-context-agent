@@ -1,4 +1,4 @@
-"""One fenced update of the v2 journal on an existing LangGraph checkpoint."""
+"""Conditional publication for scenario and HTTP writes to the same v2 journal."""
 
 from __future__ import annotations
 
@@ -31,7 +31,9 @@ _PUBLISH = """
 if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('PTTL', KEYS[1]) <= 0 then
     return 0
 end
-if redis.call('GET', KEYS[2]) ~= KEYS[3] or redis.call('EXISTS', KEYS[3]) == 0 then
+if ARGV[4] == '' then
+    if redis.call('EXISTS', KEYS[2]) ~= 0 then return 0 end
+elseif redis.call('GET', KEYS[2]) ~= KEYS[3] or redis.call('EXISTS', KEYS[3]) == 0 then
     return 0
 end
 if not redis.call('JSON.SET', KEYS[4], '$', ARGV[2], 'NX') then
@@ -48,11 +50,12 @@ return 1
 
 
 class JournalWrite(BaseCheckpointSaver):
-    """Per-call saver for a single check-node update, never shared with another turn."""
+    """One lease, one chain of sequential check-node updates. No shared graph mutation."""
 
     def __init__(
         self, saver: BaseCheckpointSaver, lock: RedisThreadLock | MemoryThreadLock,
-        key: str, token: str, parent: str, authorize: Callable[[], Awaitable[None]],
+        key: str, token: str, parent: str | None, authorize: Callable[[], Awaitable[None]],
+        *, channels: frozenset[str] = frozenset({"journal"}),
     ) -> None:
         super().__init__(serde=saver.serde)
         self.saver = saver
@@ -61,6 +64,7 @@ class JournalWrite(BaseCheckpointSaver):
         self.token = token
         self.parent = parent
         self.authorize = authorize
+        self.channels = channels
 
     def config(self, config: RunnableConfig) -> RunnableConfig:
         # LangGraph supports a per-update saver. Never replace the shared graph's
@@ -73,10 +77,13 @@ class JournalWrite(BaseCheckpointSaver):
     def get_next_version(self, current, channel):
         return self.saver.get_next_version(current, channel)
 
-    async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple:
-        saved = await self.saver.aget_tuple(config)
-        if not saved or get_checkpoint_id(saved.config) != self.parent:
+    def _check_parent(self, saved: CheckpointTuple | None) -> None:
+        if (get_checkpoint_id(saved.config) if saved else None) != self.parent:
             raise Conflict("stale checkpoint")
+
+    async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        saved = await self.saver.aget_tuple(config)
+        self._check_parent(saved)
         return saved
 
     async def aput_writes(
@@ -86,7 +93,7 @@ class JournalWrite(BaseCheckpointSaver):
         # aupdate_state normally writes to the *parent* before calling aput.
         # The complete journal travels in the child. Never attach an uncommitted
         # journal (or a cancelled operation) to the visible parent as a pending write.
-        if any(channel != "journal" for channel, _ in writes):
+        if any(channel not in self.channels for channel, _ in writes):
             raise Conflict("unexpected journal update")
 
     async def aput(
@@ -108,9 +115,10 @@ class JournalWrite(BaseCheckpointSaver):
                 if not held:
                     raise Conflict("lost lease")
                 saved = saver.get_tuple({"configurable": {"thread_id": thread}})
-                if not saved or get_checkpoint_id(saved.config) != self.parent:
-                    raise Conflict("stale checkpoint")
-                return saver.put(config, checkpoint, metadata, new_versions)
+                self._check_parent(saved)
+                result = saver.put(config, checkpoint, metadata, new_versions)
+                self.parent = checkpoint["id"]
+                return result
         if not isinstance(saver, AsyncRedisSaver) or not isinstance(lock, RedisThreadLock):
             raise Conflict("checkpoint and lease require matching storage")
 
@@ -122,7 +130,7 @@ class JournalWrite(BaseCheckpointSaver):
             "run_id": "",
             "checkpoint_ns": to_storage_safe_str(""),
             "checkpoint_id": child,
-            "parent_checkpoint_id": self.parent,
+            "parent_checkpoint_id": self.parent or "",
             "checkpoint_ts": time.time() * 1000,
             "checkpoint": saver._dump_checkpoint(checkpoint),
             "metadata": saver._dump_metadata(metadata),
@@ -135,12 +143,13 @@ class JournalWrite(BaseCheckpointSaver):
         published = await saver._redis.eval(
             _PUBLISH, 4, lock.key(self.key),
             saver._make_redis_checkpoint_latest_key(thread, ""),
-            saver._make_redis_checkpoint_key(thread, "", self.parent),
+            saver._make_redis_checkpoint_key(thread, "", self.parent or ""),
             saver._make_redis_checkpoint_key(thread, "", child),
-            self.token, document, ttl,
+            self.token, document, ttl, self.parent or "",
         )
         if not published:
             raise Conflict("lost lease or stale checkpoint")
+        self.parent = child
         return {"configurable": {
             "thread_id": thread, "checkpoint_ns": "", "checkpoint_id": child,
         }}

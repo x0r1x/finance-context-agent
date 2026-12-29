@@ -5,8 +5,9 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from finance_context_agent.agent.domain import Open, Reply
 from finance_context_agent.agent.memory.scenario import Conflict
-from tests.agent_cases import A, Books, command, initial, memory, series
+from tests.agent_cases import A, B, Books, command, initial, memory, restart, series
 from tests.test_chat_engines import KEY, _app, _send
+from tests.test_verify_claims import sample
 
 
 @pytest.mark.parametrize("when", ["before", "after"])
@@ -76,3 +77,58 @@ async def test_lost_lease_blocks_even_a_replay(monkeypatch):
     with pytest.raises(Conflict, match="lease"):
         await session.commit(original.turns[-1].request, Reply(text="Повтор"))
     assert await lock.acquire(KEY) is None
+
+
+@pytest.mark.parametrize("partial", [False, True])
+async def test_check_after_release_covers_new_and_replayed_verified_answers(monkeypatch, partial):
+    saver = InMemorySaver()
+    books, session, request, _, data = await sample(saver)
+    if partial:
+        data["drafts"] = data["drafts"][:1]
+    before = await session.history()
+    release = session._lock.release
+
+    async def revoke(thread, token):
+        books.denied.add(A)
+        return await release(thread, token)
+
+    monkeypatch.setattr(session._lock, "release", revoke)
+    for _ in range(2):
+        books.denied.clear()
+        with pytest.raises(PermissionError):
+            await session.commit_verified(request, **data)
+
+    books.denied.clear()
+    fresh = restart(saver, books)
+    history = await fresh.history()
+    saved = history.find(request)
+    assert saved.delivery == "unknown" and bool(saved.reply.gaps) == partial
+    assert history.turns == (*before.turns, saved)
+    assert await fresh.commit_verified(request, **data) == saved
+    assert await fresh.history() == history
+
+
+@pytest.mark.parametrize("ref", [A, B])
+async def test_final_history_check_includes_committed_and_pending_publications(monkeypatch, ref):
+    books = Books(series([6]))
+    books.data[B] = series([8])
+    session = await initial(InMemorySaver(), books)
+    before = await session.history()
+    request = command(before.restore(), "new", Open(publication=B, branch="Other"))
+    await session.preview(request)
+    release = session._lock.release
+
+    async def revoke(thread, token):
+        books.denied.add(ref)
+        return await release(thread, token)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session._lock, "release", revoke)
+        with pytest.raises(PermissionError):
+            await session.history()
+        books.denied.clear()
+        with pytest.raises(PermissionError):
+            await session.preview(request)
+    books.denied.clear()
+    assert await session.preview(request) == books.data[B]
+    assert books.reads == [A, B]
