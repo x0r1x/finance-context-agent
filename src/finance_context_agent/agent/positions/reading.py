@@ -84,6 +84,12 @@ class Reference(Record):
     binding_id: Id | None  # None is a physical cell only.
 
 
+def _check_support(item: Evidence, route: Route, local: str) -> None:
+    route.check_sheet(item.sheet, local)
+    if item.kind in {"label", "period"} and not (item.text or "").strip():
+        raise ValueError("empty header evidence")
+
+
 def _check_evidence(point: Position, route: Route) -> None:
     evidence = {e.id: e for e in point.evidence}
     if len(evidence) != len(point.evidence):
@@ -115,20 +121,21 @@ def _check_evidence(point: Position, route: Route) -> None:
     for binding in point.bindings:
         if not evidence.keys() >= set(binding.header_refs):
             raise ValueError("dangling header")
-        for key in binding.header_refs:
-            header = evidence[key]
-            route.check_sheet(header.sheet, point.sheet)
-            if header.kind in {"label", "period"} and not (header.text or "").strip():
-                raise ValueError("empty header evidence")
         for record in (binding, binding.measure):
             for _, field in record:
                 if isinstance(field, Decision):
                     check(field)
         for tag, kind in ((binding.row_key, "label"), (binding.period_id, "period")):
-            if tag.value is not None and not any(
-                key in binding.header_refs and evidence[key].kind == kind for key in tag.refs
-            ):
+            if tag.state != "confirmed":
+                continue
+            headers = [
+                evidence[key] for key in tag.refs
+                if key in binding.header_refs and evidence[key].kind == kind
+            ]
+            if not headers:
                 raise ValueError("missing header evidence")
+            for header in headers:
+                _check_support(header, route, point.sheet)
 
 
 def matches(query: RowQuery, row: Decision[str], period: Decision[str]) -> bool | None:
@@ -160,6 +167,28 @@ def _check_matches(point: Position, query: Query, complete: bool) -> None:
             raise ValueError("outside row selection")
     if matched != set(point.matched):
         raise ValueError("wrong matching bindings")
+
+
+def _check_fact(point: Position, binding: Binding, route: Route) -> None:
+    """A physical reference remains available when the chosen interpretation is contradicted."""
+    evidence = {e.id: e for e in point.evidence}
+    refs = set(point.primary.refs)
+    for _, field in binding:
+        if isinstance(field, Decision) and field.state == "confirmed":
+            refs.update(field.refs)
+    for key in refs:
+        _check_support(evidence[key], route, point.sheet)
+
+    # A literal has one raw lexeme. A formula or a formatted display may have different text.
+    if point.source.origin == "literal":
+        for key in binding.measure.base.refs:
+            item = evidence[key]
+            if item.kind != "cell":
+                continue
+            if (item.sheet, item.cell) != (point.sheet, point.cell):
+                raise ValueError("wrong source cell for the base")
+            if item.text is not None and item.text != point.source.raw:
+                raise ValueError("source evidence contradicts raw value")
 
 
 class Reading(Record):
@@ -230,10 +259,13 @@ class Reading(Record):
 
     def reference(self, position_id: str, *, physical: bool = False) -> Reference:
         point = self.point(position_id)
+        binding = None if physical else point.selected()
+        if binding is not None:
+            _check_fact(point, binding, self.assignment.route)
         return Reference(
             publication=self.assignment.key,
             position_id=position_id,
-            binding_id=None if physical else point.selected().binding_id,
+            binding_id=binding.binding_id if binding is not None else None,
         )
 
     def resolve(self, ref: Reference) -> Position:
@@ -311,8 +343,6 @@ def _check_measure_evidence(point: Position, binding: Binding, route: Route) -> 
         item = evidence[key]
         route.check_sheet(item.sheet, point.sheet)
         if item.kind == "cell":
-            if (item.sheet, item.cell) != (point.sheet, point.cell):
-                raise ValueError("wrong source cell for the base")
             has_cell = True
     if not has_cell:
         raise ValueError("no source cell for the base")

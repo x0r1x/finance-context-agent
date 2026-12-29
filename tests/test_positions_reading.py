@@ -318,6 +318,38 @@ def test_blank_signature_does_not_confirm_a_header(header, text):
         reading(document([p]))
 
 
+@pytest.mark.parametrize("with_primary", [False, True])
+@pytest.mark.parametrize("text", [None, "  ", "?", ""])
+@pytest.mark.parametrize(("field", "header"), [("row_key", "label"), ("period_id", "year")])
+def test_unknown_alternative_never_erases_a_physical_cell_or_an_independent_primary(
+    with_primary, text, field, header,
+):
+    p = position()
+    item = next(e for e in p["evidence"] if e["id"] == header)
+    p["evidence"].append({**item, "id": "uncertain", "cell": "A4", "text": text})
+    alternative = deepcopy(p["bindings"][0])
+    alternative["binding_id"] = "secondary"
+    alternative["header_refs"] = [
+        "uncertain" if key == header else key for key in alternative["header_refs"]
+    ]
+    for key in (field, "owner_id", "series_id"):
+        alternative[key] = {**absent(), "refs": ["uncertain"]}
+    if not with_primary:
+        p.update(primary=absent(), bindings=[], matched=[])
+    p["bindings"].append(alternative)
+    p["matched"].append("secondary")
+    page = reading(document([p], PositionQuery(position_id="id-0")))
+    cell = page.resolve(page.reference("id-0", physical=True))
+    assert cell.source.raw == "8.50"
+    assert cell.bindings[-1].owner_id.state == "unknown"
+    assert cell.evidence[-1].text == text
+    if with_primary:
+        assert page.base(page.reference("id-0"), UNITS) == Decimal("8.50")
+    else:
+        with pytest.raises(ValueError, match="primary"):
+            page.reference("id-0")
+
+
 @pytest.mark.parametrize("field", ["kind", "numerator", "denominator", "storage_multiplier"])
 @pytest.mark.parametrize("refs", [["year"], ["format"], ["unit", "label"]])
 def test_period_label_or_format_is_not_unit_evidence(field, refs):
@@ -433,3 +465,71 @@ def test_base_product_is_independent_of_callers_exponent_bounds(raw):
         bad = reading(document([p]))
         with pytest.raises(ValueError, match="incorrect base"):
             bad.base(bad.reference("id-0"), UNITS)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(("sheet", "other", "raw", "label"), [
+    ("Расчёты", "Справочник", "46.20", "Выплаты контрагентам без НДС"),
+    ("Costs", "M", "37.50", "Payments excluding VAT"),
+])
+@pytest.mark.parametrize(("case", "error"), [
+    ("declared", None), ("local", None), ("missing_text", None),
+    ("owner", "absent"), ("partial", "not established"), ("primary", "absent"),
+    ("series", "absent"), ("mixed", "absent"), ("source", "contradicts"),
+    ("lexeme", "contradicts"), ("second_source", "contradicts"),
+])
+async def test_fact_identity_requires_scoped_binding_and_consistent_literal(
+    reverse, sheet, other, raw, label, case, error,
+):
+    p, neighbor = position(raw=raw), position(1, "EUR")
+    for point in (p, neighbor):
+        point["sheet"] = sheet
+        for e in point["evidence"]:
+            e["sheet"] = sheet
+    source, caption = p["evidence"][:2]
+    caption["text"] = label
+    binding = p["bindings"][0]
+    measure = binding["measure"]
+    measure["storage_multiplier"]["value"] = "100"
+    measure["base"]["value"] = str(Decimal(raw) * 100)
+    p["evidence"][3]["text"] = "100 USD"
+    if case in {"owner", "partial", "primary", "series", "mixed", "declared"}:
+        p["evidence"].append({**caption, "id": "group", "sheet": other, "kind": "context"})
+        target = {"primary": p["primary"], "series": binding["series_id"]}.get(
+            case, binding["owner_id"]
+        )
+        target["refs"] = ["label", "group"] if case == "mixed" else ["group"]
+    if case == "missing_text":
+        source["text"] = None
+    if case == "source":
+        source["text"] = "12.34"
+    if case == "lexeme":
+        source["text"] = raw.rstrip("0")
+    if case == "second_source":
+        p["evidence"].append({**source, "id": "extra", "text": "12.34"})
+        measure["base"]["refs"].append("extra")
+    order = (sheet, other) if case == "declared" else (sheet,)
+    route = ROUTE.model_copy(update={"sheet_order": order, "sheets_complete": case != "partial"})
+    direct = PositionQuery(position_id=p["position_id"])
+
+    async def handle(request):
+        doc = document([p], direct) if "position_id" in request.url.params else document(
+            [p, neighbor]
+        )
+        return httpx.Response(200, headers=PIN, json=doc)
+
+    async with opened(handle, route=route) as reader:
+        for query in ((direct, QUERY) if reverse else (QUERY, direct)):
+            page = await reader.read(query)
+            physical = page.reference("id-0", physical=True)
+            assert page.resolve(physical).source.raw == raw
+            if query == QUERY:
+                assert page.base(page.reference("id-1"), UNITS) == Decimal("8.50")
+            if error is None:
+                assert page.base(page.reference("id-0"), UNITS) == Decimal(raw) * 100
+            else:
+                with pytest.raises(ValueError, match=error):
+                    page.reference("id-0")
+                supplied = physical.model_copy(update={"binding_id": binding["binding_id"]})
+                with pytest.raises(ValueError, match=error):
+                    page.base(supplied, UNITS)
