@@ -91,7 +91,8 @@ async def test_wire_format_end_to_end_no_provider_or_hidden_answer(opened):
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         model = OpenAIChat("https://example.invalid", "test", "script", client=client)
         turn = await run_analysis(session, req, book, model, trace=trace)
-    assert trace.outcome == "verified" and trace.model_calls == len(tools) == len(trace.events)
+    assert trace.outcome == "claims_verified"
+    assert trace.model_calls == len(tools) == len(trace.events)
     assert turn.reply.calculations[0].result == Decimal("10500000")
     assert "10500000 RUB" in turn.reply.text
     assert "999999" not in turn.model_dump_json()
@@ -133,7 +134,7 @@ async def test_progress_can_exceed_old_search_and_correction_limits():
         ]}))
     trace = Trace()
     result = await run_analysis(memory, req, book, script(*steps), trace=trace)
-    assert trace.model_calls == 37 and trace.outcome == "verified"
+    assert trace.model_calls == 37 and trace.outcome == "claims_verified"
     assert len(result.verification.accepted) == 18
     assert not result.reply.gaps and (await memory.history()).turns == (*before.turns, result)
 
@@ -305,13 +306,13 @@ async def test_cannot_replace_the_commitment_after_the_first_plan(opened):
         ("plan_claims", {"claims": [claim]}),
         ("plan_claims", {"claims": [other]}),
         ("finish", {"drafts": [value("cash", "s2", 147000000)]}),
-        ("finish", {"drafts": [value("cash", "s1", 149000000)]}),
+        ("stop", {"reason": "ambiguous"}),
     )
     turn = await run_analysis(memory, req, book, model)
     assert "commitment already recorded" in model.seen[3]["messages"][-1]["content"]
-    assert json.loads(model.seen[4]["messages"][-1]["content"])["problems"][0]["binding"]
-    assert [f.fact.source.cell for f in turn.reply.evidence] == ["C11"]
-    assert turn.verification.accepted[0].value == 149000000
+    assert "unresolved change" in model.seen[4]["messages"][-1]["content"]
+    assert not turn.reply.evidence and turn.reply.gaps == ("ambiguous",)
+    assert turn.verification is None
 
 
 async def test_distinct_unsuccessful_searches_are_useful_but_cosmetic_retries_stop(opened):

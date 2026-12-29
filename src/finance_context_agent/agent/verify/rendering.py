@@ -1,8 +1,9 @@
 """Render only checked data. Free-form financial commentary is outside this contract."""
 
+import ast
 from decimal import Decimal
 
-from finance_context_agent.agent.domain import Reply
+from finance_context_agent.agent.domain import Display, Reply, Selection
 from finance_context_agent.agent.verify.arithmetic import base_value
 from finance_context_agent.agent.verify.claims import Draft, Report
 
@@ -36,6 +37,23 @@ def _line(item: Draft, labels: dict[str, str], amounts: dict[str, str]) -> str:
     raise ValueError("incomplete checked result")
 
 
+def _expression(expression: str, labels: dict[str, str]) -> str:
+    """Use checked references, never display an untrusted variable name."""
+    def show(node: ast.expr) -> str:
+        if isinstance(node, ast.Name):
+            return labels[node.id]
+        if isinstance(node, ast.Constant):
+            return str(ast.get_source_segment(expression, node))
+        if isinstance(node, ast.UnaryOp):
+            return ("−" if isinstance(node.op, ast.USub) else "+") + show(node.operand)
+        if isinstance(node, ast.BinOp):
+            op = {ast.Add: "+", ast.Sub: "−", ast.Mult: "×", ast.Div: "/"}[type(node.op)]
+            return f"({show(node.left)} {op} {show(node.right)})"
+        raise ValueError("invalid saved formula")
+
+    return show(ast.parse(expression.strip(), mode="eval").body)
+
+
 def render(report: Report) -> Reply:
     labels = {}
     amounts = {}
@@ -47,16 +65,36 @@ def render(report: Report) -> Reply:
     for calculation in report.calculations:
         key = calculation.execution_id
         labels[key] = key
+        if report.plan.render_version == 2:
+            execution = next(e for e in report.plan.executions if e.execution_id == key)
+            refs = {b.name: labels[b.source] for b in execution.inputs}
+            labels[key] = _expression(execution.expression, refs)
         amounts[key] = _number(calculation.result, calculation.unit, signed=False)
     lines = [_line(item, labels, amounts) for item in report.accepted]
     if lines:
         lines.insert(0, f"Версия сценария {report.plan.origin.version}")
+    current = report.plan.render_version == 2
+    display = None
+    if current and report.accepted:
+        sources = {link.key: link.citation.evidence.fact.source for link in report.links}
+        points = [sources[c.left] for c in report.accepted
+                  if c.operation == "value" and c.left in sources]
+        shown = tuple(p.period for p in points)
+        if (len(points) == len(report.accepted) and len({p.row_key for p in points}) == 1
+                and len(set(shown)) == len(shown)):
+            display = Display(
+                selection=Selection(version=report.plan.origin.version, periods=shown),
+                shown=shown, last_row=points[0].row_key,
+            )
+    gaps = tuple(
+        f"{i if current else d.key}: {reason}" for i, d in enumerate(report.decisions, 1)
+        for reason in (*d.binding, *d.value, *d.coverage)
+    )
+    if report.plan.stopped:
+        gaps += (report.plan.stopped,)
+        lines.append("Частичный ответ. Не все условия подтверждены.")
     return Reply(
-        text="\n".join(lines),
-        gaps=tuple(
-            f"{d.key}: {reason}" for d in report.decisions
-            for reason in (*d.binding, *d.value, *d.coverage)
-        ),
+        text="\n".join(lines), gaps=gaps, display=display,
         evidence=tuple(link.citation.evidence for link in report.links),
         calculations=report.calculations,
         operation_ids=tuple(c.execution_id for c in report.calculations),
