@@ -12,10 +12,14 @@ class Citation(Record):
 
 
 def _point(facts: tuple[Fact, ...], expected: Position, origin: str) -> Fact:
-    matches = [
-        fact for fact in facts
-        if fact.source.row_key == expected.row_key and fact.source.period == expected.period
-    ]
+    reference = getattr(expected, "reference", None)
+    if reference is not None:
+        matches = [f for f in facts if f.source.reference == reference]
+    else:
+        matches = [
+            fact for fact in facts
+            if fact.source.row_key == expected.row_key and fact.source.period == expected.period
+        ]
     if len(matches) != 1:
         raise ValueError(f"missing or ambiguous {origin} point")
     if matches[0].source != expected:
@@ -33,11 +37,22 @@ def _checked_label(book: Book, version: Version, evidence: Evidence, expected: P
     if evidence.fact.source != expected:
         raise ValueError("unexpected citation position")
 
-    rows = [row for row in book.rows if row.row_key == expected.row_key]
+    reference = getattr(expected, "reference", None)
+    if reference is not None:
+        rows = [
+            row for row in book.rows
+            if any(f.source.reference == reference for f in row.facts)
+        ]
+    else:
+        rows = [row for row in book.rows if row.row_key == expected.row_key]
     if len(rows) != 1:
         raise ValueError("missing or ambiguous catalogue row")
     row = rows[0]
-    if row.sheet != expected.sheet or row.periods.count(expected.period) != 1:
+    count = row.periods.count(expected.period)
+    if (
+        (row.sheet, row.row_key) != (expected.sheet, expected.row_key)
+        or not count or (reference is None and count != 1)
+    ):
         raise ValueError("catalogue sheet or period mismatch")
     # A scenario can change the number while retaining the published position.
     _point(row.facts, expected, "catalogue")

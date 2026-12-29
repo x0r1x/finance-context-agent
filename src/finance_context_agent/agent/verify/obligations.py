@@ -3,6 +3,7 @@
 from typing import Literal
 
 from finance_context_agent.agent.domain import Request
+from finance_context_agent.agent.verify.arithmetic import operand_names
 from finance_context_agent.agent.verify.claims import Plan, Report
 
 type Coverage = Literal["unassessed", "unresolved", "partial", "contract_met"]
@@ -48,6 +49,24 @@ def check_plan(request: Request, plan: Plan) -> None:
             symbol = {"lt": "<", "le": "<=", "eq": "=", "ge": ">=", "gt": ">"}
             if claim.operation != symbol[item.comparator]:
                 raise ValueError("wrong comparison for requested key")
+        if expected := getattr(item, "references", ()):
+            # Input bindings are stored alphabetically. The expression defines
+            # roles and order, including for two identical amounts in one year.
+            ordered_inputs = []
+            for ref in (claim.left, claim.right):
+                if ref is None:
+                    continue
+                if ref in runs:
+                    execution = runs[ref]
+                    named = {b.name: b.source for b in execution.inputs}
+                    names = operand_names(execution.expression)
+                    if set(names) != named.keys():
+                        raise ValueError("unresolved expression inputs")
+                    ordered_inputs.extend(named[n] for n in names)
+                else:
+                    ordered_inputs.append(ref)
+            if tuple(sources[k].reference for k in ordered_inputs) != expected:
+                raise ValueError("wrong position references for requested key")
         if not item.source_sets:
             continue
         if claim.right is None:
@@ -74,7 +93,9 @@ def coverage(request: Request, report: Report | None) -> Coverage:
     if report is None:
         return "unassessed"
     check_plan(request, report.plan)
-    if request.unresolved_conditions or any(not r.source_sets for r in request.requirements):
+    if request.unresolved_conditions or any(
+        not (r.source_sets or getattr(r, "references", ())) for r in request.requirements
+    ):
         return "unresolved"
     if report.plan.stopped or any(d.checked is None for d in report.decisions):
         return "partial"

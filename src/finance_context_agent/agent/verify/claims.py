@@ -19,7 +19,8 @@ from finance_context_agent.agent.memory.scenario import Version
 from finance_context_agent.agent.tools.book import Book
 from finance_context_agent.agent.verify.arithmetic import base_value, verify_calculation
 from finance_context_agent.agent.verify.comparisons import compare, satisfies
-from finance_context_agent.agent.verify.evidence import Citation, verify_citation
+from finance_context_agent.agent.verify.evidence import Citation, _point, verify_citation
+from finance_context_agent.agent.verify.position_proof import PositionProof
 
 
 class Source(Record):
@@ -115,6 +116,7 @@ class Report(Record):
     decisions: tuple[Decision, ...]
     links: tuple[Link, ...]
     calculations: tuple[Calculation, ...]
+    position_proof: PositionProof | None = Field(default=None, exclude_if=lambda p: p is None)
 
     @property
     def accepted(self) -> tuple[Draft, ...]:
@@ -139,6 +141,12 @@ class Report(Record):
             self.accepted, self.links, self.calculations,
         ):
             raise ValueError("saved verification mismatch")
+        if self.plan.origin.publication.schema_version == "positions-1":
+            if self.position_proof is None:
+                raise ValueError("missing position proof")
+            self.position_proof.validate_report(self)
+        elif self.position_proof is not None:
+            raise ValueError("unexpected position proof")
 
 
 class _Measure(Record):
@@ -160,6 +168,8 @@ def _amount(citation: Citation, key: str) -> _Measure:
 def _scope_gaps(book: Book, version: Version) -> tuple[str, ...]:
     """A partial row or a branch omitting rows cannot establish catalogue-wide coverage."""
     gaps = list(book.gaps)
+    if version.publication.schema_version == "positions-1":
+        gaps.append("a row or position filter does not prove full catalogue coverage")
     selected = {fact.source for fact in version.facts}
     catalogued = set()
     for row in book.rows:
@@ -234,7 +244,7 @@ def _check(
                 if (citation.publication != plan.origin.publication
                         or item.version != version.number
                         or item.fact.source != position
-                        or version.point(position.row_key, position.period) != item.fact):
+                        or _point(version.facts, position, "scenario") != item.fact):
                     raise ValueError("wrong saved position")
             if source.label != citation.label:
                 raise ValueError("wrong source label")
