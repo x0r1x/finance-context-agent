@@ -372,7 +372,8 @@ One run at a time holds a thread. A second request receives 409 `thread_busy` an
 The new engine lives in `finance_context_agent.agent`. Keep the `v2` setting and existing
 checkpoint keys. Its journal records completed turns starting with this release. The internal
 scenario API is exercised with a controlled publication reader. The public chat still handles
-only intake and status on this engine. See [scenario memory](docs/agent-memory.md).
+only intake and status on this engine. See [scenario memory](docs/agent-memory.md)
+and [internal workbook tools](docs/agent-tools.md).
 
 ## Checks
 

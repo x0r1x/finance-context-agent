@@ -104,6 +104,8 @@ def calculate(
         raise ValueError("decimal range or precision exceeded") from exc
     if not operands:
         raise ValueError("missing evidence")
+    if operands.keys() != bindings.keys():
+        raise ValueError("unused operand")
     if len({item.version for item in operands.values()}) != 1:
         raise ValueError("mixed scenario versions")
     periods = {name: item.fact.source.period for name, item in operands.items()}

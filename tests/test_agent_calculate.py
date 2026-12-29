@@ -50,6 +50,13 @@ def test_dimensionless_operand_uses_its_own_scale():
     assert (result.result, result.unit) == (Decimal("13.80"), "RUB")
 
 
+def test_a_bound_input_must_not_disappear_from_the_saved_calculation():
+    a = operand(73, "F5")
+    b = operand(73, "F6")
+    with pytest.raises(ValueError, match="unused operand"):
+        run("debt - debt", {"debt": a, "cash": b})
+
+
 def test_literal_and_sources_keep_digits_independent_of_the_callers_decimal_context():
     inputs = {"x": operand("999999999999999991700", "G3"), "y": operand("1e21", "G4")}
     with localcontext() as ctx:
