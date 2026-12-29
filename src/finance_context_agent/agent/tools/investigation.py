@@ -18,10 +18,13 @@ from finance_context_agent.agent.verify.claims import (
     Execution,
     Plan,
     Report,
+    Revision,
+    RevisionReason,
     Source,
     verify_claims,
 )
 from finance_context_agent.agent.verify.evidence import Citation, cite
+from finance_context_agent.agent.verify.obligations import check_plan
 
 # This identifies a user-turn expression, never an approved bank methodology.
 _LOCAL_METHOD = "local-expression/1"
@@ -39,6 +42,8 @@ class Investigation:
         self.executions: dict[str, Execution] = {}
         self.calculations: dict[str, Calculation] = {}
         self.plan: Plan | None = None
+        self._rejected_proposal = False
+        self.disputed = False
         self._accepted: dict[str, Draft] = {}
         self.submission: tuple[Draft, ...] = ()
 
@@ -102,27 +107,90 @@ class Investigation:
             "inputs": sorted(bindings.values()),
         }
 
-    def bind(self, claims: tuple[Claim, ...]) -> None:
-        """Freeze references before the draft. The model cannot submit positions or receipts."""
+    def bind(
+        self, claims: tuple[Claim, ...], *, revision: int | None = None,
+        reason: RevisionReason | None = None,
+    ) -> None:
+        """Keep the request fixed. Revisions replace a proposal, never a committed report."""
+        old = self.plan
+        if old and revision is None and old.claims == claims:
+            if self.disputed:
+                raise ValueError("unresolved change of plan; revise_claims or stop")
+            return
+        if old:
+            self.disputed = True
+            if revision is None or reason is None:
+                raise ValueError("commitment already recorded; use revise_claims with all keys")
+            if revision != len(old.revisions) + 1:
+                raise ValueError("stale revision")
+            revised = {c.key: c for c in claims}
+            for c in old.claims:
+                new = revised.get(c.key)
+                if (not new or new.operation != c.operation or new.gaps != c.gaps
+                        or new.require_full_scope != c.require_full_scope
+                        or new.cross_period != c.cross_period):
+                    raise ValueError("retain every obligation and its operation and scope")
+            if any(
+                {c.key: c for c in rev.claims} == revised
+                for rev in (*old.revisions, old)
+            ):
+                raise ValueError("repeated plan")
+        elif revision is not None and not (self._rejected_proposal and revision == 1):
+            raise ValueError("call plan_claims first")
         refs = {s for c in claims for s in (c.left, c.right) if s is not None}
         if refs - self.sources.keys() - self.executions.keys():
             raise ValueError("unknown reference for this turn")
         if any((c.operation == "value") != (c.right is None) for c in claims):
             raise ValueError("a comparison or difference needs two references, a value one")
-        if self.plan is not None:
-            if self.plan.claims != claims:
-                raise ValueError("commitment already recorded; keep every key and reference")
-            return
+        previous = ()
+        if old and reason:
+            previous = (*old.revisions, Revision(
+                reason=reason, claims=old.claims, sources=old.sources, executions=old.executions,
+            ))
         runs = tuple(e for k, e in self.executions.items() if k in refs)
         refs.update(b.source for e in runs for b in e.inputs)
-        self.plan = Plan(
+        proposal = Plan(
             origin=self.turn.origin(self.request, self.version), claims=claims,
             sources=tuple(s for k, s in self.sources.items() if k in refs), executions=runs,
+            revisions=previous, render_version=2,
         )
+        # A rejected initial hypothesis is never publishable. The next
+        # proposal can still be sent as a correction of that first attempt.
+        self._rejected_proposal = old is None
+        check_plan(self.request, proposal)
+        self._rejected_proposal = False
+        self.plan = proposal
+        self.disputed = False
+        self._accepted.clear()
+        self.submission = ()
+
+    def withdraw(self, arguments: object) -> None:
+        """An invalid batch cannot validate new data or revive a disputed value."""
+        if not self._accepted:
+            return
+        drafts = arguments.get("drafts") if isinstance(arguments, dict) else None
+        if not isinstance(drafts, (list, tuple)):
+            self._accepted.clear()
+        else:
+            for item in drafts:
+                key = item.get("key") if isinstance(item, dict) else None
+                if isinstance(key, str) and key in self._accepted:
+                    try:
+                        if Draft.model_validate(item) == self._accepted[key]:
+                            continue
+                    except ValueError:
+                        pass
+                    del self._accepted[key]
+        self.submission = self.accepted
 
     def check(self, drafts: tuple[Draft, ...]) -> Report:
         if self.plan is None:
             raise ValueError("call plan_claims before finish")
+        if self.disputed:
+            raise ValueError("unresolved change of plan; revise_claims or stop")
+        allowed = {c.key for c in self.plan.claims}
+        if any(d.key not in allowed for d in drafts):
+            raise ValueError("unrequested statement")
         # A correction may contain only the disputed part. Recheck the resulting
         # whole answer now so a complete repair never needs another model call.
         keys = {d.key for d in drafts}
@@ -131,10 +199,10 @@ class Investigation:
             self.plan, book=self.book, version=self.version, citations=self.citations,
             calculations=tuple(self.calculations.values()), drafts=drafts,
         )
-        # Keep only independently derived values on repair. Missing or changed
-        # statements are never a way to replace a previously checked result.
-        self._accepted.update((item.key, item) for item in report.accepted)
-        self.submission = self.accepted + tuple(d for d in drafts if d.key not in self._accepted)
+        # Omitted keys were carried forward above. Explicitly disputed keys must
+        # lose their previous acceptance, even if the next action is a stop.
+        self._accepted = {item.key: item for item in report.accepted}
+        self.submission = drafts
         return report
 
     @property

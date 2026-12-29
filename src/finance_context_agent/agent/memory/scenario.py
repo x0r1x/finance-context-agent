@@ -170,6 +170,9 @@ class State:
                 self.display = self.displayed_at = None
         if reply.display is not None:
             self._display(reply.display)
+        elif action is None and (reply.evidence or reply.calculations):
+            # A composite answer has no unique period order. Do not reuse an older table.
+            self.display = self.displayed_at = None
         for item in reply.evidence:
             self._evidence(item)
         for calculation in reply.calculations:

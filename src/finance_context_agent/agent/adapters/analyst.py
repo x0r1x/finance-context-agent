@@ -30,7 +30,16 @@ _SYSTEM = """Ты финансовый аналитик. Исследуй воп
 Если источников достаточно, вызови plan_claims отдельно до finish. Сразу включи все
 тезисы, которые нужно проверить. Назначь каждому уникальный key, left и для бинарных
 операций right. Это ссылки s или c. Укажи require_full_scope для вывода по всей книге,
-cross_period для явного сравнения разных периодов. После фиксации не меняй привязки.
+cross_period для явного сравнения разных периодов. Не используй исключённые строки даже в расчёте.
+Если заданы source_sets, выбери один полный набор исходных строк.
+Для разности и сравнения порядок строк и двух периодов означает левую и правую стороны.
+При отклонении первой гипотезы исправь выбор и снова предложи полный план.
+Ключ тезиса сам по себе не подтверждает выбор показателя. Проверь соответствие каждого тезиса
+вопросу. Не выдавай исходное значение вместо запрошенного расчёта. Копируй полные
+идентификаторы строк, листы и годы. При ошибке вернись к обзору и каталогу.
+Для исправления привязки вызови revise_claims отдельно с текущим номером revision,
+основанием и полным планом. Сохрани ключи, операции и охват, проверь все тезисы заново.
+В finish менять привязки нельзя.
 Вызови finish отдельно, повтори key, left, operation и right. Для value передай value
 десятичной строкой и unit. Для difference передай left минус right, unit и направление
 higher, lower или equal. Для < <= = >= > передай только holds как логическое значение.
@@ -74,7 +83,13 @@ def conversation(
             messages.append({"role": "user", "content": request.question})
         # Previous results provide context only. Reissue references on each turn.
         context: Message = {"text": previous.reply.text, "gaps": previous.reply.gaps}
-        if methods := _prior_methods(previous):
+        if previous.verification:
+            context["request_coverage"] = previous.request_coverage
+        if previous.verification and previous.verification.plan.render_version == 1:
+            # Legacy gaps could include arbitrary, unverified statement keys.
+            context["gaps"] = ["incomplete"] if previous.reply.gaps else []
+        if (context.get("request_coverage") != "unresolved"
+                and (methods := _prior_methods(previous))):
             context["previous_calculations"] = methods
         if isinstance(request.action, Open):
             context["opened_branch"] = request.action.branch

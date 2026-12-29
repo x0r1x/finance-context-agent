@@ -1,0 +1,81 @@
+"""Apply the caller's contract to the proposed evidence, without interpreting prose."""
+
+from typing import Literal
+
+from finance_context_agent.agent.domain import Request
+from finance_context_agent.agent.verify.claims import Plan, Report
+
+type Coverage = Literal["unassessed", "unresolved", "partial", "contract_met"]
+
+
+def check_plan(request: Request, plan: Plan) -> None:
+    """Check the same obligations before adopting, publishing or reusing a plan."""
+    required = {item.key: item for item in request.requirements}
+    if request.requirements and (
+        len(required) != len(request.requirements)
+        or required.keys() != {c.key for c in plan.claims}
+    ):
+        raise ValueError("cover every requested key exactly once")
+    if not required and not request.excluded_rows:
+        return
+    sources = {s.key: s.position for s in plan.sources}
+    runs = {e.execution_id: e for e in plan.executions}
+    for claim in plan.claims:
+        inputs = set()
+        for ref in (claim.left, claim.right):
+            if ref is None:
+                continue
+            if ref in runs:
+                inputs.update(b.source for b in runs[ref].inputs)
+            else:
+                inputs.add(ref)
+        if not inputs or not inputs <= sources.keys():
+            raise ValueError("unresolved source for requested key")
+        rows = {sources[key].row_key for key in inputs}
+        if rows.intersection(request.excluded_rows):
+            raise ValueError("excluded source in requested result")
+        if not required:
+            continue
+        item = required[claim.key]
+        if claim.operation == "value":
+            kind = "source" if claim.left in sources else "calculation"
+        else:
+            kind = "difference" if claim.operation == "difference" else "comparison"
+        periods = {sources[key].period for key in inputs}
+        if item.kind != kind or (item.periods and periods != set(item.periods)):
+            raise ValueError("wrong type of result or periods for requested key")
+        if item.comparator is not None:
+            symbol = {"lt": "<", "le": "<=", "eq": "=", "ge": ">=", "gt": ">"}
+            if claim.operation != symbol[item.comparator]:
+                raise ValueError("wrong comparison for requested key")
+        if not item.source_sets:
+            continue
+        if claim.right is None:
+            if not any(rows == set(option) for option in item.source_sets):
+                raise ValueError("wrong source set for requested key")
+            continue
+        # A union of the operands cannot prove a direction. An expression
+        # on either side requires a richer role contract than two row IDs.
+        if claim.left not in sources or claim.right not in sources:
+            raise ValueError("explicit operand roles required")
+        left, right = sources[claim.left], sources[claim.right]
+        ordered = (left.row_key, right.row_key)
+        if left.row_key == right.row_key and len(periods) > 1 and not item.periods:
+            raise ValueError("ordered periods required for the same source")
+        single = (left.row_key,) if left.row_key == right.row_key else None
+        if ordered not in item.source_sets and single not in item.source_sets:
+            raise ValueError("wrong operand roles for requested key")
+        if len(item.periods) > 1 and item.periods != (left.period, right.period):
+            raise ValueError("wrong operand periods for requested key")
+
+
+def coverage(request: Request, report: Report | None) -> Coverage:
+    """Only explicit obligations are testable. Never equate this with understanding prose."""
+    if report is None:
+        return "unassessed"
+    check_plan(request, report.plan)
+    if request.unresolved_conditions or any(not r.source_sets for r in request.requirements):
+        return "unresolved"
+    if report.plan.stopped or any(d.checked is None for d in report.decisions):
+        return "partial"
+    return "contract_met" if request.requirements else "unassessed"

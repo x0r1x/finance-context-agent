@@ -13,9 +13,9 @@ from finance_context_agent.agent.tools.book import (
     search_terms,
 )
 from finance_context_agent.agent.tools.investigation import Investigation
-from finance_context_agent.agent.verify.claims import Claim, Draft, Statement
+from finance_context_agent.agent.verify.claims import Claim, Draft, RevisionReason, Statement
 
-type Key = Annotated[str, Field(pattern=r"^[\w.-]+$")]
+type Key = Annotated[str, Field(pattern=r"^[\w.-]+$", max_length=64)]
 type Positive = Annotated[int, Field(gt=0, strict=True)]
 
 
@@ -68,10 +68,21 @@ class Commitments(Record):
     claims: tuple[Intent, ...] = Field(min_length=1)
 
 
+class RevisionRequest(Commitments):
+    """Исправь план целиком, сохрани все ключи и обязательства. Повтори проверку заново."""
+
+    revision: Positive
+    reason: RevisionReason
+
+
+class Proposed(Draft):
+    key: Key
+
+
 class Finish(Record):
     """Верни черновик по зафиксированным тезисам. Десятичные значения передавай строкой."""
 
-    drafts: tuple[Draft, ...] = Field(min_length=1)
+    drafts: tuple[Proposed, ...] = Field(min_length=1)
 
 
 class Stop(Record):
@@ -82,6 +93,7 @@ class Stop(Record):
 
 _OPERATIONS: dict[str, type[Record]] = {
     "book_overview": Overview, "find_rows": Find, "read_rows": Read, "rank_rows": Rank,
+    "revise_claims": RevisionRequest,
     "calculate": Calculate, "plan_claims": Commitments, "finish": Finish, "stop": Stop,
 }
 
@@ -114,21 +126,33 @@ async def execute(run: Investigation, tool: Record) -> dict[str, Any]:
         return book_overview(book).model_dump(mode="json", exclude={"publication"})
     if isinstance(tool, Find):
         hits = find_rows(book, **tool.model_dump())
+        recovery = {}
+        if "unknown sheet" in hits.gaps:
+            recovery = {"available_sheets": book_overview(book).sheets}
         return {
+            **recovery,
             **hits.model_dump(mode="json", exclude={"publication"}),
             "terms": sorted(set(search_terms(tool.query or ""))), "sheet": tool.sheet,
         }
     if isinstance(tool, Read):
-        return run.observe(read_rows(book, run.version, **tool.model_dump()))
+        answer = run.observe(read_rows(book, run.version, **tool.model_dump()))
+        if any(g.startswith(("unknown row ", "unknown period ")) for g in answer["gaps"]):
+            answer["retry"] = "Copy full row_key from find_rows and periods from book_overview"
+        return answer
     if isinstance(tool, Rank):
         return run.observe(rank_rows(book, run.version, **tool.model_dump()))
     if isinstance(tool, Calculate):
         return await run.calculate(**tool.model_dump())
     if isinstance(tool, Commitments):
-        run.bind(tuple(Claim(**item.model_dump()) for item in tool.claims))
-        return {"planned": [c.key for c in tool.claims]}
+        claims = tuple(Claim(**item.model_dump()) for item in tool.claims)
+        if isinstance(tool, RevisionRequest):
+            run.bind(claims, revision=tool.revision, reason=tool.reason)
+        else:
+            run.bind(claims)
+        assert run.plan is not None
+        return {"planned": [c.key for c in claims], "revision": len(run.plan.revisions) + 1}
     if isinstance(tool, Finish):
-        report = run.check(tool.drafts)
+        report = run.check(tuple(Draft(**d.model_dump()) for d in tool.drafts))
         return {
             "checked": [item.key for item in report.accepted],
             "problems": [

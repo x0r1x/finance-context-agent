@@ -8,6 +8,7 @@ from uuid import uuid4
 from finance_context_agent.agent.domain import Amend, Fact, Open, Record, Reply, Request
 from finance_context_agent.agent.memory.scenario import Conflict, State
 from finance_context_agent.agent.verify.claims import Report
+from finance_context_agent.agent.verify.obligations import Coverage, coverage
 from finance_context_agent.agent.verify.rendering import render
 from finance_context_agent.request_id import current_request_id
 
@@ -21,6 +22,10 @@ class Turn(Record):
     root: tuple[Fact, ...] = ()
     status: Literal["committed", "cancelled"] = "committed"
     delivery: Literal["unknown", "confirmed"] = "unknown"
+
+    @property
+    def request_coverage(self) -> Coverage:
+        return coverage(self.request, self.verification)
 
 
 class Pending(Record):
@@ -41,7 +46,18 @@ class Journal(Record):
         journal = cls.model_validate_json(raw)
         if not {"format_version", "turns"} <= journal.model_fields_set:
             raise ValueError("incomplete journal")
-        return journal
+        # Older keyed requests had no way to pin the intended metric. Keep
+        # their evidence, but never replay the old amount as an unqualified
+        # answer. Only upgrade an exact rendering of the original report.
+        turns = []
+        for turn in journal.turns:
+            report = turn.verification
+            if (report and turn.request.requirements
+                    and "excluded_rows" not in turn.request.model_fields_set
+                    and turn.reply == render(report)):
+                turn = turn.model_copy(update={"reply": render(report, request=turn.request)})
+            turns.append(turn)
+        return journal.model_copy(update={"turns": tuple(turns)})
 
     def find(self, request: Request) -> Turn | None:
         for turn in self.turns:
@@ -69,7 +85,7 @@ class Journal(Record):
                         or origin.publication.job_id != turn.job_id):
                     raise ValueError("wrong verified turn")
                 report.validate_saved(state.version(state.viewed))
-                if render(report) != turn.reply:
+                if render(report, request=request) != turn.reply:
                     raise ValueError("verified reply changed")
             if turn.status == "cancelled":
                 state.check_parent(request)

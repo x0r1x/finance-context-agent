@@ -67,11 +67,24 @@ class Draft(Statement):
     holds: StrictBool | None = None
 
 
+type RevisionReason = Literal["wrong_reference", "wrong_method", "missing_claim"]
+
+
+class Revision(Record):
+    reason: RevisionReason
+    claims: tuple[Claim, ...]
+    sources: tuple[Source, ...]
+    executions: tuple[Execution, ...]
+
+
 class Plan(Record):
     origin: Origin
     sources: tuple[Source, ...]
     executions: tuple[Execution, ...] = ()
     claims: tuple[Claim, ...] = Field(min_length=1)
+    revisions: tuple[Revision, ...] = ()
+    render_version: Literal[1, 2] = 1
+    stopped: Literal["ambiguous", "unsupported", "insufficient_data", "no_progress"] | None = None
 
     @model_validator(mode="after")
     def unique_keys(self) -> Self:

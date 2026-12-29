@@ -103,12 +103,28 @@ class Navigate(Record):
 Action = Annotated[Open | Amend | Fork | Navigate, Field(discriminator="kind")]
 
 
+class Requirement(Record):
+    """Optional structural contract supplied by the caller, never by finish."""
+
+    key: Name
+    kind: Literal["source", "calculation", "difference", "comparison"]
+    periods: tuple[Name, ...] = ()
+    # Alternatives are complete inputs for a calculation, or ordered
+    # (left, right) row identities for a binary statement. For a single row
+    # across two periods, the ordered periods determine the roles.
+    source_sets: tuple[tuple[Name, ...], ...] = ()
+    comparator: Literal["lt", "le", "eq", "ge", "gt"] | None = None
+
+
 class Request(Record):
     key: Name
     question: str
     expected_revision: int = Field(ge=0)
     parent: int | None
     action: Action | None = None
+    requirements: tuple[Requirement, ...] = ()
+    excluded_rows: tuple[Name, ...] = ()
+    unresolved_conditions: tuple[Name, ...] = ()
 
 
 class Predicate(Record):
