@@ -2565,6 +2565,10 @@ def _points(rec, periods=None):
 
     return [(p, vals[p]) for p in (periods or list(vals)) if p in vals]
 
+def _shown(rec):
+    """Точки коэффициента, которые F07 покажет: нули на горизонте не считаются."""
+    return [(p, v) for p, v in _points(rec, _horizon(rec)) if abs(v) > EPS]
+
 def _profile(rec, label):
     """Ключевые точки ряда: последний факт, начало и конец горизонта, минимум и максимум."""
     last_past, horizon = _last_past(rec), _horizon(rec)
@@ -3061,7 +3065,7 @@ def risk_signals(model, idx, roles, thresholds=None, *, only=None):
                 continue
             horizon = _horizon(rec)
             used = used or horizon
-            pts = [(p, v) for p, v in _points(rec, horizon) if abs(v) > EPS]
+            pts = _shown(rec)
             if not pts:
                 detail.append(f"{code}: значения отсутствуют или равны нулю во всех периодах")
                 continue

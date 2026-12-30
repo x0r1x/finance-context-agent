@@ -187,7 +187,7 @@ def describe_flip(hit):
 def find(book, skip=()):
     """Все вписанные числа, по убыванию влияния. skip: строки (лист, номер),
     разобранные другой проверкой."""
-    into, _, readers = _carries(book)
+    into, _, readers, _ = _carries(book)
     records = {(r["sheet"], r["row"]): r["primary"] for r in book.idx.values()}
     found = []
     for sheet, columns in book.axis_cols.items():

@@ -941,7 +941,15 @@ def _rated(book, sheet, rows):
     sh = book.model.by_name[sheet]
     if ("products", sheet) not in book.graphs:
         book.graphs["products", sheet] = [
-            (row, col, formula, [_coords(m[3]) for m in _REF.finditer(formula.replace("$", ""))])
+            (
+                row,
+                col,
+                formula,
+                [
+                    (m[1] or m[2] or sheet, *_coords(m[3]))
+                    for m in _REF.finditer(formula.replace("$", ""))
+                ],
+            )
             for row, col, formula, _ in sh.cells
             if formula and "*" in formula
         ]
@@ -949,10 +957,15 @@ def _rated(book, sheet, rows):
     for row, col, formula, cells in book.graphs["products", sheet]:
         if row in rows:
             continue
-        if not any(r in rows and at == col for r, at in cells):
+        if not any(name == sheet and r in rows and at == col for name, r, at in cells):
             continue
-        others = [(r, at) for r, at in cells if r not in rows]
-        if any(0 < (sh._map.get(x, (None, 0))[1] or 0) <= 1 for x in others) or re.search(
+        # Ставка обычно лежит на листе предпосылок: значение читается с её листа.
+        others = [
+            book.model.by_name[name]._map.get((r, at), (None, 0))[1]
+            for name, r, at in cells
+            if (name != sheet or r not in rows) and name in book.model.by_name
+        ]
+        if any(isinstance(x, (int, float)) and 0 < x <= 1 for x in others) or re.search(
             r"\*\s*0?\.\d|\d%", formula
         ):
             found.append(row)
@@ -1078,6 +1091,33 @@ def _block_rows(book, rec):
     )
 
 
+def _accrual(book, sheet, rows):
+    """(строки начислений на эти остатки, входит ли хоть одна в проценты книги). Считается
+    только вход слагаемым: вычтенное из процентов - доход по депозиту или выданному займу."""
+    rated = _rated(book, sheet, rows)
+    into, members, _, mirrors = _carries(book)
+    recs = {(r["sheet"], r["row"]): r for r in book.idx.values()}
+
+    def one_way(total):
+        # Слагаемые разных знаков: что здесь расход, а что доход, по числам не различить.
+        sums = (sum(c._vals(recs[n]).values()) for n in members[total] if n in recs)
+        if len({x > 0 for x in sums if x}) < 2:
+            return True
+        _log("-", "schedules", "rejected", "mixed_sign_accrual")
+        return False
+
+    reached = {(sheet, r) for r in rated}
+    for _ in range(2):
+        reached |= {t for node in reached for t in into.get(node, ()) if one_way(t)} | {
+            copy for copy, of in mirrors.items() if of & reached
+        }
+    named = [(m.rec["sheet"], m.rec["row"]) for m in book.candidates.get("INTEREST") or []]
+    goal = set(named[:1])
+    # Взятая строка бывает процентами одного кредита: годится и строка процентов над ней.
+    goal |= {t for node in goal for t in into.get(node, ()) if t in named}
+    return rated, bool(reached & goal)
+
+
 def _confirmed(book, family, rec, debts):
     """(годится ли строка, название её блока). Общая подпись («Остаток на конец
     периода») роль не называет: это делает блок - формулами или заголовком."""
@@ -1096,6 +1136,10 @@ def _confirmed(book, family, rec, debts):
         destination = _destination(book, end, block, debts - block)
         if destination:
             return destination == "debt", title
+        # На остаток начисляют ставку и начисление идёт в проценты книги - это долг.
+        if _accrual(book, rec["sheet"], {r for _, r in block})[1]:
+            _log("-", "roles", "accepted", "accrual_in_interest")
+            return True, title
     return any(subject.search(t) for t in titles or [rec["sheet"]]), title
 
 
@@ -1217,7 +1261,7 @@ def _carries(book):
     обратные связи и строки, читающие её любой формулой."""
     if "carries" in book.graphs:
         return book.graphs["carries"]
-    model, into, members, readers = book.model, {}, {}, {}
+    model, into, members, readers, mirrors = book.model, {}, {}, {}, {}
     seen = set()
     for sh in model.sheets:
         for row, col, formula, _ in sh.cells:
@@ -1238,6 +1282,13 @@ def _carries(book):
                 if name != sh.name or left <= col <= right:
                     for i in range(first, last + 1):
                         readers.setdefault((name, i), set()).add(here)
+            # «=-Debt!C5» - та же сумма с обратным знаком (отток в ДДС), а не вычитание.
+            body = formula.replace("$", "").lstrip("=")
+            link = _REF.fullmatch(body[1:]) if body.startswith("-") else None
+            if link and not link[4]:
+                name, (at, column) = link[1] or link[2] or sh.name, _coords(link[3])
+                if name != sh.name or column == col:
+                    mirrors.setdefault(here, set()).add((name, at))
             for m, sign in _terms(formula) or ():
                 name = m[1] or m[2] or sh.name
                 (first, left), (last, right) = _coords(m[3]), _coords(m[4] or m[3])
@@ -1248,8 +1299,8 @@ def _carries(book):
                 for i in range(first, last + 1):
                     into.setdefault((name, i), set()).add(here)
                     members.setdefault(here, set()).add((name, i))
-    book.graphs["carries"] = into, members, readers
-    return into, members, readers
+    book.graphs["carries"] = into, members, readers, mirrors
+    return into, members, readers, mirrors
 
 
 def _feeds(book, start, goal, depth=4):
@@ -1265,7 +1316,7 @@ def _feeds(book, start, goal, depth=4):
 
 def _destination(book, end, block, debts):
     """«debt», «assets» или None - куда по формулам уходит остаток блока."""
-    into, members, readers = _carries(book)
+    into, members, readers, _ = _carries(book)
     start = (end["sheet"], end["row"])
 
     def rows(role, limit=1):
@@ -1376,12 +1427,7 @@ def _schedules(book):
         if (name, end["row"]) not in debts:
             # Без слова о долге: на остаток начисляют ставку, и либо начисление идёт
             # в проценты книги, либо сам остаток уходит в долг.
-            rated = _rated(book, name, {r for _, r in block})
-            interest = {
-                (m.rec["sheet"], m.rec["row"])
-                for m in (book.candidates.get("INTEREST") or [])[:1]
-            }
-            paid = any(_feeds(book, (name, r), interest, 2) for r in rated)
+            rated, paid = _accrual(book, name, {r for _, r in block})
             if not paid and (not rated or _destination(book, end, block, debts) != "debt"):
                 _log("-", "schedules", "excluded", "no_debt_link")
                 # Со ставкой это может быть кредит; без неё - не график долга.

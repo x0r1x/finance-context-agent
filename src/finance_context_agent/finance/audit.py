@@ -6,7 +6,6 @@ import json
 import logging
 import re
 import time
-import traceback
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import date
@@ -14,10 +13,12 @@ from datetime import date
 import httpx
 
 from ..clients.parser import ParserError
+from . import company_debt, evidence, period_labels, roles, typed_numbers
 from . import controls as c
-from . import evidence, period_labels, roles, typed_numbers
 from .book import read_book
 from .common import (
+    _in_period,
+    _where,
     fold_to_years,
     signed_refs,
     tolerance,
@@ -461,7 +462,7 @@ def _flow(book, rec):
     if rec["time_semantics"] == "FLOW" or _adds_up(rec):
         return True
     # Строку складывают в пределах периода с другими потоками.
-    into, members, _ = evidence._carries(book)
+    into, members, _, _ = evidence._carries(book)
     records = {(r["sheet"], r["row"]): r for r in book.idx.values()}
     here = rec["sheet"], rec["row"]
     return any(
@@ -939,12 +940,6 @@ def _not_numbers(book, result, used):
             )
 
 
-def _where(exc):
-    """Функция и строка, где упало: текст исключения может нести данные книги."""
-    frame = traceback.extract_tb(exc.__traceback__)[-1]
-    return f"{frame.name}:{frame.lineno}"
-
-
 def _covered(book, result, series, edges_out):
     holes, edges = evidence.coverage(book, series)
     for periods in (holes, edges):
@@ -965,7 +960,9 @@ def _covered(book, result, series, edges_out):
     return ""
 
 
-def _run(code, book, selected, period, absent=()):
+def _run(code, book, selected, period, absent=(), whole=("", "", ())):
+    """whole - ответ company_debt.apply: что о всём долге не доказано, замена, ячейки."""
+    gap, note, unread = whole
     series = {key: {} for key in ("left", "right", "gap", "ratio")}
     required = EXTRA[code][1] if code in EXTRA else c.CONTROL_ROLES[code]
     if code in ("I16", "I18"):
@@ -976,6 +973,9 @@ def _run(code, book, selected, period, absent=()):
     ratio_token = c.ratios.set(ratios if code in ("I11", "F02", "F06", "F07", "F14") else None)
     token = c.calculation.set(trace)
     book.missing.clear()
+    book.missing.update(unread)
+    # Роль снята: долг не доказан, чисел по его части нет. Иначе число есть, но с оговоркой.
+    removed = bool(gap) and company_debt.CHECKS.get(code) not in selected
     failed = False
     edges = []
     try:
@@ -1000,6 +1000,8 @@ def _run(code, book, selected, period, absent=()):
                     result.status = c.NO_DATA
                     result.detail = "Нет сохранённых числовых значений. Проверьте кэш формул."
                     reason = "source_rule"
+            if removed and result.status == c.NO_DATA:
+                result.detail = "По части долга числа не считаются."
             for p, args in trace.items():
                 _compare(series, p, *args)
             for p, (value, sources) in ratios.items():
@@ -1007,7 +1009,11 @@ def _run(code, book, selected, period, absent=()):
                 series["ratio"][p] = dict(value=value, unit="x", scale=1, cells=cells)
             original_status = result.status
             # Сбой после основной сверки не стирает найденное, а называет пропуск.
-            _guard(result, "refine", evidence.refine, book, selected, used, result, series)
+            # F10 без доказанных процентов не подставляет расчёт по отдельным графикам.
+            if removed and code == "F10":
+                log.info("finance check=F10 step=refine outcome=skipped reason=debt_unproven")
+            else:
+                _guard(result, "refine", evidence.refine, book, selected, used, result, series)
             unlinked, edge = set(), ""
             if result.status == c.BROKEN and code not in OWN_PROOF:
                 unlinked = _guard(result, "link", _link, book, result, series) or set()
@@ -1017,6 +1023,10 @@ def _run(code, book, selected, period, absent=()):
                 edge = _guard(result, "coverage", _covered, book, result, series, edges) or ""
             if result.status != c.NOT_APPLICABLE:
                 _guard(result, "values", _not_numbers, book, result, used)
+            if gap:
+                result.gaps.insert(0, gap)
+                if result.status in (c.NO_DATA, c.NOT_APPLICABLE):
+                    result.status = c.PARTIAL
             if result.gaps and result.status in (c.OK, c.CALC):
                 log.info("finance check=%s step=status outcome=partial reason=gaps", code)
                 result.status = c.PARTIAL
@@ -1041,6 +1051,8 @@ def _run(code, book, selected, period, absent=()):
                 result.detail += " Не проверено: " + "; ".join(result.gaps[:4])
                 result.detail += f"; ещё {more}." if more > 0 else "."
             result.detail += edge
+            if note:
+                result.detail += " " + note
             apart = sorted(
                 {
                     p
@@ -1060,7 +1072,10 @@ def _run(code, book, selected, period, absent=()):
                     len(apart),
                 )
         for role in required:
-            if role in book.rejected:
+            # Отказ называет взятую вместо строку - после решения о всём долге она другая.
+            if role in book.rejected and not (
+                (gap or note) and role == company_debt.CHECKS.get(code)
+            ):
                 result.detail += " " + book.rejected[role]
         if not any(series.values()) and result.status != c.NOT_APPLICABLE:
             for side, m in zip(("left", "right"), used.values(), strict=False):
@@ -1151,14 +1166,16 @@ def _tail_view(book):
     return view
 
 
-def _with_tail(book, code, item, tail_view, paired, period, absent):
+def _with_tail(full, book, code, item, tail_view, paired, period, absent):
     """Дополняет пункт проверкой продолжения горизонта."""
     keys = [row["key"] for row in item["rows"].values()]
     periods = sorted({p for key in keys for p in book.idx[key].get("tail") or ()}, key=str)
     if not periods or code in ("I16", "I18"):
         return
     selected = {k: replace(m, rec=tail_view.idx[m.key]) for k, m in paired.items()}
-    tail = _run(code, tail_view, selected, period, absent)
+    # paired - выбор до apply: ряды хвоста другие, и что о долге доказывать, решается заново.
+    selected, *whole = company_debt.apply(full, tail_view, code, selected)
+    tail = _run(code, tail_view, selected, period, absent, whole)
     name = evidence.period_list(periods)
     checked = tail["status"] in (c.OK, c.CALC, c.SIGNAL, c.BROKEN, c.NOT_APPLICABLE)
     log.info(
@@ -1187,7 +1204,8 @@ def _with_tail(book, code, item, tail_view, paired, period, absent):
         )
     elif not checked:
         item["gaps"].append(f"отрезок {name} не проверен")
-        item["detail"] += f" Не проверено: отрезок {name}."
+        why = f": {whole[0]}" if whole[0] and whole[0] not in item["detail"] else ""
+        item["detail"] += f" Не проверено: отрезок {name}{why}."
         if item["status"] in (c.OK, c.CALC, c.NOT_APPLICABLE):
             item["status"], item["reason"] = c.PARTIAL, "incomplete"
     elif tail["status"] == c.NOT_APPLICABLE:
@@ -1209,10 +1227,16 @@ def _pass(book, codes, overrides, choices, period, absent):
     tail_view = _tail_view(view) if any(r.get("tail") for r in view.idx.values()) else None
     for code in codes:
         paired = _partners(view, baseline, code)
-        item = _run(code, view, paired, period, absent)
+        own, *whole = company_debt.apply(book, view, code, paired)
+        item = _run(code, view, own, period, absent, whole)
+        asked = paired
         if choices and item["status"] in (c.NO_DATA, c.PARTIAL) and not item["unknown"]:
-            proposed = _run(code, view, selected, period, absent)
-            replaced = not proposed["failed"] and proposed["status"] != c.NO_DATA
+            chosen, *checked = company_debt.apply(book, view, code, selected)
+            proposed = _run(code, view, chosen, period, absent, checked)
+            # Снятая доказательством роль - вариант без чисел: посчитанное он не заменяет.
+            role = company_debt.CHECKS.get(code)
+            lost = bool(checked[0]) and role in own and role not in chosen
+            replaced = not (proposed["failed"] or lost or proposed["status"] == c.NO_DATA)
             log.info(
                 "finance check=%s step=llm_rows outcome=%s reason=%s",
                 code,
@@ -1220,7 +1244,7 @@ def _pass(book, codes, overrides, choices, period, absent):
                 "choice_checked" if replaced else "choice_gives_nothing",
             )
             if replaced:
-                item = proposed
+                item, asked = proposed, selected
         if period is not None and item["rows"] and not item["cells"]:
             log.info("finance check=%s step=period outcome=no_data reason=empty_period", code)
             item.update(
@@ -1229,11 +1253,13 @@ def _pass(book, codes, overrides, choices, period, absent):
                 detail="Нет значений за запрошенный период.",
             )
         if tail_view is not None and not item["failed"]:
-            _with_tail(view, code, item, tail_view, paired, period, absent)
+            _with_tail(book, view, code, item, tail_view, asked, period, absent)
         if not item["failed"]:
             _variants(view, baseline, item, overrides)
             swapped = [
-                _row_name(m.rec) for k, m in paired.items() if m.key != baseline[k].key
+                _row_name(m.rec)
+                for k, m in paired.items()
+                if m.key != baseline[k].key and k != company_debt.CHECKS.get(code)
             ]
             if swapped:
                 item["detail"] += (
@@ -1250,20 +1276,20 @@ def _period_view(book, period):
     from copy import copy
 
     view = copy(book)
-    view.idx = {}
+    view.period, view.idx = str(period), {}
     for key, rec in book.idx.items():
         view.idx[key] = dict(rec)
         view.idx[key]["tail"] = [p for p in rec.get("tail") or () if p[:4] == str(period)[:4]]
         for field in ("vals", "cells", "period_class", "unknown", "beside", "beside_unknown"):
             view.idx[key][field] = {
-                p: v for p, v in rec[field].items() if p == str(period) or p[:4] == str(period)
+                p: v for p, v in rec[field].items() if _in_period(p, period)
             }
     view.alternatives = {}
     for key, rec in book.alternatives.items():
         view.alternatives[key] = dict(rec)
         for field in ("vals", "cells", "period_class", "unknown"):
             view.alternatives[key][field] = {
-                p: v for p, v in rec[field].items() if p == str(period) or p[:4] == str(period)
+                p: v for p, v in rec[field].items() if _in_period(p, period)
             }
     view.pool = {
         role: [replace(m, rec=view.idx[m.key]) for m in matches]

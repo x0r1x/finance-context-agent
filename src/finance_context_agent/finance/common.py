@@ -2,6 +2,7 @@ import calendar as calendar_module
 import datetime
 import functools
 import re
+import traceback
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 
@@ -716,3 +717,14 @@ def signed_refs(formula, sheet):
             ]
         at = term.end()
     return found or None
+
+
+def _in_period(label, period):
+    """Подпись периода входит в запрошенный: он сам или его год."""
+    return label == str(period) or label[:4] == str(period)
+
+
+def _where(exc):
+    """Функция и строка, где упало: текст исключения может нести данные книги."""
+    frame = traceback.extract_tb(exc.__traceback__)[-1]
+    return f"{frame.name}:{frame.lineno}"
