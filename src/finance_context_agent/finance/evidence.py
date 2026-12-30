@@ -2200,7 +2200,11 @@ def working_capital(book, used, result, series):
     gaps = [f"движение не сходится в {len(differ)} переходах"] if differ else []
     canon = used.get("NWC")
     if canon and canon.confidence != "LOW" and not c._currency_conflict(canon.rec, recs[0]):
-        values = c._vals_scaled(canon.rec, c._common_scale(canon.rec, *recs[:3]))
+        # Приводим к шкале stock, а не к самой мелкой из строки и составляющих: иначе тыс.
+        # сверялись с млн. Без единицы хотя бы у одной из них - числа как есть.
+        base = c._common_scale(*recs) or c._scale_of(recs[0])
+        known = c._common_scale(canon.rec, *recs[:3]) is not None
+        values = c._vals_scaled(canon.rec, base if known else None)
         common = values.keys() & stock.keys()
         if any(abs(values[p] - stock[p]) > c.tolerance(values[p], stock[p]) for p in common):
             gaps.append(f"основная строка «{_name(canon.key)}» расходится с суммой составляющих")

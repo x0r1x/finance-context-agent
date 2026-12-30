@@ -167,3 +167,47 @@ def test_an_unknown_unit_is_not_guessed():
     for side, unit, scale in (("left", "млн", 1e6), ("right", "", 1.0)):
         point = next(iter(series[side].values()))
         assert (unit in point["unit"], point["scale"]) == (True, scale), (side, point)
+
+
+# --- оборотный капитал: основная строка и составляющие в одной шкале ---------------------------
+
+
+def working_capital(units, shift=0.0):
+    """Составляющие и основная строка: числа записаны в своих единицах (млн или тыс.)."""
+    parts = dict(Запасы=[500.0, 650.0, 870.0, 1200.0], Дебиторка=[700.0] * 4,
+                 Кредиторка=[200.0] * 4)  # fmt: skip
+    stock = [a + 500.0 for a in parts["Запасы"]]
+    parts["Изменение"] = [0.0, 150.0, 220.0, 330.0]
+    parts["Оборотный капитал"] = [v + shift for v in stock]
+    # Движение без названной единицы записано в тех же числах, что и составляющие.
+    written = {"Изменение": units.get("Запасы"), **units}
+    down = {name: 1000 if written.get(name) == MN else 1 for name in parts}
+    data = rows(*((name, [v / down[name] for v in values]) for name, values in parts.items()))
+    book, r = opened(data, units)
+    book.pool = {"NWC_CHANGE": []}
+    names = dict(INVENTORY="Запасы", AR="Дебиторка", AP="Кредиторка",
+                 NWC_CHANGE="Изменение", NWC="Оборотный капитал")  # fmt: skip
+    result = c.ControlResult("I08", "t", c.NO_DATA)
+    used = {role: match_of(r[name], role) for role, name in names.items()}
+    evidence.working_capital(book, used, result, empty())
+    return result
+
+
+PARTS = ("Запасы", "Дебиторка", "Кредиторка", "Изменение")
+
+
+@pytest.mark.parametrize(
+    "units",
+    [
+        {**dict.fromkeys(PARTS, MN), "Оборотный капитал": TH},
+        {**dict.fromkeys(PARTS, TH), "Оборотный капитал": MN},
+        {**dict.fromkeys(PARTS, MN), "Изменение": TH, "Оборотный капитал": MN},
+        # Единица движения не прочитана: остатки не пересчитаны и лежат в млн.
+        {**dict.fromkeys(PARTS[:3], MN), "Оборотный капитал": TH},
+    ],
+)
+def test_the_main_row_is_compared_in_the_scale_of_its_parts(units):
+    same = working_capital(units)
+    assert same.status == c.OK and not same.gaps, same.gaps
+    differs = working_capital(units, shift=50.0)
+    assert "расходится с суммой" in " ".join(differs.gaps)
