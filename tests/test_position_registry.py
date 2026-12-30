@@ -252,6 +252,46 @@ async def test_exclusive_deadline_stops_a_warm_reader_at_the_boundary(redis_url,
         assert len(publisher.calls) == 2
 
 
+@pytest.mark.parametrize("grant_delta", [-10, 10], ids=["live-grant", "stored-assignment"])
+@pytest.mark.parametrize("delay_at", [1, 3], ids=["before-get", "before-delivery"])
+async def test_redis_reply_arrives_at_exclusive_deadline(
+    redis_url, monkeypatch, grant_delta, delay_at,
+):
+    source, publisher = Authority(thread="Срок назначения"), Publisher()
+    async with worker(redis_url, publisher, source) as (http, registry, connection):
+        reader = await initial(http, registry, source)
+        first = await reader.read(QUERY)
+        stored = source.grant.expires_at
+        source.grant = source.grant.model_copy(update={"expires_at": stored + grant_delta})
+        deadline = min(stored, source.grant.expires_at)
+        now = deadline - 1
+        monkeypatch.setattr(registry_module, "time", SimpleNamespace(time=lambda: now))
+        assert await reader.read(QUERY) == first
+        assert "If-None-Match" in publisher.calls[-1].headers
+        calls = len(publisher.calls)
+        execute = connection.eval
+        checks = 0
+
+        async def delayed(*args):
+            nonlocal checks, now
+            result = await execute(*args)
+            if args[0] == registry_module._MATCH:
+                checks += 1
+                if checks == delay_at:
+                    assert result == 1
+                    now = deadline
+            return result
+
+        monkeypatch.setattr(connection, "eval", delayed)
+        with pytest.raises(PermissionError):
+            await reader.read(QUERY)
+        assert checks == delay_at and now < source.route.expires_at
+        expected_gets = 0 if delay_at == 1 else 1
+        assert len(publisher.calls) - calls == expected_gets
+        with pytest.raises(PermissionError):
+            await reader.authorize()
+
+
 async def test_concurrent_open_and_expired_owner_cannot_release_the_successor(redis_url):
     source, publisher = Authority(), Publisher()
     route = source.route
@@ -430,11 +470,107 @@ async def test_refresh_requires_exact_confirmation_and_keeps_history_separate(re
         assert replay.assignment == current.assignment
         assert len(publisher.calls) == calls
         history = await registry.history(http, parent)
+        assert history._registry.historical
         assert (await history.read(QUERY)).assignment == parent
         source.denied.add(P1)
         with pytest.raises(PermissionError):
             await history.authorize()
         assert await registry.load(route, revision=2) == current.assignment
+
+
+@pytest.mark.parametrize("traversed", [True, False])
+async def test_old_confirmation_replays_only_its_child_after_a_later_change(redis_url, traversed):
+    source, publisher = Authority(branch="Payments"), Publisher()
+    async with worker(redis_url, publisher, source) as (http, registry, _):
+        reader = await initial(http, registry, source)
+        parent = (await reader.read(QUERY)).assignment
+        publisher.current = P2
+        await registry.refresh(http, parent, publication_id=P2, request_id="R2")
+        active = await registry.refresh(http, parent, publication_id=P2, request_id="R2")
+        if traversed:
+            await active.read(QUERY)
+        child = active.assignment
+        publisher.current = "edition-three"
+        latest = await registry.refresh(
+            http, child, publication_id=publisher.current, request_id="R3",
+        )
+        current = (await latest.read(QUERY)).assignment
+        with pytest.raises(PermissionError):
+            await active.authorize()
+
+    async with worker(redis_url, publisher, source, decode=False) as (http, registry, connection):
+        prefix = _prefix(source.route)
+        head = await connection.hgetall(prefix + "head")
+        deadline = await connection.expiretime(prefix + "2")
+        calls = len(publisher.calls)
+        replay = await registry.refresh(http, parent, publication_id=P2, request_id="R2")
+        assert replay.assignment == child and replay._registry.historical
+        with pytest.raises(PermissionError, match="historical reader"):
+            await replay._registry.load(source.route, revision=2)
+        with pytest.raises(PermissionError, match="historical reader"):
+            await replay._registry.refresh(http, current, publication_id=P2, request_id="back")
+        with pytest.raises(PermissionError):
+            await registry.load(source.route, revision=2)
+        with pytest.raises(PublicationUnavailable, match="conflicting request"):
+            await registry.refresh(http, parent, publication_id="other", request_id="R2")
+        with pytest.raises(PublicationUnavailable, match="conflicting request"):
+            await registry.refresh(http, child, publication_id=publisher.current, request_id="R2")
+        with pytest.raises(PublicationUnavailable, match="stale parent"):
+            await registry.refresh(http, parent, publication_id=P2, request_id="new")
+        for target in (P1, P2):
+            source.denied = {target}
+            with pytest.raises(PermissionError):
+                await registry.refresh(http, parent, publication_id=P2, request_id="R2")
+        source.denied.clear()
+        again = await registry.refresh(
+            http, child, publication_id=publisher.current, request_id="R3",
+        )
+        assert again.assignment == current and not again._registry.historical
+        assert len(publisher.calls) == calls
+        if traversed:
+            assert (await replay.read(QUERY)).assignment == child
+            assert publisher.calls[-1].headers["FCB-Publication"] == P2
+        else:
+            with pytest.raises(PublicationUnavailable, match="no verified traversal"):
+                await registry.history(http, child)
+        assert await registry.load(source.route, revision=3) == current
+        assert await connection.hgetall(prefix + "head") == head
+        assert await connection.expiretime(prefix + "2") == deadline
+        # The receipt marker outlives the actual record. It cannot replace a missing pin.
+        assert await connection.pexpire(prefix + "2", 0)
+        calls = len(publisher.calls)
+        with pytest.raises(PublicationUnavailable, match="assignment unavailable"):
+            await registry.refresh(http, parent, publication_id=P2, request_id="R2")
+        assert await registry.load(source.route, revision=3) == current
+        assert len(publisher.calls) == calls
+
+
+async def test_confirmation_expires_with_parent_during_child_check(redis_url, monkeypatch):
+    source, publisher = Authority(), Publisher()
+    async with worker(redis_url, publisher, source) as (http, registry, connection):
+        reader = await initial(http, registry, source)
+        parent = (await reader.read(QUERY)).assignment
+        deadline = source.grant.expires_at
+        source.grant = source.grant.model_copy(update={"expires_at": deadline + 10})
+        publisher.current = P2
+        child = await registry.refresh(http, parent, publication_id=P2, request_id="switch")
+        now = deadline - 1
+        monkeypatch.setattr(registry_module, "time", SimpleNamespace(time=lambda: now))
+        execute = connection.eval
+
+        async def delayed(*args):
+            nonlocal now
+            result = await execute(*args)
+            if args[0] == registry_module._MATCH and args[4] == child.assignment.revision:
+                now = deadline
+            return result
+
+        monkeypatch.setattr(connection, "eval", delayed)
+        with pytest.raises(PermissionError):
+            await registry.refresh(http, parent, publication_id=P2, request_id="switch")
+        assert now == deadline
+        await child.authorize()
+        assert [r.method for r in publisher.calls] == ["HEAD", "GET", "HEAD"]
 
 
 async def test_cancel_and_delayed_refresh_cannot_replace_a_confirmed_assignment(redis_url):

@@ -20,7 +20,7 @@ from finance_context_agent.agent.domain import Name, Record
 
 from .reading import Assignment, Route
 from .schema import Digest, Index
-from .transport import PinnedPositions, PublicationUnavailable
+from .transport import PinnedPositions, PublicationUnavailable, _check_route
 
 
 class Grant(Record):
@@ -48,6 +48,9 @@ class _Stored(Record):
     # The HEAD contract does not itself identify a producer. Keep the trusted constraint
     # even when a later grant does not repeat it, until a valid traversal fills the pin.
     expected_producer: Name | None
+
+    def deadline(self, grant: Grant) -> int:
+        return min(self.expires_at, self.pin.route.expires_at, grant.expires_at)
 
 
 @dataclass(frozen=True)
@@ -134,6 +137,11 @@ class RedisRegistry:
         self._change: _Change | None = None
         self._archive: Assignment | None = None
 
+    @property
+    def historical(self) -> bool:
+        """This reader is for a prior result, never for starting an active scenario."""
+        return self._archive is not None
+
     async def _grant(self, route: Route, pin: Assignment | None) -> Grant | None:
         if pin is not None and pin.route != route:
             return None
@@ -180,29 +188,38 @@ class RedisRegistry:
         ):
             return False
         update = stored.model_copy(update={"pin": bind}) if bind is not None else None
-        return bool(await self._redis.eval(
+        deadline = stored.deadline(grant)
+        matched = await self._redis.eval(
             _MATCH, 2, prefix + "head", prefix + str(pin.revision),
-            pin.revision, min(grant.expires_at, pin.route.expires_at, stored.expires_at),
-            stored.model_dump_json(), update.model_dump_json() if update else "",
-            "archive" if self._archive else "active",
-        ))
+            pin.revision, deadline, stored.model_dump_json(),
+            update.model_dump_json() if update else "", "archive" if self.historical else "active",
+        )
+        # Redis evaluated the request before the reply crossed the network.
+        return bool(matched) and time.time() < deadline
 
-    async def allowed(self, route: Route, assignment: Assignment | None) -> bool:
-        if self._archive is not None and assignment != self._archive:
-            return False
-        if assignment is None:
-            return await self._grant(route, None) is not None
+    async def _valid_until(self, route: Route, assignment: Assignment) -> int | None:
+        if self.historical and assignment != self._archive:
+            return None
         try:
             stored = await self._read(route, assignment.revision)
         except PublicationUnavailable:
-            return False
+            return None
         if stored.pin != assignment:
-            return False
+            return None
         grant = await self._grant(route, assignment)
-        return grant is not None and await self._match(stored, grant)
+        if grant is None or not await self._match(stored, grant):
+            return None
+        return stored.deadline(grant)
+
+    async def allowed(self, route: Route, assignment: Assignment | None) -> bool:
+        if assignment is None:
+            return not self.historical and await self._grant(route, None) is not None
+        return await self._valid_until(route, assignment) is not None
 
     async def load(self, route: Route, *, revision: int) -> Assignment:
         """Resume the exact active revision or fail. There is no HEAD on this path."""
+        if self.historical:
+            raise PermissionError("historical reader")
         stored = await self._read(route, revision)
         grant = await self._grant(route, stored.pin)
         if grant is None or not await self._match(stored, grant):
@@ -214,7 +231,7 @@ class RedisRegistry:
         change = self._change
         task = asyncio.current_task()
         if (
-            task is None or self._archive is not None or self._lease.get() is not None
+            task is None or self.historical or self._lease.get() is not None
             or type(parent) is not int or parent != (change.parent.revision if change else 0)
         ):
             raise PublicationUnavailable("explicit transition required")
@@ -280,7 +297,7 @@ class RedisRegistry:
 
     async def bind_producer(self, expected: Assignment, bound: Assignment) -> bool:
         if (
-            self._archive is not None or expected.producer_version is not None
+            self.historical or expected.producer_version is not None
             or bound.producer_version is None
             or bound.model_copy(update={"producer_version": None}) != expected
         ):
@@ -296,25 +313,25 @@ class RedisRegistry:
         # A simultaneous first traversal is benign only for the exact same bound version.
         return await self.allowed(bound.route, bound)
 
-    async def _archive_reader(
-        self, http: httpx.AsyncClient, expected: Assignment,
-    ) -> PinnedPositions:
+    def _for_history(self, expected: Assignment) -> RedisRegistry:
         archive = RedisRegistry(self._redis, self._source)
         archive._archive = expected
-        reader = PinnedPositions(http, archive, expected)
-        await reader.authorize()
-        return reader
+        return archive
 
     async def history(self, http: httpx.AsyncClient, expected: Assignment) -> PinnedPositions:
         """Read a known historical pin without restoring it as the active assignment."""
         if expected.producer_version is None:
             raise PublicationUnavailable("no verified traversal")
-        return await self._archive_reader(http, expected)
+        reader = PinnedPositions(http, self._for_history(expected), expected)
+        await reader.authorize()
+        return reader
 
     async def refresh(
         self, http: httpx.AsyncClient, parent: Assignment, *, publication_id: str, request_id: str,
     ) -> PinnedPositions:
-        """Confirm a specific change. Replaying its request cannot silently choose another P."""
+        """Confirm a change or replay its exact child, read-only if already superseded."""
+        if self.historical:
+            raise PermissionError("historical reader")
         if (
             not request_id.strip() or not publication_id.strip()
             or parent.publication_id == publication_id
@@ -324,17 +341,26 @@ class RedisRegistry:
         receipt = hashlib.sha256(request_id.encode()).hexdigest()
         # A confirmed replacement may have been requested before the first successful
         # traversal. Validate that exact unbound parent as well, without reading from it.
-        await self._archive_reader(http, parent)
-        replay = _text(await self._redis.hget(_prefix(route) + "head", receipt))
+        parent_end = await self._for_history(parent)._valid_until(route, parent)
+        if parent_end is None:
+            raise PermissionError("assignment unavailable")
+        _check_route(http, parent.endpoint_sha256)
+        # Read both revision numbers together. A current replay must still be able to
+        # bind the producer, but an older receipt must never reopen that revision.
+        replay, head = await self._redis.hmget(_prefix(route) + "head", receipt, "revision")
         if replay is not None:
-            if replay != str(parent.revision + 1):
+            if _text(replay) != str(parent.revision + 1):
                 raise PublicationUnavailable("conflicting request")
-            child = await self.load(route, revision=parent.revision + 1)
+            child = (await self._read(route, parent.revision + 1)).pin
+            scope = self if replay == head else self._for_history(child)
+            reader = PinnedPositions(http, scope, child)
+            await reader.authorize()
             if child.publication_id != publication_id:
                 raise PublicationUnavailable("conflicting request")
-            reader = PinnedPositions(http, self, child)
-            await reader.authorize()
-            return reader
-        scoped = RedisRegistry(self._redis, self._source, lease_ms=self._lease_ms)
-        scoped._change = _Change(parent, publication_id, receipt)
-        return await PinnedPositions.open(http, scoped, route, parent=parent.revision)
+        else:
+            scoped = RedisRegistry(self._redis, self._source, lease_ms=self._lease_ms)
+            scoped._change = _Change(parent, publication_id, receipt)
+            reader = await PinnedPositions.open(http, scoped, route, parent=parent.revision)
+        if time.time() >= parent_end:
+            raise PermissionError("assignment expired")
+        return reader
