@@ -104,16 +104,18 @@ def fresh_books(work):
     """Имена книг из ``in``; разбор в ``out`` обязан быть у каждой и быть новее самой книги."""
     books = {p.stem: p for p in (work / "in").glob("*.xlsx")}
     parses = {p.name for p in (work / "out").iterdir() if p.is_dir()}
+    # Парсер мог упасть, уже создав каталог книги.
+    done = {n for n in parses if all((work / "out" / n / k / f"{k}.json").exists() for k in DROP)}
     stale = [
         name
-        for name, book in books.items()
+        for name in done & set(books)
         for kind in DROP
-        if name in parses
-        and (work / "out" / name / kind / f"{kind}.json").stat().st_mtime < book.stat().st_mtime
+        if (work / "out" / name / kind / f"{kind}.json").stat().st_mtime
+        < books[name].stat().st_mtime
     ]
-    if not books or parses != set(books) or stale:
+    if not books or parses != set(books) or done != parses or stale:
         sys.exit(
-            f"{work / 'out'} не от этих книг: без разбора {sorted(set(books) - parses)}, "
+            f"{work / 'out'} не от этих книг: без разбора {sorted(set(books) - done)}, "
             f"лишние {sorted(parses - set(books))}, старее книги {sorted(set(stale))}. "
             "Удалить out и повторить шаг 2."
         )
