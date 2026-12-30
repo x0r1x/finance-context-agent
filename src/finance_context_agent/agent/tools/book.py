@@ -109,8 +109,15 @@ class Book(Record):
             raise ValueError("missing or ambiguous original point")
         fact = matches[0]
         ref = fact.source.reference
+        # A legacy record has no role, visibility or raw_literal fields. Check
+        # every saved attribute against the sole candidate in the proven scope.
+        # A different spelling cannot be inferred from a normalized Decimal.
+        recorded = source.model_dump(exclude_none=True)
+        literal = source.raw_literal or str(saved.value)
         if (not ref or ref.publication != publication.key
-                or source != fact.source.model_copy(update={"reference": None})
+                or not source.owner or not source.axis
+                or recorded != fact.source.model_dump(include=set(recorded))
+                or fact.source.raw_literal is not None and literal != fact.source.raw_literal
                 or saved.value.as_tuple() != fact.value.as_tuple()):
             raise ValueError("original evidence changed")
         return ref

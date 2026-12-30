@@ -7,6 +7,7 @@ import pytest
 from finance_context_agent.agent.domain import (
     Amend,
     Display,
+    Fact,
     Hidden,
     Position,
     Predicate,
@@ -150,6 +151,31 @@ def test_structured_requirement_preserves_role_and_old_request_shape():
     assert "role" not in Requirement(**old).model_dump()
     with pytest.raises(ValueError):
         Requirement(**old, role=" ")
+
+
+def test_legacy_json_can_resolve_one_proven_cell_without_new_context_fields():
+    saved = Fact.model_validate_json("""{
+      "value":"21",
+      "source":{"sheet":"Sales","cell":"Y9","row_key":"rent","period":"2040",
+                "axis":"FY","owner":"owner","basis":"flow","unit":"USD","scale":"1"}
+    }""")
+    original = point("Y9", "USD", sheet="Sales", row="rent")
+    source = original.source.model_copy(update={"role_state": "confirmed", "role": "actual"})
+    complete = Book(publication=PUB, rows=(row(original.model_copy(update={"source": source})),))
+    assert complete.resolve_legacy(saved, publication=PUB) == source.reference
+    assert saved.source.reference is None
+    for fields in ({"cell": "Z9"}, {"owner": ""}, {"role_state": "confirmed", "role": "plan"},
+                   {"raw_literal": "2.1e1"}, {"reference": original.source.reference}):
+        changed = saved.model_copy(update={"source": saved.source.model_copy(update=fields)})
+        with pytest.raises(ValueError):
+            complete.resolve_legacy(changed, publication=PUB)
+    for candidate in (saved.model_copy(update={"value": Decimal("21.0")}), original):
+        with pytest.raises(ValueError):
+            complete.resolve_legacy(candidate, publication=PUB)
+    with pytest.raises(ValueError):
+        complete.model_copy(update={"gaps": ("missing page",)}).resolve_legacy(
+            saved, publication=PUB,
+        )
 
 
 @pytest.mark.parametrize("role,state", [("plan", "confirmed"), (None, "unknown")])
