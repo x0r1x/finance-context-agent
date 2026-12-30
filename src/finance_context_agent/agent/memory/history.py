@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from finance_context_agent.agent.domain import Amend, Fact, Open, Record, Reply, Request, fact_index
 from finance_context_agent.agent.memory.scenario import Conflict, State
+from finance_context_agent.agent.positions.schema import Position as PublishedPosition
 from finance_context_agent.agent.verify.claims import Report
 from finance_context_agent.agent.verify.obligations import Coverage, coverage
 from finance_context_agent.agent.verify.rendering import render
@@ -22,6 +23,7 @@ class Turn(Record):
     root: tuple[Fact, ...] = ()
     status: Literal["committed", "cancelled"] = "committed"
     delivery: Literal["unknown", "confirmed"] = "unknown"
+    root_positions: tuple[PublishedPosition, ...] = ()
 
     @property
     def request_coverage(self) -> Coverage:
@@ -31,6 +33,7 @@ class Turn(Record):
 class Pending(Record):
     request: Request
     preview: tuple[Fact, ...] = ()
+    root_positions: tuple[PublishedPosition, ...] = ()
 
 
 class Journal(Record):
@@ -84,7 +87,10 @@ class Journal(Record):
                         or origin.request_key != request.key
                         or origin.publication.job_id != turn.job_id):
                     raise ValueError("wrong verified turn")
-                report.validate_saved(state.version(state.viewed))
+                version = state.version(state.viewed)
+                report.validate_saved(version)
+                for ranking in getattr(report.plan, "rankings", ()):
+                    ranking.check(version)
                 if render(report, request=request) != turn.reply:
                     raise ValueError("verified reply changed")
             if turn.status == "cancelled":

@@ -19,6 +19,7 @@ from finance_context_agent.agent.domain import (
     Open,
     Predicate,
     Publication,
+    Ranking,
     Record,
     Reply,
     Request,
@@ -42,7 +43,7 @@ class Version(Record):
 
     @model_validator(mode="after")
     def check_points(self) -> Version:
-        fact_index(self.publication, self.facts)
+        fact_index(self.publication, self.facts, original=self.parent is None)
         return self
 
     def resolve(self, reference: FactReference) -> Fact:
@@ -70,7 +71,7 @@ class Version(Record):
     def _ordered(self, references: tuple[FactReference, ...]) -> tuple[Fact, ...]:
         if len(references) != len(set(references)):
             raise ValueError("duplicate selection reference")
-        index = fact_index(self.publication, self.facts)
+        index = fact_index(self.publication, self.facts, original=False)
         if any(ref not in index for ref in references):
             raise ValueError("selection outside snapshot")
         return tuple(index[ref] for ref in references)
@@ -88,18 +89,53 @@ class Version(Record):
         """Keep original membership and order, using the values of this version."""
         if self.publication.key is None or (not selection.references and not selection.scope):
             raise ValueError("missing position references")
+        if any(ref.publication != self.publication.key for ref in selection.scope):
+            raise ValueError("wrong selection publication")
+        if selection.ranking and selection.ranking.selection() != selection:
+            raise ValueError("wrong ranking selection")
         facts = self._ordered(selection.references)
         if tuple(f.source.period for f in facts) != selection.periods:
             raise ValueError("wrong selection periods")
         return facts
 
     def reselect(self, selection: Selection) -> Selection:
+        if selection.ranking:
+            if selection.ranking.selection() != selection:
+                raise ValueError("wrong ranking selection")
+            return self.rerank(selection.ranking).selection()
         if not selection.predicate:
             raise ValueError("explicit list, supply a selection condition")
         current = self.select(selection.predicate)
         if current.scope != selection.scope:
             raise ValueError("selection scope changed")
         return current
+
+    def rerank(self, ranking: Ranking) -> Ranking:
+        """Re-evaluate the original domain, including candidates outside the tool limit."""
+        facts = self._ordered(ranking.scope)
+        positions = [f.source for f in facts]
+        keys = tuple(p.row_key for p in positions)
+        if (set(keys) != set(ranking.row_keys) or any(p.period != ranking.period for p in positions)
+                or tuple((p.sheet, p.cell) for p in positions) != ranking.addresses
+                or not ranking.explicit and keys != ranking.row_keys):
+            raise ValueError("wrong ranking filter")
+        if ranking.complete or not ranking.explicit:
+            members = {
+                f.source.reference for f in self.facts
+                if f.source.row_key in ranking.row_keys and f.source.period == ranking.period
+            }
+            if members != set(ranking.scope):
+                raise ValueError("ranking scope changed")
+        measures = {p.comparison_key for p in positions}
+        if len(measures) != 1 or None in measures:
+            raise ValueError("incompatible ranking candidates")
+        ordered = sorted(facts, key=lambda f: f.value, reverse=ranking.descending)
+        limit = ranking.limit
+        return ranking.model_copy(update={
+            "version": self.number,
+            "ordered": tuple(f.source.reference for f in ordered),
+            "split_tie": limit < len(ordered) and ordered[limit - 1].value == ordered[limit].value,
+        })
 
     def select(self, rule: Predicate) -> Selection:
         compare = {"lt": operator.lt, "le": operator.le, "eq": operator.eq,
@@ -197,10 +233,10 @@ class State:
             raise ValueError("selection from another publication")
         if not any(f.source.row_key == view.last_row for f in target.facts):
             raise ValueError("unknown displayed row")
-        if selected.predicate and origin.reselect(selected) != selected:
+        if (selected.predicate or selected.ranking) and origin.reselect(selected) != selected:
             raise ValueError("wrong selection")
         if target.publication.key is not None:
-            if not selected.predicate and selected.scope:
+            if not selected.predicate and not selected.ranking and selected.scope:
                 raise ValueError("unexpected predicate scope")
             original = origin.reuse(selected)
             current = target.reuse(selected)
@@ -243,6 +279,9 @@ class State:
         self.revision += 1
         action = request.action
         if isinstance(action, Open):
+            # A new publication may be opened from an existing parent.
+            if self.active is not None:
+                fact_index(action.publication, root)
             self._create(action.branch, action.publication, root, new_branch=True)
             self.display = self.displayed_at = None
         elif root:

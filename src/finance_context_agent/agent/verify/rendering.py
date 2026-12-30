@@ -9,6 +9,7 @@ from finance_context_agent.agent.verify.claims import Draft, Report
 from finance_context_agent.agent.verify.obligations import coverage
 
 _DIRECTION = {"higher": "выше", "lower": "ниже", "equal": "равны"}
+_ROLE = {"actual": "факт", "plan": "план", "forecast": "прогноз", "other": "прочее"}
 
 
 def _number(value: Decimal, unit: str, *, signed: bool) -> str:
@@ -62,6 +63,13 @@ def render(report: Report, *, request: Request | None = None) -> Reply:
         fact = link.citation.evidence.fact
         pos = fact.source
         labels[link.key] = f"{link.citation.label} ({pos.sheet}!{pos.cell}, {pos.period})"
+        context = []
+        if pos.role_state:
+            context.append(_ROLE.get(pos.role, "роль не подтверждена"))
+        if pos.scenario:
+            context.append(pos.scenario)
+        if context:
+            labels[link.key] += f" [{', '.join(context)}]"
         amounts[link.key] = _number(base_value(fact), pos.unit, signed=False)
     for calculation in report.calculations:
         key = calculation.execution_id
@@ -85,10 +93,24 @@ def render(report: Report, *, request: Request | None = None) -> Reply:
         # Only the checked direct values are an unambiguous ordered list. Use the
         # actual rendered line order, not the link, binding or catalogue order.
         if (refs and len(refs) == len(report.accepted) and len(set(refs)) == len(refs)):
+            selection = Selection(
+                version=report.plan.origin.version, periods=shown, references=refs,
+            )
+            ranks = [r for r in getattr(report.plan, "rankings", ())
+                     if set(refs).issubset(r.selection().references)]
+            # Never invent a ranking from a direct lookup or guess which of
+            # several searches was intended. All searches remain in the plan.
+            if len(ranks) == 1:
+                ranking = ranks[0]
+                selection = ranking.selection()
+                addresses = ", ".join(f"{sheet}!{cell}" for sheet, cell in ranking.addresses)
+                lines.append(f"Сравнивались только {addresses}.")
+                if ranking.split_tie:
+                    lines.append("При равенстве показаны первые позиции в порядке отбора.")
+                if not ranking.complete:
+                    lines.append("Охват неполный.")
             display = Display(
-                selection=Selection(
-                    version=report.plan.origin.version, periods=shown, references=refs,
-                ),
+                selection=selection,
                 shown=shown, shown_references=refs, last_row=points[-1].row_key,
             )
         elif (not refs and len(points) == len(report.accepted)

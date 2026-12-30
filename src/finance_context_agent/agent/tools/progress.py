@@ -1,6 +1,7 @@
 """Compare successful tool actions by their meaning, not by transport IDs."""
 
 import ast
+from collections import Counter
 from decimal import Decimal
 from typing import Any
 
@@ -35,7 +36,7 @@ def observation(
     run: Investigation, tool: Read | Rank | Calculate, result: dict[str, Any],
 ) -> tuple:
     if isinstance(tool, Calculate):
-        return ("calculation", _formula(tool), result["unit"])
+        return ("calculation", tool.operation, _formula(tool), result["unit"])
     # Only catalogue slots count. Varying invented row keys must not keep a turn alive.
     rows = set(tool.row_keys)
     periods = (tool.period,) if isinstance(tool, Rank) else tool.periods
@@ -45,16 +46,24 @@ def observation(
     for row in run.book.rows:
         if row.row_key not in rows:
             continue
-        if not (positions := row.positions):
-            slots.extend((row.row_key, p) for p in row.periods if wanted is None or p in wanted)
-        else:
+        positions = row.positions
+        if not requested:
+            # Unconfirmed slots and their multiplicity are discoveries as well.
+            missing = Counter(row.periods) - Counter(p.period for p in positions)
+            slots.extend((row.sheet, row.row_key, p) for p in missing.elements()
+                         if wanted is None or p in wanted)
+        if positions:
             slots.extend(
-                (row.row_key, p.period, p.position_id, p.binding_id) for p in positions
+                (row.sheet, row.row_key, p.period, p.position_id, p.binding_id) for p in positions
                 if (wanted is None or p.period in wanted)
                 and (not requested or (p.position_id, p.binding_id) in requested)
             )
     slots.sort()
     points = [item["id"] for item in result["observations"]]
+    if requested:
+        known = {s[-2:]: s for s in slots}
+        ordered = ((r.position_id, r.binding_id) for r in tool.references)
+        slots = [known[k] for k in ordered if k in known]
     if isinstance(tool, Rank):
         return ("rank", slots, tool.descending, points)
-    return ("read", slots, sorted(points))
+    return ("read", slots, points if requested else sorted(points))

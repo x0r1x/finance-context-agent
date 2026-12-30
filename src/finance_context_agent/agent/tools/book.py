@@ -8,12 +8,14 @@ from collections import Counter, defaultdict, deque
 from pydantic import Field, model_validator
 
 from finance_context_agent.agent.domain import (
+    Context,
     Evidence,
     Fact,
     FactReference,
     Name,
     PositionID,
     Publication,
+    Ranking,
     Record,
     fact_index,
 )
@@ -28,13 +30,14 @@ class _Header(Record):
     gaps: tuple[Name, ...] = ()
 
 
-class Candidate(Record):
+class Candidate(Context):
     """A point within this catalogue, without any authority to open a publication."""
 
     position_id: PositionID
     binding_id: PositionID
     period: Name
     cell: Name
+    unit: Name
 
 
 class Row(_Header):
@@ -69,7 +72,8 @@ class Row(_Header):
         return tuple(
             Candidate(
                 position_id=ref.position_id, binding_id=ref.binding_id,
-                period=f.source.period, cell=f.source.cell,
+                period=f.source.period, cell=f.source.cell, unit=f.source.unit,
+                **f.source.model_dump(include=set(Context.model_fields)),
             )
             for f in self.facts if (ref := f.source.reference)
         )
@@ -136,6 +140,7 @@ class Matches(Record):
 class Reading(Record):
     evidence: tuple[Evidence, ...] = ()
     gaps: tuple[str, ...]
+    ranking: Ranking | None = None
 
 
 def book_overview(book: Book) -> Overview:
@@ -228,7 +233,7 @@ def read_rows(
             raise ValueError("invalid or duplicate selection")
     gaps = list(book.gaps)
     try:
-        points = fact_index(version.publication, version.facts)
+        points = fact_index(version.publication, version.facts, original=False)
     except ValueError:
         return Reading(gaps=book.gaps + ("ambiguous scenario",))
     if references is None:
@@ -290,8 +295,27 @@ def rank_rows(
     cells = [p.reference.position_id for p in positions if p.reference]
     if len(cells) != len(set(cells)):
         return Reading(gaps=result.gaps + ("alternative bindings of the same cell",))
-    measures = {(pos.unit, pos.scale, pos.axis, pos.basis) for pos in positions}
-    if len(measures) > 1:
+    measures = {pos.comparison_key for pos in positions}
+    if len(measures) > 1 or None in measures:
         return Reading(gaps=result.gaps + ("incompatible measures or periods",))
-    ranked = sorted(result.evidence, key=lambda item: item.fact.value, reverse=descending)
-    return Reading(evidence=tuple(ranked[:limit]), gaps=result.gaps)
+    if not cells:
+        ranked = sorted(result.evidence, key=lambda item: item.fact.value, reverse=descending)
+        return Reading(evidence=tuple(ranked[:limit]), gaps=result.gaps)
+
+    by_ref = {item.fact.source.reference: item for item in result.evidence}
+    scope = tuple(by_ref)
+    gaps = result.gaps
+    if references is not None:
+        requested = set(row_keys)
+        slots = sum(row.periods.count(period) for row in book.rows if row.row_key in requested)
+        if slots > len(scope):
+            gaps += ("additional slots outside explicit selection",)
+    ranking = version.rerank(Ranking(
+        version=version.number, row_keys=row_keys, period=period, descending=descending,
+        limit=limit, explicit=references is not None, scope=scope, ordered=scope,
+        addresses=tuple((pos.sheet, pos.cell) for pos in positions),
+        gaps=gaps, complete=not gaps,
+    ))
+    return Reading(
+        evidence=tuple(by_ref[ref] for ref in ranking.ordered[:limit]), gaps=gaps, ranking=ranking,
+    )

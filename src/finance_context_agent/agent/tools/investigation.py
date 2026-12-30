@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from finance_context_agent.agent.analysis import calculate_for_turn
-from finance_context_agent.agent.domain import Calculation, Evidence, FactKey, Request
+from finance_context_agent.agent.domain import Calculation, Evidence, FactKey, Ranking, Request
 from finance_context_agent.agent.memory.checkpoint import AnalysisTurn
 from finance_context_agent.agent.memory.scenario import Version
 from finance_context_agent.agent.tools.book import Book, Reading
@@ -41,6 +41,8 @@ class Investigation:
         self.citations: dict[str, Citation] = {}
         self.executions: dict[str, Execution] = {}
         self.calculations: dict[str, Calculation] = {}
+        self._refusals: dict[str, str] = {}
+        self._rankings: list[Ranking] = []
         self.plan: Plan | None = None
         self._rejected_proposal = False
         self.disputed = False
@@ -70,15 +72,30 @@ class Investigation:
     def observe(self, reading: Reading) -> dict[str, Any]:
         points = []
         gaps = list(reading.gaps)
+        if reading.ranking:
+            reading.ranking.check(self.version)
+            if tuple(item.fact.source.reference for item in reading.evidence) != (
+                reading.ranking.selection().references
+            ):
+                raise ValueError("ranking result does not match reading")
+            self._rankings.append(reading.ranking)
         for item in reading.evidence:
             try:
                 points.append(self._register(item))
             except ValueError as exc:
                 gaps.append(str(exc))
-        return {"observations": points, "gaps": gaps}
+        answer = {"observations": points, "gaps": gaps}
+        if ranking := reading.ranking:
+            answer["ranking"] = {
+                "candidates": len(ranking.scope), "complete_for_filter": ranking.complete,
+                "ties": ranking.ties, "limited": ranking.limit < len(ranking.scope),
+                "split_tie": ranking.split_tie,
+            }
+        return answer
 
     async def calculate(
         self, expression: str, bindings: dict[str, str], expected_periods: dict[str, str] | None,
+        operation: Literal["actual_minus_plan"] | None = None,
     ) -> dict[str, Any]:
         if not bindings or any(ref not in self.sources for ref in bindings.values()):
             raise ValueError("bind each name to an observation from read_rows or rank_rows")
@@ -91,13 +108,22 @@ class Investigation:
             raise ValueError("unexpected operand period")
         expression = expression.strip()
         for record in self.executions.values():
-            if (record.expression, record.inputs) == (expression, inputs):
+            if (record.expression, record.inputs, getattr(record, "operation", None)) == (
+                expression, inputs, operation
+            ):
+                if record.execution_id in self._refusals:
+                    raise ValueError(self._refusals[record.execution_id])
                 calc = self.calculations[record.execution_id]
                 break
         else:
+            check = getattr(self.turn, "check_calculation", None)
+            if operation and ("operation" not in Execution.model_fields or not check
+                              or not self.version.publication.key):
+                raise ValueError("unsupported calculation method")
             invocation = Execution(
                 execution_id=f"c{len(self.executions) + 1}", expression=expression,
                 method_version=_LOCAL_METHOD, evaluator_version=EVALUATOR_VERSION, inputs=inputs,
+                **({"operation": operation} if operation else {}),
             )
             calc = await calculate_for_turn(
                 self.turn, self.request, self.book, version=self.version.number,
@@ -106,6 +132,15 @@ class Investigation:
                 positions={name: pos.key for name, pos in positions.items()},
             )
             self.executions[invocation.execution_id] = invocation
+            if check:
+                try:
+                    check(invocation, self.sources, calc)
+                except ValueError as exc:
+                    # Keep a failed handle (never its amount) for a mixed plan. Its
+                    # absent calculation blocks just the dependent statements.
+                    reason = f"{invocation.execution_id}: {exc}"
+                    self._refusals[invocation.execution_id] = reason
+                    raise ValueError(reason) from exc
             self.calculations[invocation.execution_id] = calc
         return {
             "id": calc.execution_id, "value": str(calc.result), "unit": calc.unit,
@@ -154,10 +189,17 @@ class Investigation:
             ))
         runs = tuple(e for k, e in self.executions.items() if k in refs)
         refs.update(b.source for e in runs for b in e.inputs)
+        points = {s.position.reference for k, s in self.sources.items() if k in refs}
+        rankings = tuple(
+            rank for rank in self._rankings if points.intersection(rank.selection().references)
+        )
+        if rankings and "rankings" not in Plan.model_fields:
+            raise ValueError("ranking verification unavailable")
         proposal = Plan(
             origin=self.turn.origin(self.request, self.version), claims=claims,
             sources=tuple(s for k, s in self.sources.items() if k in refs), executions=runs,
             revisions=previous, render_version=2,
+            **({"rankings": rankings} if rankings else {}),
         )
         # A rejected initial hypothesis is never publishable. The next
         # proposal can still be sent as a correction of that first attempt.
@@ -204,6 +246,8 @@ class Investigation:
             self.plan, book=self.book, version=self.version, citations=self.citations,
             calculations=tuple(self.calculations.values()), drafts=drafts,
         )
+        if preview := getattr(self.turn, "preview", None):
+            report = preview(report)
         # Omitted keys were carried forward above. Explicitly disputed keys must
         # lose their previous acceptance, even if the next action is a stop.
         self._accepted = {item.key: item for item in report.accepted}

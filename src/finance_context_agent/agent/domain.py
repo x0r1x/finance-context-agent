@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from decimal import Decimal, Inexact, localcontext
-from typing import Annotated, Literal
+from decimal import Decimal, Inexact, InvalidOperation, localcontext
+from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, model_validator
+
+if TYPE_CHECKING:
+    from finance_context_agent.agent.memory.scenario import Version
 
 Name = Annotated[str, Field(min_length=1, pattern=r"\S")]
 
@@ -60,17 +63,69 @@ class Publication(Record):
         return self.publisher, self.session, self.book_id, self.job_id, self.publication_id
 
 
-class Position(Record):
+class Hidden(Record):
+    sheet: StrictBool
+    row: StrictBool
+    column: StrictBool
+
+
+class TimeSpan(Record):
+    kind: Literal["instant", "interval"]
+    start: Name
+    end: Name
+    frequency: Name
+    calendar: Name
+    days: int = Field(ge=0, strict=True)
+
+
+type DecisionState = Literal["confirmed", "unknown", "conflict", "not_applicable"]
+
+
+class Context(Record):
+    """Distinguish confirmed values from uncertainty and absent (older) metadata."""
+
+    axis: str = ""
+    owner: str = ""
+    basis: str = ""
+    series_id: Name | None = None
+    slot: int | None = Field(default=None, ge=0, strict=True)
+    hidden: Hidden | None = None
+    role: Literal["actual", "plan", "forecast", "other"] | None = None
+    role_state: DecisionState | None = None
+    scenario: Name | None = None
+    scenario_state: DecisionState | None = None
+    time: TimeSpan | None = None
+    time_state: DecisionState | None = None
+    concept: Name | None = None
+    perimeter: Name | None = None
+
+    @model_validator(mode="after")
+    def consistent_decisions(self) -> Context:
+        for state, value in ((self.role_state, self.role), (self.scenario_state, self.scenario),
+                             (self.time_state, self.time)):
+            if (state == "confirmed") != (value is not None):
+                raise ValueError("inconsistent position context")
+        return self
+
+
+class Position(Context):
     sheet: Name
     cell: Name
     row_key: Name
     period: Name
     unit: Name
     scale: Number = Field(gt=0)
-    axis: str = ""
-    owner: str = ""
-    basis: str = ""
+    # The publisher's lexeme stays with the source when a scenario edits the number.
+    raw_literal: Name | None = None
     reference: FactReference | None = None
+
+    @property
+    def comparison_key(self) -> tuple | None:
+        states = (self.role_state, self.scenario_state, self.time_state)
+        if self.role == "other" or any(s not in (None, "confirmed") for s in states):
+            return None
+        return (self.unit, self.scale, self.axis, self.basis, self.role, self.scenario,
+                self.time, self.concept, self.perimeter)
 
     @property
     def key(self) -> FactKey:
@@ -88,12 +143,28 @@ class Fact(Record):
     source: Position
     value: Number
 
+    @model_validator(mode="before")
+    @classmethod
+    def preserve_literal(cls, data):
+        # Controlled readers can supply a numeric lexeme without a PublishedPosition.
+        # Decimal alone cannot distinguish e.g. 2e1 and 2E+1.
+        if isinstance(data, dict) and isinstance(data.get("value"), str):
+            source = data.get("source")
+            if isinstance(source, Position) and source.reference and source.raw_literal is None:
+                return {**data, "source": source.model_copy(update={"raw_literal": data["value"]})}
+            if isinstance(source, dict) and source.get("reference") and "raw_literal" not in source:
+                return {**data, "source": {**source, "raw_literal": data["value"]}}
+        return data
 
-def fact_index(publication: Publication, facts: Iterable[Fact]) -> dict[FactKey, Fact]:
-    """Keep bindings distinct, but require one physical address per position and vice versa."""
+
+def fact_index(
+    publication: Publication, facts: Iterable[Fact], *, original: bool = True,
+) -> dict[FactKey, Fact]:
+    """A published cell has one address and one raw value across all its bindings."""
     index: dict[FactKey, Fact] = {}
     addresses = {}
     identifiers = {}
+    raw = {}
     scope = publication.key
     for fact in facts:
         pos = fact.source
@@ -104,9 +175,21 @@ def fact_index(publication: Publication, facts: Iterable[Fact]) -> dict[FactKey,
             raise ValueError("duplicate point")
         if ref:
             address = pos.sheet, pos.cell
-            if (addresses.setdefault(ref.position_id, address) != address
+            physical = address, pos.hidden
+            if (addresses.setdefault(ref.position_id, physical) != physical
                     or identifiers.setdefault(address, ref.position_id) != ref.position_id):
                 raise ValueError("conflicting physical position")
+            if original:
+                value = fact.value.as_tuple()
+                record = value, pos.raw_literal or str(fact.value)
+                if raw.setdefault(ref.position_id, record) != record:
+                    raise ValueError("conflicting physical raw value")
+                if pos.raw_literal is not None:
+                    try:
+                        if Decimal(pos.raw_literal).as_tuple() != value:
+                            raise ValueError("changed physical raw value")
+                    except InvalidOperation as exc:
+                        raise ValueError("invalid physical raw value") from exc
         index[pos.key] = fact
     return index
 
@@ -174,6 +257,7 @@ class Requirement(Record):
     source_sets: tuple[tuple[Name, ...], ...] = ()
     comparator: Literal["lt", "le", "eq", "ge", "gt"] | None = None
     references: tuple[FactReference, ...] = ()
+    role: Name | None = Field(default=None, exclude_if=lambda role: role is None)
 
 
 class Request(Record):
@@ -199,6 +283,46 @@ class Predicate(Record):
     references: tuple[FactReference, ...] = ()
 
 
+class Ranking(Record):
+    """Server observation before the tool limit. Completeness is local to this filter."""
+
+    version: int = Field(gt=0, strict=True)
+    row_keys: tuple[Name, ...] = Field(min_length=1)
+    period: Name
+    descending: StrictBool
+    limit: int = Field(gt=0, strict=True)
+    ties: Literal["stable"] = "stable"
+    explicit: StrictBool
+    scope: tuple[FactReference, ...] = Field(min_length=1)
+    addresses: tuple[tuple[Name, Name], ...] = Field(min_length=1)
+    ordered: tuple[FactReference, ...] = Field(min_length=1)
+    split_tie: StrictBool = False
+    gaps: tuple[Name, ...]
+    complete: StrictBool
+
+    @model_validator(mode="after")
+    def members(self) -> Ranking:
+        if (len(set(self.row_keys)) != len(self.row_keys)
+                or len({ref.position_id for ref in self.scope}) != len(self.scope)
+                or len(set(self.addresses)) != len(self.scope)
+                or len(self.addresses) != len(self.scope)
+                or len(self.ordered) != len(self.scope) or set(self.ordered) != set(self.scope)
+                or self.complete == bool(self.gaps)):
+            raise ValueError("inconsistent ranking scope")
+        return self
+
+    def check(self, version: Version) -> None:
+        if version.number != self.version or version.rerank(self) != self:
+            raise ValueError("wrong ranking result")
+
+    def selection(self) -> Selection:
+        selected = self.ordered[:self.limit]
+        return Selection(
+            version=self.version, periods=(self.period,) * len(selected),
+            references=selected, scope=self.scope, ranking=self,
+        )
+
+
 class Selection(Record):
     version: int
     periods: tuple[Name, ...]
@@ -206,6 +330,7 @@ class Selection(Record):
     references: tuple[FactReference, ...] = ()
     # The original domain, including hidden points and non-matches, for re-evaluation.
     scope: tuple[FactReference, ...] = ()
+    ranking: Ranking | None = None
 
 
 class Display(Record):

@@ -75,6 +75,9 @@ class Calculate(Record):
     expression: Name
     bindings: dict[Name, Name] = Field(min_length=1, description='Например {"a":"s1","b":"s2"}')
     expected_periods: dict[Name, Name] | None = None
+    operation: Literal["actual_minus_plan"] | None = Field(
+        default=None, description="Для отклонения факта от плана явно укажи actual_minus_plan.",
+    )
 
 
 class Intent(Statement):
