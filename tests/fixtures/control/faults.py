@@ -346,7 +346,8 @@ def record(case):
     left, right = case["identity"]["left"], case["identity"]["right"]
     faulty, correct = round(case["faulty"], 4), round(case["correct"], 4)
     numbers = [faulty, correct, left, right, left - right]
-    numbers += [x * 100 for x in numbers if abs(x) <= 2] + [(left - right) * 100]
+    # Доли и ставки в тексте проверки бывают в процентах.
+    numbers += [x * 100 for x in numbers if abs(x) <= 2]
     return {
         "book": case["book"],
         "code": case["code"],

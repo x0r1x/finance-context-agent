@@ -81,6 +81,8 @@ def run(name):
 
 
 def numbers(text):
+    """Числа текста со знаком. Адреса ячеек и годы - место ошибки, а не её размер."""
+    text = re.sub(r"![A-Z]{1,3}\d+|\b(?:19|20)\d\d\b(?![.,]\d)", " ", text)
     found = re.findall(
         r"-?\d{1,3}(?:[ \u00a0]\d{3})+(?:[.,]\d+)?|-?\d+(?:[.,]\d+)?", text.replace("\u2212", "-")
     )
@@ -88,8 +90,8 @@ def numbers(text):
 
 
 def named(cell, detail):
-    """Ячейка названа в тексте: ``H1`` не находится внутри ``H10``."""
-    return re.search(re.escape(cell) + r"(?!\d)", detail) is not None
+    """Ячейка названа в тексте: ``А!H1`` не находится внутри ``А!H10`` и ``БА!H1``."""
+    return re.search(r"(?<!\w)" + re.escape(cell) + r"(?!\d)", detail) is not None
 
 
 def wrong(case, item):
@@ -101,9 +103,7 @@ def wrong(case, item):
     if case["place"] and not any(words in detail for words in case["place"]):
         out.append(f"место нарушения названо не так: ждали {case['place']}")
     got = numbers(detail)
-    if not any(
-        abs(abs(g) - abs(w)) <= max(abs(w) * 0.005, 0.005) for w in case["numbers"] for g in got
-    ):
+    if not any(abs(g - w) <= max(abs(w) * 0.005, 0.005) for w in case["numbers"] for g in got):
         out.append(f"нет числа из {case['numbers']}")
     cells = [cell for cell in case["cells"] if named(cell, detail)]
     if "no_cell" in case:
@@ -114,6 +114,11 @@ def wrong(case, item):
     elif not cells:
         out.append(f"в тексте не названа ни одна ячейка из {case['cells']}")
     return out
+
+
+def test_the_reader_of_the_text_is_strict():
+    assert numbers("в 2026 (Лист!H12) -38, 1 200,5 и 2003.5") == [-38, 1200.5, 2003.5]
+    assert named("А!H1", "см. А!H1.") and not named("А!H1", "БА!H1, А!H10")
 
 
 def test_every_book_has_an_expectation():
