@@ -45,6 +45,13 @@ def check_plan(request: Request, plan: Plan) -> None:
         periods = {sources[key].period for key in inputs}
         if item.kind != kind or (item.periods and periods != set(item.periods)):
             raise ValueError("wrong type of result or periods for requested key")
+        if (role := getattr(item, "role", None)) is not None:
+            source = sources.get(claim.left)
+            if (
+                kind != "source" or getattr(source, "role_state", None) != "confirmed"
+                or getattr(source, "role", None) != role
+            ):
+                raise ValueError("unconfirmed or wrong source role for requested key")
         if item.comparator is not None:
             symbol = {"lt": "<", "le": "<=", "eq": "=", "ge": ">=", "gt": ">"}
             if claim.operation != symbol[item.comparator]:
@@ -88,12 +95,46 @@ def check_plan(request: Request, plan: Plan) -> None:
             raise ValueError("wrong operand periods for requested key")
 
 
+def _resolved_filters(request: Request, report: Report) -> bool:
+    """A row filter establishes an exact choice only with one proven candidate."""
+    if report.plan.origin.publication.schema_version != "positions-1":
+        return True
+    proof = report.position_proof
+    obligations = {r.key: r for r in request.requirements}
+    runs = {e.execution_id: e for e in report.plan.executions}
+    for draft in report.accepted:
+        item = obligations.get(draft.key)
+        if item is None or getattr(item, "references", ()):
+            continue
+        # Neither a unique row nor its year specifies whether an observed
+        # actual, budget or forecast is the requested interpretation.
+        if item.kind == "source" and getattr(item, "role", None) is None:
+            return False
+        if not proof:
+            return False
+        for ref in (draft.left, draft.right):
+            if ref is None:
+                continue
+            keys = (b.source for b in runs[ref].inputs) if ref in runs else (ref,)
+            for key in keys:
+                source = next((i for i in proof.inputs if i.key == key), None)
+                if not source:
+                    return False
+                period = source.point.selected().period_id.value if item.periods else None
+                if not any(
+                    s.selection == source.selection and s.unambiguous(period)
+                    for s in proof.traversals
+                ):
+                    return False
+    return True
+
+
 def coverage(request: Request, report: Report | None) -> Coverage:
     """Only explicit obligations are testable. Never equate this with understanding prose."""
     if report is None:
         return "unassessed"
     check_plan(request, report.plan)
-    if request.unresolved_conditions or any(
+    if request.unresolved_conditions or not _resolved_filters(request, report) or any(
         not (r.source_sets or getattr(r, "references", ())) for r in request.requirements
     ):
         return "unresolved"

@@ -20,7 +20,7 @@ from finance_context_agent.agent.tools.book import Book
 from finance_context_agent.agent.verify.arithmetic import base_value, verify_calculation
 from finance_context_agent.agent.verify.comparisons import compare, satisfies
 from finance_context_agent.agent.verify.evidence import Citation, _point, verify_citation
-from finance_context_agent.agent.verify.position_proof import PositionProof
+from finance_context_agent.agent.verify.position_proof import PositionProof, Ranking
 
 
 class Source(Record):
@@ -42,6 +42,9 @@ class Execution(Record):
     method_version: Name
     evaluator_version: Name
     inputs: tuple[Binding, ...] = Field(min_length=1)
+    operation: Literal["actual_minus_plan"] | None = Field(
+        default=None, exclude_if=lambda x: x is None,
+    )
 
 
 class Statement(Record):
@@ -84,11 +87,22 @@ class Plan(Record):
     executions: tuple[Execution, ...] = ()
     claims: tuple[Claim, ...] = Field(min_length=1)
     revisions: tuple[Revision, ...] = ()
+    rankings: tuple[Ranking, ...] = Field(default=(), exclude_if=lambda items: not items)
     render_version: Literal[1, 2] = 1
     stopped: Literal["ambiguous", "unsupported", "insufficient_data", "no_progress"] | None = None
 
     @model_validator(mode="after")
     def unique_keys(self) -> Self:
+        if self.rankings and (
+            self.origin.publication.schema_version != "positions-1"
+            or Ranking is Record
+            or any(
+                not {s.position.reference for s in self.sources}.intersection(
+                    ranking.selection().references,
+                ) for ranking in self.rankings
+            )
+        ):
+            raise ValueError("unbound ranking")
         refs = [s.key for s in self.sources] + [e.execution_id for e in self.executions]
         if len(set(refs)) != len(refs) or len({c.key for c in self.claims}) != len(self.claims):
             raise ValueError("ambiguous reference")
@@ -144,7 +158,7 @@ class Report(Record):
         if self.plan.origin.publication.schema_version == "positions-1":
             if self.position_proof is None:
                 raise ValueError("missing position proof")
-            self.position_proof.validate_report(self)
+            self.position_proof.validate_report(self, version)
         elif self.position_proof is not None:
             raise ValueError("unexpected position proof")
 

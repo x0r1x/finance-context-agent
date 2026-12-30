@@ -23,6 +23,7 @@ from finance_context_agent.agent.verify.positions import (
     Snapshot,
     decimal_value,
     exact_context,
+    inspect_position,
     verify_position,
 )
 
@@ -187,6 +188,25 @@ def _compatible(request: Request, sources: tuple[Citation, ...], policy: Policy)
         if len(sources) != 1 or request.across_periods:
             raise ValueError("single_point_required")
         return
+    _context(sources, policy, request.operation, request.across_periods)
+    if request.operation == "actual_minus_plan":
+        if tuple(s.role for s in sources) != ("actual", "plan"):
+            raise ValueError("variance_direction")
+    if request.operation == "sum":
+        _disjoint(sources, policy)
+
+
+def check_ranking(sources: tuple[Citation, ...], policy: Policy) -> None:
+    """Validate a local sort of observed values, never a claim about a global maximum."""
+    if any(s.dimension != sources[0].dimension for s in sources):
+        raise ValueError("incompatible_units")
+    _context(sources, policy, "maximum", False)
+
+
+def _context(
+    sources: tuple[Citation, ...], policy: Policy, operation: Operation, across_periods: bool,
+) -> None:
+    first = sources[0]
     for source in sources:
         _check_time(source, policy)
         if (
@@ -198,29 +218,24 @@ def _compatible(request: Request, sources: tuple[Citation, ...], policy: Policy)
         if (
             source.scenario != first.scenario or source.basis != first.basis
             or source.perimeter != first.perimeter
-            or (request.operation != "ratio" and source.concept != first.concept)
-            or (request.operation != "actual_minus_plan" and source.role != first.role)
+            or (operation != "ratio" and source.concept != first.concept)
+            or (operation != "actual_minus_plan" and source.role != first.role)
         ):
             raise ValueError("incompatible_context")
-        if request.across_periods:
+        if across_periods:
             # A per-slot threshold compares each observation to the supplied
             # limit, including a valid leap year. Ranking compares observations
             # with each other, so equal duration remains necessary there.
             if (
-                request.operation not in {"maximum", "filter"}
+                operation not in {"maximum", "filter"}
                 or first.time.kind != source.time.kind
                 or first.time.calendar != source.time.calendar
                 or first.time.frequency != source.time.frequency
-                or (request.operation == "maximum" and first.time.days != source.time.days)
+                or (operation == "maximum" and first.time.days != source.time.days)
             ):
                 raise ValueError("incompatible_periods")
         elif source.time != first.time:
             raise ValueError("incompatible_periods")
-    if request.operation == "actual_minus_plan":
-        if tuple(s.role for s in sources) != ("actual", "plan"):
-            raise ValueError("variance_direction")
-    if request.operation == "sum":
-        _disjoint(sources, policy)
 
 
 def _disjoint(sources: tuple[Citation, ...], policy: Policy) -> None:
@@ -272,6 +287,26 @@ def evaluate(
     policy: Policy, dictionaries: Dictionaries,
 ) -> Result:
     """Check applicability and replay the caller's ordered operands, without external I/O."""
+    if len(resolved) != len(saved):
+        raise ValueError("operand_order_or_source")
+    sources = tuple(
+        verify_position(old, new, dictionaries=dictionaries)
+        for old, new in zip(saved, resolved, strict=True)
+    )
+    return _evaluate(request, saved, sources, policy)
+
+
+def preview(
+    request: Request, *, saved: tuple[Snapshot, ...], policy: Policy, dictionaries: Dictionaries,
+) -> Result:
+    """Check the same policy before returning a provisional tool value, without a receipt."""
+    sources = tuple(inspect_position(s, dictionaries=dictionaries) for s in saved)
+    return _evaluate(request, saved, sources, policy)
+
+
+def _evaluate(
+    request: Request, saved: tuple[Snapshot, ...], sources: tuple[Citation, ...], policy: Policy,
+) -> Result:
     release = request.refs[0].release
     if (
         request.policy_version != policy.version
@@ -280,14 +315,10 @@ def evaluate(
         or request.evaluator_version != "position-exact/1"
     ):
         raise ValueError("operation_version")
-    if tuple(s.ref for s in saved) != request.refs or len(resolved) != len(saved):
+    if tuple(s.ref for s in saved) != request.refs:
         raise ValueError("operand_order_or_source")
     if any(ref.release != release for ref in request.refs):
         raise ValueError("mixed_publications")
-    sources = tuple(
-        verify_position(old, new, dictionaries=dictionaries)
-        for old, new in zip(saved, resolved, strict=True)
-    )
     if (
         len({ref.position_id for ref in request.refs}) != len(sources)
         or len({(s.sheet, s.cell) for s in sources}) != len(sources)

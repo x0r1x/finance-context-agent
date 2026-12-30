@@ -260,7 +260,7 @@ def verify_raw(saved: Snapshot, resolved: Snapshot) -> RawCitation:
     return point
 
 
-def _binding(saved: Snapshot, resolved: Snapshot, position: _Object) -> _Object:
+def _binding(saved: Snapshot, position: _Object) -> _Object:
     wanted = saved.ref.binding_id
     bindings = {item["binding_id"]: item for item in position["bindings"]}
     if (
@@ -269,8 +269,6 @@ def _binding(saved: Snapshot, resolved: Snapshot, position: _Object) -> _Object:
         or wanted not in saved.matched
         or len(saved.matched) != len(set(saved.matched))
         or not set(saved.matched) <= bindings.keys()
-        or set(resolved.matched) != bindings.keys()
-        or len(resolved.matched) != len(bindings)
     ):
         raise ValueError("binding_selection")
     return bindings[wanted]
@@ -328,9 +326,10 @@ def _sources(
     return headers, sources
 
 
-def _derive(saved: Snapshot, resolved: Snapshot, dictionaries: Dictionaries) -> Citation:
-    point, position = _literal(saved, resolved)
-    binding = _binding(saved, resolved, position)
+def _derive(
+    saved: Snapshot, point: RawCitation, position: _Object, dictionaries: Dictionaries,
+) -> Citation:
+    binding = _binding(saved, position)
     dictionary = dictionaries.get(point.release.producer_version)
     if dictionary is None:
         raise ValueError("producer_dictionary_missing")
@@ -362,13 +361,23 @@ def _derive(saved: Snapshot, resolved: Snapshot, dictionaries: Dictionaries) -> 
     )
 
 
+def inspect_position(saved: Snapshot, *, dictionaries: Dictionaries) -> Citation:
+    """Provisional tool input only. Does not authorize a receipt or a replay."""
+    point, position = _literal(saved, saved)
+    return _derive(saved, point, position, dictionaries)
+
+
 def verify_position(
     saved: Snapshot, resolved: Snapshot, *, dictionaries: Dictionaries,
     citation: Citation | None = None,
 ) -> Citation:
     """Rebuild from the saved selection and independent direct-ID read, excluding matched."""
     try:
-        actual = _derive(saved, resolved, dictionaries)
+        point, position = _literal(saved, resolved)
+        bindings = {b["binding_id"] for b in position["bindings"]}
+        if set(resolved.matched) != bindings or len(resolved.matched) != len(bindings):
+            raise ValueError("binding_selection")
+        actual = _derive(saved, point, position, dictionaries)
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError("malformed_position") from exc
     if citation is not None and actual != citation:
