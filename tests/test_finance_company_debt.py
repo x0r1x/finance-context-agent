@@ -518,6 +518,16 @@ def test_periods_with_the_number_before_the_year_keep_their_order():
     assert sorted(labels[::-1], key=company_debt._order) == labels
 
 
+@pytest.mark.parametrize("formula", ["= -ОПУ!{x}3", "=- ОПУ!{x}3", " =-ОПУ!{x}3 "])
+async def test_spaces_in_a_formula_do_not_hide_the_link(formula):
+    rows, formulas = three_loans()
+    values = next(r[4] for r in rows if r[:2] == ("ОПУ", 3))
+    rows.append(("ДДС", 7, None, "Проценты по кредиту, отток", [-v for v in values]))
+    formulas += [(f"ДДС!{x}7", formula.format(x=x)) for x in COLS]
+    item = (await run(rows, formulas, ["F07"]))["F07"]
+    assert "складывает кредиты по формулам" in item["detail"], item["detail"]
+
+
 def test_long_chains_of_subtotals_do_not_recurse():
     chain = {("s", i): {("s", i - 1)} for i in range(1, 3000)}
     assert ("s", 2999) in company_debt._closure(chain, {("s", 0)})

@@ -201,6 +201,12 @@ def _one_axis_per_row(sh, entries, stats):
     return out
 
 
+def _plain_formula(text):
+    """Формула с одним «=» и без пробелов по краям и у первого знака: «= - Долг!C5» -
+    та же ссылка, что «=-Долг!C5»."""
+    return "=" + re.sub(r"^[=\s]*([-+]?)\s*", r"\1", text).rstrip()
+
+
 def _period(p):
     """(год, частота, номер, метка, класс) по подписи периода FCB или его ключу."""
     from .common import _parse_period_cell
@@ -654,7 +660,7 @@ class Book:
 
     def put(self, sheet, cell, formula, value, key=None, period=None):
         pos = _coords(cell)
-        text = "=" + formula.lstrip("=") if formula else None
+        text = _plain_formula(formula) if formula else None
         self.cells[sheet][pos] = text, _typed(value)
         self.observations[f"{sheet}!{cell}"] = dict(
             source=dict(sheet=sheet, cell=cell),
@@ -771,7 +777,7 @@ class Book:
                 position = _coords(node["addr"])
                 before = self.cells.get(node["sheet"], {}).get(position, (None,))[0]
                 formula = node.get("formula")
-                if formula and before != "=" + formula.lstrip("="):
+                if formula and before != _plain_formula(formula):
                     rewritten = True
                 touched.add((node["sheet"], position[0]))
                 new.put(
