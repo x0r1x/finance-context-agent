@@ -1134,7 +1134,14 @@ def _other_rows(model, idx, retained, pairs, expected, base):
     """Расхождение движения, равное строкам из формулы самой накопленной прибыли
     (выплаты под своим названием, переоценка): названия этих строк или None."""
     sh = model.by_name.get(retained["sheet"]) if model is not None else None
-    names = set()
+    names, records = set(), {(r["sheet"], r["row"]): r for r in (idx or {}).values()}
+
+    def value(name, row, col):
+        # Слагаемое - в шкале движения; без названной единицы - как есть.
+        rec = records.get((name, row))
+        known = base and rec and unit_scale(rec.get("units")) > 0
+        return (model.by_name[name].val(row, col) or 0) * (_scale_of(rec) / base if known else 1)
+
     for prev, cur in pairs:
         delta, want, income = expected[cur]
         if abs(delta - want) <= tolerance(delta, want):
@@ -1146,7 +1153,7 @@ def _other_rows(model, idx, retained, pairs, expected, base):
         rest = [t for t in terms if (t[1], t[2], t[3]) != (sh.name, *before)]
         if len(rest) != len(terms) - 1:
             return None
-        values = [(s * (model.by_name[n].val(r, col) or 0), n, r) for s, n, r, col in rest]
+        values = [(s * value(n, r, col), n, r) for s, n, r, col in rest]
         own = next((v for v in values if abs(v[0] - income) <= tolerance(v[0], income)), None)
         if own is None:
             return None

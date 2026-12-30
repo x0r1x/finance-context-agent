@@ -852,3 +852,22 @@ def test_the_multiplier_of_an_unlabelled_row_is_the_real_one(other, k):
     book, r = opened(rows(("А", values), ("Б", [v * other for v in values])), {})
     got = c._unlabeled_scale(r["А"], r["Б"], list(r["А"]["vals"]), other)
     assert got == pytest.approx(k)
+
+
+# --- слагаемые из формулы накопленной прибыли - в одной шкале с движением ---------------------
+
+
+@pytest.mark.parametrize("millions", [(), ("Чистая прибыль",), ("Переоценка",),
+                                      ("Чистая прибыль", "Переоценка")])  # fmt: skip
+def test_extra_rows_of_the_formula_are_scaled_before_the_comparison(millions):
+    """Изменение 100 тыс. = прибыль 1000 тыс. - переоценка 900 тыс.; часть строк записана в млн."""
+    names = ("Нераспределенная прибыль", "Чистая прибыль", "Переоценка")
+    values = ([5000.0 + 100 * i for i in range(4)], [1000.0] * 4, [-900.0] * 4)
+    data = rows(*(
+        (name, [v / (1000 if name in millions else 1) for v in line])
+        for name, line in zip(names, values, strict=True)
+    ))  # fmt: skip
+    formulas = [(f"Отчет!{x}2", f"={p}2+{x}3+{x}4") for p, x in zip("BCD", "CDE", strict=True)]
+    units = {name: MN if name in millions else TH for name in names}
+    item = check("I02", data, formulas, units)
+    assert item["status"] == c.CALC, item["detail"]
