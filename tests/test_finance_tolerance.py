@@ -787,6 +787,32 @@ def test_a_violation_without_rows_is_still_mentioned_in_the_line(monkeypatch):
     assert "(I05, помимо нарушения) - до 12 тыс. руб." in text, text
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "line"),
+    [
+        (c.BROKEN, "ПРОВЕРЕНО", "(I05, помимо нарушения) - до 12 тыс. руб. (0,03%) в 2 из 9 "
+         "периодов, больше всего в А!B1, допуск 0,1%; Проверка I05 (I05) - до 12"),
+        ("ПРОВЕРЕНО", c.BROKEN, "(I05) - до 12 тыс. руб. (0,03%) в 2 из 9 "
+         "периодов, больше всего в А!B1, допуск 0,1%; Проверка I05 (I05, помимо нарушения)"),
+    ],
+)  # fmt: skip
+def test_the_violation_belongs_to_the_run_that_found_it(monkeypatch, first, second, line):
+    """Та же проверка по другим строкам: пометка одного запуска к другому не переходит."""
+    runs = [[{**said("I05", place=place), "status": status}]
+            for status, place in ((first, "А!B1"), (second, "Б!B1"))]  # fmt: skip
+
+    async def check(**kwargs):
+        return {"checks": runs.pop(0)}
+
+    monkeypatch.setattr(tools, "finance_check", check)
+    asked = [("check", {"codes": ["I05"], "period": x}) for x in ("2020", "2021")]
+    model = Model(calls(plan(("сверь", "reconcile")), *asked),
+                  calls(say("Проверил.", (1, ["t1", "t2"]))), *[OK] * 3)  # fmt: skip
+    audit._cache.clear()
+    text = run(model, "сверь", parser=Parser(CFADS)).text
+    assert line in text, text
+
+
 def test_the_remembered_error_keeps_only_the_periods_that_failed():
     data = rows(("CFADS", [200.0] * 4), ("Обслуживание долга", [100.0] * 4),
                 ("DSCR", [2.0006, 3.0, 2.0, 2.0]))  # fmt: skip

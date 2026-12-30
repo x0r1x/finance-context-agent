@@ -972,9 +972,9 @@ class Toolbox:
         # Нарушенные проверки этого хода полями, а не текстом; пройденные коды - чтобы снять.
         self.errors_found: list[dict[str, Any]] = []
         self.passed_codes: set[str] = set()
-        self.broken_codes: set[str] = set()
         # Расхождения в пределах допуска из проверок этого хода: называет их код, а не модель.
-        self.small: dict[str, tuple[str, dict[str, None]]] = {}
+        # {код: (название, {фраза: найдено ли тем же запуском нарушение})}
+        self.small: dict[str, tuple[str, dict[str, bool]]] = {}
         # Известные ошибки ячеек этой книги, дождавшиеся расчёта.
         self.issues: list[defects.Issue] = []
 
@@ -1734,12 +1734,12 @@ class Toolbox:
             if check.get("small"):
                 # Повторный вызов (другой период, строки) прежние фразы не затирает.
                 said = self.small.setdefault(check["code"], (check["title"], {}))[1]
-                said.update(dict.fromkeys(check["small"]))
+                broken = check["status"] == _BROKEN
+                said.update({x: broken or said.get(x, False) for x in check["small"]})
             if check["status"] in _PASSED:
                 self.passed_codes.add(check["code"])
             if check["status"] != _BROKEN:
                 continue
-            self.broken_codes.add(check["code"])
             refs = dict.fromkeys(
                 ref for row in (check.get("rows") or {}).values()
                 if (ref := by_key.get(row.get("row_key")))
