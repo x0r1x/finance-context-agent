@@ -171,6 +171,12 @@ class PinnedPositions:
         await _check(self._registry, self._pin.route, self._pin, self._now)
         _check_route(self._http, self._pin.endpoint_sha256)
 
+    async def authorize_open(self) -> None:
+        """Historical receipts allow rereading, never activation as a new root."""
+        if getattr(self._registry, "historical", False):
+            raise PublicationUnavailable("historical publication cannot be activated")
+        await self.authorize()
+
     async def _page(
         self, query: Query, offset: int, limit: int, traversal: _Traversal,
         updates: dict[bytes, tuple[_Entry | None, _Entry | None]],

@@ -527,6 +527,10 @@ async def _run_locked(
             return error(409, "incompatible_session")
         if journal.pending:
             return error(409, "thread_busy")
+        # This intake-only route cannot append unverified service text to a
+        # positional ledger. Refuse before starting or acknowledging any upload.
+        if any(v.publication.schema_version == "positions-1" for v in state.versions.values()):
+            return error(409, "incompatible_session")
     completion: dict[str, Any] | None = None
     existing_op = dict(snapshot.values.get("pending_op") or {})
     taken: _Taken | None = None

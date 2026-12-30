@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any, Protocol
 
 from langgraph.checkpoint.base import get_checkpoint_id
 
-from finance_context_agent.agent.adapters.positions import PositionBooks
+from finance_context_agent.agent.adapters.positions import PinnedBook, PositionBooks
 from finance_context_agent.agent.domain import (
     Calculation,
     Fact,
@@ -27,9 +28,16 @@ from finance_context_agent.agent.domain import (
 )
 from finance_context_agent.agent.memory.history import Journal, Pending, Turn
 from finance_context_agent.agent.memory.publication import JournalWrite
-from finance_context_agent.agent.memory.scenario import Conflict, Version
+from finance_context_agent.agent.memory.scenario import Conflict, State, Version
 from finance_context_agent.agent.tools.book import Book
-from finance_context_agent.agent.verify.claims import Draft, Plan, verify_claims
+from finance_context_agent.agent.verify.claims import (
+    Draft,
+    Execution,
+    Plan,
+    Report,
+    Source,
+    verify_claims,
+)
 from finance_context_agent.agent.verify.evidence import Citation
 from finance_context_agent.agent.verify.rendering import render
 from finance_context_agent.session import dialog_key
@@ -104,16 +112,30 @@ class ScenarioMemory:
             raise PermissionError("pinned position verifier required")
         return self._reader
 
+    def _opening(self, action: Open, parent: int | None, state: State) -> PinnedBook | None:
+        if action.publication.schema_version != "positions-1":
+            return None
+        positions = self._positions(action.publication)
+        assert positions is not None
+        previous = state.version(parent).publication if parent is not None else None
+        return positions.opening(action.publication, action.branch, previous)
+
     def _check_dialog(self, journal: Journal) -> None:
         pinned = False
+        state = journal.restore()
         for turn in journal.turns:
             action = turn.request.action
-            if isinstance(action, Open) and turn.status == "committed":
-                if positions := self._positions(action.publication):
-                    pinned = True
-                    item = positions.require(action.publication, branch=action.branch)
-                    if turn.root != item.facts:
-                        raise Conflict("pinned root facts changed")
+            if (isinstance(action, Open) and turn.status == "committed"
+                    and (item := self._opening(action, turn.request.parent, state))):
+                pinned = True
+                # Loading order is not presentation order. Never rewrite the
+                # original root or the references displayed in later turns.
+                if Counter(turn.root) != Counter(item.facts):
+                    raise Conflict("pinned root facts changed")
+                item.gate.check_points(turn.root_positions)
+                item.gate.check_history(journal)
+            elif getattr(turn, "root_positions", ()):
+                raise Conflict("unexpected positional root")
             if pinned and turn.status == "committed" and not turn.verification:
                 # A pre-open intake message is allowed. Once a positional book is
                 # active, restoring arbitrary text would bypass the write guard.
@@ -152,7 +174,6 @@ class ScenarioMemory:
             raise PermissionError("inactive session or book")
         journal = Journal.read(snapshot.values.get("journal"))
         self._check_dialog(journal)
-        journal.restore()
         checkpoint_id = get_checkpoint_id(snapshot.config)
         if not checkpoint_id:
             raise Conflict("missing checkpoint version")
@@ -249,8 +270,7 @@ class ScenarioMemory:
         if not isinstance(action, Open):
             raise ValueError("expected publication")
         ref = action.publication
-        if positions := self._positions(ref):
-            positions.require(ref, branch=action.branch)
+        self._positions(ref)
         async with self._locked() as journal:
             await self._authorize(ref)
             if existing := journal.find(request):
@@ -259,12 +279,19 @@ class ScenarioMemory:
                 return existing.root
             state = journal.restore()
             state.check_parent(request)
+            item = self._opening(action, request.parent, state)
+            if item:
+                await item.gate.reader.authorize_open()
             if any(v.branch == action.branch for v in state.versions.values()):
                 raise Conflict("branch already exists")
             if journal.pending:
                 if journal.pending.request != request:
                     raise Conflict("another publication pending")
                 if journal.pending.preview:
+                    if item:
+                        item.gate.check_points(journal.pending.root_positions)
+                        if Counter(item.facts) != Counter(journal.pending.preview):
+                            raise Conflict("pinned preview changed")
                     return journal.pending.preview
             else:
                 await self._save(Journal(turns=journal.turns, pending=Pending(request=request)))
@@ -273,7 +300,8 @@ class ScenarioMemory:
                 raise Conflict("publication changed")
             await self._authorize(ref)
             state.advance(request, Reply(text=""), points)
-            pending = Pending(request=request, preview=points)
+            extra = {"root_positions": item.gate.checkpoints()} if item else {}
+            pending = Pending(request=request, preview=points, **extra)
             await self._save(Journal(turns=journal.turns, pending=pending))
             return pending.preview
 
@@ -311,15 +339,20 @@ class ScenarioMemory:
             ):
                 raise Conflict("position analysis requires verification")
             root: tuple[Fact, ...] = ()
+            extra = {}
             if isinstance(request.action, Open):
                 pending = journal.pending
                 if not pending or pending.request != request or not pending.preview:
                     raise Conflict("publication not previewed")
                 await self._authorize(request.action.publication)
                 root = pending.preview
+                if item := self._opening(request.action, request.parent, journal.restore()):
+                    await item.gate.reader.authorize_open()
+                    item.gate.check_points(pending.root_positions)
+                    extra["root_positions"] = pending.root_positions
                 if proposed != root:
                     raise ValueError("confirmed inputs differ from preview")
-            turn = Turn(request=request, job_id=self.scope.job_id, reply=reply, root=root)
+            turn = Turn(request=request, job_id=self.scope.job_id, reply=reply, root=root, **extra)
             await self._save(journal.append(turn, proposed))
             return turn
 
@@ -413,6 +446,26 @@ class AnalysisTurn:
         self._check()
         if book.publication and (positions := self._memory._positions(book.publication)):
             positions.require(book.publication, book=book)
+
+    def _catalogue(self) -> PinnedBook | None:
+        self._check()
+        if not isinstance(self._memory._reader, PositionBooks):
+            return None
+        state = self._journal.restore()
+        ref = state.version(state.viewed).publication
+        return self._memory._reader.require(ref)
+
+    def check_calculation(
+        self, execution: Execution, sources: Mapping[str, Source], calculation: Calculation,
+    ) -> None:
+        """Reject an inadmissible calculation before allocating a result handle."""
+        if item := self._catalogue():
+            item.gate.check_calculation(execution, sources, calculation, journal=self._journal)
+
+    def preview(self, report: Report) -> Report:
+        if item := self._catalogue():
+            return item.gate.preview(report, self._journal)
+        return report
 
     async def check_replay(self, previous: Turn, book: Book) -> None:
         self._check()

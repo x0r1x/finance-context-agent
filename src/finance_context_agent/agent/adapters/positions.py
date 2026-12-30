@@ -6,16 +6,16 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, Self
 
-from finance_context_agent.agent.domain import Fact, Publication
+from finance_context_agent.agent.domain import Calculation, Fact, Publication
 from finance_context_agent.agent.positions.reading import Assignment, Reading, Reference
-from finance_context_agent.agent.positions.schema import RowQuery
+from finance_context_agent.agent.positions.schema import Position, RowQuery
 from finance_context_agent.agent.positions.transport import PinnedPositions
 from finance_context_agent.agent.tools.book import Book, Row
 
 if TYPE_CHECKING:
     from finance_context_agent.agent.memory.checkpoint import Scope
     from finance_context_agent.agent.memory.history import Journal
-    from finance_context_agent.agent.verify.claims import Report
+    from finance_context_agent.agent.verify.claims import Execution, Report, Source
 
 
 class PositionVerifier(Protocol):
@@ -25,6 +25,19 @@ class PositionVerifier(Protocol):
     readings: tuple[Reading, ...]
 
     def project(self, reading: Reading, ref: Reference) -> tuple[Fact, str]: ...
+
+    def checkpoints(self) -> tuple[Position, ...]: ...
+
+    def check_points(self, points: tuple[Position, ...]) -> None: ...
+
+    def check_history(self, journal: Journal) -> None: ...
+
+    def check_calculation(
+        self, execution: Execution, sources: Mapping[str, Source], calculation: Calculation,
+        *, journal: Journal,
+    ) -> None: ...
+
+    def preview(self, report: Report, journal: Journal) -> Report: ...
 
     async def verify(
         self, report: Report, *, journal: Journal, book: Book, replay: bool = False,
@@ -138,6 +151,22 @@ class PositionBooks:
             raise PermissionError("unavailable pinned catalogue")
         return item
 
+    def opening(
+        self, ref: Publication, branch: str, parent: Publication | None,
+    ) -> PinnedBook:
+        """A confirmed successor may open a new scenario on the same registry route."""
+        item = self.require(ref)
+        pin = item.gate.reader.assignment
+        if pin.route.branch == branch:
+            return item
+        if parent is not None and ref != parent:
+            previous = self.require(parent).gate.reader.assignment
+            if (pin.route == previous.route
+                    and pin.endpoint_sha256 == previous.endpoint_sha256
+                    and pin.revision == previous.revision + 1):
+                return item
+        raise PermissionError("unavailable pinned catalogue")
+
     async def allowed(self, scope: Scope, ref: Publication) -> bool:
         item = self.require(ref)
         reader = item.gate.reader
@@ -159,9 +188,11 @@ class PositionBooks:
     async def verify(self, report: Report, journal: Journal, *, replay: bool) -> Report:
         item = self.require(report.plan.origin.publication)
         checked = await item.gate.verify(report, journal=journal, book=item.book, replay=replay)
-        if (getattr(checked, "position_proof", None) is None
-                or checked.model_dump(exclude={"position_proof"})
-                != report.model_dump(exclude={"position_proof"})
+        if getattr(checked, "position_proof", None) is None:
+            raise ValueError("missing position proof")
+        expected = report if replay else item.gate.preview(report, journal)
+        if (checked.model_dump(exclude={"position_proof"})
+                != expected.model_dump(exclude={"position_proof"})
                 or replay and checked != report):
             raise ValueError("missing or altered position proof")
         return checked

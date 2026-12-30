@@ -86,6 +86,9 @@ async def test_joint_catalogue_commit_and_replay():
         )
         saved = await run_analysis(memory, req, item.book, model)
         assert saved.verification.position_proof
+        previous = await memory.history()
+        assert (await _send(app, "Статус обработки", job_id=scope.job_id)).status_code == 409
+        assert await memory.history() == previous
         assert calls[0] is None and sorted(calls[1:]) == ["id-0", "id-1"]
         restarted = session(_app("v2", saver)[0])
         assert (await restarted.history()).restore().shown_point(2) == item.facts[0]

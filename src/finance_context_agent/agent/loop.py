@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -17,6 +18,8 @@ from finance_context_agent.agent.adapters.analyst import (
     encode,
     visible,
 )
+from finance_context_agent.agent.adapters.intent import interpret
+from finance_context_agent.agent.adapters.tool_schema import provider_tools, retry_options
 from finance_context_agent.agent.domain import Reply, Request
 from finance_context_agent.agent.memory.checkpoint import FALLBACK, ScenarioMemory
 from finance_context_agent.agent.memory.history import Turn
@@ -31,7 +34,6 @@ from finance_context_agent.agent.tools.operations import (
     Stop,
     execute,
     parse,
-    schemas,
 )
 from finance_context_agent.agent.tools.progress import observation
 
@@ -49,6 +51,7 @@ class ToolEvent:
 
 @dataclass
 class Trace:
+    intent_calls: int = 0
     model_calls: int = 0
     model_ms: int = 0
     events: list[ToolEvent] = field(default_factory=list)
@@ -77,7 +80,7 @@ class _Progress:
         signals: set[str] = set()
         for result in results:
             if "error" in result:
-                error = result["error"]
+                error = re.sub(r"^c[0-9]+: ", "", result["error"])
                 if error.startswith("invalid arguments "):
                     error = error.rsplit("(", 1)[-1]
                 signals.add("invalid:" + error)
@@ -137,6 +140,7 @@ async def _step(
         result = {"error": "invalid or duplicate references"}
     except ValueError as exc:
         result = {"error": str(exc)}
+    retry_options(run, name, result)
     if trace is not None:
         trace.events.append(ToolEvent(
             name, run.version.number, _digest(arguments), _digest(result), _elapsed(start),
@@ -158,7 +162,7 @@ async def _step(
 async def _investigate(
     run: Investigation, model: Model, messages: list[Message], trace: Trace | None,
 ) -> str:
-    tools = schemas()
+    tools = provider_tools()
     progress = _Progress()
     while True:
         # Check the lease and current permission again before exposing more data.
@@ -201,17 +205,32 @@ async def _investigate(
 
 async def run_analysis(
     memory: ScenarioMemory, request: Request, book: Book, model: Model, *,
-    trace: Trace | None = None,
+    trace: Trace | None = None, intent_model: Model | None = None,
 ) -> Turn:
     """Run outside any existing chat lease, after opening a pinned publication.
 
     Transport errors and cancellation propagate. Retrying the same request retrieves
     the committed turn without asking the model. Pinned evidence is revalidated.
+    For free questions use run_question. The lower-level protocol also accepts
+    existing caller-bound contracts and unassessed research proposals.
     """
     if request.action is not None:
         raise Conflict("analysis requires a read-only request")
     async with memory.analysis_turn() as turn:
         journal = await turn.history()
+        if intent_model is not None:
+            if request.requirements or request.excluded_rows or request.unresolved_conditions:
+                raise Conflict("cannot replace caller-supplied requirements")
+            # Recover the exact contract chosen before investigating. Never reuse
+            # a free, unassessed amount as a checked answer after a restart.
+            existing = next((t for t in journal.turns if t.request.key == request.key), None)
+            if existing:
+                if existing.verification and not existing.request.requirements:
+                    raise Conflict("prior analysis had no question contract")
+                request = request.model_copy(update={
+                    "requirements": existing.request.requirements,
+                    "excluded_rows": existing.request.excluded_rows,
+                })
         if previous := journal.find(request):
             if previous.status != "committed":
                 raise Conflict("cancelled request")
@@ -234,6 +253,24 @@ async def run_analysis(
         if book.publication is None or book.publication != selected.publication:
             raise Conflict("wrong or unbound publication")
         turn.check_catalogue(book)
+        if intent_model is not None:
+            start = time.monotonic()
+            if trace is not None:
+                trace.intent_calls += 1
+                trace.model_calls += 1
+            try:
+                bound = await interpret(intent_model, journal, selected, book, request)
+            finally:
+                if trace is not None:
+                    trace.model_ms += _elapsed(start)
+            await turn.history()
+            if bound is None:
+                if trace is not None:
+                    trace.outcome = "ambiguous"
+                return await turn.commit(
+                    request, Reply(text=FALLBACK["ambiguous"], gaps=("ambiguous",)),
+                )
+            request = bound
         run = Investigation(turn, request, book, selected)
         messages = conversation(journal, selected, request.question)
         if request.requirements:
@@ -261,3 +298,14 @@ async def run_analysis(
             trace.outcome = reason
             trace.request_coverage = saved.request_coverage
         return saved
+
+
+async def run_question(
+    memory: ScenarioMemory, request: Request, book: Book, model: Model, *,
+    trace: Trace | None = None, interpreter: Model | None = None,
+) -> Turn:
+    """Ask about a supplied slice. Interpret free text in a separate model context."""
+    return await run_analysis(
+        memory, request, book, model, trace=trace,
+        intent_model=interpreter if interpreter is not None else model,
+    )
