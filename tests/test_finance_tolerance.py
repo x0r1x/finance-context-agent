@@ -701,6 +701,11 @@ def test_series_points_take_unit_from_their_rows(kind):
     assert f"до 0,5 {unit} " in said and "2021 (Отчет!C2)" in said, said
 
 
+def test_two_currencies_of_one_scale_have_no_common_unit():
+    recs = [dict(units="млн руб."), dict(units="млн USD")]
+    assert c.unit_of(recs, 1e6) is None and c.unit_of(recs[:1], 1e6) == ("млн руб.", 1e6)
+
+
 # --- вторая величина не меняется ------------------------------------------------------------
 
 

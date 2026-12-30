@@ -135,7 +135,7 @@ def unit_of(recs, base):
     """(единица, шкала) чисел, взятых из строк recs и приведённых к base: подпись берём у
     строки, которая уже в этой шкале. None - единица не доказана, не угадываем."""
     units = {r.get("units") or "" for r in recs}
-    if "" in units:
+    if "" in units or currencies_differ(*units):
         return None
     if len(units) == 1 and base in (None, _scale_of(recs[0])):
         return units.pop(), _scale_of(recs[0])
