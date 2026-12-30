@@ -979,6 +979,15 @@ def _plain(x):
     return (text.rstrip("0").rstrip(".") if "." in text else text).replace(".", ",")
 
 
+def _mark_within(series):
+    """Признак точки «в допуске» для пометок ячеек и памяти об ошибках: у нарушенной проверки
+    ошибкой считаются только остальные точки."""
+    for key, x in series["gap"].items():
+        x["within"] = abs(x["value"]) <= tolerance(
+            series["left"][key]["value"], series["right"][key]["value"]
+        )
+
+
 def _say_small(book, item):
     """Называет расхождения в пределах допуска, когда статус уже окончателен. Что в допуске,
     решила проверка; здесь только отбор и фраза. Сбой не меняет ни статус, ни пропуски."""
@@ -986,7 +995,7 @@ def _say_small(book, item):
     item["small_gap"], item["small"] = "", []
     every, near, unnamed, largest, periods = set(), [], 0, {}, set()
     try:
-        if item["status"] in (c.OK, c.CALC, c.SIGNAL, c.PARTIAL):
+        if item["status"] not in (c.NO_DATA, c.NOT_APPLICABLE):
             series = item["series"]
             # I11 держит в рядах налог и прибыль до налога: это не две стороны равенства.
             # Итоги I16 лежат в единицах своих строк, к общей шкале их не приводили.
@@ -1025,8 +1034,7 @@ def _say_small(book, item):
             kind = "сверок" if "!" in period else "периодов"
             every.add((unit, kind, period))
             gap, mag = abs(gap), max(abs(left), abs(right))
-            # shortcut: крупное нарушение и мелкое в одной проверке - называется только крупное
-            # (статус НАРУШЕНО); мелкое не добавляем, пока так решено заданием.
+            # Больше допуска - нарушение, его назвала сама проверка.
             if not 0 < gap <= allowed:
                 continue
             operands = 0
@@ -1091,7 +1099,8 @@ def _say_small(book, item):
             unnamed,
         )
     if item["small_gap"]:
-        item["detail"] = f"{item['detail']} {item['small_gap']}"
+        stop = "" if not item["detail"] or item["detail"].endswith((".", "!", "?")) else "."
+        item["detail"] = f"{item['detail']}{stop} {item['small_gap']}"
     log.info(
         "finance check=%s step=small_gap outcome=%s periods=%d",
         code,
@@ -1411,6 +1420,7 @@ def _pass(book, codes, overrides, choices, period, absent):
                     " Взяты строки " + " и ".join(swapped) + ": у выбранных по умолчанию "
                     "несопоставимые единицы."
                 )
+        _mark_within(item["series"])
         _say_small(book, item)
         items.append(item)
     return items, selected

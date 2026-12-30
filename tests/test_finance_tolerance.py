@@ -7,7 +7,7 @@ import logging
 
 import pytest
 
-from finance_context_agent.analyst import tools
+from finance_context_agent.analyst import defects, tools
 from finance_context_agent.finance import audit, evidence, roles, typed_numbers
 from finance_context_agent.finance import controls as c
 from finance_context_agent.finance.book import read_book
@@ -274,8 +274,17 @@ def test_a_rest_of_billions_is_noise():
     assert item["status"] != c.BROKEN and item["small_gap"] == ""
 
 
-def test_a_large_gap_is_not_repeated():
+def test_a_small_gap_is_named_next_to_a_large_one():
     item = dscr([2.0006, 3.0, 2.0, 2.0])
+    assert item["status"] == c.BROKEN, item["detail"]
+    # Крупное остаётся первым и в мелкое не попадает: свой период, свой размер.
+    assert item["small"] == ["до 0,0006 (0,03%) в 1 из 4 периодов, больше всего в 2020 "
+                             "(Отчет!B4), допуск 0,1%"]  # fmt: skip
+    assert "1 из 4 периодов в 2021" in item["detail"].split(WORD)[0], item["detail"]
+
+
+def test_a_large_gap_alone_is_not_called_small():
+    item = dscr([2.0, 3.0, 2.0, 2.0])
     assert item["status"] == c.BROKEN and item["small_gap"] == ""
 
 
@@ -296,6 +305,21 @@ def test_a_debt_carry_over_is_judged_once(start, broken):
     item = check("I09", *debt(start))
     assert (item["status"] == c.BROKEN) is broken, item["detail"]
     assert ("разрыв" in item["detail"]) is broken and bool(item["small_gap"]) is not broken
+
+
+def cash(*starts):
+    """Остаток на начало расходится с концом прошлого периода на заданные величины."""
+    return rows(
+        ("Денежные средства на начало периода", [1000.0, *(1000.0 + x for x in starts)]),
+        ("Денежные средства на конец периода", [1000.0] * 4),
+    )
+
+
+def test_a_point_within_tolerance_is_not_a_known_defect():
+    item = check("I03", cash(0.5, 300.0, 0.0))
+    assert item["status"] == c.BROKEN and "до 0,5 " in item["small_gap"], item["detail"]
+    assert item["series"]["gap"], "ряд нужен: по нему помечаются ячейки"
+    assert [d.cell for d in defects.from_checks([item])] == ["Отчет!D2"]
 
 
 def test_cross_report_in_unlabelled_units_is_converted_the_right_way():
@@ -708,7 +732,9 @@ def test_statuses_and_gaps_do_not_depend_on_the_phrase(monkeypatch, scale):
     monkeypatch.setattr(audit, "_say_small", lambda book, item: item.pop("matches", None))
     for one, two in zip(run(), after, strict=True):
         assert {k: one[k] for k in kept} == {k: two[k] for k in kept}, one["code"]
-        assert two["detail"] == f"{one['detail']} {two['small_gap']}".strip()
+        said = two["detail"].removesuffix(f" {two['small_gap']}")
+        assert said.rstrip(".") == one["detail"].rstrip(".")
+        assert two["detail"].endswith(two["small_gap"])
 
 
 # --- строку в конце ответа пишет код, а не модель ---------------------------------------------
@@ -743,6 +769,32 @@ def test_the_line_is_added_when_the_model_is_silent():
     # Модели - только код проверки, без фразы и цифр расхождения.
     shown = model.sent(1)
     assert "small_gaps" in shown and "Есть расхождение" not in shown
+
+
+def test_the_line_is_added_next_to_a_violation():
+    data = rows(("CFADS", [200.0] * 4), ("Обслуживание долга", [100.0] * 4),
+                ("DSCR", [2.0006, 3.0, 2.0, 2.0]))  # fmt: skip
+    text, model = answered("Проверил.", parser=Parser(data))
+    assert "НАРУШЕНО" in model.sent(1) and "small_gaps" in model.sent(1)
+    line = text[text.index(LINE) :]
+    said = "(I15, помимо нарушения) - до 0,0006 (0,03%) в 1 из 4 периодов"
+    assert said in line and "2021" not in line, line
+
+
+def test_a_violation_without_rows_is_still_mentioned_in_the_line(monkeypatch):
+    faked(monkeypatch, [{**said("I05"), "status": c.BROKEN}])
+    text, _ = answered("Проверил.")
+    assert "(I05, помимо нарушения) - до 12 тыс. руб." in text, text
+
+
+def test_the_remembered_error_keeps_only_the_periods_that_failed():
+    data = rows(("CFADS", [200.0] * 4), ("Обслуживание долга", [100.0] * 4),
+                ("DSCR", [2.0006, 3.0, 2.0, 2.0]))  # fmt: skip
+    audit._cache.clear()
+    model = Model(calls(plan(("сверь", "reconcile")), ("check", {"codes": ["I15"]})),
+                  calls(say("Проверил.", (1, ["t1"]))), *[OK] * 3)  # fmt: skip
+    (error,) = run(model, "сверь", parser=Parser(data)).memory["errors"]
+    assert [key.rsplit(" / ", 1)[-1] for key, _ in error["periods"]] == ["2021"]
 
 
 def test_an_answer_without_checks_gets_no_line():

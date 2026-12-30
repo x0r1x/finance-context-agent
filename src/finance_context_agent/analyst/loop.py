@@ -2081,8 +2081,10 @@ class _Turn:
         if not self.box.small:
             return ""
         logger.info("analyst reply caveat=tolerance checks=%d", len(self.box.small))
+        # Без этих слов строка о мелком читалась бы как итог нарушенной проверки.
         lines = "; ".join(
-            f"{title} ({code}) - {'; '.join(texts)}"
+            f"{title} ({code}{', помимо нарушения' if code in self.box.broken_codes else ''}) - "
+            f"{'; '.join(texts)}"
             for code, (title, texts) in self.box.small.items()
         )
         return f"Расхождения в пределах допуска: {lines}."

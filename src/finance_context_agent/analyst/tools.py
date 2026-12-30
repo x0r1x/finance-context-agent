@@ -972,6 +972,7 @@ class Toolbox:
         # Нарушенные проверки этого хода полями, а не текстом; пройденные коды - чтобы снять.
         self.errors_found: list[dict[str, Any]] = []
         self.passed_codes: set[str] = set()
+        self.broken_codes: set[str] = set()
         # Расхождения в пределах допуска из проверок этого хода: называет их код, а не модель.
         self.small: dict[str, tuple[str, dict[str, None]]] = {}
         # Известные ошибки ячеек этой книги, дождавшиеся расчёта.
@@ -1738,6 +1739,7 @@ class Toolbox:
                 self.passed_codes.add(check["code"])
             if check["status"] != _BROKEN:
                 continue
+            self.broken_codes.add(check["code"])
             refs = dict.fromkeys(
                 ref for row in (check.get("rows") or {}).values()
                 if (ref := by_key.get(row.get("row_key")))
@@ -1747,6 +1749,7 @@ class Toolbox:
                 [str(key), f"{Decimal(str(item['value'])).normalize():f}"]
                 for key, item in gap.items()
                 if item.get("value") is not None and abs(Decimal(str(item["value"]))) > 1e-6
+                and not item.get("within")
             ]
             if not refs:
                 logger.warning("analyst error not_kept code=%s reason=no_rows", check["code"])
