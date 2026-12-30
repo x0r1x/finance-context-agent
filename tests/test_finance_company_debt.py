@@ -426,17 +426,44 @@ async def test_a_loan_that_is_never_repaid_is_not_a_missing_repayment():
     assert item["status"] in DONE, item["detail"]
 
 
-async def test_a_balance_reduced_by_an_unrecognised_row_is_named():
-    loans = [loan("Альфа", 10, 10), loan("Бета", 20, 20)]
-    rows, formulas = book(*loans, EBITDA)
-    title = "Кредит Гамма"
+def with_a_flow(flow, label="Возврат тела"):
+    """Третий кредит: движение входит в остаток с плюсом, знак несут сами числа."""
+    rows, formulas = book(loan("Альфа", 10, 10), loan("Бета", 20, 20), EBITDA)
+    title, opening = "Кредит Гамма", [80]
+    for v in flow:
+        opening.append(opening[-1] + v)
     rows += [
-        ("Долг", 30, title, "Остаток кредита на начало", [80, 70, 60, 50]),
-        ("Долг", 31, title, "Возврат тела", [-10] * 4),
-        ("Долг", 32, title, "Остаток кредита на конец", [70, 60, 50, 40]),
+        ("Долг", 30, title, "Остаток кредита на начало", opening[:4]),
+        ("Долг", 31, title, label, flow),
+        ("Долг", 32, title, "Остаток кредита на конец", opening[1:]),
     ]
     formulas += [(f"Долг!{x}32", f"{x}30+{x}31") for x in COLS]
     formulas += [(f"Долг!{x}30", f"{p}32") for p, x in zip(COLS, COLS[1:], strict=False)]
+    return rows, formulas
+
+
+@pytest.mark.parametrize(("typed_in", "known"), [(40, True), (30, False)])
+async def test_repayments_written_with_different_signs_are_added(typed_in, known):
+    """У одного кредита погашение записано плюсом и вычитается, у другого - минусом."""
+    rows, formulas = with_a_flow([-10] * 4, "Погашение кредита")
+    rows.append(("ОПУ", 4, None, "Погашение долга всего", [typed_in] * 4))
+    item = (await run(rows, formulas, ["F09"]))["F09"]
+    assert (item["status"] in DONE) == known, item["detail"]
+    assert ("DEBT_REPAY" in item["rows"]) == known
+
+
+@pytest.mark.parametrize("label", ["Возврат тела", "Курсовая разница"])
+async def test_a_row_that_reduces_the_balance_is_not_yet_a_repayment(label):
+    """По числам возврат тела и курсовая разница одинаковы: итог с такой строкой не доказан."""
+    rows, formulas = with_a_flow([-10] * 4, label)
+    rows.append(("ОПУ", 4, None, "Погашение долга всего", [40] * 4))
+    item = (await run(rows, formulas, ["F09"]))["F09"]
+    assert item["status"] not in DONE and "DEBT_REPAY" not in item["rows"], item["detail"]
+
+
+@pytest.mark.parametrize("flow", [[-10] * 4, [-10, 5, -10, -10]])
+async def test_a_balance_reduced_by_an_unrecognised_row_is_named(flow):
+    rows, formulas = with_a_flow(flow)
     r, f = total("ОПУ", 4, "Погашение долга всего", [("Долг", 11), ("Долг", 21)], rows)
     item = (await run(rows + r, formulas + f, ["F09"]))["F09"]
     assert "Гамма" in item["detail"] and "неясно" in item["detail"], item["detail"]
@@ -466,6 +493,39 @@ async def test_a_total_shorter_than_the_schedules_names_the_periods():
     assert row(item, "DEBT_EOP") == "ОПУ!4"
     assert item["status"] == "НЕ ПРОВЕРЕНО - ЧАСТИЧНЫЕ ДАННЫЕ"
     assert "не заполнена" in item["detail"] and "2023" in item["detail"]
+
+
+async def test_a_formula_total_with_a_hole_names_the_period():
+    """Без графиков: пропуск итога виден по самим кредитам."""
+    rows = [
+        ("Долг", 12, "Кредит Альфа", "Остаток кредита на конец", [40, 30, 20, 10]),
+        ("Долг", 22, "Кредит Бета", "Остаток кредита на конец", [80, 60, 40, 0]),
+        *EBITDA[0],
+    ]
+    refs = [("Долг", 12), ("Долг", 22)]
+    ((*head, values),), formulas = total("ОПУ", 5, "Долг всего на конец", refs, rows)
+    values[2] = None
+    formulas = [x for x in formulas if x[0] != "ОПУ!D5"]
+    item = (await run([*rows, (*head, values)], formulas, ["F06"]))["F06"]
+    assert row(item, "DEBT_EOP") == "ОПУ!5"
+    assert item["status"] == "НЕ ПРОВЕРЕНО - ЧАСТИЧНЫЕ ДАННЫЕ"
+    assert "не заполнена в периодах 2022" in item["detail"], item["detail"]
+
+
+def test_periods_with_the_number_before_the_year_keep_their_order():
+    """Шапка, которую разбор не узнал, остаётся как в книге: «9 мес. 2024»."""
+    labels = ["2023", "3 мес. 2024", "9 мес. 2024", "3 мес. 2025", "2026 Q1"]
+    assert sorted(labels[::-1], key=company_debt._order) == labels
+
+
+@pytest.mark.parametrize("formula", ["= -ОПУ!{x}3", "=- ОПУ!{x}3", " =-ОПУ!{x}3 "])
+async def test_spaces_in_a_formula_do_not_hide_the_link(formula):
+    rows, formulas = three_loans()
+    values = next(r[4] for r in rows if r[:2] == ("ОПУ", 3))
+    rows.append(("ДДС", 7, None, "Проценты по кредиту, отток", [-v for v in values]))
+    formulas += [(f"ДДС!{x}7", formula.format(x=x)) for x in COLS]
+    item = (await run(rows, formulas, ["F07"]))["F07"]
+    assert "складывает кредиты по формулам" in item["detail"], item["detail"]
 
 
 def test_long_chains_of_subtotals_do_not_recurse():

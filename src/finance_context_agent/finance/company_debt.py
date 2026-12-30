@@ -39,6 +39,12 @@ def _flows(rec):
     return _values(dict(evidence._periodic(rec), tail=()) if cumulative else rec)
 
 
+def _toward(rec):
+    """Поток с тем знаком, с каким он входит в остаток: в одной книге погашение одного
+    кредита бывает записано плюсом, другого - минусом."""
+    return {p: rec.get("sign", 1) * v for p, v in _flows(rec).items()}
+
+
 def _add(recs, base, values=_flows, size=float):
     """Ряд суммы строк в общем масштабе; без единиц числа берутся как есть."""
     total = {}
@@ -148,6 +154,7 @@ def _graphs(book, role):
             recs, missing = [pair[1]] if pair else [], not pair
         else:
             # Погашение уменьшает остаток по формуле или названо им («-» в самих числах).
+            # Одного минуса в числах мало: так же выглядит курсовая разница.
             recs = [
                 r
                 for _, r in parts[1:]
@@ -178,7 +185,7 @@ def _sums(loans):
     base = c._common_scale(*(r for recs in loans for r in recs)) if loans else None
     sums = [{}]
     for recs in loans:
-        one = _add(recs, base)
+        one = _add(recs, base, _toward)
         added = [{p: s.get(p, 0) + one.get(p, 0) for p in {**s, **one}} for s in sums]
         # На крупной книге нужна только сумма всех, а не каждого набора.
         sums = sums + added if len(loans) <= MAX_SUBSETS else added
@@ -186,7 +193,8 @@ def _sums(loans):
 
 
 def _order(period):
-    return [int(x) for x in re.findall(r"\d+", period)]
+    # Год первым и там, где он в подписи второй: «9 мес. 2024».
+    return sorted(map(int, re.findall(r"\d+", period)), key=lambda x: x < 1000)
 
 
 def _equals(own, total):
@@ -367,11 +375,13 @@ def _decide(book, role):
     count = len(loans) if how == "by_schedules" else len({group.get(n, n) for n in leaves})
     if apart and count < 2:
         return dict(total=None, why="one_loan", found=[total.rec, *apart], unknown=unknown)
-    # Периоды графиков, которых у итога нет. Сырой ряд: первый квартал накопительной
-    # строки выпадает только из вычитания; чужая частота периодов не сравнивается.
+    # Периоды кредитов, которых у итога нет: по графикам и по слагаемым итога-суммы.
+    # Сырой ряд: первый квартал накопительной строки выпадает только из вычитания;
+    # чужая частота периодов не сравнивается.
     own = _values(total.rec).keys() | (total.rec.get("unknown") or {}).keys()
-    live = {p for p, v in sums[-1].items() if abs(v) > c.NOISE}
-    periods = sorted(live - own, key=_order) if live & own else []
+    series = [sums[-1], *(_values(need[n]) for n in leaves if how == "by_formulas")]
+    live = [{p for p, v in one.items() if abs(v) > c.NOISE} for one in series]
+    periods = sorted({p for one in live if one & own for p in one - own}, key=_order)
     done = dict(total=total, how=how, count=len(loans), unknown=unknown)
     return dict(done, apart=apart, periods=periods, lone=lone)
 
