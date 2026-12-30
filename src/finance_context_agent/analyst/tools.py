@@ -455,7 +455,11 @@ def _fit(build: Callable[[int], dict[str, Any]], hint: str) -> tuple[dict[str, A
         logger.info("analyst report checks=folded count=%d reason=too_large", folded)
     while _size(payload) > RESULT_LIMIT:
         longest = max(
-            (x for x in _lists(payload) if len(x) > 2 and x is not payload.get("passed")),
+            (
+                x
+                for x in _lists(payload)
+                if len(x) > 2 and all(x is not payload.get(k) for k in ("passed", "small_gaps"))
+            ),
             key=_size,
             default=None,
         )
@@ -968,6 +972,8 @@ class Toolbox:
         # Нарушенные проверки этого хода полями, а не текстом; пройденные коды - чтобы снять.
         self.errors_found: list[dict[str, Any]] = []
         self.passed_codes: set[str] = set()
+        # Расхождения в пределах допуска из проверок этого хода: называет их код, а не модель.
+        self.small: dict[str, tuple[str, dict[str, None]]] = {}
         # Известные ошибки ячеек этой книги, дождавшиеся расчёта.
         self.issues: list[defects.Issue] = []
 
@@ -1724,6 +1730,10 @@ class Toolbox:
         self, book: Book, checks: list[dict[str, Any]], by_key: dict[str, str]
     ) -> None:
         for check in checks:
+            if check.get("small"):
+                # Повторный вызов (другой период, строки) прежние фразы не затирает.
+                said = self.small.setdefault(check["code"], (check["title"], {}))[1]
+                said.update(dict.fromkeys(check["small"]))
             if check["status"] in _PASSED:
                 self.passed_codes.add(check["code"])
             if check["status"] != _BROKEN:
@@ -1792,8 +1802,13 @@ class Toolbox:
         def build(level: int) -> dict[str, Any]:
             result = f"t{self._count + 1}"  # номер даёт run() сразу после сборки, без await
             listed, passed, partly, brief, calculated = [], [], {}, {}, {}
+            small = []
             for check in checks:
                 code = check["code"]
+                if said := check.get("small_gap"):
+                    # Модели - только код: цифры к ответу допишет программа.
+                    small.append(code)
+                    check = {**check, "detail": check["detail"].replace(f" {said}", "")}
                 # «Объяснено» самой проверкой - не то же, что сошлось: называем отдельно.
                 explained = check.get("explained")
                 if len(checks) > 5 and check["status"] in _PASSED and not explained:
@@ -1869,6 +1884,7 @@ class Toolbox:
             unread = list(dict.fromkeys(c for check in checks for c in check.get("unknown") or []))
             return {
                 "checks": listed,
+                **({"small_gaps": small} if small else {}),
                 **({"passed": passed} if passed else {}),
                 **({"passed_partly": partly} if partly else {}),
                 **({"calculated_not_compared": calculated} if calculated else {}),

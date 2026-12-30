@@ -7,11 +7,13 @@ import logging
 
 import pytest
 
+from finance_context_agent.analyst import tools
 from finance_context_agent.finance import audit, evidence, roles, typed_numbers
 from finance_context_agent.finance import controls as c
 from finance_context_agent.finance.book import read_book
 from finance_context_agent.finance.common import unit_scale
 
+from .test_analyst_loop import OK, Model, calls, plan, run, say
 from .test_finance_blocks import Parser
 
 TH, MN = "thousand", "million"
@@ -688,6 +690,103 @@ def test_statuses_and_gaps_do_not_depend_on_the_phrase(monkeypatch, scale):
     for one, two in zip(run(), after, strict=True):
         assert {k: one[k] for k in kept} == {k: two[k] for k in kept}, one["code"]
         assert two["detail"] == f"{one['detail']} {two['small_gap']}".strip()
+
+
+# --- строку в конце ответа пишет код, а не модель ---------------------------------------------
+
+LINE = "Расхождения в пределах допуска: "
+CFADS = rows(("CFADS", [200.0] * 4), ("Обслуживание долга", [100.0] * 4),
+             ("DSCR", [2.0, 2.0, 2.0006, 2.0]))  # fmt: skip
+
+
+@pytest.fixture(autouse=True)
+def roles_without_model(monkeypatch):
+    """Спорные роли проверки спрашивают у модели и забрали бы ход из сценария."""
+
+    async def check(**kwargs):
+        return await audit.check(**{**kwargs, "llm": None})
+
+    monkeypatch.setattr(tools, "finance_check", check)
+
+
+def answered(text, tool=("check", {"codes": ["I15"]}), need="reconcile", parser=None):
+    audit._cache.clear()
+    result = [(1, ["t1"])]
+    model = Model(calls(plan(("сверь", need)), tool), calls(say(text, *result)), *[OK] * 3)
+    reply = run(model, "сверь", parser=parser or Parser(CFADS))
+    return reply.text, model
+
+
+def test_the_line_is_added_when_the_model_is_silent():
+    text, model = answered("Расхождений нет.")
+    assert f"{LINE}" in text and "(I15) - до 0,0006 (0,03%) в 1 из 4 периодов" in text, text
+    assert "2022 (Отчет!D4), допуск 0,1%." in text
+    # Модели - только код проверки, без фразы и цифр расхождения.
+    shown = model.sent(1)
+    assert "small_gaps" in shown and "Есть расхождение" not in shown
+
+
+def test_an_answer_without_checks_gets_no_line():
+    text, _ = answered("Вот строки.", tool=("read_rows", {"rows": ["r0"]}), need="value")
+    assert LINE not in text
+
+
+def test_the_prompt_tells_not_to_call_it_exact():
+    _, model = answered("Расхождений нет.")
+    assert "small_gaps" in model.sent(0) and "сошлось точно" in model.sent(0)
+
+
+def said(code, place="2024 (Баланс!F20)"):
+    text = f"до 12 тыс. руб. (0,03%) в 2 из 9 периодов, больше всего в {place}, допуск 0,1%"
+    return dict(code=code, title=f"Проверка {code}", status="ПРОВЕРЕНО", reason=None, rows={},
+                cells=[], series={}, detail=f"Сошлось. Есть: {text}.",
+                small_gap=f"Есть: {text}.", small=[text])  # fmt: skip
+
+
+def faked(monkeypatch, items):
+    async def check(**kwargs):
+        return {"checks": items}
+
+    monkeypatch.setattr(tools, "finance_check", check)
+
+
+def test_every_check_is_named_however_many(monkeypatch):
+    faked(monkeypatch, [said(f"I{i:02d}") for i in range(1, 10)])
+    text, _ = answered("Всё сходится.", tool=("audit", {}), need="audit")
+    line = text[text.index(LINE) :]
+    assert all(f"(I{i:02d}) - до 12" in line for i in range(1, 10)) and "ещё" not in line, line
+
+
+def test_the_line_is_not_cut_with_a_long_answer(monkeypatch):
+    faked(monkeypatch, [said("I05")])
+    text, _ = answered("Всё сходится, нарушений нет. " * 2000)
+    assert text.index(LINE) > 0 and "(I05) - до 12 тыс. руб." in text
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "По I05 расхождение 12.",
+        "Проверка I05: расхождение до 12 тыс. руб.",
+    ],
+)
+def test_the_line_is_written_whatever_the_model_said(monkeypatch, answer):
+    faked(monkeypatch, [said("I05", place="Баланс!F20")])
+    text, _ = answered(answer)
+    assert f"{LINE}Проверка I05 (I05) - до 12 тыс. руб." in text, text
+
+
+@pytest.mark.parametrize(("first", "second"), [("2020", "2022"), ("2022", "2020")])
+def test_two_calls_of_one_check_keep_both_and_the_same_text_once(first, second):
+    data = rows(("CFADS", [200.0] * 4), ("Обслуживание долга", [100.0] * 4),
+                ("DSCR", [2.0002, 2.0, 2.0018, 2.0]))  # fmt: skip
+    audit._cache.clear()
+    asked = [("check", {"codes": ["I15"], "period": x}) for x in (first, second)]
+    repeat = ("check", {"codes": ["I15", "I01"], "period": first})
+    model = Model(calls(plan(("сверь", "reconcile")), *asked, repeat),
+                  calls(say("Проверил.", (1, ["t1", "t2"]))), *[OK] * 3)  # fmt: skip
+    line = run(model, "сверь", parser=Parser(data)).text
+    assert line.count("2020 (Отчет!B4)") == 1 and line.count("2022 (Отчет!D4)") == 1, line
 
 
 # --- размер, доля и проценты - одной и той же точки -------------------------------------------

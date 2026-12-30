@@ -2026,6 +2026,8 @@ class _Turn:
                 gaps.append("not_in_book")
         if caveat := self.unread_caveat(plain):
             tail.append(caveat)
+        if caveat := self.tolerance_caveat():
+            tail.append(caveat)
         for part in open_parts:
             gaps.append(f"part:{part.need}")
             why = part.missing
@@ -2072,6 +2074,18 @@ class _Turn:
         names = ", ".join(f"«{name}»" for name in unread[:8])
         names += f" и ещё {len(unread) - 8}" if len(unread) > 8 else ""
         return f"Не прочитаны листы: {names} - что на них, неизвестно."
+
+    def tolerance_caveat(self) -> str:
+        """Все расхождения в пределах допуска из check и audit этого хода, что бы ни написала
+        модель; ответ без проверки их не получает."""
+        if not self.box.small:
+            return ""
+        logger.info("analyst reply caveat=tolerance checks=%d", len(self.box.small))
+        lines = "; ".join(
+            f"{title} ({code}) - {'; '.join(texts)}"
+            for code, (title, texts) in self.box.small.items()
+        )
+        return f"Расхождения в пределах допуска: {lines}."
 
     def why_number(self, n: str, facts: proof.Facts, used: list[dict[str, Any]]) -> str:
         """Почему число вырезано; значение книги из пометки - тоже доказательство ответа."""
