@@ -39,6 +39,12 @@ def _flows(rec):
     return _values(dict(evidence._periodic(rec), tail=()) if cumulative else rec)
 
 
+def _toward(rec):
+    """Поток с тем знаком, с каким он входит в остаток: в одной книге погашение одного
+    кредита бывает записано плюсом, другого - минусом."""
+    return {p: rec.get("sign", 1) * v for p, v in _flows(rec).items()}
+
+
 def _add(recs, base, values=_flows, size=float):
     """Ряд суммы строк в общем масштабе; без единиц числа берутся как есть."""
     total = {}
@@ -148,6 +154,7 @@ def _graphs(book, role):
             recs, missing = [pair[1]] if pair else [], not pair
         else:
             # Погашение уменьшает остаток по формуле или названо им («-» в самих числах).
+            # Одного минуса в числах мало: так же выглядит курсовая разница.
             recs = [
                 r
                 for _, r in parts[1:]
@@ -178,7 +185,7 @@ def _sums(loans):
     base = c._common_scale(*(r for recs in loans for r in recs)) if loans else None
     sums = [{}]
     for recs in loans:
-        one = _add(recs, base)
+        one = _add(recs, base, _toward)
         added = [{p: s.get(p, 0) + one.get(p, 0) for p in {**s, **one}} for s in sums]
         # На крупной книге нужна только сумма всех, а не каждого набора.
         sums = sums + added if len(loans) <= MAX_SUBSETS else added
