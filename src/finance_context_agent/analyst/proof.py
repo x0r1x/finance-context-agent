@@ -126,6 +126,9 @@ def _has_code(record: Any, need: str, code: str) -> bool:
         return True
     payload = record.payload
     codes = [c.get("code") for c in payload.get("checks") or []]
+    # Строка «код: статус» доказывает проверку, только если проверка состоялась.
+    brief = (payload.get("other_checks") or {}).items()
+    codes += [c for c, said in brief if not said.startswith("НЕ ПРОВЕРЕНО")]
     return code in [*codes, *(c for key in _SHORT for c in payload.get(key) or ())]
 
 
@@ -147,7 +150,8 @@ def close(plan: Plan, records: Mapping[str, Any], old: set[str], claims: Any) ->
         ids = part.results if claims is not None else (*records, "t0")
         # Аудит - про всю книгу: чужого быть не может, имя результата модель могла перепутать.
         audited = part.need == "audit" and any(
-            r.tool == "audit" and any(r.payload.get(key) for key in ("checks", *_SHORT))
+            r.tool == "audit"
+            and any(r.payload.get(key) for key in ("checks", "other_checks", *_SHORT))
             for r in records.values()
         )
         part.closed = not claim.get("unanswered") and (

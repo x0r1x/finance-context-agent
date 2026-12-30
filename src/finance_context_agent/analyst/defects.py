@@ -440,7 +440,7 @@ def from_checks(checks: list[dict[str, Any]], book: Book | None = None) -> list[
             kind = _ratio_kind(series, book)
         for key, point in (series.get("gap") or {}).items():
             value, cells = point.get("value"), point.get("cells") or []
-            if not cells or value is None or abs(value) < 1e-6:
+            if not cells or value is None or abs(value) < 1e-6 or point.get("within"):
                 continue
             left = (series.get("left") or {}).get(key, {}).get("value")
             right = (series.get("right") or {}).get(key, {}).get("value")

@@ -7,7 +7,7 @@ import re
 
 from . import controls as c
 from .book import series_length
-from .common import _col_idx, probe
+from .common import _col_idx, _in_period, probe
 from .evidence import _ERRORS, _carries, arithmetic
 from .sheet_axes import _col_letters
 
@@ -203,7 +203,13 @@ def find(book, skip=()):
             for col, source in _row_hits(run, cells, row):
                 value = cells[row, col][1]
                 expected = _expected(book.model, sheet, cells[row, source][0], source, col)
-                if expected is not None and abs(expected - value) <= c.tolerance(expected, value):
+                allowed = 0 if expected is None else c.tolerance(expected, value)
+                if expected is not None and abs(expected - value) <= allowed:
+                    period = book.axis_cols[sheet][col][2]
+                    asked = getattr(book, "period", None)
+                    if not asked or _in_period(period, asked):
+                        c.match(period, value, expected, allowed,
+                                [f"{sheet}!{_col_letters(col)}{row}"])
                     expected = value
                 seen, queue = set(), [(sheet, row)]
                 while queue and len(seen) < 200:

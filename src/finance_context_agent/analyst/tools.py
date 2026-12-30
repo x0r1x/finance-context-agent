@@ -443,8 +443,26 @@ def _fit(build: Callable[[int], dict[str, Any]], hint: str) -> tuple[dict[str, A
     payload = _copy(payload)
     payload["truncated"] = True
     payload["hint"] = hint
+    # Ни один код проверки не выпадает: записи отчёта с конца (нарушенные стоят первыми и уходят
+    # последними) сворачиваются в «код: статус», списки кодов ниже не режутся.
+    checks = payload.get("checks")
+    folded = 0
+    while checks and "status" in checks[-1] and _size(payload) > RESULT_LIMIT - 300:
+        entry = checks.pop()
+        payload.setdefault("other_checks", {})[entry["code"]] = entry["status"].split(" - ")[0]
+        folded += 1
+    if folded:
+        logger.info("analyst report checks=folded count=%d reason=too_large", folded)
     while _size(payload) > RESULT_LIMIT:
-        longest = max((x for x in _lists(payload) if len(x) > 2), key=_size, default=None)
+        longest = max(
+            (
+                x
+                for x in _lists(payload)
+                if len(x) > 2 and all(x is not payload.get(k) for k in ("passed", "small_gaps"))
+            ),
+            key=_size,
+            default=None,
+        )
         if longest is None:
             break
         del longest[max(2, len(longest) * 2 // 3) :]
@@ -954,6 +972,9 @@ class Toolbox:
         # Нарушенные проверки этого хода полями, а не текстом; пройденные коды - чтобы снять.
         self.errors_found: list[dict[str, Any]] = []
         self.passed_codes: set[str] = set()
+        # Расхождения в пределах допуска из проверок этого хода: называет их код, а не модель.
+        # {код: (название, {фраза: найдено ли тем же запуском нарушение})}
+        self.small: dict[str, tuple[str, dict[str, bool]]] = {}
         # Известные ошибки ячеек этой книги, дождавшиеся расчёта.
         self.issues: list[defects.Issue] = []
 
@@ -1710,6 +1731,11 @@ class Toolbox:
         self, book: Book, checks: list[dict[str, Any]], by_key: dict[str, str]
     ) -> None:
         for check in checks:
+            if check.get("small"):
+                # Повторный вызов (другой период, строки) прежние фразы не затирает.
+                said = self.small.setdefault(check["code"], (check["title"], {}))[1]
+                broken = check["status"] == _BROKEN
+                said.update({x: broken or said.get(x, False) for x in check["small"]})
             if check["status"] in _PASSED:
                 self.passed_codes.add(check["code"])
             if check["status"] != _BROKEN:
@@ -1723,6 +1749,7 @@ class Toolbox:
                 [str(key), f"{Decimal(str(item['value'])).normalize():f}"]
                 for key, item in gap.items()
                 if item.get("value") is not None and abs(Decimal(str(item["value"]))) > 1e-6
+                and not item.get("within")
             ]
             if not refs:
                 logger.warning("analyst error not_kept code=%s reason=no_rows", check["code"])
@@ -1778,8 +1805,13 @@ class Toolbox:
         def build(level: int) -> dict[str, Any]:
             result = f"t{self._count + 1}"  # номер даёт run() сразу после сборки, без await
             listed, passed, partly, brief, calculated = [], [], {}, {}, {}
+            small = []
             for check in checks:
                 code = check["code"]
+                if said := check.get("small_gap"):
+                    # Модели - только код: цифры к ответу допишет программа.
+                    small.append(code)
+                    check = {**check, "detail": check["detail"].replace(f" {said}", "")}
                 # «Объяснено» самой проверкой - не то же, что сошлось: называем отдельно.
                 explained = check.get("explained")
                 if len(checks) > 5 and check["status"] in _PASSED and not explained:
@@ -1855,6 +1887,7 @@ class Toolbox:
             unread = list(dict.fromkeys(c for check in checks for c in check.get("unknown") or []))
             return {
                 "checks": listed,
+                **({"small_gaps": small} if small else {}),
                 **({"passed": passed} if passed else {}),
                 **({"passed_partly": partly} if partly else {}),
                 **({"calculated_not_compared": calculated} if calculated else {}),

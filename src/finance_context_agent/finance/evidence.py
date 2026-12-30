@@ -506,7 +506,10 @@ def arithmetic(model, sheet, formula, refs, depth=0):
     return value
 
 
-def compare(series, key, left, right, lhs, rhs, unit="", scale=1):
+def compare(series, key, left, right, lhs, rhs, unit="", scale=1, recs=()):
+    """recs - строки, из которых взяты числа: доказанная по ним подпись главнее unit и scale."""
+    if recs and (named := c.unit_of(recs, scale)):
+        unit, scale = named
     for side, value, cells in (
         ("left", left, lhs),
         ("right", right, rhs),
@@ -659,6 +662,7 @@ def formula_check(book, used, result, series):
             [c._addr(rec, p)],
             refs,
             "x" if role == "DSCR" else rec["units"],
+            1 if role == "DSCR" else c._scale_of(rec),
         ):
             bad.append(f"{p} {values[p]:.6g} против {value:.6g}")
     if role == "DSCR":
@@ -858,7 +862,12 @@ def identity(book, used, result, series):
         if not common:
             continue
         a, b = c._scaled_vals(*aligned)
-        if any(abs(abs(a[p]) - abs(b[p])) > c.tolerance(a[p], b[p]) for p in common):
+        allowed = {p: c.tolerance(a[p], b[p]) for p in common}
+        for p in common:
+            c.match(p, abs(a[p]), abs(b[p]), allowed[p],
+                    c.cells_of(aligned[0], p) + c.cells_of(aligned[1], p),
+                    c._common_scale(*aligned))
+        if any(abs(abs(a[p]) - abs(b[p])) > allowed[p] for p in common):
             disagree.append(
                 f"основная строка «{_name(old.key)}» ({c._addr(old.rec, common[0])}) расходится "
                 f"с подобранной «{_name(m.key)}» ({c._addr(m.rec, common[0])})"
@@ -879,6 +888,7 @@ def identity(book, used, result, series):
             refs[1] + refs[2],
             unit="x" if ratio else recs[0]["units"],
             scale=1 if ratio else c._common_scale(*recs) or c._scale_of(recs[0]),
+            recs=() if ratio else recs,
         )
         if ratio:
             series["ratio"][prefix + p] = series["right"][prefix + p]
@@ -1502,7 +1512,7 @@ def _periodic(rec):
     return dict(rec, vals=vals)
 
 
-def _stated_rate(model, refs, own, amount, bases, divisors):
+def _stated_rate(model, refs, own, amount, bases, divisors, label, cells, base=None):
     """Ставка из отдельной строки, на которую ссылается сама формула:
     сумма = база * ставка - сверка с независимым входом, а не формулы с собой."""
     for ref in refs:
@@ -1512,14 +1522,16 @@ def _stated_rate(model, refs, own, amount, bases, divisors):
             continue
         value = model.by_name[sheet]._map.get((row, col), (None, None))[1]
         if isinstance(value, (int, float)) and abs(value) <= 1:
-            if any(
-                base
-                and math.isclose(
-                    abs(amount), abs(base * value) / d, rel_tol=1e-3, abs_tol=1e-6
-                )
-                for base in bases
-                for d in divisors
-            ):
+            fits = [
+                x
+                for x in (abs(taken * value) / d for taken in bases if taken for d in divisors)
+                if math.isclose(abs(amount), x, rel_tol=1e-3, abs_tol=1e-6)
+            ]
+            if fits:
+                near = min(fits, key=lambda x: abs(abs(amount) - x))
+                # Тот же допуск, что у isclose. cells и base - строки и шкала суммы.
+                allowed = max(1e-3 * max(abs(amount), near), 1e-6)
+                c.match(label, abs(amount), near, allowed, cells, base)
                 return True
     return False
 
@@ -1588,7 +1600,8 @@ def tax_proof(book, result, series):
             f"{(m[1] or m[2] or name)}!{m[3]}" for m in _REF.finditer(formula) if not m[4]
         ]
         proven += _stated_rate(
-            book.model, refs, {(name, row)}, left["value"], (right["value"],), (1,)
+            book.model, refs, {(name, row)}, left["value"], (right["value"],), (1,),
+            p, series["gap"][p]["cells"], left["scale"],
         )
     _log(result.code, "tax_rate", "checked", f"proven={proven} periods={total}")
     if total and proven == total:
@@ -1617,7 +1630,11 @@ def _totals(series, label, total, recs, absolute=False):
         parts = sum(v.get(p, 0.0) for v in values[1:])
         if absolute:
             whole, parts = abs(whole), abs(parts)
-        if abs(whole - parts) > c.tolerance(whole, parts):
+        allowed = c.tolerance(whole, parts)
+        have = [r for r, v in zip(aligned, values, strict=True) if p in v]
+        cells = [x for r in have for x in c.cells_of(r, p)]
+        c.match(p, whole, parts, allowed, cells, c._common_scale(*aligned))
+        if abs(whole - parts) > allowed:
             differ[p] = whole - parts
     if not differ:
         return (
@@ -1640,6 +1657,7 @@ def _totals(series, label, total, recs, absolute=False):
             [x for group in cells[1:] for x in group],
             total["units"],
             scale,
+            aligned,
         )
     p = max(differ, key=lambda p: abs(differ[p]))
     gap = (
@@ -1775,7 +1793,8 @@ def debt(book, used, result, series):
                     continue
                 samples.append((p, amount, start, finish))
                 confirmed.append(
-                    _stated_rate(model, refs, own, amount, (base, start, finish), (k, 1))
+                    _stated_rate(model, refs, own, amount, (base, start, finish), (k, 1),
+                                 p, [addr])
                 )
             level, main, chosen, off, lone = _rate_base(samples, k)
             if unpaid:
@@ -1863,7 +1882,10 @@ def debt(book, used, result, series):
                     bad.append(f"{addr} {value:g} против движения {expected:g}")
             for prev, p in c._pairs(checked):
                 before, after = _amount_at(model, end, prev), _amount_at(model, bop, p)
-                if abs(before - after) > c.NOISE:
+                # Тот же допуск, что у переноса основной строки: одна пара - один ответ.
+                allowed = c.tolerance(before, after)
+                c.match(p, before, after, allowed, [c._addr(end, prev), c._addr(bop, p)], scale)
+                if abs(before - after) > allowed:
                     bad.append(f"разрыв {c._addr(end, prev)} → {c._addr(bop, p)}")
             if not checked:
                 gaps.append(f"график «{_name(key)}»: ни один период не сверен")
@@ -2047,6 +2069,7 @@ def balance(book, used, result, series):
                 [c._addr(r, p)],
                 asset["units"],
                 c._common_scale(asset, r) or 1,
+                [asset, r],
             )
         ]
         _log(result.code, "balance", "compared", f"periods={len(ps)}")
@@ -2080,7 +2103,11 @@ def cash(book, used, result, series):
         old = used.get("CASH_BOP")
         if old and old.key != m.key and old.confidence != "LOW":
             a, b = c._scaled_vals(old.rec, bop)
-            if any(abs(a[p] - b[p]) > c.tolerance(a[p], b[p]) for p in a.keys() & b.keys()):
+            allowed = {p: c.tolerance(a[p], b[p]) for p in a.keys() & b.keys()}
+            for p in allowed:
+                c.match(p, a[p], b[p], allowed[p], c.cells_of(old.rec, p) + c.cells_of(bop, p),
+                        c._common_scale(old.rec, bop))
+            if any(abs(a[p] - b[p]) > allowed[p] for p in allowed):
                 gaps.append(
                     f"основная строка начала «{_name(old.key)}» расходится с подобранной "
                     f"«{_name(m.key)}»"
@@ -2097,6 +2124,7 @@ def cash(book, used, result, series):
                 [c._addr(bop, q)],
                 end["units"],
                 c._common_scale(end, bop) or 1,
+                [end, bop],
             )
         text = (
             f"Строки подобраны по равенству переноса "
@@ -2131,6 +2159,7 @@ def cash(book, used, result, series):
                     [c._addr(end, p)],
                     r["units"],
                     c._common_scale(r, end) or 1,
+                    [r, end],
                 )
             ]
             rows.append(k)
@@ -2181,6 +2210,7 @@ def working_capital(book, used, result, series):
             rhs,
             recs[-1]["units"],
             c._common_scale(*recs) or 1,
+            recs,
         ):
             differ.append(q)
     text = (
@@ -2190,9 +2220,17 @@ def working_capital(book, used, result, series):
     gaps = [f"движение не сходится в {len(differ)} переходах"] if differ else []
     canon = used.get("NWC")
     if canon and canon.confidence != "LOW" and not c._currency_conflict(canon.rec, recs[0]):
-        values = c._vals_scaled(canon.rec, c._common_scale(canon.rec, *recs[:3]))
+        # Приводим к шкале stock, а не к самой мелкой из строки и составляющих: иначе тыс.
+        # сверялись с млн. Без единицы хотя бы у одной из них - числа как есть.
+        base = c._common_scale(*recs) or c._scale_of(recs[0])
+        known = c._common_scale(canon.rec, *recs[:3]) is not None
+        values = c._vals_scaled(canon.rec, base if known else None)
         common = values.keys() & stock.keys()
-        if any(abs(values[p] - stock[p]) > c.tolerance(values[p], stock[p]) for p in common):
+        allowed = {p: c.tolerance(values[p], stock[p]) for p in common}
+        for p in common:
+            cells = [x for r in (canon.rec, *recs[:3]) for x in c.cells_of(r, p)]
+            c.match(p, values[p], stock[p], allowed[p], cells, base if known else None)
+        if any(abs(values[p] - stock[p]) > allowed[p] for p in common):
             gaps.append(f"основная строка «{_name(canon.key)}» расходится с суммой составляющих")
     for m in book.pool["NWC_CHANGE"]:
         alt = m.rec
@@ -2328,6 +2366,7 @@ def scenarios(book, used, result, series):
                 [c._addr(match.rec, p)],
                 match.rec["units"],
                 c._common_scale(base, match.rec) or 1,
+                [base, match.rec],
             )
         also = next((m for m in same if m.key != match.key), None)
         if differ:
@@ -2523,7 +2562,10 @@ def cumulative(book, used, result, series):
         gaps = [
             p
             for p in ps
-            if compare(series, p, x[p], y[p], folded["origins"][p], [c._addr(m.rec, p)])
+            if compare(
+                series, p, x[p], y[p], folded["origins"][p], [c._addr(m.rec, p)],
+                scale=c._common_scale(folded, m.rec) or 1, recs=[folded, m.rec],
+            )
         ]
         _log(result.code, "cumulative", "compared", f"periods={len(ps)}")
         merge(
