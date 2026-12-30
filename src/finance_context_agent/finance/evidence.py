@@ -1524,7 +1524,7 @@ def _stated_rate(model, refs, own, amount, bases, divisors, label, cells, base=N
         if isinstance(value, (int, float)) and abs(value) <= 1:
             fits = [
                 x
-                for x in (abs(base * value) / d for base in bases if base for d in divisors)
+                for x in (abs(taken * value) / d for taken in bases if taken for d in divisors)
                 if math.isclose(abs(amount), x, rel_tol=1e-3, abs_tol=1e-6)
             ]
             if fits:
