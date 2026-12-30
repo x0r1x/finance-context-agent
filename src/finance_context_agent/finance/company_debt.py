@@ -193,7 +193,8 @@ def _sums(loans):
 
 
 def _order(period):
-    return [int(x) for x in re.findall(r"\d+", period)]
+    # Год первым и там, где он в подписи второй: «9 мес. 2024».
+    return sorted(map(int, re.findall(r"\d+", period)), key=lambda x: x < 1000)
 
 
 def _equals(own, total):
@@ -374,11 +375,13 @@ def _decide(book, role):
     count = len(loans) if how == "by_schedules" else len({group.get(n, n) for n in leaves})
     if apart and count < 2:
         return dict(total=None, why="one_loan", found=[total.rec, *apart], unknown=unknown)
-    # Периоды графиков, которых у итога нет. Сырой ряд: первый квартал накопительной
-    # строки выпадает только из вычитания; чужая частота периодов не сравнивается.
+    # Периоды кредитов, которых у итога нет: по графикам и по слагаемым итога-суммы.
+    # Сырой ряд: первый квартал накопительной строки выпадает только из вычитания;
+    # чужая частота периодов не сравнивается.
     own = _values(total.rec).keys() | (total.rec.get("unknown") or {}).keys()
-    live = {p for p, v in sums[-1].items() if abs(v) > c.NOISE}
-    periods = sorted(live - own, key=_order) if live & own else []
+    series = [sums[-1], *(_values(need[n]) for n in leaves if how == "by_formulas")]
+    live = [{p for p, v in one.items() if abs(v) > c.NOISE} for one in series]
+    periods = sorted({p for one in live if one & own for p in one - own}, key=_order)
     done = dict(total=total, how=how, count=len(loans), unknown=unknown)
     return dict(done, apart=apart, periods=periods, lone=lone)
 

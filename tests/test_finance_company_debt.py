@@ -495,6 +495,29 @@ async def test_a_total_shorter_than_the_schedules_names_the_periods():
     assert "не заполнена" in item["detail"] and "2023" in item["detail"]
 
 
+async def test_a_formula_total_with_a_hole_names_the_period():
+    """Без графиков: пропуск итога виден по самим кредитам."""
+    rows = [
+        ("Долг", 12, "Кредит Альфа", "Остаток кредита на конец", [40, 30, 20, 10]),
+        ("Долг", 22, "Кредит Бета", "Остаток кредита на конец", [80, 60, 40, 0]),
+        *EBITDA[0],
+    ]
+    refs = [("Долг", 12), ("Долг", 22)]
+    ((*head, values),), formulas = total("ОПУ", 5, "Долг всего на конец", refs, rows)
+    values[2] = None
+    formulas = [x for x in formulas if x[0] != "ОПУ!D5"]
+    item = (await run([*rows, (*head, values)], formulas, ["F06"]))["F06"]
+    assert row(item, "DEBT_EOP") == "ОПУ!5"
+    assert item["status"] == "НЕ ПРОВЕРЕНО - ЧАСТИЧНЫЕ ДАННЫЕ"
+    assert "не заполнена в периодах 2022" in item["detail"], item["detail"]
+
+
+def test_periods_with_the_number_before_the_year_keep_their_order():
+    """Шапка, которую разбор не узнал, остаётся как в книге: «9 мес. 2024»."""
+    labels = ["2023", "3 мес. 2024", "9 мес. 2024", "3 мес. 2025", "2026 Q1"]
+    assert sorted(labels[::-1], key=company_debt._order) == labels
+
+
 def test_long_chains_of_subtotals_do_not_recurse():
     chain = {("s", i): {("s", i - 1)} for i in range(1, 3000)}
     assert ("s", 2999) in company_debt._closure(chain, {("s", 0)})
