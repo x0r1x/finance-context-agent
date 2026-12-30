@@ -1,10 +1,12 @@
 """Инструменты аналитика поверх синтетической книги."""
 
 import asyncio
+import itertools
 import json
 import logging
 from datetime import date
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -912,3 +914,53 @@ def test_only_checked_codes_are_listed_as_passed():
     assert inapplicable["code"] == "I14" and "не выплачиваются" in inapplicable["detail"]
     record = type("R", (), {"tool": "audit", "payload": payload})
     assert proof._has_code(record, "reconcile", "I12")
+
+
+CODES = [f"I{i:02d}" for i in range(1, 19)] + [f"F{i:02d}" for i in range(1, 15)]
+
+
+def crowded(broken, passed, partial):
+    long = "Строка выручки не сходится с суммой составляющих. " * 10
+    gaps = "Не проверено: нет строки долга; нет периодов."
+    out = [finding(code=x, detail=long) for x in CODES[:broken]]
+    out += [finding(code=x, status="ПРОВЕРЕНО", detail="Всё сходится.")
+            for x in CODES[broken : broken + passed]]  # fmt: skip
+    out += [finding(code=x, status="НЕ ПРОВЕРЕНО - ЧАСТИЧНЫЕ ДАННЫЕ", detail=f"{long} {gaps}")
+            for x in CODES[broken + passed : broken + passed + partial]]  # fmt: skip
+    return out
+
+
+@pytest.mark.parametrize("defective", [0, 8], ids=["plain", "with_cell_defects"])
+def test_no_count_of_checks_loses_a_code_or_a_broken_one(defective):
+    toolbox = box()
+    loaded = asyncio.run(toolbox.load())
+    found = [defects.Issue(f"d{i}", f"r{i}", "Дефект формулы. " * 40, frozenset())
+             for i in range(defective)]  # fmt: skip
+    steps = (0, 1, 3, 6, 10, 14, 20, 26, 32)
+    short = ("passed", "passed_partly", "calculated_not_compared", "other_checks")
+    for case in itertools.product(steps, steps, steps):
+        if sum(case) > len(CODES):
+            continue
+        checks = crowded(*case)
+        output = toolbox._report(loaded, checks)
+        toolbox._cell_defects(output, loaded, found)
+        payload, _ = tools._fit(output.build, output.hint)
+        assert len(json.dumps(payload, ensure_ascii=False)) <= RESULT_LIMIT, case
+        entries = {x["code"]: x["status"] for x in payload["checks"]}
+        named = set(entries).union(*(payload.get(key) or () for key in short))
+        assert named >= {x["code"] for x in checks}, case
+        for code in CODES[: case[0]]:
+            assert (entries.get(code) or payload["other_checks"][code]) == "НАРУШЕНО", case
+        # Нарушенная уходит строкой только после всех менее важных.
+        if set(CODES[: case[0]]) - set(entries):
+            assert set(entries) <= set(CODES[: case[0]]), case
+
+
+@pytest.mark.parametrize(
+    ("status", "closed"),
+    [("НАРУШЕНО", True), ("НЕ ПРИМЕНИМО нет строки", True),
+     ("НЕ ПРОВЕРЕНО", False), ("НЕ ПРОВЕРЕНО - ЧАСТИЧНЫЕ ДАННЫЕ", False)],  # fmt: skip
+)
+def test_a_one_line_entry_proves_the_check_only_if_it_was_checked(status, closed):
+    record = SimpleNamespace(tool="audit", args={}, payload={"other_checks": {"I05": status}})
+    assert bool(proof.fitting("reconcile", {"t1": record}, "I05")) is closed

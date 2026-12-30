@@ -443,8 +443,22 @@ def _fit(build: Callable[[int], dict[str, Any]], hint: str) -> tuple[dict[str, A
     payload = _copy(payload)
     payload["truncated"] = True
     payload["hint"] = hint
+    # Ни один код проверки не выпадает: записи отчёта с конца (нарушенные стоят первыми и уходят
+    # последними) сворачиваются в «код: статус», списки кодов ниже не режутся.
+    checks = payload.get("checks")
+    folded = 0
+    while checks and "status" in checks[-1] and _size(payload) > RESULT_LIMIT - 300:
+        entry = checks.pop()
+        payload.setdefault("other_checks", {})[entry["code"]] = entry["status"].split(" - ")[0]
+        folded += 1
+    if folded:
+        logger.info("analyst report checks=folded count=%d reason=too_large", folded)
     while _size(payload) > RESULT_LIMIT:
-        longest = max((x for x in _lists(payload) if len(x) > 2), key=_size, default=None)
+        longest = max(
+            (x for x in _lists(payload) if len(x) > 2 and x is not payload.get("passed")),
+            key=_size,
+            default=None,
+        )
         if longest is None:
             break
         del longest[max(2, len(longest) * 2 // 3) :]
