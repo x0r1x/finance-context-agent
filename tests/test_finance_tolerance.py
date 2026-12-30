@@ -279,6 +279,25 @@ def test_a_large_gap_is_not_repeated():
     assert item["status"] == c.BROKEN and item["small_gap"] == ""
 
 
+def debt(start):
+    """График долга: движение по формулам, остаток на начало 2022 вписан числом."""
+    data = rows(
+        ("Остаток долга на начало периода", [1000.0, 900.0, start, start - 100]),
+        ("Погашение долга", [-100.0] * 4),
+        ("Остаток долга на конец периода", [900.0, 800.0, start - 100, start - 200]),
+    )
+    formulas = [(f"Отчет!{x}4", f"={x}2+{x}3") for x in "BCDE"]
+    return data, [*formulas, ("Отчет!C2", "=B4"), ("Отчет!E2", "=D4")]
+
+
+@pytest.mark.parametrize(("start", "broken"), [(800.5, False), (801.0, True)])
+def test_a_debt_carry_over_is_judged_once(start, broken):
+    # Перенос сверяют и основная строка, и график: порог один, ответ один.
+    item = check("I09", *debt(start))
+    assert (item["status"] == c.BROKEN) is broken, item["detail"]
+    assert ("разрыв" in item["detail"]) is broken and bool(item["small_gap"]) is not broken
+
+
 def test_cross_report_in_unlabelled_units_is_converted_the_right_way():
     data = rows(("Амортизация", [1000.5, 2000.0, 3000.0, 4000.0])) + rows(
         ("Амортизация", [1.0, 2.0, 3.0, 4.0]), sheet="ОДДС"

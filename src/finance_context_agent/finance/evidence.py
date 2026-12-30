@@ -1882,7 +1882,10 @@ def debt(book, used, result, series):
                     bad.append(f"{addr} {value:g} против движения {expected:g}")
             for prev, p in c._pairs(checked):
                 before, after = _amount_at(model, end, prev), _amount_at(model, bop, p)
-                if abs(before - after) > c.NOISE:
+                # Тот же допуск, что у переноса основной строки: одна пара - один ответ.
+                allowed = c.tolerance(before, after)
+                c.match(p, before, after, allowed, [c._addr(end, prev), c._addr(bop, p)], scale)
+                if abs(before - after) > allowed:
                     bad.append(f"разрыв {c._addr(end, prev)} → {c._addr(bop, p)}")
             if not checked:
                 gaps.append(f"график «{_name(key)}»: ни один период не сверен")
