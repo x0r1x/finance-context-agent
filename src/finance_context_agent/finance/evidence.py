@@ -662,7 +662,7 @@ def formula_check(book, used, result, series):
             [c._addr(rec, p)],
             refs,
             "x" if role == "DSCR" else rec["units"],
-            recs=() if role == "DSCR" else [rec],
+            1 if role == "DSCR" else c._scale_of(rec),
         ):
             bad.append(f"{p} {values[p]:.6g} против {value:.6g}")
     if role == "DSCR":
@@ -862,7 +862,12 @@ def identity(book, used, result, series):
         if not common:
             continue
         a, b = c._scaled_vals(*aligned)
-        if any(abs(abs(a[p]) - abs(b[p])) > c.tolerance(a[p], b[p]) for p in common):
+        allowed = {p: c.tolerance(a[p], b[p]) for p in common}
+        for p in common:
+            c.match(p, abs(a[p]), abs(b[p]), allowed[p],
+                    c.cells_of(aligned[0], p) + c.cells_of(aligned[1], p),
+                    c._common_scale(*aligned))
+        if any(abs(abs(a[p]) - abs(b[p])) > allowed[p] for p in common):
             disagree.append(
                 f"основная строка «{_name(old.key)}» ({c._addr(old.rec, common[0])}) расходится "
                 f"с подобранной «{_name(m.key)}» ({c._addr(m.rec, common[0])})"
@@ -1507,7 +1512,7 @@ def _periodic(rec):
     return dict(rec, vals=vals)
 
 
-def _stated_rate(model, refs, own, amount, bases, divisors):
+def _stated_rate(model, refs, own, amount, bases, divisors, label, cells, base=None):
     """Ставка из отдельной строки, на которую ссылается сама формула:
     сумма = база * ставка - сверка с независимым входом, а не формулы с собой."""
     for ref in refs:
@@ -1517,14 +1522,16 @@ def _stated_rate(model, refs, own, amount, bases, divisors):
             continue
         value = model.by_name[sheet]._map.get((row, col), (None, None))[1]
         if isinstance(value, (int, float)) and abs(value) <= 1:
-            if any(
-                base
-                and math.isclose(
-                    abs(amount), abs(base * value) / d, rel_tol=1e-3, abs_tol=1e-6
-                )
-                for base in bases
-                for d in divisors
-            ):
+            fits = [
+                x
+                for x in (abs(base * value) / d for base in bases if base for d in divisors)
+                if math.isclose(abs(amount), x, rel_tol=1e-3, abs_tol=1e-6)
+            ]
+            if fits:
+                near = min(fits, key=lambda x: abs(abs(amount) - x))
+                # Тот же допуск, что у isclose. cells и base - строки и шкала суммы.
+                allowed = max(1e-3 * max(abs(amount), near), 1e-6)
+                c.match(label, abs(amount), near, allowed, cells, base)
                 return True
     return False
 
@@ -1593,7 +1600,8 @@ def tax_proof(book, result, series):
             f"{(m[1] or m[2] or name)}!{m[3]}" for m in _REF.finditer(formula) if not m[4]
         ]
         proven += _stated_rate(
-            book.model, refs, {(name, row)}, left["value"], (right["value"],), (1,)
+            book.model, refs, {(name, row)}, left["value"], (right["value"],), (1,),
+            p, series["gap"][p]["cells"], left["scale"],
         )
     _log(result.code, "tax_rate", "checked", f"proven={proven} periods={total}")
     if total and proven == total:
@@ -1622,7 +1630,11 @@ def _totals(series, label, total, recs, absolute=False):
         parts = sum(v.get(p, 0.0) for v in values[1:])
         if absolute:
             whole, parts = abs(whole), abs(parts)
-        if abs(whole - parts) > c.tolerance(whole, parts):
+        allowed = c.tolerance(whole, parts)
+        have = [r for r, v in zip(aligned, values, strict=True) if p in v]
+        cells = [x for r in have for x in c.cells_of(r, p)]
+        c.match(p, whole, parts, allowed, cells, c._common_scale(*aligned))
+        if abs(whole - parts) > allowed:
             differ[p] = whole - parts
     if not differ:
         return (
@@ -1781,7 +1793,8 @@ def debt(book, used, result, series):
                     continue
                 samples.append((p, amount, start, finish))
                 confirmed.append(
-                    _stated_rate(model, refs, own, amount, (base, start, finish), (k, 1))
+                    _stated_rate(model, refs, own, amount, (base, start, finish), (k, 1),
+                                 p, [addr])
                 )
             level, main, chosen, off, lone = _rate_base(samples, k)
             if unpaid:
@@ -2087,7 +2100,11 @@ def cash(book, used, result, series):
         old = used.get("CASH_BOP")
         if old and old.key != m.key and old.confidence != "LOW":
             a, b = c._scaled_vals(old.rec, bop)
-            if any(abs(a[p] - b[p]) > c.tolerance(a[p], b[p]) for p in a.keys() & b.keys()):
+            allowed = {p: c.tolerance(a[p], b[p]) for p in a.keys() & b.keys()}
+            for p in allowed:
+                c.match(p, a[p], b[p], allowed[p], c.cells_of(old.rec, p) + c.cells_of(bop, p),
+                        c._common_scale(old.rec, bop))
+            if any(abs(a[p] - b[p]) > allowed[p] for p in allowed):
                 gaps.append(
                     f"основная строка начала «{_name(old.key)}» расходится с подобранной "
                     f"«{_name(m.key)}»"
@@ -2206,7 +2223,11 @@ def working_capital(book, used, result, series):
         known = c._common_scale(canon.rec, *recs[:3]) is not None
         values = c._vals_scaled(canon.rec, base if known else None)
         common = values.keys() & stock.keys()
-        if any(abs(values[p] - stock[p]) > c.tolerance(values[p], stock[p]) for p in common):
+        allowed = {p: c.tolerance(values[p], stock[p]) for p in common}
+        for p in common:
+            cells = [x for r in (canon.rec, *recs[:3]) for x in c.cells_of(r, p)]
+            c.match(p, values[p], stock[p], allowed[p], cells, base if known else None)
+        if any(abs(values[p] - stock[p]) > allowed[p] for p in common):
             gaps.append(f"основная строка «{_name(canon.key)}» расходится с суммой составляющих")
     for m in book.pool["NWC_CHANGE"]:
         alt = m.rec

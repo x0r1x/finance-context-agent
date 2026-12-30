@@ -42,6 +42,22 @@ log = logging.getLogger(__name__)
 
 ratios = ContextVar("ratios", default=None)
 calculation = ContextVar("calculation", default=None)
+# Свои сравнения проверок вне рядов: расхождение в пределах допуска должно дойти и из них.
+matched = ContextVar("matched", default=None)
+
+
+def match(label, left, right, allowed, cells, base=None, words=None, gap=None):
+    """Что проверка сравнила и какой допуск применила: второй раз допуск не считается.
+    cells - ячейки строк, в чьих единицах записаны числа, base - шкала, к которой их привели;
+    words - допуск словами для ставок в пунктах."""
+    if (found := matched.get()) is not None:
+        gap = left - right if gap is None else gap
+        found.append((label, gap, left, right, allowed, cells, base, words))
+
+
+def cells_of(rec, period):
+    """Ячейки значения периода: у свёрнутого периода - исходные."""
+    return list(rec.get("origins", {}).get(period) or [_addr(rec, period)])
 
 OK = "ПРОВЕРЕНО"
 BROKEN = "НАРУШЕНО"
@@ -121,7 +137,7 @@ def unit_of(recs, base):
     units = {r.get("units") or "" for r in recs}
     if "" in units:
         return None
-    if len(units) == 1:
+    if len(units) == 1 and base in (None, _scale_of(recs[0])):
         return units.pop(), _scale_of(recs[0])
     fit = [u for u in units if unit_scale(u) == base]
     return (max(sorted(fit), key=lambda u: bool(currency_of(u))), base) if fit else None
@@ -578,7 +594,10 @@ def rollforward_check(bop, eop, flows, label, model=None, idx=None):
     breaks = []
     for prev, cur in _pairs(order, full):
         close, nxt = eop_v[prev], bop_v[cur]
-        if abs(close - nxt) > tolerance(close, nxt):
+        allowed = tolerance(close, nxt)
+        match(cur, close, nxt, allowed, cells_of(eop, prev) + cells_of(bop, cur),
+              _common_scale(eop, bop))
+        if abs(close - nxt) > allowed:
             breaks.append(f"{prev}->{cur}: {_fmt(close)} против {_fmt(nxt)}")
     if breaks:
         detail = (
@@ -1111,7 +1130,7 @@ def _movement(prev, p, delta, expected, retained, income, div):
     trace[p] = delta,expected,[lhs],rhs,_common_scale(retained,income,div)
 
 
-def _other_rows(model, idx, retained, pairs, expected):
+def _other_rows(model, idx, retained, pairs, expected, base):
     """Расхождение движения, равное строкам из формулы самой накопленной прибыли
     (выплаты под своим названием, переоценка): названия этих строк или None."""
     sh = model.by_name.get(retained["sheet"]) if model is not None else None
@@ -1133,7 +1152,12 @@ def _other_rows(model, idx, retained, pairs, expected):
             return None
         values.remove(own)
         extra = [v for v in values if abs(v[0]) > NOISE]
-        if abs(delta - want - sum(v[0] for v in extra)) > tolerance(delta, want):
+        rows = sum(v[0] for v in extra)
+        match(cur, delta, want + rows, tolerance(delta, want),
+              cells_of(retained, prev) + cells_of(retained, cur)
+              + [f"{n}!{_col_letters(col)}{r}" for _, n, r, col in rest], base,
+              gap=delta - want - rows)
+        if abs(delta - want - rows) > tolerance(delta, want):
             return None
         names.update((n, r) for _, n, r in extra)
     labels = {(r["sheet"], r["row"]): r["primary"] for r in (idx or {}).values()}
@@ -1172,7 +1196,8 @@ def _retained_control(code, title, re_rec, ni, div, focus="", model=None, idx=No
     if fold:
         note += f"; {fold}"
     status, lead, extras = BROKEN if bad else OK, "", []
-    if bad and not fold and (found := _other_rows(model, idx, full, pairs, moved)):
+    base = _common_scale(re_rec, ni, div)
+    if bad and not fold and (found := _other_rows(model, idx, full, pairs, moved, base)):
         rows, extras = found
         status = CALC
         lead = (
@@ -1763,7 +1788,7 @@ def _unlabeled_scale(a, b, periods, ratio):
             if pts and all(abs(va[p] - vb[p] * k) <= tolerance(va[p], vb[p] * k)
                            or abs(abs(va[p]) - abs(vb[p] * k)) <= tolerance(va[p], vb[p] * k)
                            for p in pts):
-                return 1 / k if k < 1 else k
+                return k
 
     return None
 
@@ -1993,8 +2018,17 @@ def _cross_report_control(code, title, anchor, others, empty_note, single_note, 
                 continue
             # Ровно в 1000 раз и совпадает по каждому периоду - та же величина
             # в неподписанных единицах (тыс. против руб.), а не «другая статья».
-            notes.append(f"«{key}» совпадает с опорой по всем периодам при пересчёте в {k:g} раз - "
+            times = max(k, 1 / k)
+            notes.append(f"«{key}» совпадает с опорой по всем периодам "
+                         f"при пересчёте в {times:g} раз - "
                          f"вероятно, другие единицы, в модели не подписанные")
+            first, second = _vals(anchor_cmp), _vals(rec_cmp)
+            for p in periods:
+                if p in first and p in second:
+                    one, two = abs(first[p]), abs(second[p] * k)
+                    # Числа пересчитаны в шкалу опоры: единицу называют только её ячейки.
+                    match(p, one, two, tolerance(one, two), cells_of(anchor_cmp, p),
+                          _scale_of(anchor_cmp))
             used = used or periods
             compared.append(key)
             evidence.append(f"{key}: {_addr(rec, periods[0])}")
@@ -2297,6 +2331,8 @@ def _interest_control(code, title, model, roles):
         if repeats == len(implied) > 1
         else ""
     )
+    if rate is not None:
+        _rate_gaps(implied, rate, report=interest)
     shown = "; ".join(f"{p}: {abs(v) * 100:.1f}%" for p, v in list(implied.items())[:6])
     base_name = name if len(cands) > 1 or name == PREV_BASE else "остаток долга"
     detail = (f"расчётная годовая ставка (проценты / {base_name}"
@@ -2350,7 +2386,7 @@ def steady_value(values):
     return best, sum(abs(x - best) <= 1e-3 * best for x in positive)
 
 
-def _rate_gaps(implied, rate):
+def _rate_gaps(implied, rate, report=None):
     """Периоды, где расчётная ставка отличается от заявленной больше чем на 20%."""
     stated = _vals(rate)
     gaps = []
@@ -2360,7 +2396,11 @@ def _rate_gaps(implied, rate):
             continue
         # Процентный формат ячейки надёжнее эвристики "меньше 1 - это доля".
         s = s * 100 if rate.get("percent") or abs(s) <= 1 else s
-        if abs(abs(v) * 100 - s) > max(0.5, 0.2 * abs(s)):
+        allowed = max(0.5, 0.2 * abs(s))
+        if report is not None:
+            match(p, abs(v) * 100, s, allowed, cells_of(report, p) + cells_of(rate, p),
+                  words="0,5 п.п. или 20% ставки")
+        if abs(abs(v) * 100 - s) > allowed:
             gaps.append(f"{p}: расчётная {abs(v) * 100:.1f}% против заявленной {s:.1f}%")
 
     return gaps

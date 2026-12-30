@@ -2,10 +2,12 @@
 
 import asyncio
 import datetime
+import itertools
+import logging
 
 import pytest
 
-from finance_context_agent.finance import audit, evidence, roles
+from finance_context_agent.finance import audit, evidence, roles, typed_numbers
 from finance_context_agent.finance import controls as c
 from finance_context_agent.finance.book import read_book
 from finance_context_agent.finance.common import unit_scale
@@ -211,3 +213,543 @@ def test_the_main_row_is_compared_in_the_scale_of_its_parts(units):
     assert same.status == c.OK and not same.gaps, same.gaps
     differs = working_capital(units, shift=50.0)
     assert "расходится с суммой" in " ".join(differs.gaps)
+
+
+# --- расхождение в пределах допуска названо: сколько, где, какой допуск -----------------------
+
+WORD = "Есть расхождение в пределах допуска"
+QUARTERS = ["2024 Q1", "2024 Q2", "2024 Q3", "2024 Q4", "2024"]
+
+
+def small(code, data, formulas=(), units=None, **kwargs):
+    return check(code, data, formulas, units, **kwargs).get("small_gap", "")
+
+
+def dscr(stated, flow=(200.0,) * 4, **kwargs):
+    data = rows(("CFADS", flow), ("Обслуживание долга", [100.0] * 4), ("DSCR", stated))
+    return check("I15", data, **kwargs)
+
+
+def test_one_period_is_named_with_size_share_cell_and_tolerance():
+    item = dscr([2.0, 2.0, 2.0006, 2.0])
+    said = item["small_gap"]
+    assert item["status"] != c.BROKEN and said.startswith(WORD), said
+    assert "до 0,0006 (0,03%) в 1 из 4 периодов" in said, said
+    assert "2022 (Отчет!D4), допуск 0,1%." in said and said in item["detail"]
+
+
+def test_several_periods_count_and_take_the_largest():
+    said = dscr([2.0002, 2.0, 2.0018, 2.0])["small_gap"]
+    assert "0,0018" in said and "в 2 из 4 периодов" in said and "2022 (" in said, said
+
+
+@pytest.mark.parametrize("stated", [[2.0] * 4, [2.0, 2.0 + 4e-16, 2.0, 2.0]])
+def test_zero_and_double_noise_are_silent(stated):
+    item = dscr(stated)
+    assert item["small_gap"] == "" and WORD not in item["detail"]
+
+
+@pytest.mark.parametrize(("shift", "broken"), [(0.0999, False), (0.11, True)])
+def test_tolerance_boundary(shift, broken):
+    item = dscr([100.0, 100.0 + shift, 100.0, 100.0], flow=[10000.0] * 4)
+    assert (item["status"] == c.BROKEN) is broken and bool(item["small_gap"]) is not broken
+
+
+def balance(assets, debts, capital):
+    data = rows(
+        ("Активы", [assets] * 4), ("Итого обязательства", [debts] * 4), ("Капитал", [capital] * 4)
+    )
+    return check("I01", data)
+
+
+def test_one_ruble_of_a_trillion_is_a_gap():
+    said = balance(1e12, 6e11, 4e11 + 1)["small_gap"]
+    assert "до 1 " in said, said
+
+
+def test_a_rest_of_billions_is_noise():
+    item = balance(0.1, 1_000_000_000.1, -1_000_000_000.0)
+    assert item["status"] != c.BROKEN and item["small_gap"] == ""
+
+
+def test_a_large_gap_is_not_repeated():
+    item = dscr([2.0006, 3.0, 2.0, 2.0])
+    assert item["status"] == c.BROKEN and item["small_gap"] == ""
+
+
+def test_cross_report_in_unlabelled_units_is_converted_the_right_way():
+    data = rows(("Амортизация", [1000.5, 2000.0, 3000.0, 4000.0])) + rows(
+        ("Амортизация", [1.0, 2.0, 3.0, 4.0]), sheet="ОДДС"
+    )
+    said = small("I07", data)
+    assert "до 0,0005 " in said and "0,05%" in said, said
+
+
+def typed(values, percent, asked=None):
+    """Одна вписанная ячейка C3 среди формул «база * 2»."""
+    data = rows(("База", [v / 2 for v in values[:1] * 4]), ("Маржа", values))
+    formulas = [(f"Отчет!{x}3", f"={x}2*2") for x in "BDE"]
+    hints = {"Маржа": "rate", "База": "rate"} if percent else {}
+    audit._cache.clear()
+    parser = Percent(data, hints, formulas)
+    got = asyncio.run(
+        audit.check(parser=parser, llm=None, job_id="j", codes=["I18"], period=asked,
+                    analysis_date=datetime.date(2026, 1, 1))  # fmt: skip
+    )
+    return got["checks"][0].get("small_gap", "")
+
+
+class Percent(Parser):
+    def __init__(self, data, percent, formulas=()):
+        super().__init__(data, formulas)
+        self.percent = percent
+
+    async def get_context(self, job):
+        context = await super().get_context(job)
+        for row in context["blocks"][0]["rows"]:
+            if unit := self.percent.get(row["label"]):
+                row["hints"] = dict(unit=unit)
+        return context
+
+
+def test_percent_cells_are_named_in_points():
+    said = typed([1.2, 1.2006, 1.2, 1.2], percent=True)
+    assert "до 0,06 п.п. (0,05%)" in said, said
+
+
+def test_the_absolute_tolerance_of_percent_cells_is_in_points_too():
+    said = typed([0.0001, 0.0001007, 0.0001, 0.0001], percent=True)
+    assert "до 0,00007 п.п." in said and "допуск 0,0001 п.п." in said, said
+
+
+def test_typed_numbers_name_only_the_asked_period():
+    values = [2000.0, 2000.5, 2000.0, 2000.0]
+    assert "(Отчет!C3)" in typed(values, percent=False, asked="2021")
+    assert typed(values, percent=False, asked="2022") == ""
+
+
+def test_a_transfer_names_both_cells():
+    data = rows(
+        ("Долг на начало периода", [1000.0, 900.5, 800.0, 700.0]),
+        ("Выдача кредита", [0.0] * 4),
+        ("Погашение долга", [100.0] * 4),
+        ("Долг на конец периода", [900.0, 800.5, 700.0, 600.0]),
+    )
+    said = small("I09", data)
+    assert "до 0,5 " in said and "2021 (Отчет!B5, Отчет!C2)" in said, said
+
+
+def retained(units=None, divide=1):
+    """Накопленная прибыль: изменение 100 = прибыль 1000 + переоценка -900,5 (допуск 1)."""
+    data = rows(
+        ("Нераспределенная прибыль", [(5000.0 + 100 * i) / divide for i in range(4)]),
+        ("Чистая прибыль", [1000.0] * 4),
+        ("Переоценка", [-900.5] * 4),
+    )
+    formulas = [(f"Отчет!{x}2", f"={p}2+{x}3+{x}4") for p, x in zip("BCD", "CDE", strict=True)]
+    return data, formulas, units
+
+
+def test_the_tolerance_the_check_applied_is_the_one_named():
+    said = small("I02", *retained())
+    assert "до 0,5 " in said and "0,000001" not in said, said
+    assert "2021 (Отчет!B2, Отчет!C2)" in said, said
+
+
+def test_a_year_total_takes_the_unit_of_its_row():
+    data = rows(("Выручка", [10.0, 20.0, 30.0, 40.0, 100.05]))
+    audit._cache.clear()
+    parser = Units(data, {"Выручка": TH}, [("Отчет!F2", "SUM(B2:E2)")])
+    parser.periods = QUARTERS
+    got = asyncio.run(audit.check(parser=parser, llm=None, job_id="j", codes=["I16"]))
+    said = got["checks"][0]["small_gap"]
+    assert "до 0,05 тыс. руб. " in said and "из 1 сверок" in said and "Отчет!F2" in said, said
+
+
+def rate(stated):
+    data = rows(
+        ("Проценты", [12.0, stated, 12.0, 12.0]),
+        ("Долг на начало периода", [100.0] * 4),
+        ("Долг на конец периода", [100.0] * 4),
+        ("Ставка по кредиту, %", [0.12] * 4),
+    )
+    return check("I10", data)
+
+
+def test_interest_rate_uses_its_own_tolerance():
+    said = rate(12.4)["small_gap"]
+    assert "п.п." in said and "допуск 0,5 п.п. или 20% ставки" in said, said
+    assert rate(12.0)["small_gap"] == ""
+
+
+def test_a_stated_rate_takes_the_nearest_of_the_expectations_that_pass():
+    """Ближайшее ожидание не проходит допуск, следующее проходит: ставка по-прежнему
+    подтверждена, и разница - до прошедшего."""
+    book, _ = opened(rows(("Проценты", [100.0] * 4), ("Ставка", [0.1] * 4)), {})
+    matches = []
+    token = c.matched.set(matches)
+    try:
+        bases = (998.9996, 1001.0008, 996.9984)
+        assert evidence._stated_rate(
+            book.model, ["Отчет!B3"], set(), 100.0, bases, (1,), "2020", ["Отчет!B2"]
+        )
+    finally:
+        c.matched.reset(token)
+    assert "до 0,1 " in phrase(book, matches=matches)
+
+
+def test_period_slice_and_log_without_numbers(caplog):
+    caplog.set_level(logging.INFO, logger=audit.__name__)
+    said = dscr([2.0002, 2.0, 2.0018, 2.0], period="2020")["small_gap"]
+    assert "в 1 из 1 " in said and "0,0018" not in said, said
+    lines = [r.getMessage() for r in caplog.records if "step=small_gap" in r.getMessage()]
+    assert lines == ["finance check=I15 step=small_gap outcome=found periods=1"]
+
+
+def test_a_failing_phrase_does_not_change_the_check(monkeypatch, caplog):
+    plain = dscr([2.0] * 4)
+    monkeypatch.setattr(audit, "_plain", lambda *a: 1 / 0)
+    item = dscr([2.0, 2.0006, 2.0, 2.0])
+    for key in ("status", "gaps", "detail"):
+        assert item[key] == plain[key]
+    assert item["small_gap"] == ""
+    assert "check=I15 step=small_gap outcome=failed reason=ZeroDivisionError" in caplog.text
+
+
+def test_text_report_does_not_hide_or_cut_the_phrase():
+    said = f"{WORD}: до 1 руб. (0,01%)."
+    item = dict(code="I01", title="Баланс", status=c.OK, detail="х" * 20000 + " " + said,
+                small_gap=said, rows={}, reason=None)  # fmt: skip
+    assert said in audit._render([item])
+
+
+# --- одна функция отбора: свои допуски, единицы, метки --------------------------------------
+
+
+def phrase(book, series=None, matches=(), code="I01"):
+    item = dict(code=code, status=c.OK, detail="", series=series or empty(), matches=list(matches))
+    audit._say_small(book, item)
+    return item["small_gap"]
+
+
+def test_an_address_without_a_sheet_is_refused_with_a_reason(caplog):
+    book, _ = opened(rows(("CFADS", [1.0] * 4)), {})
+    records = [("2023", 0.5, 1000.5, 1000.0, 1.0, [a], None, None) for a in ("Отчет", "C5")]
+    assert phrase(book, matches=records) == ""
+    assert "reason=address_without_sheet points=2" in caplog.text and "1000" not in caplog.text
+
+
+def test_different_tolerances_are_different_phrases():
+    book, _ = opened(rows(("А", [1.0] * 4), ("Б", [1.0] * 4)), {})
+    records = [
+        ("2020", 0.5, 1000.5, 1000.0, 1.0005, ["Отчет!B2"], None, None),
+        ("2021", 0.4, 12.4, 12.0, 2.4, ["Отчет!C3"], None, "0,5 п.п. или 20% ставки"),
+    ]
+    said = phrase(book, matches=records)
+    assert said.count(WORD) == 2 and "допуск 0,1%." in said and "20% ставки." in said, said
+
+
+# --- каждая точка сверки: размер, единица и ячейка из строк самой сверки ---------------------
+
+KINDS = ["тыс", "тыс и млн", "без единицы"]
+
+
+def pair(kind, first="А", second="Б"):
+    """(единицы, делитель чисел второй строки): первая в тыс., вторая - тыс., млн или никакая."""
+    units = {first: TH}
+    if kind != "без единицы":
+        units[second] = MN if kind == "тыс и млн" else TH
+    return units, 1000 if kind == "тыс и млн" else 1
+
+
+def captured(book, drive):
+    matches = []
+    token = c.matched.set(matches)
+    try:
+        series = drive()
+    finally:
+        c.matched.reset(token)
+    return phrase(book, series, matches)
+
+
+def site_rollforward(kind):
+    units, k = pair(kind)
+    book, r = opened(rows(("А", [1000.5] * 4), ("Б", [1000 / k] * 4)), units)
+
+    def drive():
+        c.rollforward_check(r["Б"], r["А"], [], "долг")
+
+    return book, drive
+
+
+def site_other_rows(kind):
+    units = {"Нераспределенная прибыль": MN if kind == "тыс и млн" else TH,
+             "Чистая прибыль": TH, "Переоценка": TH}  # fmt: skip
+    if kind == "без единицы":
+        units = {}
+    data, formulas, _ = retained(divide=1000 if kind == "тыс и млн" else 1)
+    book, r = opened(data, units, formulas)
+
+    def drive():
+        c._retained_control(
+            "I02", "t", r["Нераспределенная прибыль"], r["Чистая прибыль"], None,
+            model=book.model, idx=book.idx,
+        )  # fmt: skip
+
+    return book, drive
+
+
+def site_unlabelled(kind):
+    units, _ = pair(kind, "Амортизация", "Depreciation")
+    values = [1000.5, 2000.5, 3000.5, 4000.5]
+    data = rows(("Амортизация", values), ("Depreciation", [(v - 0.5) / 1000 for v in values]))
+    book, r = opened(data, units)
+    anchor = ("Отчет!Амортизация", r["Амортизация"])
+    other = ("Отчет!Depreciation", r["Depreciation"])
+
+    def drive():
+        c._cross_report_control("I07", "t", anchor, [other], "", "")
+
+    return book, drive
+
+
+def site_totals(kind):
+    units, k = pair(kind)
+    book, r = opened(rows(("А", [1000.5] * 4), ("Б", [1000 / k] * 4)), units)
+
+    def drive():
+        series = empty()
+        evidence._totals(series, "итог", r["А"], [r["Б"]])
+
+    return book, drive
+
+
+def site_cash(kind):
+    units, k = pair(kind, "Старое начало", "Начало")
+    units["Конец"] = TH
+    start = [900.0, 1000.0, 1100.0, 1200.0]
+    data = rows(("Конец", [1000.0, 1100.0, 1200.0, 1300.0]), ("Начало", [v / k for v in start]),
+                ("Старое начало", [v + 0.5 for v in start]))  # fmt: skip
+    book, r = opened(data, units)
+    r["Начало"]["time_semantics"] = "BOP"
+    book.pool = {"CASH_BOP": [match_of(r["Начало"])]}
+    used = {"CASH_EOP": match_of(r["Конец"], "CASH_EOP"),
+            "CASH_BOP": match_of(r["Старое начало"])}  # fmt: skip
+
+    def drive():
+        evidence.cash(book, used, c.ControlResult("I03", "t", c.NO_DATA), empty())
+
+    return book, drive
+
+
+def site_working_capital(kind):
+    units, k = pair(kind, "Оборотный капитал", "Запасы")
+    for name in ("Дебиторка", "Кредиторка", "Изменение"):
+        if "Запасы" in units:
+            units[name] = units["Запасы"]
+    inventory, receivable = [500.0, 650.0, 870.0, 1200.0], [700.0, 710.0, 790.0, 800.0]
+    payable = [200.0, 260.0, 270.0, 330.0]
+    stock = [a + b - d for a, b, d in zip(inventory, receivable, payable, strict=True)]
+    flow = [0.0] + [q - p for p, q in itertools.pairwise(stock)]
+    data = rows(
+        ("Запасы", [v / k for v in inventory]), ("Дебиторка", [v / k for v in receivable]),
+        ("Кредиторка", [v / k for v in payable]), ("Изменение", [v / k for v in flow]),
+        ("Оборотный капитал", [v + 0.5 for v in stock]),
+    )  # fmt: skip
+    book, r = opened(data, units)
+    book.pool = {"NWC_CHANGE": []}
+    names = dict(INVENTORY="Запасы", AR="Дебиторка", AP="Кредиторка",
+                 NWC_CHANGE="Изменение", NWC="Оборотный капитал")  # fmt: skip
+    used = {role: match_of(r[name], role) for role, name in names.items()}
+
+    def drive():
+        evidence.working_capital(book, used, c.ControlResult("I08", "t", c.NO_DATA), empty())
+
+    return book, drive
+
+
+def site_identity(kind):
+    units, k = pair(kind, "EBITDA", "EBITDA после корректировок")
+    for name in ("EBIT", "Амортизация"):
+        if "EBITDA после корректировок" in units:
+            units[name] = units["EBITDA после корректировок"]
+    adjusted, da = [1000.0, 1100.0, 1250.0, 1400.0], [100.0, 130.0, 120.0, 150.0]
+    data = rows(
+        ("EBIT", [(a - d) / k for a, d in zip(adjusted, da, strict=True)]),
+        ("EBITDA", [1900.0, 1100.5, 1250.5, 1400.5]),
+        ("EBITDA после корректировок", [v / k for v in adjusted]),
+        ("Амортизация", [v / k for v in da]),
+    )
+    book, _ = opened(data, units)
+    selected = audit._selected(book, {}, {})
+
+    def drive():
+        result = c.ControlResult("I06", "t", c.BROKEN, "")
+        evidence.identity(book, selected, result, empty())
+
+    return book, drive
+
+
+def site_stated_rate(kind):
+    units, k = pair(kind, "Налог на прибыль", "Ставка налога")
+    if kind == "без единицы":
+        units = {}
+    data = rows(("Налог на прибыль", [200.1] * 4), ("Прибыль до налогообложения", [1000 / k] * 4),
+                ("Ставка налога", [0.2] * 4))  # fmt: skip
+    if kind != "без единицы":
+        units["Прибыль до налогообложения"] = units["Ставка налога"]
+        del units["Ставка налога"]
+    book, _ = opened(data, units)
+
+    def drive():
+        evidence._stated_rate(
+            book.model, ["Отчет!B4"], set(), 200.1, (1000.0,), (1,), "2020", ["Отчет!B2"]
+        )
+
+    return book, drive
+
+
+def site_typed(kind):
+    units = {} if kind == "без единицы" else {"А": TH, "База": TH}
+    data = rows(("База", [1000.0] * 4), ("А", [2000.0, 2000.5, 2000.0, 2000.0]))
+    formulas = [(f"Отчет!{x}3", f"={x}2*2") for x in "BDE"]
+    book, _ = opened(data, units, formulas)
+
+    def drive():
+        typed_numbers.find(book)
+
+    return book, drive
+
+
+SITES = [site_rollforward, site_other_rows, site_totals, site_cash, site_working_capital,
+         site_identity, site_unlabelled, site_stated_rate, site_typed]  # fmt: skip
+# Неподписанные единицы: две разные названные единицы до этой ветки не доходят.
+CASES = [(s, k) for s in SITES for k in KINDS if (s, k) != (site_unlabelled, "тыс и млн")]
+
+
+@pytest.mark.parametrize(("site", "kind"), CASES)
+def test_every_own_comparison_takes_unit_and_cell_from_its_rows(site, kind):
+    text = captured(*site(kind))
+    unit = "(в единицах книги)" if kind == "без единицы" else "тыс. руб."
+    size = "0,1" if site is site_stated_rate else "0,5"
+    # Числа пересчитаны в шкалу опоры: её единица известна и без единицы второй строки.
+    if site is site_unlabelled:
+        unit = "тыс. руб."
+    # Составляющие все в млн - сверка идёт в их шкале.
+    if (site, kind) == (site_working_capital, "тыс и млн"):
+        unit, size = "млн руб.", "0,0005"
+    assert f"до {size} {unit} " in text and "Отчет!" in text, text
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_series_points_take_unit_from_their_rows(kind):
+    units, k = pair(kind, "Активы", "Капитал")
+    if "Капитал" in units:
+        units["Итого обязательства"] = units["Капитал"]
+    data = rows(
+        ("Активы", [1000.0] * 4),
+        ("Итого обязательства", [600.0 / k] * 4),
+        ("Капитал", [v / k for v in (400.0, 400.5, 400.0, 400.0)]),
+    )
+    unit = "(в единицах книги)" if kind == "без единицы" else "тыс. руб."
+    said = small("I01", data, units=units)
+    assert f"до 0,5 {unit} " in said and "2021 (Отчет!C2)" in said, said
+
+
+# --- вторая величина не меняется ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("scale", [1e-4, 1.0, 1e9])
+def test_statuses_and_gaps_do_not_depend_on_the_phrase(monkeypatch, scale):
+    data = rows(
+        ("Активы", [1000 * scale, 1000 * scale, 1200 * scale, 1000 * scale]),
+        ("Итого обязательства", [600 * scale] * 4),
+        ("Капитал", [400 * scale, 400.5 * scale, 400 * scale, 400 * scale]),
+        ("Долг на начало периода", [1000 * scale, 900.5 * scale, 800 * scale, 700 * scale]),
+        ("Погашение долга", [100 * scale] * 4),
+        ("Долг на конец периода", [900 * scale, 800.5 * scale, 700 * scale, 600 * scale]),
+        ("Проценты", [120 * scale] * 4),
+        ("Ставка по кредиту, %", [0.12] * 4),
+    )
+    kept = ("status", "gaps", "rows", "cells", "series", "reason", "failed", "edges")
+
+    def run():
+        audit._cache.clear()
+        got = asyncio.run(
+            audit.check(parser=Parser(data), llm=None, job_id="j",
+                        analysis_date=datetime.date(2026, 1, 1))  # fmt: skip
+        )
+        return got["checks"]
+
+    after = run()
+    assert any(x["small_gap"] for x in after)
+    monkeypatch.setattr(c, "match", lambda *a, **k: None)
+    monkeypatch.setattr(audit, "_say_small", lambda book, item: item.pop("matches", None))
+    for one, two in zip(run(), after, strict=True):
+        assert {k: one[k] for k in kept} == {k: two[k] for k in kept}, one["code"]
+        assert two["detail"] == f"{one['detail']} {two['small_gap']}".strip()
+
+
+# --- размер, доля и проценты - одной и той же точки -------------------------------------------
+
+
+def test_the_share_belongs_to_the_named_point():
+    data = rows(
+        ("Активы", [1000.0, 100000.0, 1000.0, 1000.0]),
+        ("Итого обязательства", [600.0] * 4),
+        ("Капитал", [400.9, 99402.0, 400.0, 400.0]),
+    )
+    said_ = small("I01", data)
+    assert "до 2 " in said_ and "(0,002%)" in said_, said_
+
+
+def percent_book():
+    parser = Percent(rows(("Проценты", [10.0] * 4), ("Ставка", [0.1] * 4)), {"Ставка": "rate"})
+    audit._cache.clear()
+    return asyncio.run(read_book(parser, "j"))
+
+
+@pytest.mark.parametrize(
+    ("cells", "expected"),
+    [(["Отчет!B2", "Отчет!B3"], "до 0,005 (в единицах книги) "),
+     (["Отчет!B3", "Отчет!B2"], "до 0,5 п.п. ")],  # fmt: skip
+)
+def test_points_of_percent_depend_on_the_compared_number(cells, expected):
+    """Первая ячейка - само сравненное число, остальные - операнды его расчёта."""
+    record = ("2020", 0.005, 10.005, 10.0, 0.01, cells, None, None)
+    assert expected in phrase(percent_book(), matches=[record])
+
+
+def test_a_stated_rate_over_converted_amounts_keeps_their_scale():
+    """I11: налог в млн приведён к тыс. чистой прибыли - и расхождение в тыс."""
+    data = rows(
+        ("Прибыль до налогообложения", [1000.0] * 4),
+        ("Налог на прибыль", [-0.2, -0.2001, -0.2, -0.2]),
+        ("Чистая прибыль", [800.0, 799.9, 800.0, 800.0]),
+        ("Ставка налога", [0.2] * 4),
+    )
+    units = {"Прибыль до налогообложения": TH, "Налог на прибыль": MN, "Чистая прибыль": TH}
+    said_ = small("I11", data, [(f"Отчет!{x}3", f"=-{x}2*{x}5/1000") for x in "BCDE"], units)
+    assert "до 0,1 тыс. руб. " in said_, said_
+
+
+@pytest.mark.parametrize(
+    ("profit", "revaluation", "status"),
+    [(108.0, -7.892, c.CALC), (37.0, 63.1, c.BROKEN)],
+)
+def test_the_boundary_of_the_retained_earnings_check_is_as_before(profit, revaluation, status):
+    data = rows(
+        ("Нераспределенная прибыль", [5000.0 + 100 * i for i in range(4)]),
+        ("Чистая прибыль", [profit] * 4),
+        ("Переоценка", [revaluation] * 4),
+    )
+    formulas = [(f"Отчет!{x}2", f"={p}2+{x}3+{x}4") for p, x in zip("BCD", "CDE", strict=True)]
+    assert check("I02", data, formulas)["status"] == status
+
+
+@pytest.mark.parametrize(("other", "k"), [(1000.0, 0.001), (0.001, 1000)])
+def test_the_multiplier_of_an_unlabelled_row_is_the_real_one(other, k):
+    values = [1.0, 2.0, 3.0, 4.0]
+    book, r = opened(rows(("А", values), ("Б", [v * other for v in values])), {})
+    got = c._unlabeled_scale(r["А"], r["Б"], list(r["А"]["vals"]), other)
+    assert got == pytest.approx(k)

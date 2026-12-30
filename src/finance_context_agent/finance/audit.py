@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import logging
+import math
 import re
 import time
 from collections import OrderedDict
@@ -17,6 +18,7 @@ from . import company_debt, evidence, period_labels, roles, typed_numbers
 from . import controls as c
 from .book import read_book
 from .common import (
+    CHECK_REL_TOL,
     _in_period,
     _where,
     fold_to_years,
@@ -967,6 +969,137 @@ def _covered(book, result, series, edges_out):
     return ""
 
 
+# Погрешность double от наибольших чисел строк сверки: всё, что не больше, - не расхождение.
+FLOAT_NOISE = 1e-14
+
+
+def _plain(x):
+    """Две значащие цифры без экспоненты, с запятой."""
+    text = c._fmt(x) if x >= 1000 else f"{x:.{max(2, 1 - math.floor(math.log10(x)))}f}"
+    return (text.rstrip("0").rstrip(".") if "." in text else text).replace(".", ",")
+
+
+def _say_small(book, item):
+    """Называет расхождения в пределах допуска, когда статус уже окончателен. Что в допуске,
+    решила проверка; здесь только отбор и фраза. Сбой не меняет ни статус, ни пропуски."""
+    code, matches = item["code"], item.pop("matches", [])
+    item["small_gap"], item["small"] = "", []
+    every, near, unnamed, largest, periods = set(), [], 0, {}, set()
+    try:
+        if item["status"] in (c.OK, c.CALC, c.SIGNAL, c.PARTIAL):
+            series = item["series"]
+            # I11 держит в рядах налог и прибыль до налога: это не две стороны равенства.
+            # Итоги I16 лежат в единицах своих строк, к общей шкале их не приводили.
+            records = matches + [
+                (key, x["value"], one["value"], two["value"],
+                 tolerance(one["value"], two["value"]), x["cells"],
+                 None if code == "I16" else x["scale"],
+                 "x" if x["unit"] == "x" else None)
+                for key, x in ({} if code == "I11" else series["gap"]).items()
+                for one, two in [(series["left"][key], series["right"][key])]
+            ]  # fmt: skip
+        else:
+            records = []
+        rows = {(r["sheet"], r["row"]): r for r in book.idx.values()}
+        for label, gap, left, right, allowed, cells, base, words in records:
+            if not cells or not all("!" in a for a in cells):
+                unnamed += 1
+                continue
+            where = [evidence._split(a) for a in cells]
+            recs = [rows[x[:2]] for x in where if x[:2] in rows]
+            known = len(recs) == len(where)
+            # Первая ячейка - само сравненное число: проценты это или нет, решает она,
+            # а ставки среди операндов его единицу не меняют.
+            percent = bool(rows.get(where[0][:2], {}).get("percent"))
+            ratio, factor, unit = words is not None, 1, "п.п."
+            if words == "x":
+                unit, words = "", None
+            elif not words and percent:
+                factor, ratio = 100, True
+            elif not words:
+                amounts = [r for r in recs if not r.get("percent")]
+                named = c.unit_of(amounts, base) if known else None
+                unit = named[0] if named else "(в единицах книги)"
+            period = str(label).rsplit(" / ", 1)[-1]
+            # У итоговых столбцов метка - адрес: с периодами в один знаменатель не идёт.
+            kind = "сверок" if "!" in period else "периодов"
+            every.add((unit, kind, period))
+            gap, mag = abs(gap), max(abs(left), abs(right))
+            # shortcut: крупное нарушение и мелкое в одной проверке - называется только крупное
+            # (статус НАРУШЕНО); мелкое не добавляем, пока так решено заданием.
+            if not 0 < gap <= allowed:
+                continue
+            operands = 0
+            # shortcut: шум считается по наибольшему числу строк сверки: соседний период порядка
+            # 10^14 гасит рубль, а операнды формулы вне ячеек сверки не видны. Точнее - когда
+            # проверка сама передаст операнды своей точки.
+            for name, row, _ in () if ratio else where:
+                if (name, row) not in largest:
+                    largest[name, row] = max(
+                        (abs(v) for (i, _), (_, v) in book.cells.get(name, {}).items()
+                         if i == row and isinstance(v, (int, float))),
+                        default=0,
+                    )  # fmt: skip
+                scale = c._scale_of(rows.get((name, row))) / base if base else 1
+                operands = max(operands, largest[name, row] * scale)
+            if gap <= FLOAT_NOISE * max(mag, operands):
+                continue
+            if not words:
+                if allowed > CHECK_REL_TOL * mag * (1 + 1e-9):
+                    words = f"{_plain(allowed * factor)} {unit}".strip()
+                else:
+                    words = f"{CHECK_REL_TOL * 100:g}%".replace(".", ",")
+            # Ячейка названного периода: у переноса и движения первая - прошлого периода.
+            dated = [
+                a for a, (name, _, col) in zip(cells, where, strict=True)
+                if (at := book.axis_cols.get(name, {}).get(col)) and _in_period(at[2], period)
+            ]  # fmt: skip
+            place = list(dict.fromkeys([cells[0], *dated[:1]]))
+            near.append(((unit, kind, words), period, gap * factor, gap / mag, ", ".join(place)))
+        # Разные единицы и разные допуски - разные фразы.
+        for group in dict.fromkeys(x[0] for x in near):
+            unit, kind, words = group
+            points = [x for x in near if x[0] == group]
+            _, period, size, share, place = max(points, key=lambda x: x[2])
+            found = {x[1] for x in points}
+            total = len({x[2] for x in every if x[:2] == (unit, kind)})
+            amount = f"до {_plain(size)}{' ' + unit if unit else ''}"
+            place = place if kind == "сверок" else f"{period} ({place})"
+            text = (
+                f"{amount} ({_plain(share * 100)}%) в {len(found)} из {total} {kind}, "
+                f"больше всего в {place}, допуск {words}"
+            )
+            item["small"].append(text)
+            periods |= found
+        item["small_gap"] = " ".join(
+            f"Есть расхождение в пределах допуска: {x}." for x in item["small"]
+        )
+    except Exception as exc:
+        item["small_gap"], item["small"] = "", []
+        log.warning(
+            "finance check=%s step=small_gap outcome=failed reason=%s where=%s",
+            code,
+            type(exc).__name__,
+            _where(exc),
+        )
+        return
+    if unnamed:
+        log.warning(
+            "finance check=%s step=small_gap outcome=skipped reason=address_without_sheet "
+            "points=%d",
+            code,
+            unnamed,
+        )
+    if item["small_gap"]:
+        item["detail"] = f"{item['detail']} {item['small_gap']}"
+    log.info(
+        "finance check=%s step=small_gap outcome=%s periods=%d",
+        code,
+        "found" if item["small_gap"] else "none",
+        len(periods),
+    )
+
+
 def _run(code, book, selected, period, absent=(), whole=("", "", ())):
     """whole - ответ company_debt.apply: что о всём долге не доказано, замена, ячейки."""
     gap, note, unread = whole
@@ -979,6 +1112,8 @@ def _run(code, book, selected, period, absent=(), whole=("", "", ())):
     ratios = {}
     ratio_token = c.ratios.set(ratios if code in ("I11", "F02", "F06", "F07", "F14") else None)
     token = c.calculation.set(trace)
+    matches = []
+    matches_token = c.matched.set(matches)
     book.missing.clear()
     book.missing.update(unread)
     # Роль снята: долг не доказан, чисел по его части нет. Иначе число есть, но с оговоркой.
@@ -1110,6 +1245,7 @@ def _run(code, book, selected, period, absent=(), whole=("", "", ())):
     finally:
         c.calculation.reset(token)
         c.ratios.reset(ratio_token)
+        c.matched.reset(matches_token)
     rows = {
         k: dict(
             row_key=m.rec.get("row_key"),
@@ -1143,6 +1279,7 @@ def _run(code, book, selected, period, absent=(), whole=("", "", ())):
         gaps=list(result.gaps),
         edges=list(dict.fromkeys(edges)),
         explained=result.explained,
+        matches=matches,
     )
 
 
@@ -1197,6 +1334,7 @@ def _with_tail(full, book, code, item, tail_view, paired, period, absent):
         # Запрошенный период целиком лежит в продолжении горизонта.
         item.update(tail)
         return
+    item["matches"] += tail["matches"]
     for side, points in tail["series"].items():
         item["series"][side].update(points)
     for field in ("cells", "unknown"):
@@ -1273,6 +1411,7 @@ def _pass(book, codes, overrides, choices, period, absent):
                     " Взяты строки " + " и ".join(swapped) + ": у выбранных по умолчанию "
                     "несопоставимые единицы."
                 )
+        _say_small(book, item)
         items.append(item)
     return items, selected
 
@@ -1321,14 +1460,18 @@ def _render(items):
             if not row["confirmed"] and row["source"] == "code"
         ]
         # Объяснённое расхождение человек должен увидеть: в «сошлось» оно не уходит.
-        if item["status"] in (c.OK, c.CALC) and not disputed and not item.get("explained"):
+        small = item.get("small_gap") or ""
+        quiet = item["status"] in (c.OK, c.CALC) and not disputed and not small
+        if quiet and not item.get("explained"):
             passed.append(item["code"])
             continue
         tip = TIPS.get(item["reason"], "")
         if disputed:
             tip += " Требуют подтверждения " + ", ".join(disputed[:3]) + "."
         prefix = f"{item['code']} {item['title']} — {item['status']}. "
-        lines.append((prefix, item["detail"], tip))
+        # Фраза о расхождении идёт в хвост строки: он не обрезается.
+        detail = item["detail"].replace(f" {small}", "") if small else item["detail"]
+        lines.append((prefix, detail, f"{small} {tip}".strip()))
     tail = "Сошлось или рассчитано без сигнала — " + ", ".join(passed) if passed else ""
     available = 9000 - len(tail) - sum(len(a) + len(t) + 2 for a, _, t in lines)
     report = []
