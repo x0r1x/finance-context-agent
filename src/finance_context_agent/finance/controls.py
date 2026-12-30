@@ -115,6 +115,17 @@ def _common_scale(*recs):
 
     return min(scales) if scales else 1.0
 
+def unit_of(recs, base):
+    """(единица, шкала) чисел, взятых из строк recs и приведённых к base: подпись берём у
+    строки, которая уже в этой шкале. None - единица не доказана, не угадываем."""
+    units = {r.get("units") or "" for r in recs}
+    if "" in units:
+        return None
+    if len(units) == 1:
+        return units.pop(), _scale_of(recs[0])
+    fit = [u for u in units if unit_scale(u) == base]
+    return (max(sorted(fit), key=lambda u: bool(currency_of(u))), base) if fit else None
+
 def _scaled_vals(*recs):
     """Значения рядов в общей шкале (или как есть, если шкала неизвестна)."""
     base = _common_scale(*recs)

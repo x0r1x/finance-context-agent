@@ -506,7 +506,10 @@ def arithmetic(model, sheet, formula, refs, depth=0):
     return value
 
 
-def compare(series, key, left, right, lhs, rhs, unit="", scale=1):
+def compare(series, key, left, right, lhs, rhs, unit="", scale=1, recs=()):
+    """recs - строки, из которых взяты числа: доказанная по ним подпись главнее unit и scale."""
+    if recs and (named := c.unit_of(recs, scale)):
+        unit, scale = named
     for side, value, cells in (
         ("left", left, lhs),
         ("right", right, rhs),
@@ -659,6 +662,7 @@ def formula_check(book, used, result, series):
             [c._addr(rec, p)],
             refs,
             "x" if role == "DSCR" else rec["units"],
+            recs=() if role == "DSCR" else [rec],
         ):
             bad.append(f"{p} {values[p]:.6g} против {value:.6g}")
     if role == "DSCR":
@@ -879,6 +883,7 @@ def identity(book, used, result, series):
             refs[1] + refs[2],
             unit="x" if ratio else recs[0]["units"],
             scale=1 if ratio else c._common_scale(*recs) or c._scale_of(recs[0]),
+            recs=() if ratio else recs,
         )
         if ratio:
             series["ratio"][prefix + p] = series["right"][prefix + p]
@@ -1640,6 +1645,7 @@ def _totals(series, label, total, recs, absolute=False):
             [x for group in cells[1:] for x in group],
             total["units"],
             scale,
+            aligned,
         )
     p = max(differ, key=lambda p: abs(differ[p]))
     gap = (
@@ -2047,6 +2053,7 @@ def balance(book, used, result, series):
                 [c._addr(r, p)],
                 asset["units"],
                 c._common_scale(asset, r) or 1,
+                [asset, r],
             )
         ]
         _log(result.code, "balance", "compared", f"periods={len(ps)}")
@@ -2097,6 +2104,7 @@ def cash(book, used, result, series):
                 [c._addr(bop, q)],
                 end["units"],
                 c._common_scale(end, bop) or 1,
+                [end, bop],
             )
         text = (
             f"Строки подобраны по равенству переноса "
@@ -2131,6 +2139,7 @@ def cash(book, used, result, series):
                     [c._addr(end, p)],
                     r["units"],
                     c._common_scale(r, end) or 1,
+                    [r, end],
                 )
             ]
             rows.append(k)
@@ -2181,6 +2190,7 @@ def working_capital(book, used, result, series):
             rhs,
             recs[-1]["units"],
             c._common_scale(*recs) or 1,
+            recs,
         ):
             differ.append(q)
     text = (
@@ -2328,6 +2338,7 @@ def scenarios(book, used, result, series):
                 [c._addr(match.rec, p)],
                 match.rec["units"],
                 c._common_scale(base, match.rec) or 1,
+                [base, match.rec],
             )
         also = next((m for m in same if m.key != match.key), None)
         if differ:
@@ -2523,7 +2534,10 @@ def cumulative(book, used, result, series):
         gaps = [
             p
             for p in ps
-            if compare(series, p, x[p], y[p], folded["origins"][p], [c._addr(m.rec, p)])
+            if compare(
+                series, p, x[p], y[p], folded["origins"][p], [c._addr(m.rec, p)],
+                scale=c._common_scale(folded, m.rec) or 1, recs=[folded, m.rec],
+            )
         ]
         _log(result.code, "cumulative", "compared", f"periods={len(ps)}")
         merge(

@@ -230,25 +230,32 @@ def _selected(book, overrides, choices):
     return selected
 
 
-def _point(value, recs, period, scale=None, unit=None):
+def _point(value, recs, period, scale=None, unit=None, among=None):
+    """among - все строки сверки: по ним подписывают число, приведённое к общей шкале."""
+    named = c.unit_of(among or recs, scale) if unit is None else None
+    unit, scale = named or (
+        unit if unit is not None else recs[0].get("units", ""),
+        scale or c._scale_of(recs[0]),
+    )
     cells = []
     for rec in recs:
         cells.extend(rec.get("origins", {}).get(period) or [c._addr(rec, period)])
     return dict(
         value=value,
         cells=list(dict.fromkeys(cells)),
-        unit=unit if unit is not None else recs[0].get("units", ""),
-        scale=scale or c._scale_of(recs[0]),
+        unit=unit,
+        scale=scale,
         source_scale=c._scale_of(recs[0]),
     )
 
 
 def _compare(series, key, left, right, lhs, rhs, scale=None, unit=None, period=None, gap=None):
     p = period or key
-    series["left"][key] = _point(left, lhs, p, scale, unit)
-    series["right"][key] = _point(right, rhs, p, scale, unit)
+    both = [*lhs, *rhs]
+    series["left"][key] = _point(left, lhs, p, scale, unit, both)
+    series["right"][key] = _point(right, rhs, p, scale, unit, both)
     gap = left - right if gap is None else gap
-    series["gap"][key] = _point(gap, lhs + rhs, p, scale, unit)
+    series["gap"][key] = _point(gap, both, p, scale, unit)
     return abs(gap) > tolerance(left, right)
 
 
@@ -371,8 +378,8 @@ def _extra(code, book, used, series, period):
                     continue
                 scale = c._common_scale(annual, detail)
                 key = f"{match.key} / {year}"
-                left = _point(a[year], [annual], year, scale)
-                right = _point(value, [detail], ps[-1], scale)
+                left = _point(a[year], [annual], year, scale, among=[annual, detail])
+                right = _point(value, [detail], ps[-1], scale, among=[annual, detail])
                 right["cells"] = [c._addr(detail, x) for x in ps]
                 series["left"][key], series["right"][key] = left, right
                 series["gap"][key] = dict(
