@@ -221,13 +221,13 @@ def _locator_clauses(question: str) -> list[str]:
 
 
 def literal_scope(question: str) -> Locators:
-    return Locators.read(" ".join(
+    return Locators.read(", ".join(
         p for p in _locator_clauses(question) if not _NEGATION.search(p)
     ))
 
 
 def displayed(question: str, state: State | None) -> Position | None:
-    which = ordinal(question)
+    which = ordinal(question, presentation=bool(state and state.display))
     if not which:
         return None
     if state is None or state.displayed_at != state.viewed:
@@ -261,12 +261,13 @@ def missing_quotes(question: str, plan: Plan) -> bool:
                 r"\b(?:адрес\w*|валют\w*|address|currency)\s+(?:и|and)\s+"
                 r"(?:адрес\w*|валют\w*|address|currency)\b", "metadata", question, flags=re.I,
             )
-        if scope.ordered:
+        if scope.order_field:
             # A list ordered by literal locators has already been checked
             # in claim order. An additional subject is still independent.
             question = re.sub(
                 r"(?:,\s*|\s+(?:и|and)\s+)(?=[^,;.?!]*\b"
-                r"(?:сначала|сперва|затем|потом|first|then)\b)", " ", question, flags=re.I,
+                r"(?:сначала|сперва|начни(?:те)? с|начиная с|затем|потом|first|then|"
+                r"start(?:ing)? with)\b)", " ", question, flags=re.I,
             )
     operands = tuple(sources[b.source] for e in plan.executions for b in e.inputs)
     parts = _parts(question, operands)

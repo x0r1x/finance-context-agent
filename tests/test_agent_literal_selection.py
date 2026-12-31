@@ -72,6 +72,7 @@ async def test_facts_cannot_replace_explicit_conditions(rent, bind, question, ac
 @pytest.mark.parametrize("reference", [1, 2])
 @pytest.mark.parametrize("follow", [
     "Укажите адрес и валюту второй показанной суммы.", "Where is the second one?",
+    "Откуда вторая сумма?", "Which cell is the second charge from?",
 ])
 async def test_next_question_uses_the_display_when_values_are_equal(rent, order, reference, follow):
     memory, book, saver, reader = rent
@@ -86,6 +87,39 @@ async def test_next_question_uses_the_display_when_values_are_equal(rent, order,
     else:
         assert not turn.reply.evidence and "6000000" not in turn.reply.text
     assert await run_question(restart(saver, reader), req, book, script()) == turn
+
+
+@pytest.mark.parametrize("question", [
+    "Покажи обе суммы, сначала 2059 год.", "Show both amounts, 2059 first.",
+    "Show both amounts, first 2059.", "Покажи обе суммы, начни с T29.",
+])
+@pytest.mark.parametrize("order", [(2, 1), (1, 2)])
+async def test_first_locator_constrains_only_the_first_result(rent, question, order):
+    memory, book, saver, reader = rent
+    req, turn = await ask(memory, book, question, order)
+    if order[0] == 2:
+        assert turn.request_coverage == "contract_met"
+        assert turn.reply.display.shown == ("2059", "2058")
+    else:
+        assert not turn.reply.evidence and turn.request_coverage != "contract_met"
+    assert await run_question(restart(saver, reader), req, book, script()) == turn
+
+
+@pytest.mark.parametrize("question", [
+    "Покажи обе суммы за 2059 год, сначала в CAD.", "Show both for 2059, CAD first.",
+])
+def test_an_ordered_currency_does_not_release_a_common_year(question):
+    scope = Locators.read(question)
+    point = series([1], first=2059, unit="CAD")[0].source
+    scope.check(point, 0, 2)
+    scope.check(point.model_copy(update={"unit": "USD"}), 1, 2)
+    with pytest.raises(ValueError, match="year"):
+        scope.check(point.model_copy(update={"period": "2058"}), 1, 2)
+
+
+@pytest.mark.parametrize("question", ["Покажи второй квартал", "Show the second quarter"])
+def test_calendar_ordinal_does_not_select_a_previous_position(question):
+    assert ordinal(question, presentation=True) is None
 
 
 @pytest.mark.parametrize("missing", [True, False])

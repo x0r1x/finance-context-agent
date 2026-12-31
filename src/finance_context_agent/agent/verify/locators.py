@@ -21,7 +21,12 @@ _ITEM = (
 _BOTH = re.compile(rf"\b(?:об[ае]|обеих|обоих|две|два|both|two|2{_ITEM})\b", re.I)
 _ONE = re.compile(rf"\b(?:одну|один|одно|one(?!\s+(?:shown|displayed))|1{_ITEM})\b", re.I)
 _ORDER = re.compile(
-    r"\b(?:сначала|сперва|затем|потом|first|then|starting with)\b", re.I,
+    r"\b(?:сначала|сперва|затем|потом|начни(?:те)? с|начиная с|first|then|start(?:ing)? with)\b",
+    re.I,
+)
+_CALENDAR = re.compile(
+    r"\s+(?:квартал\w*|полугоди\w*|месяц\w*|год\w*|недел\w*|день|дня|"
+    r"quarter|half|month|week|year|day)\b", re.I,
 )
 _ORDINAL = re.compile(
     r"\b(?:(перв(?:ая|ую|ой|ого|ый|ое)|first|1st)"
@@ -30,15 +35,17 @@ _ORDINAL = re.compile(
 )
 
 
-def ordinal(question: str) -> int | None:
+def ordinal(question: str, *, presentation: bool = False) -> int | None:
     """An order instruction on a new list is not a pointer into an old one."""
-    if _BOTH.search(question) or re.search(r"\b(?:then|затем|потом)\b", question, re.I):
+    if (_BOTH.search(question) or re.search(r"\b(?:then|затем|потом)\b", question, re.I)
+            or _order_field(question)):
         return None
     # Only an anaphoric ordinal or an explicit reference to a presentation.
     # Ordinals modifying nouns also occur in periods and original row labels.
     matches = [
         m for m in _ORDINAL.finditer(question) if (
-            re.fullmatch(r"(?:\s+one)?[\s?.!,]*", question[m.end():], re.I)
+            (presentation and not _CALENDAR.match(question, m.end()))
+            or re.fullmatch(r"(?:\s+one)?[\s?.!,]*", question[m.end():], re.I)
             or re.search(
                 r"\b(?:показан\w*|выведен\w*|списк\w*|shown|displayed|listed|list)\b",
                 question, re.I,
@@ -65,7 +72,31 @@ def _cells(text: str) -> tuple[tuple[str, str], ...]:
     return tuple(result)
 
 
-def _ordered(values: tuple, i: int, size: int) -> tuple:
+def _order_field(text: str) -> str | None:
+    """Only the locator governed by 'first' qualifies the head of a list."""
+    order = _ORDER.search(text)
+    if not order:
+        return None
+    # Account for 'first 2048' and '2048 first'. A field elsewhere in the
+    # question still applies to every member, e.g. 'both in 2048, USD first'.
+    after = text[order.end():]
+    before = text[:order.start()]
+    for name, pattern in (("cell", _CELL), ("year", _YEAR), ("unit", _UNIT)):
+        match = pattern.search(after)
+        if match and re.fullmatch(
+            r"\s*(?:(?:в|за|из|in|from|for)\s+)?", after[:match.start()], re.I,
+        ):
+            return name
+        if order[0].casefold() == "first" and any(
+            not before[m.end():].strip() for m in pattern.finditer(before)
+        ):
+            return name
+    return None
+
+
+def _ordered(values: tuple, i: int, size: int, first_only: bool) -> tuple:
+    if first_only and len(values) == 1 and i:
+        return ()
     if len(values) == size and size > 1:
         return (values[i],)
     return values
@@ -77,7 +108,7 @@ class Locators:
     years: tuple[str, ...]
     units: tuple[str, ...]
     count: int | None
-    ordered: bool
+    order_field: str | None
 
     @classmethod
     def read(cls, text: str) -> "Locators":
@@ -85,24 +116,20 @@ class Locators:
         years = tuple(_YEAR.findall(text))
         units = tuple(s.upper() for s in _UNIT.findall(text) if s.upper() != "TRY" or s == "TRY")
         count = 2 if _BOTH.search(text) else 1 if _ONE.search(text) else None
-        return cls(cells, years, units, count, bool(_ORDER.search(text)))
+        return cls(cells, years, units, count, _order_field(text))
 
     def check(self, point: Position, index: int = 0, size: int = 1) -> None:
-        years = _ordered(self.years, index, size)
+        years = _ordered(self.years, index, size, self.order_field == "year")
         if years and not set(_YEAR.findall(point.period)).intersection(years):
             raise ValueError("wrong year in question")
-        # "Both, USD first" constrains only the first item, while the year
-        # still qualifies both. A second explicit locator is checked in order.
-        first_only = self.ordered and size > 1 and index
-        cells = _ordered(self.cells, index, size)
-        if cells and not (first_only and len(self.cells) == 1) and not any(
+        cells = _ordered(self.cells, index, size, self.order_field == "cell")
+        if cells and not any(
             cell == point.cell.upper() and (not sheet or point.sheet.casefold() == sheet)
             for sheet, cell in cells
         ):
             raise ValueError("wrong cell in question")
-        units = _ordered(self.units, index, size)
-        if (units and not (first_only and len(self.units) == 1)
-                and point.unit.upper() not in units):
+        units = _ordered(self.units, index, size, self.order_field == "unit")
+        if units and point.unit.upper() not in units:
             raise ValueError("wrong unit in question")
 
     def matches(self, point: Position) -> bool:
