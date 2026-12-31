@@ -47,7 +47,7 @@ _WITHDRAWN = Reply(
 def _withdraw(turn: Turn) -> bool:
     if turn.verification is not None and turn.request.requirements:
         try:
-            obligations.check_plan(turn.request, turn.verification.plan)
+            obligations.check_plan(turn.request, turn.verification.plan, final=True)
         except obligations.QuestionMismatch:
             return True
     return False
@@ -80,8 +80,8 @@ class Journal(Record):
             if turn.question_check == "withdrawn":
                 turns.append(turn)
                 continue
-            if (report and "question_check" not in turn.model_fields_set and _withdraw(turn)
-                    and turn.reply == render(report)):
+            if (report and "question_check" not in turn.model_fields_set
+                    and turn.reply == render(report) and _withdraw(turn)):
                 # Keep the complete report which exactly reproduced the original text.
                 # No rewrite of the source checkpoint, substitution of facts or recalculation.
                 turns.append(turn.model_copy(update={
@@ -93,7 +93,13 @@ class Journal(Record):
                     and turn.reply == render(report)):
                 turn = turn.model_copy(update={"reply": render(report, request=turn.request)})
             turns.append(turn)
-        return journal.model_copy(update={"turns": tuple(turns)})
+        updated = journal.model_copy(update={"turns": tuple(turns)})
+        if any(new.question_check != old.question_check
+               for old, new in zip(journal.turns, turns, strict=True)):
+            # Validate the unmodified evidence against the original version
+            # before exposing even a withdrawn receipt to a caller.
+            updated.restore()
+        return updated
 
     def find(self, request: Request) -> Turn | None:
         for turn in self.turns:

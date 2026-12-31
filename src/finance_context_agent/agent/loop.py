@@ -36,6 +36,7 @@ from finance_context_agent.agent.tools.operations import (
     parse,
 )
 from finance_context_agent.agent.tools.progress import observation
+from finance_context_agent.agent.verify.question import missing_quotes
 
 
 @dataclass(frozen=True)
@@ -284,6 +285,11 @@ async def run_analysis(
             })
         reason = await _investigate(run, model, messages, trace)
         if run.plan is not None and run.accepted and not run.disputed:
+            if (reason == "claims_verified" and request.requirements
+                    and missing_quotes(request.question, run.plan)):
+                # Preserve the proven part under the ordinary partial-answer
+                # contract. A valid computation is not a separate quotation.
+                reason = "insufficient_data"
             if reason != "claims_verified":
                 run.plan = run.plan.model_copy(update={"stopped": reason})
             # Verify once more at the write boundary. The committed text and citations

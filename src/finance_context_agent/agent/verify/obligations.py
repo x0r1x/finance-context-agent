@@ -4,7 +4,7 @@ from typing import Literal
 
 from finance_context_agent.agent.domain import Request
 from finance_context_agent.agent.verify.claims import Plan, Report
-from finance_context_agent.agent.verify.question import check_selection
+from finance_context_agent.agent.verify.question import check_selection, missing_quotes
 
 type Coverage = Literal["unassessed", "unresolved", "partial", "contract_met"]
 
@@ -13,7 +13,7 @@ class QuestionMismatch(ValueError):
     """A structurally sound plan failed the newer check against the user's words."""
 
 
-def check_plan(request: Request, plan: Plan) -> None:
+def check_plan(request: Request, plan: Plan, *, final: bool = False) -> None:
     """Check the same obligations before adopting, publishing or reusing a plan."""
     required = {item.key: item for item in request.requirements}
     if request.requirements and (
@@ -86,13 +86,15 @@ def check_plan(request: Request, plan: Plan) -> None:
             raise ValueError("wrong operand periods for requested key")
     if mismatch is not None:
         raise QuestionMismatch(str(mismatch)) from mismatch
+    if final and required and not plan.stopped and missing_quotes(request.question, plan):
+        raise QuestionMismatch("an independent part of the question is missing")
 
 
 def coverage(request: Request, report: Report | None) -> Coverage:
     """Only explicit obligations are testable. Never equate this with understanding prose."""
     if report is None:
         return "unassessed"
-    check_plan(request, report.plan)
+    check_plan(request, report.plan, final=True)
     if request.unresolved_conditions or any(not r.source_sets for r in request.requirements):
         return "unresolved"
     if report.plan.stopped or any(d.checked is None for d in report.decisions):

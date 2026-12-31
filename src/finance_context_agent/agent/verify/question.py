@@ -5,7 +5,7 @@ import re
 
 from finance_context_agent.agent.domain import Requirement
 from finance_context_agent.agent.verify.arithmetic import _parse
-from finance_context_agent.agent.verify.claims import Execution, Source
+from finance_context_agent.agent.verify.claims import Execution, Plan, Source
 
 _SYMBOL = re.compile(r"<=|>=|[+−<>=≤≥-]|\b(?:минус|плюс|minus|plus)\b", re.I)
 _HYPHENATED = re.compile(r"\w+(?:-\w+)+")
@@ -20,28 +20,28 @@ _ROLE = re.compile(
     r"|(?P<plan>plan(?:s|ned)?|budget(?:s|ed)?|(?:план|бюджет)(?:а|у|ом|е|ов[а-яё]*|н[а-яё]*)?)"
     r"|(?P<forecast>forecasts?|прогноз(?:а|у|ом|е|н[а-яё]*)?))\b", re.I,
 )
-_EXCLUDE_BEFORE = re.compile(
-    r"\b(?:без(?: уч[её]та)?|кроме|исключ(?:и|ите|ить|ая)"
-    r"|не(?: включ\w*| учитыв\w*| использ\w*| бери)?"
-    r"|without|except|exclud\w*|ignore|no|not(?: include| use)?)\s+(?:the\s+)?$", re.I,
+_EXCLUSION = r"без|кроме|исключ(?:и|ите|ить|ая)|without|except|exclud(?:e|ing)|ignore"
+_NEGATION = re.compile(
+    rf"\b(?:{_EXCLUSION}|excluded|не(?!\s+только)|not(?!\s+only)|no|don['’]t)\b", re.I,
 )
-_EXCLUDE_AFTER = re.compile(
-    r"\s+(?:не (?:включ\w*|учитыв\w*|использ\w*|бери)|исключ\w*|excluded)\b", re.I,
+_CLAUSE = re.compile(
+    rf"[,;.!?\n]+|\b(?:но|but)\b|(?=\b(?:{_EXCLUSION})\b)"
+    r"|\b(?:и|and)\s+(?=не\b|(?:do\s+)?not\b|don['’]t\b)", re.I,
 )
+_SENTENCE = re.compile(r"[;.!?\n]+")
+_LIST = re.compile(r"(?<!\d),(?!\d)|\s+\b(?:и|and|а также)\b\s+", re.I)
 
 
 def _roles(text: str) -> tuple[tuple[str, ...], set[str]]:
-    text = " ".join(text.split())
+    """Polarity belongs to the clause, irrespective of the verb or word order."""
     required, excluded = [], set()
-    start = 0
-    for match in _ROLE.finditer(text):
-        negative = (_EXCLUDE_BEFORE.search(text, start, match.start())
-                    or _EXCLUDE_AFTER.match(text, match.end()))
-        if negative:
-            excluded.add(match.lastgroup)
-        else:
-            required.append(match.lastgroup)
-        start = match.end()
+    for part in _CLAUSE.split(text):
+        negative = _NEGATION.search(part)
+        for match in _ROLE.finditer(part):
+            if negative:
+                excluded.add(match.lastgroup)
+            else:
+                required.append(match.lastgroup)
     return tuple(required), excluded
 
 
@@ -71,6 +71,92 @@ def _mentions(text: str, source: Source) -> bool:
     clause = normal(text)
     return any(name and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", clause)
                for name in map(normal, names))
+
+
+def _check_prohibitions(question: str, inputs: tuple[Source, ...], *, bound: bool) -> None:
+    parts = [p for p in _CLAUSE.split(question) if _words(p)]
+    positive = [p for p in parts if not _NEGATION.search(p)]
+    for part in parts:
+        if not _NEGATION.search(part):
+            continue
+        # A ban on a role is checked against the publisher, not a label.
+        # A negative instruction alone never requests its complement.
+        if not positive or _SYMBOL.search(part):
+            raise ValueError("prohibited action")
+        if _ROLE.search(part):
+            continue
+        for source in inputs:
+            # A supplied structural contract may translate the positive term.
+            # A new free-text binding has no such independent support.
+            if _mentions(part, source) or (
+                not bound and not any(_mentions(p, source) for p in positive)
+            ):
+                raise ValueError("prohibited or ambiguous source")
+
+
+def _parts(question: str, expressions: tuple[str, ...] = ()) -> list[str]:
+    """Split coordinated requests, keeping an expression's operand list intact."""
+    parts = []
+    for sentence in _SENTENCE.split(question):
+        sign = _SYMBOL.search(sentence)
+        if sign and any(e in sentence for e in expressions):
+            # A literal expression may be followed by an ordered definition
+            # of its variables ('a-b on rent and tax').
+            prefix = _LIST.split(sentence[:sign.start()])
+            parts.extend(prefix[:-1])
+            parts.append(prefix[-1] + sentence[sign.start():])
+        elif _NEGATION.search(sentence) and not sign:
+            # Keep a qualifier and its exclusions together. Punctuation
+            # inside such a sentence need not separate multiple results.
+            parts.append(sentence)
+        else:
+            parts.extend(_LIST.split(sentence))
+    return [p.strip() for p in parts if _words(p) or _SYMBOL.search(p)]
+
+
+def missing_quotes(question: str, plan: Plan) -> bool:
+    """Check separate requests against direct claims, never against input operands.
+
+    A whole-question quote and the number of proposed targets are not evidence
+    that independent parts of the request were addressed.
+    """
+    sources = {s.key: s for s in plan.sources}
+    direct = [sources[c.left] for c in plan.claims
+              if c.operation == "value" and c.left in sources]
+    parts = _parts(question, tuple(e.expression for e in plan.executions))
+    if len(parts) <= 1:
+        return False
+    operation = _SYMBOL.search(question)
+    requests = []
+    for part in parts:
+        if _SYMBOL.search(part):
+            continue
+        if _NEGATION.search(part):
+            if operation:
+                requests.extend(p for p in _CLAUSE.split(part)
+                                if _words(p) and not _NEGATION.search(p))
+            continue
+        # A stand-alone role qualifies a selection. A proposed numerical
+        # answer to the operation is not a second request for a source.
+        if _ROLE.search(part) and len(_words(_ROLE.sub("", part)) - {"the"}) <= 1:
+            continue
+        if (re.match(r"^(?:is (?:that|it|this)|это|верно)\b", part, re.I)
+                and re.search(r"\d", part)):
+            continue
+        requests.append(part)
+    if not operation and len(requests) <= 1:
+        return False
+    remaining = list(direct)
+    for part in requests:
+        matches = [s for s in remaining if _mentions(part, s)]
+        if not matches and not operation:
+            # A short caption in a list may be part of a longer row label.
+            # Require every word, including modifiers, in the same source.
+            matches = [s for s in remaining if _words(part) <= _words(s.label)]
+        if not matches:
+            return True
+        remaining.remove(matches[0])
+    return False
 
 
 def _ordered(text: str, source: Source, other: Source, *, alias: bool) -> bool:
@@ -115,6 +201,7 @@ def check_selection(
             if m[0].casefold() in names or _DATE.fullmatch(m[0]) else m[0], question,
         )
     signs = list(_SYMBOL.finditer(question))
+    _check_prohibitions(question, inputs, bound=bound)
     required, excluded = _roles(question)
     if not signs and required == ("actual", "plan") and _VARIANCE.search(question):
         if count != 1 or item.kind != "calculation" or len(inputs) != 2:
@@ -135,19 +222,17 @@ def check_selection(
         return
     if len(signs) != 1 or kinds.count("source") != count - 1:
         raise ValueError("explicit operator needs one ordered pair of operands")
-    if count > 1:
-        # A separate quote and one operation can coexist. Never let two quotes
-        # discharge the operation or infer the scope of multiple expressions.
-        parts = re.split(r"[;.!?\n]", question)
-        if item.kind == "source":
-            separate = (part for part in parts if not _SYMBOL.search(part))
-            if len(inputs) != 1 or not any(_mentions(s, inputs[0]) for s in separate):
-                raise ValueError("no independent request for this source")
-            if required or excluded:
-                _check_role(inputs[0], required, excluded)
-            return
-        question = next(part for part in parts if _SYMBOL.search(part))
-        signs = list(_SYMBOL.finditer(question))
+    # Isolate the operation even if the interpreter supplied just one target.
+    parts = _parts(question, (execution.expression,) if execution else ())
+    if item.kind == "source":
+        separate = (p for p in parts if not _SYMBOL.search(p) and not _NEGATION.search(p))
+        if len(inputs) != 1 or not any(_mentions(s, inputs[0]) for s in separate):
+            raise ValueError("no independent request for this source")
+        if required or excluded:
+            _check_role(inputs[0], required, excluded)
+        return
+    question = next(part for part in parts if _SYMBOL.search(part))
+    signs = list(_SYMBOL.finditer(question))
     if len(inputs) != 2:
         raise ValueError("explicit operator needs one ordered pair of operands")
     token, = signs
