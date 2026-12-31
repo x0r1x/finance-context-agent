@@ -241,6 +241,39 @@ def direct_positions(plan: Plan) -> tuple[Position, ...]:
                  if c.operation == "value" and c.left in by_key)
 
 
+class LocatorMismatch(ValueError):
+    """The input set does not support the literal selection for this result."""
+
+
+def separate_scopes(question: str, kinds: tuple[str, ...]) -> tuple[Locators, ...]:
+    """Only split a mixed answer if every clause independently locates its own input."""
+    if "source" not in kinds or "calculation" not in kinds or _SYMBOL.search(question):
+        return ()
+    clauses = [s for s in _SENTENCE.split(question) if _words(s)]
+    if any(len(_LIST.split(s)) != 1 for s in clauses):
+        return ()
+    scopes = tuple(literal_scope(s) for s in clauses)
+    if len(scopes) != len(kinds) or not all(s.cells or s.years or s.units for s in scopes):
+        return ()
+    return scopes
+
+
+def check_inputs(scope: Locators, inputs: tuple[Source, ...], index: int, count: int) -> None:
+    """A comparison may need a preceding period. The target must still be present."""
+    points = tuple(s.position for s in inputs)
+    try:
+        if len(points) == 1:
+            scope.check(points[0], index, count)
+        elif any(len(v) > 1 for v in (scope.cells, scope.units, scope.years)):
+            if scope.incomplete(points):
+                raise ValueError("missing requested operand")
+        elif scope.cells or scope.units or scope.years:
+            if not any(scope.matches(point) for point in points):
+                raise ValueError("no operand satisfies the requested selection")
+    except ValueError as exc:
+        raise LocatorMismatch(str(exc)) from exc
+
+
 def missing_quotes(question: str, plan: Plan) -> bool:
     """Check separate requests against direct claims, never against input operands.
 
@@ -250,6 +283,10 @@ def missing_quotes(question: str, plan: Plan) -> bool:
     sources = {s.key: s for s in plan.sources}
     direct = [sources[c.left] for c in plan.claims
               if c.operation == "value" and c.left in sources]
+    kinds = tuple("source" if c.left in sources else "calculation" for c in plan.claims)
+    if (plan.selection_check and all(c.operation == "value" for c in plan.claims)
+            and separate_scopes(question, kinds)):
+        return bool(plan.selection_check.blocked)
     if plan.selection_check is not None and len(direct) == len(plan.claims):
         scope = literal_scope(question)
         if scope.incomplete(tuple(s.position for s in direct)):
@@ -347,7 +384,7 @@ def _binary_inputs(run: Execution, sign: str, sources: dict[str, Source]) -> tup
 def check_selection(
     question: str, kinds: tuple[str, ...], item: Requirement, inputs: tuple[Source, ...],
     *, index: int, execution: Execution | None = None, bound: bool = False,
-    catalogue: tuple[Source, ...] = (), literals: bool = True,
+    catalogue: tuple[Source, ...] = (), literals: bool = True, free: bool = False,
 ) -> None:
     """Fail closed for a compound expression whose scope cannot be established."""
     count = len(kinds)
@@ -370,11 +407,15 @@ def check_selection(
                 if any(forbidden.matches(s.position) for s in inputs):
                     raise ValueError("excluded position")
         scope = literal_scope(question)
-        if not signs and item.kind == "source":
-            if scope.count and count > scope.count:
+        if not signs or free:
+            if item.kind == "source" and scope.count and kinds.count("source") > scope.count:
                 raise ValueError("too many requested results")
-            for source in inputs:
-                scope.check(source.position, index, count)
+            scopes = separate_scopes(question, kinds)
+            check_inputs(scopes[index] if scopes else scope, inputs, index, count)
+            if signs and free:
+                # Free execution is unassessed, not a caller-supplied method.
+                # The literal selection still applies to every quoted result.
+                return
     required, excluded = _roles(question)
     if not signs and required == ("actual", "plan") and _VARIANCE.search(question):
         if count != 1 or item.kind != "calculation" or len(inputs) != 2:

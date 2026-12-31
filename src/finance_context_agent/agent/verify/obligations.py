@@ -5,13 +5,16 @@ from typing import Literal
 from finance_context_agent.agent.domain import Reply, Request, Requirement
 from finance_context_agent.agent.memory.scenario import State
 from finance_context_agent.agent.tools.book import Book
-from finance_context_agent.agent.verify.claims import Plan, Report, SelectionCheck
+from finance_context_agent.agent.verify.claims import Plan, Report, SelectionCheck, Source
 from finance_context_agent.agent.verify.question import (
+    LocatorMismatch,
+    check_inputs,
     check_selection,
     direct_positions,
     displayed,
     literal_scope,
     missing_quotes,
+    separate_scopes,
 )
 
 type Coverage = Literal["unassessed", "unresolved", "partial", "contract_met"]
@@ -58,18 +61,51 @@ def slice_gap(
     )
 
 
-def _check_direct(request: Request, plan: Plan) -> None:
-    """A free proposal does not establish coverage, but may not contradict a locator."""
+def _proposals(plan: Plan) -> tuple[tuple[str, tuple[Source, ...]], ...]:
+    """Resolve the actual tool inputs, including both sides of a binary statement."""
     records = {s.key: s for s in plan.sources}
-    direct = [records[c.left] for c in plan.claims
-              if c.operation == "value" and c.left in records]
-    if len(direct) != len(plan.claims):
-        return
-    kinds = ("source",) * len(direct)
-    for index, source in enumerate(direct):
+    runs = {e.execution_id: e for e in plan.executions}
+    proposals = []
+    for claim in plan.claims:
+        keys = []
+        for ref in (claim.left, claim.right):
+            if ref in runs:
+                keys.extend(b.source for b in runs[ref].inputs)
+            elif ref is not None:
+                keys.append(ref)
+        if not keys or not set(keys) <= records.keys():
+            raise ValueError("unresolved inputs")
+        kind = "source" if claim.operation == "value" and claim.left in records else "calculation"
+        proposals.append((kind, tuple(records[k] for k in keys)))
+    return tuple(proposals)
+
+
+def _blocked(request: Request, plan: Plan) -> tuple[str, ...]:
+    proposals = _proposals(plan)
+    scopes = separate_scopes(request.question, tuple(kind for kind, _ in proposals))
+    if not scopes:
+        return ()
+    blocked = []
+    for claim, (_, inputs), scope in zip(plan.claims, proposals, scopes, strict=True):
+        try:
+            check_inputs(scope, inputs, 0, 1)
+        except LocatorMismatch:
+            blocked.append(claim.key)
+    return tuple(blocked)
+
+
+def _check_free(request: Request, plan: Plan) -> None:
+    """A free proposal does not establish coverage, but may not contradict a locator."""
+    proposals = _proposals(plan)
+    kinds = tuple(kind for kind, _ in proposals)
+    runs = {e.execution_id: e for e in plan.executions}
+    for index, (claim, (kind, inputs)) in enumerate(zip(plan.claims, proposals, strict=True)):
+        if plan.selection_check and claim.key in plan.selection_check.blocked:
+            continue
         check_selection(
-            request.question, kinds, Requirement(key=source.key, kind="source"),
-            (source,), index=index, bound=True, catalogue=plan.sources,
+            request.question, kinds, Requirement(key=claim.key, kind=kind),
+            inputs, index=index, bound=True, catalogue=plan.sources,
+            execution=runs.get(claim.left), free=kind == "calculation",
         )
 
 
@@ -88,7 +124,7 @@ def check_display(
         ):
             raise ValueError("wrong displayed position")
         if not plan.selection_check:
-            _check_direct(request, plan)
+            _check_free(request, plan)
             scope = literal_scope(request.question)
             points = direct_positions(plan)
             if points and scope.incomplete(points) and not plan.stopped:
@@ -114,7 +150,9 @@ def prepare_selection(request: Request, plan: Plan, state: State, book: Book) ->
                 ))
             )
         )
-    snapshot = SelectionCheck(prior=displayed(request.question, state), missing=missing)
+    snapshot = SelectionCheck(
+        prior=displayed(request.question, state), missing=missing, blocked=_blocked(request, plan),
+    )
     if plan.selection_check is not None and plan.selection_check != snapshot:
         raise QuestionMismatch("selection evidence changed")
     checked = plan.model_copy(update={"selection_check": snapshot})
@@ -130,8 +168,10 @@ def check_plan(request: Request, plan: Plan, *, final: bool = False) -> None:
         or required.keys() != {c.key for c in plan.claims}
     ):
         raise ValueError("cover every requested key exactly once")
+    if plan.selection_check and plan.selection_check.blocked != _blocked(request, plan):
+        raise QuestionMismatch("changed operand selection")
     if final and not required and plan.selection_check:
-        _check_direct(request, plan)
+        _check_free(request, plan)
     if not required and not request.excluded_rows:
         return
     records = {s.key: s for s in plan.sources}
@@ -162,6 +202,9 @@ def check_plan(request: Request, plan: Plan, *, final: bool = False) -> None:
                 index=index, execution=runs.get(claim.left), bound=True,
                 catalogue=plan.sources, literals=plan.selection_check is not None,
             )
+        except LocatorMismatch as exc:
+            if not plan.selection_check or claim.key not in plan.selection_check.blocked:
+                mismatch = exc
         except ValueError as exc:
             # Finish checking every original obligation first. A changed source,
             # type, period or reference is never a recoverable legacy mismatch.

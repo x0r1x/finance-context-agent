@@ -197,3 +197,58 @@ async def test_slice_limit_is_specific_replayable_and_preserves_display(rent, qu
     another = book.publication.model_copy(update={"publisher": "next"})
     with pytest.raises(Conflict):
         await run_question(again, req, book.model_copy(update={"publication": another}), script())
+
+
+async def compute(rent, text, index, *, bind, mixed=False):
+    memory, book, saver, reader = rent
+    req = command((await memory.history()).restore(), "calc", question=text)
+    targets = [dict(quote=text, kind="calculation", inputs=[index])]
+    claims = [dict(key="target_1", left="c1")]
+    drafts = [dict(**claims[0], value="12000000", unit="CAD")]
+    if mixed:
+        targets.append(dict(quote=text, kind="source", inputs=[2]))
+        claims.append(dict(key="target_2", left="s2"))
+        drafts.append(dict(**claims[1], value="6000000", unit="CAD"))
+    steps = [("bind_question", dict(question=text, targets=targets))] if bind else []
+    model = script(
+        *steps, ("read_rows", dict(row_keys=["lease"])),
+        ("calculate", dict(expression="x * 2", bindings={"x": f"s{index}"})),
+        ("plan_claims", dict(claims=claims)), ("finish", dict(drafts=drafts)),
+        ("stop", dict(reason="insufficient_data")),
+    )
+    runner = run_question if bind else run_analysis
+    turn = await runner(memory, req, book, model)
+    assert await runner(restart(saver, reader), req, book, script()) == turn
+    return turn
+
+
+@pytest.mark.parametrize("bind", [False, True])
+@pytest.mark.parametrize("text,index,allowed", [
+    ("Удвой аренду за 2058 год.", 1, True),
+    ("Удвой аренду за 2058 год.", 2, False),
+    ("Double the amount in T29.", 1, False),
+    ("Double the amount in T29.", 2, True),
+    ("Удвой сумму в GBP.", 1, False),
+    ("Double the amount in CAD.", 1, True),
+])
+async def test_literal_constraints_govern_calculation_inputs(rent, bind, text, index, allowed):
+    turn = await compute(rent, text, index, bind=bind)
+    assert bool(turn.reply.evidence) is allowed
+    assert ("12000000 CAD" in turn.reply.text) is allowed
+    assert (turn.request_coverage == "contract_met") == (bind and allowed)
+
+
+@pytest.mark.parametrize("bind", [False, True])
+async def test_wrong_operand_cannot_suppress_an_independent_quote(rent, bind):
+    turn = await compute(rent, "Удвой сумму из S29. Покажи T29.", 2, bind=bind, mixed=True)
+    assert turn.request_coverage == "partial"
+    assert "12000000" not in turn.reply.text and not turn.reply.calculations
+    assert "T29" in turn.reply.text and "6000000 CAD" in turn.reply.text
+    assert "не подтверждён выбор исходных данных" in turn.reply.text
+
+
+async def test_correct_operation_and_separate_quote_are_both_displayed(rent):
+    turn = await compute(rent, "Удвой сумму из S29. Покажи T29.", 1, bind=True, mixed=True)
+    assert turn.request_coverage == "contract_met"
+    assert "12000000 CAD" in turn.reply.text and "6000000 CAD" in turn.reply.text
+    assert len(turn.reply.evidence) == 2

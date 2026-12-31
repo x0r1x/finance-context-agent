@@ -96,6 +96,8 @@ def render(report: Report, *, request: Request | None = None) -> Reply:
         gaps += (report.plan.stopped,)
         lines.append("Частичный ответ. Не все условия подтверждены.")
         if report.plan.selection_check:
+            if report.plan.selection_check.blocked:
+                lines.append("Для части результатов не подтверждён выбор исходных данных.")
             for issue in report.plan.selection_check.missing:
                 limitation = f"{issue.sheet}!{issue.cell} — {issue.reason}."
                 gaps += (limitation,)
@@ -104,7 +106,8 @@ def render(report: Report, *, request: Request | None = None) -> Reply:
                 count = literal_scope(request.question).count
                 points = direct_positions(report.plan)
                 if count and points and len(set(points)) < count:
-                    lines.append("Для остальных запрошенных позиций нет подтверждения.")
+                    lines.append("Показана одна из двух запрошенных позиций. "
+                                 "Вторую не удалось подтвердить в этом ответе.")
     if request is not None and coverage(request, report) == "unresolved":
         gaps += ("unconfirmed_request",)
         # Addresses let the caller confirm the candidates without presenting

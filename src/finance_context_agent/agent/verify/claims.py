@@ -83,6 +83,7 @@ class SelectionCheck(Record):
     version: Literal[1] = 1
     prior: Position | None = None
     missing: tuple[MissingPoint, ...] = ()
+    blocked: tuple[Name, ...] = Field(default=(), exclude_if=lambda keys: not keys)
 
 
 class Plan(Record):
@@ -286,6 +287,8 @@ def _check(
         draft = submitted.get(claim.key)
         refs = (claim.left,) if claim.right is None else (claim.left, claim.right)
         coverage = list(claim.gaps)
+        if plan.selection_check and claim.key in plan.selection_check.blocked:
+            coverage.append("unconfirmed operand selection")
         if claim.require_full_scope:
             coverage.extend(scope_gaps)
         binding = []

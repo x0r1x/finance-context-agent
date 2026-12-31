@@ -16,7 +16,12 @@ from finance_context_agent.agent.memory.history import Journal
 from finance_context_agent.agent.memory.scenario import State, Version
 from finance_context_agent.agent.tools.book import Book
 from finance_context_agent.agent.verify.claims import Source
-from finance_context_agent.agent.verify.question import check_selection, displayed
+from finance_context_agent.agent.verify.question import (
+    LocatorMismatch,
+    check_selection,
+    displayed,
+    separate_scopes,
+)
 
 
 class _Target(Record):
@@ -101,7 +106,15 @@ def _bind(
             source_sets=(tuple(p.row_key for p in selected),),
             periods=tuple(dict.fromkeys(p.period for p in selected)), **exact,
         )
-        check_selection(request.question, kinds, item, inputs, index=n - 1, catalogue=tuple(points))
+        try:
+            check_selection(
+                request.question, kinds, item, inputs, index=n - 1, catalogue=tuple(points),
+            )
+        except LocatorMismatch:
+            # A different, independently located claim may still be answerable.
+            # The server derives the blocked keys again from the actual plan.
+            if not separate_scopes(request.question, kinds):
+                raise
         requirements.append(item)
     if any(i not in covered and (c.isalnum() or c in "+-−<>=≤≥")
            for i, c in enumerate(request.question)):
