@@ -1,5 +1,6 @@
 """Apply the caller's contract and the question's explicit constraints to the evidence."""
 
+from collections import Counter
 from typing import Literal
 
 from finance_context_agent.agent.domain import Reply, Request, Requirement
@@ -140,12 +141,19 @@ def prepare_selection(request: Request, plan: Plan, state: State, book: Book) ->
     missing = ()
     if points and scope.incomplete(points):
         rows = {p.row_key for p in points}
+        # A bare cell can cross row boundaries only if it identifies one
+        # location in this catalogue. A usable point can also collide with it.
+        cells = Counter(m.cell.upper() for m in book.missing)
+        active = {fact.source for fact in state.version(state.viewed).facts}
+        cells.update(fact.source.cell.upper() for row in book.rows for fact in row.facts
+                     if fact.source in active)
         missing = tuple(
             m for m in book.missing if (
-                (m.row_key in rows or (m.sheet.casefold(), m.cell) in scope.cells)
-                and (not scope.years or m.period is None or m.period in scope.years)
-                and (not scope.cells or any(
-                    m.cell == cell and (not sheet or m.sheet.casefold() == sheet)
+                (not scope.years or m.period is None or m.period in scope.years)
+                and (m.row_key in rows if not scope.cells else any(
+                    m.cell.upper() == cell and (
+                        m.sheet.casefold() == sheet if sheet else cells[cell] == 1
+                    )
                     for sheet, cell in scope.cells
                 ))
             )

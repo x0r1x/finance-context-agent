@@ -252,3 +252,26 @@ async def test_correct_operation_and_separate_quote_are_both_displayed(rent):
     assert turn.request_coverage == "contract_met"
     assert "12000000 CAD" in turn.reply.text and "6000000 CAD" in turn.reply.text
     assert len(turn.reply.evidence) == 2
+
+
+@pytest.mark.parametrize("collision", ["none", "missing", "active"])
+@pytest.mark.parametrize("qualified", [False, True])
+async def test_located_gap_can_cross_rows_only_when_unambiguous(rent, collision, qualified):
+    memory, book, saver, reader = rent
+    cell = "T29" if collision == "active" else "X12"
+    gap = MissingPoint(
+        sheet="West", row_key="fee", cell=cell, period="2058",
+        reason="масштаб хранения не подтверждён",
+    )
+    missing = (gap,)
+    if collision == "missing":
+        missing += (gap.model_copy(update={"sheet": "North"}),)
+    book = book.model_copy(update={"missing": missing})
+    where = f"West!{cell}" if qualified else cell
+    req, answer = await ask(memory, book, f"Покажи обе суммы из S29 и {where}.", [1])
+    assert answer.request_coverage == "partial"
+    assert "S29" in answer.reply.text and "6000000 CAD" in answer.reply.text
+    expected = qualified or collision == "none"
+    assert (f"West!{cell}" in answer.reply.text) == expected
+    assert answer.verification.plan.selection_check.missing == ((gap,) if expected else ())
+    assert await run_question(restart(saver, reader), req, book, script()) == answer
