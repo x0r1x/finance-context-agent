@@ -299,6 +299,58 @@ async def test_a_name_inside_a_prohibition_cannot_identify_a_requested_list():
 
 
 @pytest.mark.usefixtures("ranked_plan")
+@pytest.mark.parametrize("lang", ["ru", "en"])
+@pytest.mark.parametrize("exclude_first", [False, True])
+@pytest.mark.parametrize("two", [False, True])
+async def test_a_direct_list_keeps_its_order_across_an_exclusion_and_an_edit(
+    lang, exclude_first, two,
+):
+    run = await searches()
+    _, second, winner = run.version.facts
+    members = (winner, second) if two else (winner,)
+    positive, negative = {
+        "ru": ("Укажи только gamma", "alpha не выводи"),
+        "en": ("Quote only gamma", "do not quote alpha"),
+    }[lang]
+    if two:
+        positive += ", beta"
+    clauses = (negative, positive) if exclude_first else (positive, negative)
+    question = ", ".join(clauses)
+    requirements = tuple(Requirement(
+        key=p.source.row_key, kind="source", references=(p.source.reference,),
+        source_sets=((p.source.row_key,),), source_quote=question,
+    ) for p in members)
+    run.request = run.request.model_copy(update={
+        "question": question, "requirements": requirements, "excluded_rows": ("alpha",),
+    })
+    for fact in members:
+        await execute(run, parse("read_rows", selection_args(fact)))
+    claims = [dict(key=f.source.row_key, left=f"s{i}") for i, f in enumerate(members, 1)]
+    await execute(run, parse("plan_claims", {"claims": claims}))
+    report = run.check(tuple(Draft(**c, value=str(f.value), unit="EUR")
+                             for c, f in zip(claims, members, strict=True)))
+    reply = render(report, request=run.request)
+    assert not reply.gaps and "R12" not in reply.text
+    state = await after_edit(run, reply)
+    assert not state.display.comparisons
+    assert state.current.reuse(state.display.selection) == members
+    assert tuple(state.shown_point(i + 1) for i in range(len(members))) == members
+    with pytest.raises(ValueError, match="condition"):
+        state.current.reselect(state.display.selection)
+
+
+@pytest.mark.parametrize("text", [
+    "Which is higher, gamma or beta, without alpha?",
+    "Что выше, gamma или beta, без alpha?",
+    "Не выводи alpha, beta, gamma.",
+    "Do not quote alpha, beta, gamma.",
+])
+async def test_a_comma_cannot_turn_a_candidate_or_a_prohibition_into_a_request(text):
+    run = await searches()
+    assert not named_in_request(text, run.sources["s1"], quote="gamma", book=run.book)
+
+
+@pytest.mark.usefixtures("ranked_plan")
 @pytest.mark.parametrize("direct", [False, True])
 async def test_upgrade_requires_original_receipt_and_independent_support_for_a_direct_list(direct):
     run = await searches()

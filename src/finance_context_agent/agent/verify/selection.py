@@ -1,6 +1,7 @@
 """Distinguish a requested list from a fact obtained by ranking candidates."""
 
 import re
+from collections.abc import Iterator
 
 from finance_context_agent.agent.domain import Request, Requirement
 from finance_context_agent.agent.tools.book import Book
@@ -16,10 +17,31 @@ _COMPARE = re.compile(
 )
 _NEGATIVE = re.compile(r"\b(?:не|без|кроме|исключ\w*|not|no|except|without|exclud\w*)\b", re.I)
 _CLAUSES = re.compile(r"[^;.?\n]+")
+_ITEMS = re.compile(r"[^,]+")
 
 
 def _normal(text: str) -> str:
     return " ".join(text.casefold().replace("ё", "е").split())
+
+
+def _requests(question: str) -> Iterator[tuple[re.Match[str], bool, bool]]:
+    """A comparison governs its candidate list, an exclusion only its own clause."""
+    for sentence in _CLAUSES.finditer(question):
+        items = tuple(_ITEMS.finditer(question, *sentence.span()))
+        if any(not _NEGATIVE.search(item[0][:op.start()])
+               for item in items for op in _COMPARE.finditer(item[0])):
+            yield sentence, True, False
+            continue
+        if not _NEGATIVE.search(sentence[0]):
+            yield sentence, False, False
+            continue
+        after_negative = False
+        for item in items:
+            if _NEGATIVE.search(item[0]):
+                after_negative = True
+            else:
+                yield item, False, after_negative
+                after_negative = after_negative and len(item[0].split()) == 1
 
 
 def named_in_request(
@@ -43,8 +65,12 @@ def named_in_request(
             if row.row_key != point.row_key or row.sheet != point.sheet:
                 names.difference_update((_normal(row.label), _normal(row.row_key)))
                 names.difference_update(_normal(f.source.cell) for f in row.facts)
-    for clause in _CLAUSES.finditer(question):
-        if _COMPARE.search(clause[0]) or _NEGATIVE.search(clause[0]):
+    for clause, compared, after_negative in _requests(question):
+        if compared:
+            continue
+        # A bare name after a negative instruction can continue its list.
+        # The comma alone is not proof that the user requested it.
+        if after_negative and _normal(clause[0]) in names:
             continue
         text = _normal(question[max(start, clause.start()):min(end, clause.end())])
         if any(name and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text) for name in names):
@@ -62,7 +88,4 @@ def direct_request(
     # The caller can supply an exact list in a different language. A rank
     # question still needs its scope, including when the answer also quotes
     # the same point independently on another line.
-    return separately_ranked or not any(
-        not _NEGATIVE.search(part[:match.start()])
-        for part in re.split(r"[,;.?\n]", request.question) for match in _COMPARE.finditer(part)
-    )
+    return separately_ranked or not any(compared for _, compared, _ in _requests(request.question))
