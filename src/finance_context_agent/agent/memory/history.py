@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from pydantic import Field
 
+import finance_context_agent.agent.domain as domain
 import finance_context_agent.agent.verify.obligations as obligations
 from finance_context_agent.agent.domain import Amend, Fact, Open, Record, Reply, Request
 from finance_context_agent.agent.memory.scenario import Conflict, State
@@ -21,6 +22,8 @@ class Turn(Record):
     request: Request
     job_id: str | None
     request_id: str | None = None
+    # Only an explicit, non-switching navigation can present an earlier list again.
+    redisplay_of: str | None = Field(default=None, exclude_if=lambda key: key is None)
     question_check: Literal["current", "withdrawn", "checked_v2"] = "checked_v2"
     reply: Reply
     verification: Report | None = None
@@ -63,6 +66,13 @@ def _withdraw(turn: Turn) -> bool:
         except obligations.QuestionMismatch:
             return True
     return False
+
+
+def check_display(request: Request, report: Report, state: State, *, replay: bool = False) -> None:
+    # The new selection protocol is installed together with its plan schema.
+    # Older schemas reject its fields on parsing. A partial upgrade must fail closed.
+    if "selection_check" in type(report.plan).model_fields:
+        obligations.check_display(request, report.plan, state, replay=replay)
 
 
 class Pending(Record):
@@ -156,10 +166,33 @@ class Journal(Record):
                 return turn
         return None
 
-    def restore(self) -> State:
+    def check_previous(self, turn: Turn) -> None:
+        """Check a historical ordinal against the display as it was before that answer."""
+        if (turn.verification and turn.question_check != "withdrawn"
+                and "selection_check" in type(turn.verification.plan).model_fields):
+            before = Journal(turns=self.turns[:turn.request.expected_revision])
+            check_display(turn.request, turn.verification, before.restore(), replay=True)
+
+    def presentation(self, key: str, request: Request) -> Turn:
+        """Resolve a previously issued list, never a selection inferred from the current book."""
+        action = request.action
+        if not isinstance(action, domain.Navigate) or action.switch:
+            raise Conflict("expected a non-switching view")
+        source = next((t for t in self.turns if t.request.key == key), None)
+        if (
+            not source or not source.verification or source.question_check == "withdrawn"
+            or not source.reply.display or source.status != "committed"
+            or source.verification.plan.origin.version != action.target
+            or source.request.expected_revision >= request.expected_revision
+        ):
+            raise Conflict("no verified display in this version")
+        return source
+
+    def restore(self, *, disputed: set[str] | None = None) -> State:
         self._check_layout()
         state = State()
         keys = set()
+        rejected: set[str] = set()
         for turn in self.turns:
             request = turn.request
             if request.key in keys:
@@ -174,6 +207,15 @@ class Journal(Record):
                 raise ValueError("invalid withdrawn receipt")
             if report := turn.verification:
                 origin = report.plan.origin
+                if turn.question_check != "withdrawn":
+                    try:
+                        check_display(request, report, state, replay=True)
+                    except obligations.QuestionMismatch:
+                        # Keep the original receipt and continue to validate its
+                        # provenance and text. Never make it the current display.
+                        if report.plan.selection_check is not None:
+                            raise
+                        rejected.add(request.key)
                 if (action is not None or turn.status != "committed"
                         or origin.request_key != request.key
                         or origin.publication.job_id != turn.job_id):
@@ -182,14 +224,22 @@ class Journal(Record):
                 if (turn.question_check != "withdrawn"
                         and render(report, request=request) != turn.reply):
                     raise ValueError("verified reply changed")
-            if turn.status == "cancelled":
+            if turn.redisplay_of is not None:
+                source = self.presentation(turn.redisplay_of, request)
+                if (turn.status != "committed" or turn.job_id != source.job_id
+                        or turn.reply != Reply(text="") or turn.redisplay_of in rejected):
+                    raise Conflict("invalid redisplay receipt")
+                state.advance(request, Reply(text="", display=source.reply.display), turn.root)
+            elif turn.status == "cancelled":
                 state.check_parent(request)
                 state.revision += 1
             else:
                 state.advance(request, turn.reply, turn.root)
-                if turn.question_check == "withdrawn":
+                if turn.question_check == "withdrawn" or request.key in rejected:
                     # Neither the rejected selection nor an older display may be reused.
                     state.display = state.displayed_at = None
+        if disputed is not None:
+            disputed.update(rejected)
         if self.pending:
             if (
                 not isinstance(self.pending.request.action, Open)
@@ -205,7 +255,10 @@ class Journal(Record):
         if self.pending and self.pending.request != turn.request:
             raise Conflict("publication change pending")
         updated = Journal(turns=(*self.turns, turn))
-        state = updated.restore()
+        disputed: set[str] = set()
+        state = updated.restore(disputed=disputed)
+        if turn.request.key in disputed:
+            raise Conflict("cannot publish a disputed receipt")
         if isinstance(turn.request.action, Amend) and proposed != state.current.facts:
             raise ValueError("proposed snapshot differs from applying all changes")
         return updated

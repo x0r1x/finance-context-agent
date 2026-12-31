@@ -6,6 +6,7 @@ No HTTP field or model-generated text can mutate a scenario in this phase.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -30,6 +31,7 @@ from finance_context_agent.agent.memory.history import Journal, Pending, Turn
 from finance_context_agent.agent.memory.publication import JournalWrite
 from finance_context_agent.agent.memory.scenario import Conflict, State, Version
 from finance_context_agent.agent.tools.book import Book
+from finance_context_agent.agent.verify import obligations
 from finance_context_agent.agent.verify.claims import (
     Draft,
     Execution,
@@ -69,6 +71,14 @@ class Reader(Protocol):
     async def read(
         self, scope: Scope, ref: Publication,
     ) -> tuple[Publication, tuple[Fact, ...]]: ...
+
+
+class HistorySeal(Record):
+    """Trusted cutover pointer, kept separately from the immutable checkpoint copy."""
+
+    scope: Scope
+    checkpoint_id: Name
+    sha256: Name
 
 
 class ScenarioMemory:
@@ -120,6 +130,22 @@ class ScenarioMemory:
         previous = state.version(parent).publication if parent is not None else None
         return positions.opening(action.publication, action.branch, previous)
 
+    def _valid_gap(self, reply: Reply, request: Request, journal: Journal, *,
+                   book: Book | None = None) -> bool:
+        if _is_fallback(reply):
+            return True
+        if "selection_check" not in Plan.model_fields or reply != obligations.slice_gap(request):
+            return False
+        # The address might now be present. Check the original scenario, not
+        # whichever scenario happens to be active when the answer is repeated.
+        state = Journal(turns=journal.turns[:request.expected_revision]).restore()
+        ref = state.version(state.viewed).publication
+        if positions := self._positions(ref):
+            book = positions.require(ref, book=book).book
+        if book is None or book.publication != ref:
+            return False
+        return reply == obligations.slice_gap(request, book=book, state=state)
+
     def _check_dialog(self, journal: Journal) -> None:
         pinned = False
         state = journal.restore()
@@ -139,7 +165,9 @@ class ScenarioMemory:
             if pinned and turn.status == "committed" and not turn.verification:
                 # A pre-open intake message is allowed. Once a positional book is
                 # active, restoring arbitrary text would bypass the write guard.
-                safe = turn.reply == Reply(text="") if action else _is_fallback(turn.reply)
+                safe = turn.reply == Reply(text="") if action else self._valid_gap(
+                    turn.reply, turn.request, journal,
+                )
                 if not safe:
                     raise Conflict("unverified position history")
             if turn.verification and turn.verification.plan.origin.dialog_id != self._key:
@@ -264,6 +292,57 @@ class ScenarioMemory:
                 await self._authorize(action.publication)
             return journal
 
+    async def freeze(self) -> tuple[HistorySeal, str]:
+        """After draining writers, pin the exact final bytes under the dialogue lease.
+
+        Persist the seal in the routing store and the copy in isolated storage.
+        Do not route this dialogue to a legacy writer, even if the copy is lost.
+        """
+        async with self.analysis_turn() as turn:
+            snapshot = await self._graph.aget_state(self._config)
+            raw = snapshot.values.get("journal")
+            if (get_checkpoint_id(snapshot.config) != turn._checkpoint_id
+                    or not isinstance(raw, str) or Journal.read(raw) != turn._journal):
+                raise Conflict("missing or changed journal at cutover")
+            seal = HistorySeal(
+                scope=self.scope, checkpoint_id=turn._checkpoint_id,
+                sha256=hashlib.sha256(raw.encode()).hexdigest(),
+            )
+            return seal, raw
+
+    async def _verify_replay(self, journal: Journal, previous: Turn, book: Book) -> None:
+        report = previous.verification
+        if not report:
+            if not self._valid_gap(previous.reply, previous.request, journal, book=book):
+                raise Conflict("unsupported replay without verification")
+            return
+        ref = report.plan.origin.publication
+        if book.publication != ref:
+            raise Conflict("wrong publication for replay")
+        journal.check_previous(previous)
+        if positions := self._positions(ref):
+            positions.require(ref, book=book)
+            await positions.verify(report, journal, replay=True)
+
+    async def redisplay(self, request: Request, *, source_key: str, book: Book) -> Turn:
+        """Re-present a checked list by explicit intent. A retry never moves the cursor."""
+        async with self.analysis_turn() as turn:
+            journal = await turn.history()
+            existing = journal.find(request)
+            if existing and existing.redisplay_of != source_key:
+                raise Conflict("different display for the same intent")
+            if not existing:
+                journal.restore().check_parent(request)
+            source = journal.presentation(source_key, request)
+            await turn.check_replay(source, book)
+            if not existing:
+                receipt = Turn(
+                    request=request, redisplay_of=source_key, job_id=self.scope.job_id,
+                    reply=Reply(text=""),
+                )
+                await self._save(journal.append(receipt))
+            return source.for_replay()
+
     async def preview(self, request: Request) -> tuple[Fact, ...]:
         """Persist a pin first. If retrieval fails, only that pin can be resumed."""
         action = request.action
@@ -329,11 +408,14 @@ class ScenarioMemory:
             if previous := journal.find(request):
                 if previous.status == "cancelled":
                     raise Conflict("cancelled intent")
+                if previous.redisplay_of is not None:
+                    raise Conflict("replay through redisplay")
                 if previous.verification and self._positions(
                     previous.verification.plan.origin.publication,
                 ):
                     raise Conflict("replay through analytical verification")
-                return previous
+                journal.check_previous(previous)
+                return previous.for_replay()
             if isinstance(self._reader, PositionBooks) and (
                 request.action is None or reply != Reply(text="")
             ):
@@ -469,12 +551,8 @@ class AnalysisTurn:
 
     async def check_replay(self, previous: Turn, book: Book) -> None:
         self._check()
-        if previous.verification:
-            ref = previous.verification.plan.origin.publication
-            if positions := self._memory._positions(ref):
-                positions.require(ref, book=book)
-                await positions.verify(previous.verification, self._journal, replay=True)
-                await self._recheck()
+        await self._memory._verify_replay(self._journal, previous, book)
+        await self._recheck()
 
     async def _finish(self, turn: Turn) -> Turn:
         previous = self._journal.find(turn.request)
@@ -496,16 +574,20 @@ class AnalysisTurn:
         self._check_request(request)
         if reply != Reply(text=reply.text, gaps=reply.gaps):
             raise ValueError("financial reply requires verification")
-        if isinstance(self._memory._reader, PositionBooks) and not _is_fallback(reply):
+        if isinstance(self._memory._reader, PositionBooks) and not self._memory._valid_gap(
+            reply, request, self._journal,
+        ):
             raise ValueError("only server fallback allowed without position proof")
         if previous := self._journal.find(request):
             if previous.verification and self._memory._positions(
                 previous.verification.plan.origin.publication,
             ):
                 raise Conflict("replay through analytical verification")
-        return await self._finish(Turn(
+            self._journal.check_previous(previous)
+        saved = await self._finish(Turn(
             request=request, job_id=self._memory.scope.job_id, reply=reply,
         ))
+        return saved.for_replay()
 
     async def commit_verified(
         self, request: Request, *, plan: Plan, book: Book, citations: Mapping[str, Citation],
@@ -513,7 +595,11 @@ class AnalysisTurn:
     ) -> Turn:
         self._check_request(request)
         if previous := self._journal.find(request):
-            if not previous.verification or previous.verification.plan != plan:
+            saved = previous.verification.plan if previous.verification else None
+            if (saved and "selection_check" in Plan.model_fields
+                    and plan.selection_check is None):
+                saved = saved.model_copy(update={"selection_check": None})
+            if saved is None or saved != plan:
                 raise Conflict("verification plan changed")
             await self.check_replay(previous, book)
             return (await self._finish(previous)).for_replay()
@@ -525,6 +611,8 @@ class AnalysisTurn:
         if self._memory.origin(request, selected) != plan.origin:
             raise Conflict("wrong verification origin")
         self.check_catalogue(book)
+        if "selection_check" in Plan.model_fields:
+            plan = obligations.prepare_selection(request, plan, state, book)
         report = verify_claims(
             plan, book=book, version=selected, citations=citations,
             calculations=calculations, drafts=drafts,
@@ -536,3 +624,63 @@ class AnalysisTurn:
             request=request, job_id=self._memory.scope.job_id,
             verification=report, reply=render(report, request=request),
         ))
+
+
+class FrozenHistory:
+    """Read-only rollback route. No graph reads, TTL refresh, reconciliation or writes.
+
+    The router supplies the final trusted seal, not a seal chosen by a caller or
+    recovered from the copy itself. Never fall back to a live or legacy thread.
+    """
+
+    def __init__(
+        self, memory: ScenarioMemory, seal: HistorySeal, *, checkpoint_id: str, raw: str,
+    ) -> None:
+        if memory.scope != seal.scope:
+            raise PermissionError("wrong history owner")
+        if (checkpoint_id != seal.checkpoint_id or not isinstance(raw, str)
+                or hashlib.sha256(raw.encode()).hexdigest() != seal.sha256):
+            raise Conflict("missing or changed history copy")
+        journal = Journal.read(raw)
+        if journal.pending:
+            raise Conflict("publication change pending")
+        self._memory = memory
+        self._journal = journal
+
+    async def history(self) -> Journal:
+        self._memory._check_dialog(self._journal)
+        publications = {v.publication for v in self._journal.restore().versions.values()}
+        for ref in publications:
+            await self._memory._check_access(ref)
+        if any(ref.expires_at is not None and self._memory._clock() >= ref.expires_at
+               for ref in publications):
+            raise PermissionError("publication unavailable")
+        return self._journal
+
+    async def replay_question(self, request: Request, book: Book) -> Turn:
+        """Match a raw question to its recorded binding without running an interpreter."""
+        if request.requirements or request.excluded_rows or request.unresolved_conditions:
+            raise Conflict("expected the original unbound question")
+        journal = await self.history()
+        previous = next((t for t in journal.turns if t.request.key == request.key), None)
+        if not previous or (previous.verification and not previous.request.requirements):
+            raise Conflict("no recorded question contract")
+        bound = previous.request
+        return await self.replay(request.model_copy(update={
+            "requirements": bound.requirements, "excluded_rows": bound.excluded_rows,
+            "unresolved_conditions": bound.unresolved_conditions,
+        }), book)
+
+    async def replay(self, request: Request, book: Book) -> Turn:
+        """Only an exact, committed analytical receipt can be served."""
+        journal = await self.history()
+        previous = journal.find(request)
+        if not previous or previous.status != "committed" or request.action is not None:
+            raise Conflict("no matching analytical receipt")
+        if not previous.verification:
+            state = Journal(turns=journal.turns[:request.expected_revision]).restore()
+            if state.version(state.viewed).publication != book.publication:
+                raise Conflict("wrong publication for replay")
+        await self._memory._verify_replay(journal, previous, book)
+        await self.history()
+        return previous.for_replay()
