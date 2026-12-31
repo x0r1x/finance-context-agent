@@ -65,7 +65,9 @@ class Investigation:
                 self._partial = self.request, self.plan, {d.key: d.key for d in self.accepted}
         # Ordinals can move when an omitted result is inserted. Match by
         # obligation (including exact references, role and periods) instead.
-        moved = question.retained_keys(self.request, request)
+        moved = question.retained_keys(
+            self.request, request, tuple(self.sources.values()), self.book,
+        )
         self._scope = {moved.get(k, k): scope for k, scope in self._scope.items()}
         if self._partial:
             previous, plan, keys = self._partial

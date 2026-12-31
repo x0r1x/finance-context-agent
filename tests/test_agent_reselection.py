@@ -331,6 +331,110 @@ async def test_extension_cannot_report_unrequested_rows_or_hide_the_original(cas
     assert await run_question(restart(saver, reader), req, book, script()) == answer
 
 
+@pytest.mark.parametrize("text", [
+    "Только скидки за 2043 год. Это 11 миллионов?",
+    "Show only rebates in 2043. Is that 11 million?",
+])
+@pytest.mark.parametrize("first", [True, False])
+async def test_detached_guess_is_not_evidence_for_more_rows(case, text, first):
+    memory, book, req, saver, reader = case
+    req = req.model_copy(update={"question": text})
+    extra = pair(req, 1, 2)
+    steps = [extra, READ, bind(req, 2)] if first else [
+        bind(req, 2), READ, extra, ("read_rows", {"row_keys": ["s"]}), pair(req, 1, 3),
+    ]
+    agent = script(*steps, plan("s2"), finish("s2", 11), STOP)
+    saved = await run_question(memory, req, book, agent)
+    assert "unexpected source" in agent.seen[1 if first else 3]["messages"][-1]["content"]
+    assert [e.fact.source.row_key for e in saved.reply.evidence] == ["rebates"]
+    assert saved.request_coverage == "contract_met"
+    assert await run_question(restart(saver, reader), req, book, script()) == saved
+
+
+async def test_literal_metric_name_is_not_a_request_to_multiply(case):
+    memory, book, req, saver, reader = case
+    first, second, last = book.rows
+    second = second.model_copy(update={"label": "Double occupancy"})
+    book = book.model_copy(update={"rows": (first, second, last)})
+    text = "Show only Double occupancy in 2043."
+    req = req.model_copy(update={"question": text})
+    agent = script(
+        bind(req, 2), READ,
+        bind(req, 2, targets=[dict(quote=text, kind="calculation", inputs=[2])]),
+        plan("s2"), finish("s2", 11), STOP,
+    )
+    saved = await run_question(memory, req, book, agent)
+    assert saved.request_coverage == "contract_met"
+    assert "Double occupancy" in saved.reply.text and not saved.reply.calculations
+    assert await run_question(restart(saver, reader), req, book, script()) == saved
+
+
+@pytest.mark.parametrize("text, factor", [
+    ("Удвой значение B33.", 2), ("Double B33.", 2),
+    ("Утрой скидки из B33.", 3), ("Triple rebates in B33.", 3),
+])
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("formula, amount", [
+    ("2*x", 22), ("x*2", 22), ("x+x", 22),
+    ("3*x", 33), ("x*3", 33), ("x-x", 0),
+    ("x*3-x", 22),
+])
+async def test_multiple_checks_operation_as_well_as_amount(case, text, factor, first, formula,
+                                                          amount):
+    memory, book, req, saver, reader = case
+    req = req.model_copy(update={"question": text})
+    calc = bind(req, 1, targets=[dict(quote=text, kind="calculation", inputs=[2])])
+    steps = [calc, READ] if first else [bind(req, 2), READ, calc]
+    saved = await run_question(memory, req, book, script(
+        *steps, ("calculate", dict(expression=formula, bindings={"x": "s2"})),
+        plan("c1"), finish("c1", amount), STOP,
+    ))
+    allowed = amount == 11 * factor and formula != "x*3-x"
+    assert (saved.request_coverage == "contract_met") == allowed
+    assert bool(saved.reply.calculations) == bool(saved.reply.evidence) == allowed
+    assert (f"{factor * 11}000000 RUB" in saved.reply.text) == allowed
+    assert await run_question(restart(saver, reader), req, book, script()) == saved
+
+
+@pytest.mark.parametrize("text", [
+    "Нужно сложить продажи до скидок и скидки.", "Could you add sales and rebates?",
+])
+@pytest.mark.parametrize("first", [True, False])
+async def test_named_sum_has_the_same_operands_after_a_preamble(case, text, first):
+    memory, book, req, saver, reader = case
+    req = req.model_copy(update={"question": text})
+    target = dict(quote=text, kind="calculation", inputs=[1, 2])
+    right = bind(req, 1, targets=[target])
+    extra = bind(req, 1, targets=[dict(target, inputs=[1, 2, 3])])
+    steps = [extra, READ] if first else [right, READ, extra]
+    agent = script(
+        *steps, right, ("calculate", dict(expression="x+y", bindings={"x": "s1", "y": "s2"})),
+        plan("c1"), finish("c1", 94), STOP,
+    )
+    saved = await run_question(memory, req, book, agent)
+    feedback = agent.seen[1 if first else 3]["messages"][-1]["content"]
+    assert "wrong number of named addends" in feedback
+    assert saved.request_coverage == "contract_met" and "94000000 RUB" in saved.reply.text
+    assert await run_question(restart(saver, reader), req, book, script()) == saved
+
+
+@pytest.mark.parametrize("text, symbol, amount", [
+    ("Sales + rebates", "+", 94), ("Продажи до скидок − скидки", "-", 72),
+])
+async def test_binary_operator_remains_bound_to_both_operands(case, text, symbol, amount):
+    memory, book, req, saver, reader = case
+    req = req.model_copy(update={"question": text})
+    calc = bind(req, 1, targets=[dict(quote=text, kind="calculation", inputs=[1, 2])])
+    agent = script(
+        bind(req, 1), READ, calc,
+        ("calculate", dict(expression=f"x{symbol}y", bindings={"x": "s1", "y": "s2"})),
+        plan("c1"), finish("c1", amount), STOP,
+    )
+    saved = await run_question(memory, req, book, agent)
+    assert saved.request_coverage == "contract_met" and f"{amount}000000 RUB" in saved.reply.text
+    assert await run_question(restart(saver, reader), req, book, script()) == saved
+
+
 @pytest.mark.parametrize("text", ["Сложи продажи до скидок и скидки", "Add sales and rebates"])
 async def test_extra_operand_is_not_a_partial_sum(case, text):
     memory, book, req, saver, reader = case

@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from finance_context_agent.agent.domain import Position, Request, Requirement
 from finance_context_agent.agent.memory.scenario import State
+from finance_context_agent.agent.tools.book import Book
 from finance_context_agent.agent.verify.arithmetic import _parse
 from finance_context_agent.agent.verify.claims import Execution, Plan, Source
 from finance_context_agent.agent.verify.locators import Locators, ordinal
@@ -14,7 +15,9 @@ _SYMBOL = re.compile(r"<=|>=|[+−<>=≤≥-]|\b(?:минус|плюс|minus|plu
 _HYPHENATED = re.compile(r"\w+(?:-\w+)+")
 _DATE = re.compile(r"(?:\d{4}-\d{2}(?:-\d{2})?|\d{2}-\d{2}-\d{4})")
 _VARIANCE = re.compile(r"\b(?:отклонени[ея]|variance)\b", re.I)
-_DOUBLE = re.compile(r"^(?:удвой(?:те)?|double)\b", re.I)
+_MULTIPLY = re.compile(
+    r"\b(?:(?P<twice>удво(?:й(?:те)?|ить)|double)|утро(?:й(?:те)?|ить)|triple)\b", re.I,
+)
 _ADD = re.compile(r"\b(?:сложи(?:те|ть)?|суммиру\w*|add|sum|total\s+of)\b", re.I)
 _SUM_NOUN = re.compile(r"\b(?:сумм[ау]|total)\b", re.I)
 _SHARED = re.compile(
@@ -144,6 +147,16 @@ def named_row(question: str, catalogue: tuple[Source, ...]) -> tuple[str, str] |
     return next(iter(rows)) if len(rows) == 1 else None
 
 
+def _caption_matches(part: str, sources: tuple[Source, ...] | list[Source]) -> list[Source]:
+    """Use the same evidence for a list item on selection and on coverage."""
+    matches = [s for s in sources if _mentions(part, s)]
+    if matches:
+        return matches
+    # A short caption is allowed only with every modifier in the same label.
+    words = _words(part)
+    return [s for s in sources if words and words <= _words(s.label)]
+
+
 def check_named_list(
     question: str, catalogue: tuple[Source, ...], selected: tuple[Source, ...],
 ) -> None:
@@ -153,8 +166,11 @@ def check_named_list(
     parts = [p for p in _parts(question) if not _NEGATION.search(p)]
     if not parts:
         return
-    rows = [named_row(part, catalogue) for part in parts]
-    if None in rows:
+    # A detached qualification or guess does not authorize an extra row.
+    # Preserve all independently grounded members, including short captions.
+    rows = {(s.position.sheet, s.position.row_key)
+            for part in parts for s in _caption_matches(part, catalogue)}
+    if not rows:
         return
     if any((s.position.sheet, s.position.row_key) not in rows for s in selected):
         raise ValueError("unexpected source outside requested list")
@@ -293,7 +309,7 @@ def _addressed_sum(terms: list[str]) -> bool:
 def _sum_terms(question: str) -> tuple[str, ...]:
     """Only the arguments of a single additive instruction, with no trailing request."""
     clauses = [s.strip() for s in _SENTENCE.split(question) if _words(s)]
-    if len(clauses) != 1 or not (verb := _ADD.match(clauses[0])):
+    if len(clauses) != 1 or not (verb := _ADD.search(clauses[0])):
         return ()
     terms = _LIST.split(clauses[0][verb.end():].strip())
     if len(terms) < 2:
@@ -327,21 +343,75 @@ def separate_scopes(question: str, kinds: tuple[str, ...]) -> tuple[Locators, ..
     return scopes
 
 
-def retained_keys(before: Request, after: Request) -> dict[str, str]:
+def _same_target(
+    old: Requirement, item: Requirement, text: str, catalogue: tuple[Source, ...], book: Book,
+) -> bool:
+    if item.model_copy(update={"key": old.key}) == old:
+        return True
+    # positions-1 may tighten a whole-question quote to the single clause
+    # for this point. Preserve all other fields, especially the exact ref.
+    previous, current = getattr(old, "source_quote", None), getattr(item, "source_quote", None)
+    if (old.kind != "source" or not previous or not current or len(old.references) != 1
+            or item.model_copy(update={"key": old.key, "source_quote": previous}) != old):
+        return False
+    from finance_context_agent.agent.verify.selection import named_in_request
+
+    source = next((s for s in catalogue if s.position.reference == old.references[0]), None)
+    return source is not None and all(
+        named_in_request(text, source, quote=q, book=book) for q in (previous, current)
+    )
+
+
+def retained_keys(
+    before: Request, after: Request, catalogue: tuple[Source, ...], book: Book,
+) -> dict[str, str]:
     """Match each old obligation at most once, independently of its display ordinal."""
     moved = {}
     remaining = list(after.requirements)
     for old in before.requirements:
         for item in remaining:
-            if item.model_copy(update={"key": old.key}) == old:
+            if _same_target(old, item, before.question, catalogue, book):
                 moved[old.key] = item.key
                 remaining.remove(item)
                 break
     return moved
 
 
+def _factor(task: str, inputs: tuple[Source, ...] = ()) -> int | None:
+    if not _MULTIPLY.search(task):
+        return None
+    # An operation word inside a literal caption can name the requested
+    # metric. A separate command outside the caption must still be checked.
+    for source in inputs:
+        label = source.label.strip()
+        if _MULTIPLY.search(label):
+            task = re.sub(rf"(?<!\w){re.escape(label)}(?!\w)", "_", task, flags=re.I)
+    matches = [m for clause in _CLAUSE.split(task) if not _NEGATION.search(clause)
+               for m in _MULTIPLY.finditer(clause)]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError("ambiguous multiplication")
+    return 2 if matches[0]["twice"] else 3
+
+
+def _check_product(factor: int, run: Execution) -> None:
+    """Require the requested operation, independently of the numerical result."""
+    names, program = _parse(run.expression)
+    if len(names) == 1:
+        name, = names
+        if (len(program) == 3 and isinstance(program[-1], ast.Mult)
+                and program[:2] in ([factor, name], [name, factor])):
+            return
+        if (program.count(name) == factor and len(program) == 2 * factor - 1
+                and all(t == name or isinstance(t, ast.Add) for t in program)):
+            return
+    raise ValueError("wrong multiplier for question")
+
+
 def check_result_kinds(
-    question: str, kinds: tuple[str, ...], *, previous: tuple[str, ...] = (), named: bool = False,
+    question: str, kinds: tuple[str, ...], inputs: tuple[tuple[Source, ...], ...],
+    *, previous: tuple[str, ...] = (), named: bool = False,
 ) -> None:
     """A source inside a calculation does not answer a request for that source.
 
@@ -352,14 +422,11 @@ def check_result_kinds(
     clauses = [s.strip() for s in _SENTENCE.split(question) if _words(s)]
     for index, kind in enumerate(kinds):
         task = clauses[index] if scopes else question.strip()
-        if _DOUBLE.match(task):
-            if kind != "calculation":
-                raise ValueError("requested operation requires a calculation")
-            continue
         if kind == "source":
             continue
         positive = [p for p in _CLAUSE.split(task) if not _NEGATION.search(p)]
-        if (any(_SYMBOL.search(p) or _ADD.search(p) for p in positive)
+        if (_factor(task, inputs[index])
+                or any(_SYMBOL.search(p) or _ADD.search(p) for p in positive)
                 or _addressed_sum(_LIST.split(task.rstrip(".!?")))
                 or _roles(task)[0] == ("actual", "plan") and _VARIANCE.search(task)):
             continue
@@ -505,11 +572,8 @@ def missing_quotes(question: str, plan: Plan) -> bool:
     if fixed and len(remaining) != len(requests):
         return True
     for part in requests:
-        matches = [s for s in remaining if _mentions(part, s)]
-        if not matches and not operation:
-            # A short caption in a list may be part of a longer row label.
-            # Require every word, including modifiers, in the same source.
-            matches = [s for s in remaining if _words(part) <= _words(s.label)]
+        matches = ([s for s in remaining if _mentions(part, s)]
+                   if operation else _caption_matches(part, remaining))
         if not matches or (fixed and remaining[0] not in matches):
             return True
         remaining.remove(matches[0])
@@ -576,6 +640,11 @@ def check_selection(
             task = question
             if scopes:
                 task = [s for s in _SENTENCE.split(question) if _words(s)][index]
+            if factor := _factor(task, inputs):
+                if item.kind != "calculation" or len(inputs) != 1:
+                    raise ValueError("the requested multiple needs a single operand")
+                if execution is not None:
+                    _check_product(factor, execution)
             if not signs and (_ADD.search(task) or _addressed_sum(_LIST.split(task.rstrip(".!?")))):
                 if item.kind != "calculation":
                     raise ValueError("the requested sum needs a calculation")
@@ -584,9 +653,13 @@ def check_selection(
                 if distinct < 2 or distinct != len(inputs) or (scope.count == 2 and distinct != 2):
                     raise LocatorMismatch("wrong number of addends")
                 parts = [p for p in _LIST.split(task) if not _NEGATION.search(p)]
-                if not bound and (names := _sum_terms(task)):
-                    if len(names) != len(inputs):
-                        raise LocatorMismatch("wrong number of named addends")
+                # A second sentence cannot add a hidden operand. Coverage
+                # separately checks whether it needs a result of its own.
+                additions = [s for s in _SENTENCE.split(task) if _ADD.search(s)]
+                names = _sum_terms(additions[0]) if len(additions) == 1 else ()
+                if names and len(names) != len(inputs):
+                    raise LocatorMismatch("wrong number of named addends")
+                if names and not bound:
                     for term, source in zip(names, inputs, strict=True):
                         if (not _names_addend(term, source)
                                 and any(_names_addend(term, other) for other in catalogue)):

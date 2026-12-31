@@ -151,6 +151,7 @@ class Selection:
 
     def __init__(self, journal: Journal, version: Version, book: Book, request: Request):
         self.original = request
+        self.book = book
         self.state, _ = selection_context(journal)
         self.points: list[Source] = []
         candidates = []
@@ -189,22 +190,25 @@ class Selection:
             raise ValueError("cannot drop an existing target")
         current = tuple(r.kind for r in self.request.requirements)
         proposed = tuple(r.kind for r in candidate.requirements)
+        inputs = tuple(tuple(self.points[i - 1] for i in t.inputs) for t in data.targets)
         check_result_kinds(
-            self.original.question, proposed, previous=current, named=bool(self.named),
+            self.original.question, proposed, inputs, previous=current, named=bool(self.named),
         )
         if set(proposed) == {"source"}:
             check_named_list(
                 self.original.question, tuple(self.points),
-                tuple(self.points[t.inputs[0] - 1] for t in data.targets),
+                tuple(group[0] for group in inputs),
             )
         if self.named and ("source",) in (current, proposed):
-            positions = [self.points[i - 1].position for t in data.targets for i in t.inputs]
+            positions = [source.position for group in inputs for source in group]
             if not any((p.sheet, p.row_key) == self.named for p in positions):
                 raise ValueError("selection omits the named source")
         # A new proposal may expand a partial answer but may not repurpose
         # a checked target. Compare obligations, not their ordinal keys.
-        if accepted and {d.key for d in accepted} - retained_keys(self.request, candidate).keys():
-            raise ValueError("cannot replace a checked target")
+        if accepted:
+            kept = retained_keys(self.request, candidate, tuple(self.points), self.book)
+            if {d.key for d in accepted} - kept.keys():
+                raise ValueError("cannot replace a checked target")
         self.seen[identity] = observations
         self.request = candidate
         return candidate
