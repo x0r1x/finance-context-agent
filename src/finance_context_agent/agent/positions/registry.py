@@ -42,15 +42,38 @@ class Grant(Record):
 type Source = Callable[[Route, Assignment | None], Awaitable[Grant | None]]
 
 
+class _Confirmation(Record):
+    """The exact predecessor supplied to refresh, before any GET of the new edition."""
+
+    request: Digest
+    link: Digest
+
+    @classmethod
+    def create(cls, parent: Assignment, publication_id: str, request: str) -> _Confirmation:
+        data = json.dumps((parent.model_dump_json(), publication_id, request)).encode()
+        return cls(request=request, link=hashlib.sha256(data).hexdigest())
+
+
 class _Stored(Record):
     pin: Assignment
     expires_at: Index
     # The HEAD contract does not itself identify a producer. Keep the trusted constraint
     # even when a later grant does not repeat it, until a valid traversal fills the pin.
     expected_producer: Name | None
+    confirmation: _Confirmation | None = None
+
+    def encoded(self) -> str:
+        # Preserve the exact CAS bytes of records written before confirmations existed.
+        return self.model_dump_json(exclude={"confirmation"} if self.confirmation is None else None)
 
     def deadline(self, grant: Grant) -> int:
         return min(self.expires_at, self.pin.route.expires_at, grant.expires_at)
+
+    def accepts(self, grant: Grant, bind: Assignment | None = None) -> bool:
+        return self.expected_producer is None or (
+            grant.producer_version in (None, self.expected_producer)
+            and (bind or self.pin).producer_version in (None, self.expected_producer)
+        )
 
 
 @dataclass(frozen=True)
@@ -182,17 +205,14 @@ class RedisRegistry:
         if self._archive is not None and self._archive != pin:
             return False
         prefix = _prefix(pin.route)
-        if stored.expected_producer is not None and (
-            grant.producer_version not in (None, stored.expected_producer)
-            or (bind is not None and bind.producer_version != stored.expected_producer)
-        ):
+        if not stored.accepts(grant, bind):
             return False
         update = stored.model_copy(update={"pin": bind}) if bind is not None else None
         deadline = stored.deadline(grant)
         matched = await self._redis.eval(
             _MATCH, 2, prefix + "head", prefix + str(pin.revision),
-            pin.revision, deadline, stored.model_dump_json(),
-            update.model_dump_json() if update else "", "archive" if self.historical else "active",
+            pin.revision, deadline, stored.encoded(),
+            update.encoded() if update else "", "archive" if self.historical else "active",
         )
         # Redis evaluated the request before the reply crossed the network.
         return bool(matched) and time.time() < deadline
@@ -278,7 +298,7 @@ class RedisRegistry:
             previous_grant = await self._grant(route, prior.pin)
             if previous_grant is None:
                 return False
-            previous = prior.model_dump_json()
+            previous = prior.encoded()
             previous_deadline = min(previous_grant.expires_at, prior.expires_at)
         grant = await self._grant(route, assignment)
         if grant is None or (not change and not grant.can_initialize):
@@ -286,12 +306,15 @@ class RedisRegistry:
         stored = _Stored(
             pin=assignment, expected_producer=grant.producer_version,
             expires_at=min(grant.expires_at, route.expires_at),
+            confirmation=_Confirmation.create(
+                change.parent, change.publication_id, change.receipt,
+            ) if change else None,
         )
         prefix = _prefix(route)
         return bool(await self._redis.eval(
             _PUBLISH, 4, prefix + "head", prefix + "lease", prefix + str(assignment.revision),
             prefix + str(parent), lease.token, parent, assignment.revision,
-            stored.expires_at, stored.model_dump_json(), previous,
+            stored.expires_at, stored.encoded(), previous,
             change.receipt if change else "", previous_deadline,
         ))
 
@@ -326,6 +349,60 @@ class RedisRegistry:
         await reader.authorize()
         return reader
 
+    async def superseded(
+        self, parent: Assignment, current: Assignment,
+    ) -> tuple[tuple[Assignment, str], ...]:
+        """Prove each intermediate pin was explicitly replaced, without opening any of them.
+
+        Each confirmed refresh contains its exact parent, including the actual producer
+        binding (possibly absent). The journal still owns the decision on a pending preview.
+        """
+        if (self.historical or current.route != parent.route
+                or current.revision <= parent.revision + 1):
+            raise PublicationUnavailable("invalid recovery range")
+        route = parent.route
+        prefix = _prefix(route)
+        records = {}
+        receipts = {}
+        declined = []
+        deadline = route.expires_at
+        cursor = parent
+        for revision in range(parent.revision, current.revision + 1):
+            stored = await self._read(route, revision)
+            pin = stored.pin
+            if (pin.endpoint_sha256 != parent.endpoint_sha256
+                    or revision == parent.revision and pin != parent
+                    or revision == current.revision and pin != current):
+                raise PublicationUnavailable("recovery assignment mismatch")
+            grant = await self._grant(route, pin)
+            if grant is None or not stored.accepts(grant):
+                raise PermissionError("recovery unavailable")
+            deadline = min(deadline, stored.deadline(grant))
+            records[prefix + str(revision)] = stored.encoded()
+            if revision == parent.revision:
+                continue
+            proof = stored.confirmation
+            if (not proof or proof.request in receipts
+                    or pin.publication_id == cursor.publication_id
+                    or proof != _Confirmation.create(cursor, pin.publication_id, proof.request)):
+                raise PublicationUnavailable("missing or conflicting refresh confirmation")
+            receipts[proof.request] = str(revision)
+            if cursor != parent:
+                declined.append((cursor, proof.link))
+            cursor = pin
+
+        # A concurrent refresh, expiry or missing receipt invalidates the whole chain.
+        async with self._redis.pipeline(transaction=True) as pipe:
+            pipe.mget(list(records))
+            pipe.hmget(prefix + "head", "revision", *receipts)
+            pipe.time()
+            raw, markers, now = await pipe.execute()
+        if (list(map(_text, raw)) != list(records.values())
+                or list(map(_text, markers)) != [str(current.revision), *receipts.values()]
+                or max(now[0], time.time()) >= deadline):
+            raise PublicationUnavailable("stale or incomplete refresh chain")
+        return tuple(declined)
+
     async def refresh(
         self, http: httpx.AsyncClient, parent: Assignment, *, publication_id: str, request_id: str,
     ) -> PinnedPositions:
@@ -351,7 +428,12 @@ class RedisRegistry:
         if replay is not None:
             if _text(replay) != str(parent.revision + 1):
                 raise PublicationUnavailable("conflicting request")
-            child = (await self._read(route, parent.revision + 1)).pin
+            record = await self._read(route, parent.revision + 1)
+            child = record.pin
+            if record.confirmation and record.confirmation != _Confirmation.create(
+                parent, publication_id, receipt,
+            ):
+                raise PublicationUnavailable("conflicting request")
             scope = self if replay == head else self._for_history(child)
             reader = PinnedPositions(http, scope, child)
             await reader.authorize()

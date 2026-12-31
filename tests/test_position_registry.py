@@ -442,6 +442,71 @@ async def test_confirmed_change_before_first_good_traversal(redis_url):
         assert await registry.load(source.route, revision=2) == child.assignment
 
 
+@pytest.mark.parametrize("traversed", [False, True])
+async def test_superseded_requires_each_exact_refresh_even_before_first_get(redis_url, traversed):
+    source, publisher = Authority(branch="Долг"), Publisher()
+    async with worker(redis_url, publisher, source) as (http, registry, _):
+        parent = (await (await initial(http, registry, source)).read(QUERY)).assignment
+        chain = [parent]
+        for edition in ("second", "third", "fourth"):
+            publisher.current = edition
+            reader = await registry.refresh(
+                http, chain[-1], publication_id=edition, request_id=f"choose-{edition}",
+            )
+            if traversed or edition == "fourth":
+                await reader.read(QUERY)
+            chain.append(reader.assignment)
+    _, second, third, current = chain
+    calls = len(publisher.calls)
+    async with worker(redis_url, publisher, source, decode=False) as (http, registry, db):
+        assert await registry.load(source.route, revision=4) == current
+        recovered = await registry.superseded(parent, current)
+        assert [pin for pin, _ in recovered] == [second, third]
+        assert len({key for _, key in recovered}) == 2
+        assert await registry.superseded(parent, current) == recovered
+        assert await registry.superseded(second, current) == recovered[1:]
+        assert len(publisher.calls) == calls
+        for pin in chain:
+            source.denied = {pin.publication_id}
+            with pytest.raises(PermissionError):
+                await registry.superseded(parent, current)
+        source.denied.clear()
+        for bad in (
+            parent.model_copy(update={"publication_id": "other"}),
+            parent.model_copy(update={"route": parent.route.model_copy(update={"user_id": "u2"})}),
+            parent.model_copy(update={"producer_version": None}),
+        ):
+            with pytest.raises(PublicationUnavailable):
+                await registry.superseded(bad, current)
+        with pytest.raises(PublicationUnavailable):
+            await registry.superseded(parent, third)  # superseded target
+        archive = await registry.history(http, parent)
+        with pytest.raises(PublicationUnavailable):
+            await archive._registry.superseded(parent, current)
+
+        prefix = _prefix(source.route)
+        marker = hashlib.sha256(b"choose-third").hexdigest()
+        assert await db.hdel(prefix + "head", marker)
+        with pytest.raises(PublicationUnavailable, match="incomplete"):
+            await registry.superseded(parent, current)
+        await db.hset(prefix + "head", marker, "3")
+        before = await db.get(prefix + "2")
+        stored = registry_module._Stored.model_validate_json(before)
+        other = registry_module._Stored.model_validate_json(await db.get(prefix + "3"))
+        for update in (
+            {"confirmation": other.confirmation}, {"confirmation": None},
+            {"pin": second.model_copy(update={"producer_version": "wrong"})},
+        ):
+            await db.set(prefix + "2", stored.model_copy(update=update).encoded(), keepttl=True)
+            with pytest.raises(PublicationUnavailable):
+                await registry.superseded(parent, current)
+        await db.set(prefix + "2", before, keepttl=True)
+        assert await registry.superseded(parent, current) == recovered
+        await db.delete(prefix + "2")
+        with pytest.raises(PublicationUnavailable):
+            await registry.superseded(parent, current)
+
+
 async def test_refresh_requires_exact_confirmation_and_keeps_history_separate(redis_url):
     source, publisher = Authority(), Publisher()
     route = source.route
