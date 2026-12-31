@@ -253,8 +253,11 @@ class State:
                             or not {displayed[i - 1] for i in result.lines} <= allowed):
                         raise ValueError("display outside ranking")
                 if len(displayed) != len(set(displayed)):
-                    # Duplicate lines are meaningful only for distinct filters.
-                    pairs = {(ref, view.ranking_for(i)) for i, ref in enumerate(displayed, 1)}
+                    # One exact quote may also be a ranked result. It has no
+                    # filter to run again, even alongside a winning line.
+                    ranked = {i for result in view.comparisons for i in result.lines}
+                    pairs = {(ref, view.ranking_for(i) if i in ranked else None)
+                             for i, ref in enumerate(displayed, 1)}
                     if len(pairs) != len(displayed):
                         raise ValueError("repeated ranking result")
                     displayed = tuple(dict.fromkeys(displayed))

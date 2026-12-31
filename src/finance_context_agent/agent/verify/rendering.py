@@ -71,6 +71,7 @@ def _comparisons(report: Report) -> tuple[DisplayedRanking, ...]:
     sources = {s.key: s.position.reference for s in report.plan.sources}
     claims = {c.key: c for c in report.plan.claims}
     chosen = {}
+    direct = set()
     possible = {}
     for index, rank in enumerate(ranks):
         returned = rank.selection().references
@@ -80,12 +81,24 @@ def _comparisons(report: Report) -> tuple[DisplayedRanking, ...]:
                     or sources.get(claim.left) not in returned):
                 raise ValueError("invalid ranking binding")
             chosen[key] = index
+        for key in rank.direct_claims:
+            claim = claims.get(key)
+            if (rank.bound_claims is None or not claim or claim.operation != "value"
+                    or sources.get(claim.left) not in returned):
+                raise ValueError("invalid direct source binding")
+            direct.add(key)
         for ref in returned:
             possible.setdefault(ref, []).append(index)
     inputs = {run.execution_id: tuple(b.source for b in run.inputs)
               for run in report.plan.executions}
     lines: dict[int, list[int]] = {}
     for ordinal, item in enumerate(report.accepted, 1):
+        if item.key in direct:
+            if item.key in chosen or any(
+                item.key not in ranks[i].direct_claims for i in possible[sources[item.left]]
+            ):
+                raise ValueError("inconsistent direct source binding")
+            continue
         if item.key in chosen:
             lines.setdefault(chosen[item.key], []).append(ordinal)
             continue
@@ -146,8 +159,9 @@ def _presentation(
     # The same fact can be shown once per distinct comparison. The list
     # of facts remains unique. Keep the actual line order separately.
     members = dict(zip(refs, shown, strict=True)) if direct else {}
+    unranked = [ref for i, ref in enumerate(refs, 1) if i not in covered]
     if direct and (len(members) == len(refs) or (
-        not ambiguous and len(covered) == len(refs)
+        not ambiguous and len(set(unranked)) == len(unranked)
         and all(len({refs[i - 1] for i in r.lines}) == len(r.lines) for r in comparisons)
     )):
         selection = comparisons[0].ranking.selection() if common else Selection(
@@ -179,7 +193,11 @@ def upgrade_ranked_reply(report: Report, request: Request, reply: Reply) -> Repl
 
 
 def render(report: Report, *, request: Request | None = None) -> Reply:
-    return _render(report, request, historical=False)
+    # A proof alone must reproduce the exact pre-binding receipt, including its
+    # former display. Only apply today's warnings after checking the request.
+    ranks = getattr(report.plan, "rankings", ())
+    original = request is None and bool(ranks) and all(r.bound_claims is None for r in ranks)
+    return _render(report, request, historical=original)
 
 
 def _render(report: Report, request: Request | None, *, historical: bool) -> Reply:

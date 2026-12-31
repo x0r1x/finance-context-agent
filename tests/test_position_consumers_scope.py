@@ -2,7 +2,7 @@
 
 import pytest
 
-from finance_context_agent.agent.domain import Amend, Ranking, Reply
+from finance_context_agent.agent.domain import Amend, Ranking, Reply, Requirement
 from finance_context_agent.agent.memory.history import Journal, Turn
 from finance_context_agent.agent.tools import investigation
 from finance_context_agent.agent.tools.operations import execute, parse, schemas
@@ -11,6 +11,7 @@ from finance_context_agent.agent.verify.rendering import render
 from tests.agent_cases import change, command
 from tests.test_position_consumers import PUB, point, row
 from tests.test_position_consumers_replay import investigation as start
+from tests.test_position_consumers_replay import selection_args
 
 
 @pytest.fixture
@@ -204,3 +205,99 @@ def test_ranking_id_is_an_optional_plan_argument_not_a_draft_override():
                 parse(name, dict(claims=[dict(key="fee", left="s1", ranking_id=wrong)]))
     with pytest.raises(ValueError, match="ranking_id"):
         parse("finish", dict(drafts=[dict(key="fee", left="s1", ranking_id=1)]))
+
+
+@pytest.mark.usefixtures("ranked_plan")
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("read_first", [False, True])
+async def test_exact_list_does_not_acquire_an_exploratory_filter(count, read_first):
+    facts = tuple(point(cell, "GBP", period="2057", row=key, number=v) for cell, key, v in (
+        ("AC31", "yard", "8"), ("AC19", "depot", "11"), ("AC53", "port", "19"),
+    ))
+    run = await start(*facts)
+    winner = facts[-1]
+    run.request = run.request.model_copy(update={
+        "question": "Покажи платёж по порту." if read_first else "Quote the port fee.",
+        "requirements": (Requirement(key="port", kind="source",
+                                     references=(winner.source.reference,)),),
+    })
+    direct = parse("read_rows", selection_args(winner))
+    if read_first:
+        await execute(run, direct)
+    for rows in [["port", "yard"], ["yard", "depot", "port"]][:count]:
+        await execute(run, parse("rank_rows", {"row_keys": rows, "period": "2057", "limit": 1}))
+    if not read_first:
+        await execute(run, direct)
+    await execute(run, parse("plan_claims", {"claims": [dict(key="port", left="s1")]}))
+    report = run.check((Draft(key="port", left="s1", value="19", unit="GBP"),))
+    assert len(report.plan.rankings) == count
+    reply = render(report)
+    if count == 2:
+        first, second = report.plan.rankings
+        missing = first.model_copy(update={"direct_claims": ()})
+        changed = report.plan.model_copy(update={"rankings": (missing, second)})
+        with pytest.raises(ValueError, match="direct source"):
+            render(report.model_copy(update={"plan": changed}))
+    state = await after_edit(run, reply)
+    assert state.shown_point(1) == winner
+    assert state.current.reuse(state.display.selection) == (winner,)
+    assert not reply.gaps and not state.display.comparisons
+    assert "Сравнивались" not in reply.text
+    with pytest.raises(ValueError, match="condition"):
+        state.current.reselect(state.display.selection)
+    with pytest.raises(ValueError, match="missing"):
+        state.display.ranking_for(1)
+
+
+@pytest.mark.usefixtures("ranked_plan")
+@pytest.mark.parametrize("bound", [True, False])
+async def test_a_reference_or_a_read_alone_cannot_suppress_a_scope_warning(bound):
+    run = await searches()
+    winner = run.version.facts[-1]
+    if bound:
+        target = Requirement(key="rent0", kind="source", references=(winner.source.reference,))
+        run.request = run.request.model_copy(update={"requirements": (target,)})
+    else:
+        await execute(run, parse("read_rows", selection_args(winner)))
+    reply = await answer(run, None)
+    assert reply.gaps == ("ambiguous_ranking",)
+    assert len(reply.display.comparisons) == 2
+
+
+@pytest.mark.usefixtures("ranked_plan")
+async def test_explicit_source_and_selected_rank_can_show_the_same_position_twice():
+    run = await searches()
+    first, _, winner = run.version.facts
+    run.request = run.request.model_copy(update={"requirements": tuple(
+        Requirement(key=k, kind="source", references=(winner.source.reference,))
+        for k in ("direct", "ranked")
+    )})
+    await execute(run, parse("read_rows", selection_args(winner)))
+    await execute(run, parse("plan_claims", {"claims": [
+        dict(key="direct", left="s1"), dict(key="ranked", left="s1", ranking_id=2),
+    ]}))
+    report = run.check(tuple(Draft(key=k, left="s1", value="14", unit="EUR")
+                             for k in ("ranked", "direct")))
+    reply = render(report)
+    assert reply.text.count("Охват неполный") == 1 and not reply.gaps
+    state = await after_edit(run, reply)
+    assert state.shown_point(1) == state.shown_point(2) == winner
+    with pytest.raises(ValueError, match="missing"):
+        state.display.ranking_for(1)
+    result = state.current.reselect(state.display.ranking_for(2))
+    assert result.references == (first.source.reference,)
+
+
+@pytest.mark.usefixtures("ranked_plan")
+async def test_pre_binding_proof_reproduces_original_before_adding_new_warnings():
+    run = await searches()
+    await execute(run, parse("plan_claims", {"claims": [dict(key="old", left="s1")]}))
+    report = run.check((Draft(key="old", left="s1", value="14", unit="EUR"),))
+    ranks = tuple(r.model_copy(update={"bound_claims": None}) for r in report.plan.rankings)
+    legacy = report.model_copy(update={"plan": report.plan.model_copy(update={"rankings": ranks})})
+    original = render(legacy)
+    assert not original.gaps and not original.display.comparisons
+    assert "Сравнивались" not in original.text
+    restored = render(legacy, request=run.request)
+    assert restored.gaps == ("ambiguous_ranking",)
+    assert restored.text.count("Охват неполный") == 2

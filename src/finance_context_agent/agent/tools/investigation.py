@@ -43,6 +43,7 @@ class Investigation:
         self.calculations: dict[str, Calculation] = {}
         self._refusals: dict[str, str] = {}
         self._rankings: list[Ranking] = []
+        self._direct_reads: set[str] = set()
         self._bound_rankings: dict[str, int] = {}
         self.plan: Plan | None = None
         self._rejected_proposal = False
@@ -82,7 +83,10 @@ class Investigation:
             self._rankings.append(reading.ranking)
         for item in reading.evidence:
             try:
-                points.append(self._register(item))
+                point = self._register(item)
+                points.append(point)
+                if not reading.ranking:
+                    self._direct_reads.add(point["id"])
             except ValueError as exc:
                 gaps.append(str(exc))
         answer = {"observations": points, "gaps": gaps}
@@ -199,13 +203,21 @@ class Investigation:
         # Bind the chosen result to the claim, retaining all overlapping
         # searches for the verifier, including observations beyond the limit.
         linked: dict[int, list[str]] = {}
+        exact = {item.key: item.references for item in self.request.requirements
+                 if item.kind == "source" and item.references}
+        direct = {}
         if ranking_ids.keys() - {c.key for c in claims}:
             raise ValueError("ranking without a claim")
         for claim in claims:
+            source = self.sources.get(claim.left)
             if claim.key not in ranking_ids:
+                # Reading a winning value again cannot hide a comparison.
+                # There must also be an independent, exact request for it.
+                if (source and claim.operation == "value" and claim.left in self._direct_reads
+                        and exact.get(claim.key) == (source.position.reference,)):
+                    direct[claim.key] = source.position.reference
                 continue
             index = ranking_ids[claim.key]
-            source = self.sources.get(claim.left)
             if type(index) is not int or not 1 <= index <= len(self._rankings):
                 raise ValueError("unknown ranking for this turn")
             selected = self._rankings[index - 1].selection()
@@ -213,11 +225,14 @@ class Investigation:
                     or source.position.reference not in selected.references):
                 raise ValueError("expected a result returned by this ranking")
             linked.setdefault(index, []).append(claim.key)
-        rankings = tuple(
-            rank.model_copy(update={"bound_claims": tuple(linked.get(index, ()))})
-            for index, rank in enumerate(self._rankings, 1)
-            if points.intersection(rank.selection().references)
-        )
+        rankings = []
+        for index, rank in enumerate(self._rankings, 1):
+            returned = set(rank.selection().references)
+            if points.intersection(returned):
+                rankings.append(rank.model_copy(update={
+                    "bound_claims": tuple(linked.get(index, ())),
+                    "direct_claims": tuple(k for k, ref in direct.items() if ref in returned),
+                }))
         if rankings and "rankings" not in Plan.model_fields:
             raise ValueError("ranking verification unavailable")
         proposal = Plan(

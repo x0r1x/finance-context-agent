@@ -302,6 +302,9 @@ class Ranking(Record):
     # Claim keys explicitly bound to this result before verification. Older
     # proofs hash the ranking without this field, including on replay.
     bound_claims: tuple[Name, ...] | None = Field(default=None, exclude_if=lambda x: x is None)
+    # A requested position also read directly need not be an output of the
+    # comparison. Keep that distinction in the scope proof, not the draft.
+    direct_claims: tuple[Name, ...] = Field(default=(), exclude_if=lambda x: not x)
 
     @model_validator(mode="after")
     def members(self) -> Ranking:
