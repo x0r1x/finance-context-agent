@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, Self
 
-from finance_context_agent.agent.domain import Calculation, Fact, Publication
+from finance_context_agent.agent.domain import Calculation, Fact, Open, Publication, Request
 from finance_context_agent.agent.positions.reading import Assignment, Reading, Reference
 from finance_context_agent.agent.positions.schema import Position, RowQuery
 from finance_context_agent.agent.positions.transport import PinnedPositions
@@ -15,6 +15,7 @@ from finance_context_agent.agent.tools.book import Book, Row
 if TYPE_CHECKING:
     from finance_context_agent.agent.memory.checkpoint import Scope
     from finance_context_agent.agent.memory.history import Journal
+    from finance_context_agent.agent.memory.scenario import State
     from finance_context_agent.agent.verify.claims import Execution, Report, Source
 
 
@@ -32,6 +33,11 @@ class PositionVerifier(Protocol):
 
     def check_history(self, journal: Journal) -> None: ...
 
+    def check_opening(
+        self, request: Request, state: State, journal: Journal,
+        pins: Mapping[Publication, Assignment],
+    ) -> None: ...
+
     def check_calculation(
         self, execution: Execution, sources: Mapping[str, Source], calculation: Calculation,
         *, journal: Journal,
@@ -41,6 +47,7 @@ class PositionVerifier(Protocol):
 
     async def verify(
         self, report: Report, *, journal: Journal, book: Book, replay: bool = False,
+        pins: Mapping[Publication, Assignment] | None = None,
     ) -> Report: ...
 
 
@@ -151,21 +158,25 @@ class PositionBooks:
             raise PermissionError("unavailable pinned catalogue")
         return item
 
+    def _pins(self) -> dict[Publication, Assignment]:
+        return {ref: item.gate.reader.assignment for ref, item in self._items.items()}
+
     def opening(
-        self, ref: Publication, branch: str, parent: Publication | None,
+        self, request: Request, state: State, journal: Journal,
+        saved: Assignment | None = None,
     ) -> PinnedBook:
-        """A confirmed successor may open a new scenario on the same registry route."""
-        item = self.require(ref)
-        pin = item.gate.reader.assignment
-        if pin.route.branch == branch:
-            return item
-        if parent is not None and ref != parent:
-            previous = self.require(parent).gate.reader.assignment
-            if (pin.route == previous.route
-                    and pin.endpoint_sha256 == previous.endpoint_sha256
-                    and pin.revision == previous.revision + 1):
-                return item
-        raise PermissionError("unavailable pinned catalogue")
+        """Use the same provenance check for reservation, commit, recovery and replay."""
+        action = request.action
+        if not isinstance(action, Open):
+            raise ValueError("expected publication")
+        item = self.require(action.publication)
+        if saved is not None and saved != item.gate.reader.assignment:
+            raise PermissionError("publication assignment changed")
+        try:
+            item.gate.check_opening(request, state, journal, self._pins())
+        except ValueError as exc:
+            raise PermissionError("unavailable pinned catalogue") from exc
+        return item
 
     async def allowed(self, scope: Scope, ref: Publication) -> bool:
         item = self.require(ref)
@@ -187,7 +198,9 @@ class PositionBooks:
 
     async def verify(self, report: Report, journal: Journal, *, replay: bool) -> Report:
         item = self.require(report.plan.origin.publication)
-        checked = await item.gate.verify(report, journal=journal, book=item.book, replay=replay)
+        checked = await item.gate.verify(
+            report, journal=journal, book=item.book, replay=replay, pins=self._pins(),
+        )
         if getattr(checked, "position_proof", None) is None:
             raise ValueError("missing position proof")
         expected = report if replay else item.gate.preview(report, journal)

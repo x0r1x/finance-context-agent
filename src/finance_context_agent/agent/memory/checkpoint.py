@@ -29,6 +29,7 @@ from finance_context_agent.agent.domain import (
 from finance_context_agent.agent.memory.history import Journal, Pending, Turn
 from finance_context_agent.agent.memory.publication import JournalWrite
 from finance_context_agent.agent.memory.scenario import Conflict, State, Version
+from finance_context_agent.agent.positions.reading import Assignment
 from finance_context_agent.agent.tools.book import Book
 from finance_context_agent.agent.verify.claims import (
     Draft,
@@ -112,13 +113,16 @@ class ScenarioMemory:
             raise PermissionError("pinned position verifier required")
         return self._reader
 
-    def _opening(self, action: Open, parent: int | None, state: State) -> PinnedBook | None:
-        if action.publication.schema_version != "positions-1":
+    def _opening(
+        self, request: Request, state: State, journal: Journal,
+        saved: Assignment | None = None,
+    ) -> PinnedBook | None:
+        action = request.action
+        if not isinstance(action, Open) or action.publication.schema_version != "positions-1":
             return None
         positions = self._positions(action.publication)
         assert positions is not None
-        previous = state.version(parent).publication if parent is not None else None
-        return positions.opening(action.publication, action.branch, previous)
+        return positions.opening(request, state, journal, saved)
 
     def _check_dialog(self, journal: Journal) -> None:
         pinned = False
@@ -126,7 +130,7 @@ class ScenarioMemory:
         for turn in journal.turns:
             action = turn.request.action
             if (isinstance(action, Open) and turn.status == "committed"
-                    and (item := self._opening(action, turn.request.parent, state))):
+                    and (item := self._opening(turn.request, state, journal, turn.opening_pin))):
                 pinned = True
                 # Loading order is not presentation order. Never rewrite the
                 # original root or the references displayed in later turns.
@@ -258,10 +262,12 @@ class ScenarioMemory:
     async def history(self) -> Journal:
         async with self._locked() as journal:
             if journal.pending:
-                action = journal.pending.request.action
+                pending = journal.pending
+                action = pending.request.action
                 if not isinstance(action, Open):
                     raise Conflict("invalid reservation")
                 await self._authorize(action.publication)
+                self._opening(pending.request, journal.restore(), journal, pending.opening_pin)
             return journal
 
     async def preview(self, request: Request) -> tuple[Fact, ...]:
@@ -279,14 +285,17 @@ class ScenarioMemory:
                 return existing.root
             state = journal.restore()
             state.check_parent(request)
-            item = self._opening(action, request.parent, state)
+            if journal.pending and journal.pending.request != request:
+                raise Conflict("another publication pending")
+            item = self._opening(
+                request, state, journal, journal.pending.opening_pin if journal.pending else None,
+            )
+            pin = item.gate.reader.assignment if item else None
             if item:
                 await item.gate.reader.authorize_open()
             if any(v.branch == action.branch for v in state.versions.values()):
                 raise Conflict("branch already exists")
             if journal.pending:
-                if journal.pending.request != request:
-                    raise Conflict("another publication pending")
                 if journal.pending.preview:
                     if item:
                         item.gate.check_points(journal.pending.root_positions)
@@ -294,14 +303,15 @@ class ScenarioMemory:
                             raise Conflict("pinned preview changed")
                     return journal.pending.preview
             else:
-                await self._save(Journal(turns=journal.turns, pending=Pending(request=request)))
+                reservation = Pending(request=request, opening_pin=pin)
+                await self._save(Journal(turns=journal.turns, pending=reservation))
             actual, points = await self._reader.read(self.scope, ref)
             if actual != ref:
                 raise Conflict("publication changed")
             await self._authorize(ref)
             state.advance(request, Reply(text=""), points)
             extra = {"root_positions": item.gate.checkpoints()} if item else {}
-            pending = Pending(request=request, preview=points, **extra)
+            pending = Pending(request=request, preview=points, opening_pin=pin, **extra)
             await self._save(Journal(turns=journal.turns, pending=pending))
             return pending.preview
 
@@ -316,7 +326,7 @@ class ScenarioMemory:
                 raise Conflict("unknown reservation")
             turn = Turn(
                 request=request, job_id=self.scope.job_id, reply=Reply(text=""),
-                status="cancelled",
+                status="cancelled", opening_pin=journal.pending.opening_pin,
             )
             await self._save(journal.append(turn))
             return turn
@@ -346,10 +356,13 @@ class ScenarioMemory:
                     raise Conflict("publication not previewed")
                 await self._authorize(request.action.publication)
                 root = pending.preview
-                if item := self._opening(request.action, request.parent, journal.restore()):
+                if item := self._opening(
+                    request, journal.restore(), journal, pending.opening_pin,
+                ):
                     await item.gate.reader.authorize_open()
                     item.gate.check_points(pending.root_positions)
                     extra["root_positions"] = pending.root_positions
+                    extra["opening_pin"] = item.gate.reader.assignment
                 if proposed != root:
                     raise ValueError("confirmed inputs differ from preview")
             turn = Turn(request=request, job_id=self.scope.job_id, reply=reply, root=root, **extra)

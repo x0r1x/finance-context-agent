@@ -12,9 +12,14 @@ from finance_context_agent.agent.verify.obligations import Coverage, coverage
 from finance_context_agent.agent.verify.rendering import render
 from finance_context_agent.request_id import current_request_id
 
+from ..positions.reading import Assignment
+
 
 class Turn(Record):
     request: Request
+    # The registry head may advance while the analyst keeps the previous scenario.
+    # Retain its identity even on cancellation, never the discarded preview's values.
+    opening_pin: Assignment | None = None
     job_id: str | None
     request_id: str | None = None
     reply: Reply
@@ -29,6 +34,7 @@ class Turn(Record):
 
 
 class Pending(Record):
+    opening_pin: Assignment | None = None
     request: Request
     preview: tuple[Fact, ...] = ()
 
