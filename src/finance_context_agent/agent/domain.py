@@ -258,6 +258,8 @@ class Requirement(Record):
     comparator: Literal["lt", "le", "eq", "ge", "gt"] | None = None
     references: tuple[FactReference, ...] = ()
     role: Name | None = Field(default=None, exclude_if=lambda role: role is None)
+    # Present on inferred selections, absent on caller-supplied lists.
+    source_quote: Name | None = Field(default=None, exclude_if=lambda q: q is None)
 
 
 class Request(Record):
@@ -305,6 +307,10 @@ class Ranking(Record):
     # A requested position also read directly need not be an output of the
     # comparison. Keep that distinction in the scope proof, not the draft.
     direct_claims: tuple[Name, ...] = Field(default=(), exclude_if=lambda x: not x)
+    # Earlier receipts did not distinguish inferred from caller-supplied references.
+    direct_quotes: tuple[tuple[Name, Name | None], ...] = Field(
+        default=(), exclude_if=lambda x: not x,
+    )
 
     @model_validator(mode="after")
     def members(self) -> Ranking:

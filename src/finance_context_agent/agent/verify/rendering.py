@@ -14,6 +14,7 @@ from finance_context_agent.agent.domain import (
 from finance_context_agent.agent.verify.arithmetic import base_value
 from finance_context_agent.agent.verify.claims import Draft, Report
 from finance_context_agent.agent.verify.obligations import coverage
+from finance_context_agent.agent.verify.selection import direct_request, named_in_request
 
 _DIRECTION = {"higher": "выше", "lower": "ниже", "equal": "равны"}
 _ROLE = {"actual": "факт", "plan": "план", "forecast": "прогноз", "other": "прочее"}
@@ -63,12 +64,14 @@ def _expression(expression: str, labels: dict[str, str]) -> str:
     return show(ast.parse(expression.strip(), mode="eval").body)
 
 
-def _comparisons(report: Report) -> tuple[DisplayedRanking, ...]:
+def _comparisons(report: Report, request: Request | None) -> tuple[DisplayedRanking, ...]:
     """Keep each verified scope separate even when the same fact won several searches."""
     ranks = tuple(dict.fromkeys(getattr(report.plan, "rankings", ())))
     if not ranks:
         return ()
     sources = {s.key: s.position.reference for s in report.plan.sources}
+    inputs_by_key = {s.key: s for s in report.plan.sources}
+    required = {r.key: r for r in request.requirements} if request else {}
     claims = {c.key: c for c in report.plan.claims}
     chosen = {}
     direct = set()
@@ -81,6 +84,8 @@ def _comparisons(report: Report) -> tuple[DisplayedRanking, ...]:
                     or sources.get(claim.left) not in returned):
                 raise ValueError("invalid ranking binding")
             chosen[key] = index
+        if rank.direct_quotes and tuple(k for k, _ in rank.direct_quotes) != rank.direct_claims:
+            raise ValueError("inconsistent direct source quotes")
         for key in rank.direct_claims:
             claim = claims.get(key)
             if (rank.bound_claims is None or not claim or claim.operation != "value"
@@ -94,11 +99,27 @@ def _comparisons(report: Report) -> tuple[DisplayedRanking, ...]:
     lines: dict[int, list[int]] = {}
     for ordinal, item in enumerate(report.accepted, 1):
         if item.key in direct:
-            if item.key in chosen or any(
-                item.key not in ranks[i].direct_claims for i in possible[sources[item.left]]
-            ):
+            matching = [ranks[i] for i in possible[sources[item.left]]]
+            if item.key in chosen or any(item.key not in r.direct_claims for r in matching):
                 raise ValueError("inconsistent direct source binding")
-            continue
+            if request is None:
+                continue
+            target = required.get(item.key)
+            if not target or target.references != (sources[item.left],):
+                raise ValueError("missing direct source requirement")
+            source = inputs_by_key[item.left]
+            if any(r.direct_quotes for r in matching):
+                if (any((item.key, target.source_quote) not in r.direct_quotes for r in matching)
+                        or not direct_request(request, target, source, None,
+                                              separately_ranked=any(
+                                                  claims[k].left == item.left for k in chosen
+                                              ))):
+                    raise ValueError("direct source no longer matches the request")
+                continue
+            # A historical target alone could have come from the interpreter.
+            # Keep all eligible scopes when the original request is inconclusive.
+            if named_in_request(request.question, source, quote=request.question):
+                continue
         if item.key in chosen:
             lines.setdefault(chosen[item.key], []).append(ordinal)
             continue
@@ -131,7 +152,7 @@ def _describe(result: DisplayedRanking, lines: list[str], *, common: bool) -> No
 
 
 def _presentation(
-    report: Report, lines: list[str], *, historical: bool,
+    report: Report, lines: list[str], *, request: Request | None, historical: bool,
 ) -> tuple[Display | None, bool]:
     sources = {link.key: link.citation.evidence.fact.source for link in report.links}
     points = [sources[c.left] for c in report.accepted
@@ -147,7 +168,7 @@ def _presentation(
         if direct and len(set(refs)) == len(refs) and len(ranks) == 1:
             comparisons = (DisplayedRanking(ranking=ranks[0], lines=range(1, len(refs) + 1)),)
     else:
-        comparisons = _comparisons(report)
+        comparisons = _comparisons(report, request)
     common = direct and len(comparisons) == 1 and len(comparisons[0].lines) == len(refs)
     covered = Counter(i for result in comparisons for i in result.lines)
     ambiguous = any(count > 1 for count in covered.values())
@@ -183,8 +204,10 @@ def _presentation(
 
 
 def upgrade_ranked_reply(report: Report, request: Request, reply: Reply) -> Reply:
-    """Only an exact pre-binding receipt can acquire the missing scope warning."""
+    """Only an exact original receipt can acquire the missing scope warning."""
     ranks = getattr(report.plan, "rankings", ())
+    if any(r.direct_claims and not r.direct_quotes for r in ranks):
+        return render(report, request=request) if reply == render(report) else reply
     if not ranks or any(r.bound_claims is not None for r in ranks):
         return reply
     if reply != _render(report, request, historical=True):
@@ -230,7 +253,7 @@ def _render(report: Report, request: Request | None, *, historical: bool) -> Rep
     display = None
     ambiguous = False
     if current and report.accepted:
-        display, ambiguous = _presentation(report, lines, historical=historical)
+        display, ambiguous = _presentation(report, lines, request=request, historical=historical)
     gaps = tuple(
         f"{i if current else d.key}: {reason}" for i, d in enumerate(report.decisions, 1)
         for reason in (*d.binding, *d.value, *d.coverage)

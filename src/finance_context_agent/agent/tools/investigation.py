@@ -25,6 +25,7 @@ from finance_context_agent.agent.verify.claims import (
 )
 from finance_context_agent.agent.verify.evidence import Citation, cite
 from finance_context_agent.agent.verify.obligations import check_plan
+from finance_context_agent.agent.verify.selection import direct_request, named_in_request
 
 # This identifies a user-turn expression, never an approved bank methodology.
 _LOCAL_METHOD = "local-expression/1"
@@ -203,18 +204,23 @@ class Investigation:
         # Bind the chosen result to the claim, retaining all overlapping
         # searches for the verifier, including observations beyond the limit.
         linked: dict[int, list[str]] = {}
-        exact = {item.key: item.references for item in self.request.requirements
+        exact = {item.key: item for item in self.request.requirements
                  if item.kind == "source" and item.references}
+        ranked = {claim.left for claim in claims if claim.key in ranking_ids}
         direct = {}
         if ranking_ids.keys() - {c.key for c in claims}:
             raise ValueError("ranking without a claim")
         for claim in claims:
             source = self.sources.get(claim.left)
+            item = exact.get(claim.key)
             if claim.key not in ranking_ids:
                 # Reading a winning value again cannot hide a comparison.
                 # There must also be an independent, exact request for it.
-                if (source and claim.operation == "value" and claim.left in self._direct_reads
-                        and exact.get(claim.key) == (source.position.reference,)):
+                if (source and item and claim.operation == "value"
+                        and claim.left in self._direct_reads
+                        and item.references == (source.position.reference,)
+                        and direct_request(self.request, item, source, self.book,
+                                           separately_ranked=claim.left in ranked)):
                     direct[claim.key] = source.position.reference
                 continue
             index = ranking_ids[claim.key]
@@ -224,14 +230,21 @@ class Investigation:
             if (claim.operation != "value" or not source
                     or source.position.reference not in selected.references):
                 raise ValueError("expected a result returned by this ranking")
+            if (item and item.references == (source.position.reference,)
+                    and named_in_request(self.request.question, source,
+                                         quote=item.source_quote or self.request.question,
+                                         book=self.book)):
+                raise ValueError("ranking contradicts a direct request")
             linked.setdefault(index, []).append(claim.key)
         rankings = []
         for index, rank in enumerate(self._rankings, 1):
             returned = set(rank.selection().references)
             if points.intersection(returned):
+                requested = tuple(k for k, ref in direct.items() if ref in returned)
                 rankings.append(rank.model_copy(update={
                     "bound_claims": tuple(linked.get(index, ())),
-                    "direct_claims": tuple(k for k, ref in direct.items() if ref in returned),
+                    "direct_claims": requested,
+                    "direct_quotes": tuple((k, exact[k].source_quote) for k in requested),
                 }))
         if rankings and "rankings" not in Plan.model_fields:
             raise ValueError("ranking verification unavailable")

@@ -7,7 +7,7 @@ from finance_context_agent.agent.memory.history import Journal, Turn
 from finance_context_agent.agent.tools import investigation
 from finance_context_agent.agent.tools.operations import execute, parse, schemas
 from finance_context_agent.agent.verify.claims import Draft, Plan
-from finance_context_agent.agent.verify.rendering import render
+from finance_context_agent.agent.verify.rendering import render, upgrade_ranked_reply
 from tests.agent_cases import change, command
 from tests.test_position_consumers import PUB, point, row
 from tests.test_position_consumers_replay import investigation as start
@@ -262,6 +262,95 @@ async def test_a_reference_or_a_read_alone_cannot_suppress_a_scope_warning(bound
     reply = await answer(run, None)
     assert reply.gaps == ("ambiguous_ranking",)
     assert len(reply.display.comparisons) == 2
+
+
+@pytest.mark.usefixtures("ranked_plan")
+@pytest.mark.parametrize("question, quote, direct", [
+    ("Укажи затраты по gamma.", "gamma", True),
+    ("Quote only the fee for gamma.", "Quote only the fee for gamma.", True),
+    ("Где затраты ниже?", None, False),
+    ("Show the largest fee.", None, False),
+    ("Сравни gamma и beta.", "gamma", False),
+    ("Which is higher, gamma or beta?", "gamma", False),
+    ("Quote the fee. Do not quote gamma.", "gamma", False),
+    ("Укажи аренду за 2053 год.", "аренду", False),
+])
+async def test_re_reading_a_winner_does_not_establish_a_direct_request(question, quote, direct):
+    run = await searches()
+    winner = run.version.facts[-1]
+    req = Requirement(key="rent0", kind="source", references=(winner.source.reference,),
+                      source_quote=quote)
+    run.request = run.request.model_copy(update={"requirements": (req,), "question": question})
+    await execute(run, parse("read_rows", selection_args(winner)))
+    reply = await answer(run, None)
+    state = await after_edit(run, reply)
+    assert state.shown_point(1) == winner
+    assert reply.gaps == (() if direct else ("ambiguous_ranking",))
+    assert len(state.display.comparisons) == (0 if direct else 2)
+    assert reply.text.count("Охват неполный") == (0 if direct else 2)
+
+
+@pytest.mark.usefixtures("ranked_plan")
+@pytest.mark.parametrize("direct", [False, True])
+async def test_upgrade_requires_original_receipt_and_independent_support_for_a_direct_list(direct):
+    run = await searches()
+    winner = run.version.facts[-1]
+    req = Requirement(key="rent0", kind="source", references=(winner.source.reference,),
+                      source_sets=(("gamma",),))
+    text = "Укажи gamma." if direct else "Где затраты выше?"
+    run.request = run.request.model_copy(update={"requirements": (req,), "question": text})
+    await execute(run, parse("read_rows", selection_args(winner)))
+    await execute(run, parse("plan_claims", {"claims": [dict(key="rent0", left="s1")]}))
+    report = run.check((Draft(key="rent0", left="s1", value="14", unit="EUR"),))
+    ranks = tuple(r.model_copy(update={"direct_claims": ("rent0",), "direct_quotes": ()})
+                  for r in report.plan.rankings)
+    legacy = report.model_copy(update={"plan": report.plan.model_copy(update={"rankings": ranks})})
+    original = render(legacy)
+    assert not original.gaps and not original.display.comparisons
+    damaged = original.model_copy(update={"text": original.text + "!"})
+    assert upgrade_ranked_reply(legacy, run.request, damaged) == damaged
+    restored = upgrade_ranked_reply(legacy, run.request, original)
+    assert restored == render(legacy, request=run.request)
+    assert restored.gaps == (() if direct else ("ambiguous_ranking",))
+    assert len(restored.display.comparisons) == (0 if direct else 2)
+
+
+@pytest.mark.usefixtures("ranked_plan")
+async def test_a_direct_reference_requires_its_original_quote_and_no_added_ranking():
+    run = await searches()
+    winner = run.version.facts[-1]
+    req = Requirement(key="rent0", kind="source", references=(winner.source.reference,),
+                      source_sets=(("gamma",),), source_quote="gamma")
+    run.request = run.request.model_copy(update={"requirements": (req,),
+                                                 "question": "Quote the fee for gamma."})
+    await execute(run, parse("read_rows", selection_args(winner)))
+    with pytest.raises(ValueError, match="direct request"):
+        await answer(run, 2)
+    reply = await answer(run, None)
+    report = run.check((Draft(key="rent0", left="s1", value="14", unit="EUR"),))
+    assert render(report, request=run.request) == reply
+    for update in ({"question": "Compare gamma to beta."},
+                   {"requirements": (req.model_copy(update={"source_quote": None}),)}):
+        with pytest.raises(ValueError, match="direct source"):
+            render(report, request=run.request.model_copy(update=update))
+
+
+@pytest.mark.usefixtures("ranked_plan")
+async def test_a_group_caption_is_not_a_unique_requested_point():
+    facts = tuple(point(cell, "EUR", period="2053", row=key, number=value)
+                  for cell, key, value in (("J4", "air", "5"), ("J12", "land", "9"),
+                                           ("J21", "sea", "12")))
+    run = await start(*facts, rows=tuple(row(f, label="Доставка") for f in facts))
+    req = Requirement(key="rent0", kind="source", references=(facts[-1].source.reference,),
+                      source_quote="Доставка")
+    run.request = run.request.model_copy(update={"question": "Доставка за 2053 год.",
+                                                 "requirements": (req,)})
+    await execute(run, parse("read_rows", selection_args(facts[-1])))
+    for keys in [["air", "sea"], ["land", "sea"]]:
+        await execute(run, parse("rank_rows", {"row_keys": keys, "period": "2053", "limit": 1}))
+    await execute(run, parse("plan_claims", {"claims": [dict(key="rent0", left="s1")]}))
+    report = run.check((Draft(key="rent0", left="s1", value="12", unit="EUR"),))
+    assert render(report).gaps == ("ambiguous_ranking",)
 
 
 @pytest.mark.usefixtures("ranked_plan")
