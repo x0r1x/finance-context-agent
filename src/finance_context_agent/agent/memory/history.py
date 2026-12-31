@@ -5,11 +5,14 @@ from __future__ import annotations
 from typing import Literal
 from uuid import uuid4
 
+from pydantic import Field
+
 import finance_context_agent.agent.verify.obligations as obligations
 from finance_context_agent.agent.domain import Amend, Fact, Open, Record, Reply, Request
 from finance_context_agent.agent.memory.scenario import Conflict, State
 from finance_context_agent.agent.verify.claims import Report
 from finance_context_agent.agent.verify.obligations import Coverage, coverage
+from finance_context_agent.agent.verify.question import validate_prior_roles
 from finance_context_agent.agent.verify.rendering import render
 from finance_context_agent.request_id import current_request_id
 
@@ -18,7 +21,7 @@ class Turn(Record):
     request: Request
     job_id: str | None
     request_id: str | None = None
-    question_check: Literal["current", "withdrawn"] = "current"
+    question_check: Literal["current", "withdrawn", "checked_v2"] = "checked_v2"
     reply: Reply
     verification: Report | None = None
     root: tuple[Fact, ...] = ()
@@ -46,6 +49,12 @@ _WITHDRAWN = Reply(
     gaps=("unconfirmed_request",),
 )
 
+# The original v1 writer preceded the publication and position adapters.
+_V1_FIELDS = {
+    "request", "job_id", "request_id", "question_check", "reply", "verification",
+    "root", "status", "delivery",
+}
+
 
 def _withdraw(turn: Turn) -> bool:
     if turn.verification is not None and turn.request.requirements:
@@ -62,9 +71,23 @@ class Pending(Record):
 
 
 class Journal(Record):
-    format_version: Literal[1] = 1
+    format_version: Literal[1, 2] = 2
     turns: tuple[Turn, ...] = ()
+    # A checkpoint may acquire a new pending command without changing any
+    # existing turn. Reconstruct the same boundary on that write path.
+    legacy_turns: int = Field(
+        default_factory=lambda data: sum(
+            t.question_check != "checked_v2" for t in data["turns"]
+        ), ge=0, strict=True,
+    )
     pending: Pending | None = None
+
+    def _check_layout(self) -> None:
+        if self.format_version != 2 or self.legacy_turns > len(self.turns):
+            raise ValueError("invalid journal generation")
+        for i, turn in enumerate(self.turns):
+            if (i >= self.legacy_turns) != (turn.question_check == "checked_v2"):
+                raise ValueError("question verification generation changed")
 
     @classmethod
     def read(cls, raw: str | None) -> Journal:
@@ -74,6 +97,20 @@ class Journal(Record):
         journal = cls.model_validate_json(raw)
         if not {"format_version", "turns"} <= journal.model_fields_set:
             raise ValueError("incomplete journal")
+        marked = ["question_check" in t.model_fields_set for t in journal.turns]
+        if journal.format_version == 2:
+            if "legacy_turns" not in journal.model_fields_set or not all(marked):
+                raise ValueError("incomplete journal generation")
+            journal._check_layout()
+            return journal
+        # Both v1 writers serialized entire journals. A lone injected
+        # marker is neither a pre-check receipt nor a v1 checked receipt.
+        if ("legacy_turns" in journal.model_fields_set or len(set(marked)) > 1
+                or (any(marked) and any(
+                    t.question_check == "checked_v2" or not _V1_FIELDS <= t.model_fields_set
+                    for t in journal.turns
+                ))):
+            raise ValueError("inconsistent legacy journal")
         # Older keyed requests had no way to pin the intended metric. Keep
         # their evidence, but never replay the old amount as an unqualified
         # answer. Only upgrade an exact rendering of the original report.
@@ -83,25 +120,32 @@ class Journal(Record):
             if turn.question_check == "withdrawn":
                 turns.append(turn)
                 continue
-            if (report and "question_check" not in turn.model_fields_set
-                    and turn.reply == render(report) and _withdraw(turn)):
+            if report and turn.reply == render(report) and _withdraw(turn):
+                if "question_check" in turn.model_fields_set:
+                    # All structural and source checks must still pass.
+                    # v1 lacked the final independent-quote check. Retire
+                    # a newly prohibited selection only if v1 allowed it.
+                    try:
+                        obligations.check_plan(turn.request, report.plan)
+                    except obligations.QuestionMismatch:
+                        validate_prior_roles(turn.request.question, report.plan)
                 # Keep the complete report which exactly reproduced the original text.
                 # No rewrite of the source checkpoint, substitution of facts or recalculation.
                 turns.append(turn.model_copy(update={
                     "question_check": "withdrawn", "reply": _WITHDRAWN,
                 }))
                 continue
+            if "question_check" not in turn.model_fields_set:
+                turn = turn.model_copy(update={"question_check": "current"})
             if (report and turn.request.requirements
                     and "excluded_rows" not in turn.request.model_fields_set
                     and turn.reply == render(report)):
                 turn = turn.model_copy(update={"reply": render(report, request=turn.request)})
             turns.append(turn)
-        updated = journal.model_copy(update={"turns": tuple(turns)})
-        if any(new.question_check != old.question_check
-               for old, new in zip(journal.turns, turns, strict=True)):
-            # Validate the unmodified evidence against the original version
-            # before exposing even a withdrawn receipt to a caller.
-            updated.restore()
+        updated = cls(turns=tuple(turns), pending=journal.pending)
+        # Validate the original sources, lineage, scopes and neighboring
+        # turns before exposing any part of an upgraded journal.
+        updated.restore()
         return updated
 
     def find(self, request: Request) -> Turn | None:
@@ -113,6 +157,7 @@ class Journal(Record):
         return None
 
     def restore(self) -> State:
+        self._check_layout()
         state = State()
         keys = set()
         for turn in self.turns:
@@ -155,8 +200,8 @@ class Journal(Record):
         return state
 
     def append(self, turn: Turn, proposed: tuple[Fact, ...] | None = None) -> Journal:
-        if turn.question_check != "current":
-            raise Conflict("cannot publish a withdrawn answer")
+        if turn.question_check != "checked_v2":
+            raise Conflict("cannot publish a withdrawn or legacy answer")
         if self.pending and self.pending.request != turn.request:
             raise Conflict("publication change pending")
         updated = Journal(turns=(*self.turns, turn))

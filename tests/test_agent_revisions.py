@@ -319,6 +319,12 @@ async def test_contract_at_direct_commit_and_restore(example):
     request["requirements"][0]["periods"] = ["2047"]
     del request["excluded_rows"], request["unresolved_conditions"]
     del request["requirements"][0]["source_sets"]
+    with pytest.raises(ValueError):
+        Journal.read(json.dumps(journal)).restore()
+    journal["format_version"] = 1
+    del journal["legacy_turns"]
+    for turn in journal["turns"]:
+        del turn["question_check"]
     old = Journal.read(json.dumps(journal))
     old.restore()
     assert old.turns[-1].request_coverage == "unresolved"

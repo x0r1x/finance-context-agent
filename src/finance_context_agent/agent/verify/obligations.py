@@ -49,6 +49,7 @@ def check_plan(request: Request, plan: Plan, *, final: bool = False) -> None:
             check_selection(
                 request.question, kinds, item, tuple(records[k] for k in inputs),
                 index=index, execution=runs.get(claim.left), bound=True,
+                catalogue=plan.sources,
             )
         except ValueError as exc:
             # Finish checking every original obligation first. A changed source,

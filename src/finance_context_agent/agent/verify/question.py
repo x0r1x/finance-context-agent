@@ -24,12 +24,13 @@ _EXCLUSION = r"без|кроме|исключ(?:и|ите|ить|ая)|without|e
 _NEGATION = re.compile(
     rf"\b(?:{_EXCLUSION}|excluded|не(?!\s+только)|not(?!\s+only)|no|don['’]t)\b", re.I,
 )
+_COMMA = r"(?:(?<!\d),|,(?!\d))"
 _CLAUSE = re.compile(
-    rf"[,;.!?\n]+|\b(?:но|but)\b|(?=\b(?:{_EXCLUSION})\b)"
+    rf"{_COMMA}|[;.!?\n]+|\b(?:но|but)\b|(?=\b(?:{_EXCLUSION})\b)"
     r"|\b(?:и|and)\s+(?=не\b|(?:do\s+)?not\b|don['’]t\b)", re.I,
 )
 _SENTENCE = re.compile(r"[;.!?\n]+")
-_LIST = re.compile(r"(?<!\d),(?!\d)|\s+\b(?:и|and|а также)\b\s+", re.I)
+_LIST = re.compile(rf"{_COMMA}|\s+\b(?:и|and|а также)\b\s+", re.I)
 _LIST_REFERENCE = re.compile(
     r"(?:\w+\s+)?(?:этот|эту|том же|this|that|the same)\s+(?:\w+\s+)?"
     r"(?:список|порядок|порядке|последовательность|list|order|sequence)", re.I,
@@ -57,6 +58,48 @@ def _check_role(source: Source, required: tuple[str, ...], excluded: set[str]) -
         raise ValueError("unconfirmed or prohibited question role")
 
 
+def validate_prior_roles(question: str, plan: Plan) -> None:
+    """Reproduce v1 selection only for retirement of a saved direct quote.
+
+    The earlier check inspected the words immediately beside a role. Keep
+    that exact rule out of planning, publication and ordinary replay.
+    """
+    if _SYMBOL.search(question):
+        raise ValueError("cannot migrate an incompatible operation")
+    before = re.compile(
+        r"\b(?:без(?: уч[её]та)?|кроме|исключ(?:и|ите|ить|ая)"
+        r"|не(?: включ\w*| учитыв\w*| использ\w*| бери)?"
+        r"|without|except|exclud\w*|ignore|no|not(?: include| use)?)\s+(?:the\s+)?$", re.I,
+    )
+    after = re.compile(
+        r"\s+(?:не (?:включ\w*|учитыв\w*|использ\w*|бери)|исключ\w*|excluded)\b", re.I,
+    )
+    text = " ".join(question.split())
+    required, excluded = [], set()
+    start = 0
+    for match in _ROLE.finditer(text):
+        if before.search(text, start, match.start()) or after.match(text, match.end()):
+            excluded.add(match.lastgroup)
+        else:
+            required.append(match.lastgroup)
+        start = match.end()
+    sources = {s.key: s for s in plan.sources}
+    if required == ["actual", "plan"] and _VARIANCE.search(text):
+        raise ValueError("not a prior role selection")
+    for i, claim in enumerate(plan.claims):
+        if claim.operation != "value" or claim.left not in sources:
+            raise ValueError("not a prior direct source")
+        roles = tuple(required)
+        if len(set(roles)) > 1:
+            if len(roles) != len(plan.claims):
+                raise ValueError("invalid prior role selection")
+            roles = (roles[i],)
+        # v1 had no exclusion check for ordinary row names. The structural
+        # excluded_rows constraint is still checked before reaching here.
+        if required or excluded:
+            _check_role(sources[claim.left], roles, excluded)
+
+
 def _words(text: str) -> set[str]:
     return set(re.findall(r"\w+", text.casefold().replace("ё", "е")))
 
@@ -66,15 +109,39 @@ def _anchors(source: Source) -> set[str]:
     return _words(f"{source.label} {point.row_key} {point.cell}")
 
 
+def _normal(value: str) -> str:
+    return " ".join(value.casefold().replace("ё", "е").replace("-", " ").split())
+
+
+def _first_mention(text: str, source: Source) -> int | None:
+    names = (source.label, source.position.row_key, source.position.cell)
+    return min((m.start() for name in map(_normal, names)
+                if name and (m := re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text))),
+               default=None)
+
+
 def _mentions(text: str, source: Source) -> bool:
     """A shared adjective alone cannot establish an independent quote."""
-    def normal(value: str) -> str:
-        return " ".join(value.casefold().replace("ё", "е").replace("-", " ").split())
+    return _first_mention(_normal(text), source) is not None
 
-    names = (source.label, source.position.row_key, source.position.cell)
-    clause = normal(text)
-    return any(name and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", clause)
-               for name in map(normal, names))
+
+def _check_excluded_list(
+    question: str, inputs: tuple[Source, ...], catalogue: tuple[Source, ...],
+) -> None:
+    """A comma does not end a prohibition when only row names follow it."""
+    for sentence in _SENTENCE.split(question):
+        excluding = False
+        for part in re.split(_COMMA, sentence):
+            if _NEGATION.search(part):
+                excluding = True
+            elif excluding:
+                lead = _normal(_LIST.split(part.strip(), maxsplit=1)[0])
+                first = min((at for src in catalogue
+                             if (at := _first_mention(lead, src)) is not None), default=None)
+                if first and _words(_ROLE.sub("", lead[:first])) - {"the"}:
+                    excluding = False
+                elif any(_mentions(part, source) for source in inputs):
+                    raise ValueError("source inside a prohibited list")
 
 
 def _check_prohibitions(question: str, inputs: tuple[Source, ...], *, bound: bool) -> None:
@@ -216,6 +283,7 @@ def _binary_inputs(run: Execution, sign: str, sources: dict[str, Source]) -> tup
 def check_selection(
     question: str, kinds: tuple[str, ...], item: Requirement, inputs: tuple[Source, ...],
     *, index: int, execution: Execution | None = None, bound: bool = False,
+    catalogue: tuple[Source, ...] = (),
 ) -> None:
     """Fail closed for a compound expression whose scope cannot be established."""
     count = len(kinds)
@@ -229,6 +297,7 @@ def check_selection(
             if m[0].casefold() in names or _DATE.fullmatch(m[0]) else m[0], question,
         )
     signs = list(_SYMBOL.finditer(question))
+    _check_excluded_list(question, inputs, catalogue or inputs)
     _check_prohibitions(question, inputs, bound=bound)
     required, excluded = _roles(question)
     if not signs and required == ("actual", "plan") and _VARIANCE.search(question):

@@ -133,6 +133,34 @@ async def test_a_negative_request_cannot_authorize_the_named_quote(charges, ques
     assert await run_question(cold, req, book, script()) == answer
 
 
+@pytest.mark.parametrize("positive", [False, True])
+@pytest.mark.parametrize("english", [False, True])
+@pytest.mark.parametrize("suffix", ["", " 15"])
+async def test_a_ban_continues_across_row_names_until_a_new_instruction(
+    charges, positive, english, suffix,
+):
+    memory, req, book, cold = charges
+    prefix, action, names = (
+        (f"Do not report tax{suffix}, ", "quote ", "insurance and lease.")
+        if english else (f"Не выводи налог{suffix}, ", "укажи ", "«Страховые взносы» и «Аренда».")
+    )
+    question = prefix + (action if positive else "") + names
+    request = req.model_copy(update={"question": question})
+    targets = [dict(quote=question, kind="source", inputs=[i]) for i in (1, 2)]
+    model = script(
+        bind(request, 1, targets=targets), ("read_rows", dict(row_keys=["insurance", "lease"])),
+        ("plan_claims", dict(claims=[dict(key=f"target_{i}", left=f"s{i}") for i in (1, 2)])),
+        ("finish", dict(drafts=[value("target_1", "s1", 7000000),
+                                value("target_2", "s2", 19000000)])),
+    )
+    result = await run_question(memory, request, book, model)
+    assert (result.request_coverage == "contract_met") == positive
+    assert ("7000000 RUB" in result.reply.text) == positive
+    assert ("19000000 RUB" in result.reply.text) == positive
+    assert bool(result.reply.evidence) == positive
+    assert await run_question(cold, request, book, script()) == result
+
+
 @pytest.mark.parametrize("question", [
     "Нужны страховые взносы и аренда", "Quote insurance and lease",
     "Insurance. Lease.", "Страховые взносы; Аренда",
