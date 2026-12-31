@@ -8,6 +8,7 @@ from finance_context_agent.agent.tools import investigation
 from finance_context_agent.agent.tools.operations import execute, parse, schemas
 from finance_context_agent.agent.verify.claims import Draft, Plan
 from finance_context_agent.agent.verify.rendering import render, upgrade_ranked_reply
+from finance_context_agent.agent.verify.selection import named_in_request
 from tests.agent_cases import change, command
 from tests.test_position_consumers import PUB, point, row
 from tests.test_position_consumers_replay import investigation as start
@@ -272,7 +273,6 @@ async def test_a_reference_or_a_read_alone_cannot_suppress_a_scope_warning(bound
     ("Show the largest fee.", None, False),
     ("Сравни gamma и beta.", "gamma", False),
     ("Which is higher, gamma or beta?", "gamma", False),
-    ("Quote the fee. Do not quote gamma.", "gamma", False),
     ("Укажи аренду за 2053 год.", "аренду", False),
 ])
 async def test_re_reading_a_winner_does_not_establish_a_direct_request(question, quote, direct):
@@ -288,6 +288,14 @@ async def test_re_reading_a_winner_does_not_establish_a_direct_request(question,
     assert reply.gaps == (() if direct else ("ambiguous_ranking",))
     assert len(state.display.comparisons) == (0 if direct else 2)
     assert reply.text.count("Охват неполный") == (0 if direct else 2)
+
+
+async def test_a_name_inside_a_prohibition_cannot_identify_a_requested_list():
+    run = await searches()
+    source = run.sources["s1"]
+    for text in ("Quote the fee. Do not quote gamma.", "Укажи платёж. Не показывай gamma."):
+        assert not named_in_request(text, source, quote="gamma", book=run.book)
+    assert named_in_request("Quote gamma.", source, quote="gamma", book=run.book)
 
 
 @pytest.mark.usefixtures("ranked_plan")
