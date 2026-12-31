@@ -3,9 +3,11 @@
 import ast
 import re
 
-from finance_context_agent.agent.domain import Requirement
+from finance_context_agent.agent.domain import Position, Requirement
+from finance_context_agent.agent.memory.scenario import State
 from finance_context_agent.agent.verify.arithmetic import _parse
 from finance_context_agent.agent.verify.claims import Execution, Plan, Source
+from finance_context_agent.agent.verify.locators import Locators, ordinal
 
 _SYMBOL = re.compile(r"<=|>=|[+−<>=≤≥-]|\b(?:минус|плюс|minus|plus)\b", re.I)
 _HYPHENATED = re.compile(r"\w+(?:-\w+)+")
@@ -25,11 +27,12 @@ _NEGATION = re.compile(
     rf"\b(?:{_EXCLUSION}|excluded|не(?!\s+только)|not(?!\s+only)|no|don['’]t)\b", re.I,
 )
 _COMMA = r"(?:(?<!\d),|,(?!\d))"
+_BREAK = r"(?:[;.?\n]+|!(?!\$?[a-z]{1,3}\$?[1-9]\d*\b))"
 _CLAUSE = re.compile(
-    rf"{_COMMA}|[;.!?\n]+|\b(?:но|but)\b|(?=\b(?:{_EXCLUSION})\b)"
+    rf"{_COMMA}|{_BREAK}|\b(?:но|but)\b|(?=\b(?:{_EXCLUSION})\b)"
     r"|\b(?:и|and)\s+(?=не\b|(?:do\s+)?not\b|don['’]t\b)", re.I,
 )
-_SENTENCE = re.compile(r"[;.!?\n]+")
+_SENTENCE = re.compile(_BREAK, re.I)
 _LIST = re.compile(rf"{_COMMA}|\s+\b(?:и|and|а также)\b\s+", re.I)
 _LIST_REFERENCE = re.compile(
     r"(?:\w+\s+)?(?:этот|эту|том же|this|that|the same)\s+(?:\w+\s+)?"
@@ -161,7 +164,10 @@ def _check_prohibitions(question: str, inputs: tuple[Source, ...], *, bound: boo
             # A supplied structural contract may translate the positive term.
             # A new free-text binding has no such independent support.
             if any(_mentions(term, source) for term in names) or (
-                names and not bound and not any(_mentions(p, source) for p in positive)
+                names and not bound and not any(
+                    _mentions(p, source) or Locators.read(p).excludes(source.position)
+                    for p in positive
+                )
             ):
                 raise ValueError("prohibited or ambiguous source")
 
@@ -196,6 +202,27 @@ def _parts(question: str, operands: tuple[Source, ...] = ()) -> list[str]:
     return [p.strip() for p in parts if _words(p) or _SYMBOL.search(p)]
 
 
+def literal_scope(question: str) -> Locators:
+    return Locators.read(" ".join(
+        p for p in _CLAUSE.split(question) if not _NEGATION.search(p)
+    ))
+
+
+def displayed(question: str, state: State | None) -> Position | None:
+    which = ordinal(question)
+    if not which:
+        return None
+    if state is None or state.displayed_at != state.viewed:
+        raise ValueError("no presentation in the viewed version")
+    return state.shown_point(which).source
+
+
+def direct_positions(plan: Plan) -> tuple[Position, ...]:
+    by_key = {s.key: s.position for s in plan.sources}
+    return tuple(by_key[c.left] for c in plan.claims
+                 if c.operation == "value" and c.left in by_key)
+
+
 def missing_quotes(question: str, plan: Plan) -> bool:
     """Check separate requests against direct claims, never against input operands.
 
@@ -205,6 +232,24 @@ def missing_quotes(question: str, plan: Plan) -> bool:
     sources = {s.key: s for s in plan.sources}
     direct = [sources[c.left] for c in plan.claims
               if c.operation == "value" and c.left in sources]
+    if plan.selection_check is not None and len(direct) == len(plan.claims):
+        scope = literal_scope(question)
+        if scope.incomplete(tuple(s.position for s in direct)):
+            return True
+        # Address and currency describe one point. Neither qualifier requests
+        # another amount. Likewise an ordering modifier qualifies the list.
+        if plan.selection_check.prior is not None:
+            question = re.sub(
+                r"\b(?:адрес\w*|валют\w*|address|currency)\s+(?:и|and)\s+"
+                r"(?:адрес\w*|валют\w*|address|currency)\b", "metadata", question, flags=re.I,
+            )
+        if scope.ordered:
+            # A list ordered by literal locators has already been checked
+            # in claim order. An additional subject is still independent.
+            question = re.sub(
+                r"(?:,\s*|\s+(?:и|and)\s+)(?=[^,;.?!]*\b"
+                r"(?:сначала|сперва|затем|потом|first|then)\b)", " ", question, flags=re.I,
+            )
     operands = tuple(sources[b.source] for e in plan.executions for b in e.inputs)
     parts = _parts(question, operands)
     if len(parts) <= 1:
@@ -283,7 +328,7 @@ def _binary_inputs(run: Execution, sign: str, sources: dict[str, Source]) -> tup
 def check_selection(
     question: str, kinds: tuple[str, ...], item: Requirement, inputs: tuple[Source, ...],
     *, index: int, execution: Execution | None = None, bound: bool = False,
-    catalogue: tuple[Source, ...] = (),
+    catalogue: tuple[Source, ...] = (), literals: bool = True,
 ) -> None:
     """Fail closed for a compound expression whose scope cannot be established."""
     count = len(kinds)
@@ -299,6 +344,18 @@ def check_selection(
     signs = list(_SYMBOL.finditer(question))
     _check_excluded_list(question, inputs, catalogue or inputs)
     _check_prohibitions(question, inputs, bound=bound)
+    if literals:
+        for clause in _CLAUSE.split(question):
+            if _NEGATION.search(clause):
+                forbidden = Locators.read(clause)
+                if any(forbidden.excludes(s.position) for s in inputs):
+                    raise ValueError("excluded position")
+        scope = literal_scope(question)
+        if not signs and item.kind == "source":
+            if scope.count and count > scope.count:
+                raise ValueError("too many requested results")
+            for source in inputs:
+                scope.check(source.position, index, count)
     required, excluded = _roles(question)
     if not signs and required == ("actual", "plan") and _VARIANCE.search(question):
         if count != 1 or item.kind != "calculation" or len(inputs) != 2:
@@ -366,6 +423,8 @@ def check_selection(
                 left += " " + suffix[:cut]
                 right = suffix[cut:]
     for text, source, other in ((left, first, second), (right, second, first)):
+        if literals:
+            Locators.read(text).check(source.position)
         if required or excluded:
             _check_role(source, _roles(text)[0] or required, excluded)
         if not _ordered(text, source, other, alias=alias):

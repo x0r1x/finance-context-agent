@@ -7,7 +7,7 @@ from typing import Any
 from finance_context_agent.agent.analysis import calculate_for_turn
 from finance_context_agent.agent.domain import Calculation, Evidence, Position, Request
 from finance_context_agent.agent.memory.checkpoint import AnalysisTurn
-from finance_context_agent.agent.memory.scenario import Version
+from finance_context_agent.agent.memory.scenario import State, Version
 from finance_context_agent.agent.tools.book import Book, Reading
 from finance_context_agent.agent.tools.calculate import EVALUATOR_VERSION
 from finance_context_agent.agent.verify.arithmetic import base_value
@@ -24,14 +24,18 @@ from finance_context_agent.agent.verify.claims import (
     verify_claims,
 )
 from finance_context_agent.agent.verify.evidence import Citation, cite
-from finance_context_agent.agent.verify.obligations import check_plan
+from finance_context_agent.agent.verify.obligations import check_plan, prepare_selection
 
 # This identifies a user-turn expression, never an approved bank methodology.
 _LOCAL_METHOD = "local-expression/1"
 
 
 class Investigation:
-    def __init__(self, turn: AnalysisTurn, request: Request, book: Book, version: Version):
+    def __init__(
+        self, turn: AnalysisTurn, request: Request, book: Book, version: Version,
+        *, state: State | None = None,
+    ):
+        self.state = state
         self.turn = turn
         self.request = request
         self.book = book
@@ -157,6 +161,8 @@ class Investigation:
         # A rejected initial hypothesis is never publishable. The next
         # proposal can still be sent as a correction of that first attempt.
         self._rejected_proposal = old is None
+        if self.state is not None:
+            proposal = prepare_selection(self.request, proposal, self.state, self.book)
         check_plan(self.request, proposal)
         self._rejected_proposal = False
         self.plan = proposal
@@ -188,6 +194,9 @@ class Investigation:
             raise ValueError("call plan_claims before finish")
         if self.disputed:
             raise ValueError("unresolved change of plan; revise_claims or stop")
+        if not self.request.requirements:
+            # A provisional source may be corrected, but may not be displayed.
+            check_plan(self.request, self.plan, final=True)
         allowed = {c.key for c in self.plan.claims}
         if any(d.key not in allowed for d in drafts):
             raise ValueError("unrequested statement")

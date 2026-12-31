@@ -1,0 +1,139 @@
+"""Literal scope is independent of the analyst, the interpreter and loading order."""
+
+import json
+
+import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+
+from finance_context_agent.agent.adapters.analyst import conversation, selection_context
+from finance_context_agent.agent.loop import run_analysis, run_question
+from finance_context_agent.agent.tools.book import Book, MissingPoint, Row
+from finance_context_agent.agent.verify.locators import Locators, ordinal
+from tests.agent_cases import A, Books, command, initial, restart, series
+from tests.test_agent_loop import script
+
+
+@pytest.fixture
+async def rent():
+    # Equal amounts. Use a different sheet, coordinates and year from the other cases.
+    points = series([6, 6], first=2058, row="lease", sheet="North", number=29, col="S", unit="CAD")
+    saver = InMemorySaver()
+    reader = Books(points)
+    memory = await initial(saver, reader)
+    row = Row(sheet="North", row_key="lease", label="Аренда", facts=points)
+    return memory, Book(publication=A, rows=[row]), saver, reader
+
+
+async def ask(memory, book, question, ids, *, bind=True, key="test"):
+    req = command((await memory.history()).restore(), key, question=question)
+    claims = [dict(key=f"target_{i}", left=f"s{item}") for i, item in enumerate(ids, 1)]
+    targets = [dict(quote=question, kind="source", inputs=[index]) for index in ids]
+    steps = [("bind_question", dict(question=question, targets=targets))] if bind else []
+    drafts = [dict(**claim, value="6000000", unit="CAD") for claim in claims]
+    model = script(
+        *steps, ("read_rows", dict(row_keys=["lease"])), ("plan_claims", dict(claims=claims)),
+        ("finish", dict(drafts=drafts)), ("stop", dict(reason="insufficient_data")),
+    )
+    run = run_question if bind else run_analysis
+    return req, await run(memory, req, book, model)
+
+
+@pytest.mark.parametrize("bind", [False, True])
+@pytest.mark.parametrize("question, accepted", [
+    ("Покажи аренду за 2058 в CAD из S29", True),
+    ("Show lease from North!$S$29 in CAD for 2058", True),
+    ("Show lease from South!S29 in CAD for 2058", False),
+    ("Покажи аренду за 2058 в CAD из T29", False),
+    ("Show lease in GBP for 2058", False),
+    ("Покажи аренду в CAD за 2059", False),
+    ("Аренда, без T29", True),
+    ("Аренда, без S29", False),
+    ("Show lease, exclude CAD", False),
+    ("Show lease, exclude EUR", True),
+])
+async def test_facts_cannot_replace_explicit_conditions(rent, bind, question, accepted):
+    memory, book, saver, reader = rent
+    req, turn = await ask(memory, book, question, [1], bind=bind)
+    assert bool(turn.reply.evidence) is accepted
+    assert ("6000000 CAD" in turn.reply.text) is accepted
+    assert (turn.request_coverage == "contract_met") == (accepted and bind)
+    again = restart(saver, reader)
+    run = run_question if bind else run_analysis
+    assert await run(again, req, book, script()) == turn
+
+
+@pytest.mark.parametrize("order", [(1, 2), (2, 1)])
+@pytest.mark.parametrize("reference", [1, 2])
+@pytest.mark.parametrize("follow", [
+    "Укажите адрес и валюту второй показанной суммы.", "Where is the second one?",
+])
+async def test_next_question_uses_the_display_when_values_are_equal(rent, order, reference, follow):
+    memory, book, saver, reader = rent
+    _, turn = await ask(memory, book, "Show both payments.", order)
+    assert turn.request_coverage == "contract_met"
+    again = restart(saver, reader)
+    req, turn = await ask(again, book, follow, [reference], key="next")
+    if order[1] == reference:
+        assert turn.request_coverage == "contract_met"
+        assert book.rows[0].facts[reference - 1].source.cell in turn.reply.text
+        assert turn.verification.plan.selection_check.prior == turn.reply.evidence[0].fact.source
+    else:
+        assert not turn.reply.evidence and "6000000" not in turn.reply.text
+    assert await run_question(restart(saver, reader), req, book, script()) == turn
+
+
+@pytest.mark.parametrize("missing", [True, False])
+async def test_missing_member_does_not_hide_the_other_or_affect_a_direct_request(rent, missing):
+    memory, book, saver, reader = rent
+    if missing:
+        gap = MissingPoint(
+            sheet="North", row_key="lease", period="2059", cell="T29",
+            reason="масштаб хранения не подтверждён",
+        )
+        row = book.rows[0].model_copy(update={"facts": book.rows[0].facts[:1]})
+        book = book.model_copy(update={"rows": (row,), "missing": (gap,)})
+    req, turn = await ask(memory, book, "Покажи обе суммы.", [1])
+    assert turn.request_coverage == "partial"
+    assert "S29" in turn.reply.text and "6000000 CAD" in turn.reply.text
+    assert ("T29 — масштаб хранения не подтверждён" in turn.reply.text) is missing
+    again = restart(saver, reader)
+    assert await run_question(again, req, book, script()) == turn
+    _, one = await ask(again, book, "Покажи только S29.", [1], key="direct")
+    assert one.request_coverage == "contract_met" and "T29" not in one.reply.text
+
+
+@pytest.mark.parametrize("question", [
+    "Покажи первый транш за первый квартал.", "Try the first quarter Q1",
+    "Норма 1,3 и коэффициент 2,5", "Баланс за 12 месяцев", "Show debt at a rate of 2%",
+])
+def test_non_selectors_are_not_cells_counts_or_display_references(question):
+    assert ordinal(question) is None
+    scope = Locators.read(question)
+    assert not scope.cells and not scope.units and scope.count is None
+
+
+async def test_archive_keeps_the_question_but_cannot_seed_a_wrong_display(rent):
+    memory, book, _, _ = rent
+    await ask(memory, book, "Show both payments.", [2, 1], key="before")
+    await ask(memory, book, "Show T29.", [2], key="after")
+    journal = await memory.history()
+    last = journal.turns[-1]
+    question = "Where is the second?"
+    old = last.model_copy(update={
+        "request": last.request.model_copy(update={"question": question}),
+        "verification": last.verification.model_copy(update={
+            "plan": last.verification.plan.model_copy(update={"selection_check": None}),
+        }),
+    })
+    archived = journal.model_copy(update={"turns": (*journal.turns[:-1], old)})
+    raw = archived.model_dump_json()
+    state, disputed = selection_context(archived)
+    assert state.display is None and disputed == {"after"}
+    messages = conversation(archived, state.current, "Continue.")
+    assert messages[-3]["content"] == question
+    prior = json.loads(messages[-4]["content"])
+    assert "T29" in prior["text"] and prior["display"]["shown"] == ["2059", "2058"]
+    answer = json.loads(messages[-2]["content"])
+    assert answer["request_coverage"] == "unresolved"
+    assert "6000000" not in answer["text"] and "display" not in answer
+    assert archived.model_dump_json() == raw

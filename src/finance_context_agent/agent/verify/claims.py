@@ -16,7 +16,7 @@ from finance_context_agent.agent.domain import (
     Record,
 )
 from finance_context_agent.agent.memory.scenario import Version
-from finance_context_agent.agent.tools.book import Book
+from finance_context_agent.agent.tools.book import Book, MissingPoint
 from finance_context_agent.agent.verify.arithmetic import base_value, verify_calculation
 from finance_context_agent.agent.verify.comparisons import compare, satisfies
 from finance_context_agent.agent.verify.evidence import Citation, verify_citation
@@ -77,6 +77,14 @@ class Revision(Record):
     executions: tuple[Execution, ...]
 
 
+class SelectionCheck(Record):
+    """Selection evidence captured by the server before accepting a draft."""
+
+    version: Literal[1] = 1
+    prior: Position | None = None
+    missing: tuple[MissingPoint, ...] = ()
+
+
 class Plan(Record):
     origin: Origin
     sources: tuple[Source, ...]
@@ -85,6 +93,7 @@ class Plan(Record):
     revisions: tuple[Revision, ...] = ()
     render_version: Literal[1, 2] = 1
     stopped: Literal["ambiguous", "unsupported", "insufficient_data", "no_progress"] | None = None
+    selection_check: SelectionCheck | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def unique_keys(self) -> Self:

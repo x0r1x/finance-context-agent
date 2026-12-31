@@ -10,7 +10,7 @@ from finance_context_agent.agent.domain import Calculation, Fact, Publication
 from finance_context_agent.agent.positions.reading import Assignment, Reading, Reference
 from finance_context_agent.agent.positions.schema import Position, RowQuery
 from finance_context_agent.agent.positions.transport import PinnedPositions
-from finance_context_agent.agent.tools.book import Book, Row
+from finance_context_agent.agent.tools.book import Book, MissingPoint, Row
 
 if TYPE_CHECKING:
     from finance_context_agent.agent.memory.checkpoint import Scope
@@ -57,12 +57,38 @@ def _publication(pin: Assignment) -> Publication:
     })
 
 
+def _excluded(point: Position, row_key: str) -> MissingPoint:
+    reason = "позиция не подтверждена"
+    period = None
+    try:
+        binding = point.selected()
+    except ValueError:
+        pass
+    else:
+        period = binding.period_id.value
+        measure = binding.measure
+        if point.source.type == "blank":
+            reason = "пустая ячейка"
+        elif point.source.cache != "cached":
+            reason = "числовое значение недоступно"
+        elif measure.numerator.value is None:
+            reason = "единица измерения не подтверждена"
+        elif measure.storage_multiplier.value is None:
+            reason = "масштаб хранения не подтверждён"
+        elif measure.base.value is None:
+            reason = "значение в базовых единицах не подтверждено"
+    return MissingPoint(
+        row_key=row_key, sheet=point.sheet, cell=point.cell, period=period, reason=reason,
+    )
+
+
 def _catalogue(gate: PositionVerifier) -> Book:
     pin = gate.reader.assignment
     rows: list[Row] = []
     filters = set()
     # Row evidence says nothing about rows outside the supplied selection.
     gaps = ["row selection only"]
+    missing = []
     for reading in gate.readings:
         query = reading.selection
         if reading.assignment != pin or not isinstance(query, RowQuery):
@@ -81,7 +107,9 @@ def _catalogue(gate: PositionVerifier) -> Book:
                 fact, label = gate.project(reading, ref)
             except ValueError:
                 # Keep the actual reading for raw citation, never assume a multiplier.
-                issues.append(f"unavailable position {point.sheet}!{point.cell}")
+                gap = _excluded(point, query.row_key)
+                missing.append(gap)
+                issues.append(f"unavailable position {point.sheet}!{point.cell}: {gap.reason}")
                 continue
             pos = fact.source
             if ((pos.sheet, pos.cell, pos.row_key) != (point.sheet, point.cell, query.row_key)
@@ -100,7 +128,9 @@ def _catalogue(gate: PositionVerifier) -> Book:
             ))
     if not rows:
         raise ValueError("no usable analytical positions")
-    return Book(publication=_publication(pin), rows=tuple(rows), gaps=tuple(gaps))
+    return Book(
+        publication=_publication(pin), rows=tuple(rows), gaps=tuple(gaps), missing=tuple(missing),
+    )
 
 
 @dataclass(frozen=True)

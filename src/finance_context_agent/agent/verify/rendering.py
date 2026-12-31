@@ -7,6 +7,7 @@ from finance_context_agent.agent.domain import Display, Reply, Request, Selectio
 from finance_context_agent.agent.verify.arithmetic import base_value
 from finance_context_agent.agent.verify.claims import Draft, Report
 from finance_context_agent.agent.verify.obligations import coverage
+from finance_context_agent.agent.verify.question import direct_positions, literal_scope
 
 _DIRECTION = {"higher": "выше", "lower": "ниже", "equal": "равны"}
 
@@ -94,6 +95,16 @@ def render(report: Report, *, request: Request | None = None) -> Reply:
     if report.plan.stopped:
         gaps += (report.plan.stopped,)
         lines.append("Частичный ответ. Не все условия подтверждены.")
+        if report.plan.selection_check:
+            for issue in report.plan.selection_check.missing:
+                limitation = f"{issue.sheet}!{issue.cell} — {issue.reason}."
+                gaps += (limitation,)
+                lines.append(limitation)
+            if request and not report.plan.selection_check.missing:
+                count = literal_scope(request.question).count
+                points = direct_positions(report.plan)
+                if count and points and len(set(points)) < count:
+                    lines.append("Для остальных запрошенных позиций нет подтверждения.")
     if request is not None and coverage(request, report) == "unresolved":
         gaps += ("unconfirmed_request",)
         # Addresses let the caller confirm the candidates without presenting

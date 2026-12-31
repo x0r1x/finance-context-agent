@@ -7,7 +7,8 @@ from typing import Any, Protocol
 
 from finance_context_agent.agent.domain import Open
 from finance_context_agent.agent.memory.history import Journal, Turn
-from finance_context_agent.agent.memory.scenario import Version
+from finance_context_agent.agent.memory.scenario import State, Version
+from finance_context_agent.agent.verify.obligations import QuestionMismatch, check_display
 
 type Message = dict[str, Any]
 
@@ -87,16 +88,49 @@ def visible(value: Any) -> Any:
     return value
 
 
+def selection_context(journal: Journal) -> tuple[State, set[str]]:
+    """Return a usable cursor and the answers that must not inform new hypotheses."""
+    disputed: set[str] = set()
+    if hasattr(journal, "check_previous"):
+        return journal.restore(disputed=disputed), disputed
+    # Earlier journals validate historical renderings but lack the new cursor
+    # check. Walk that ledger once, using only data available before each turn.
+    state = journal.restore()
+    if not any(t.verification and not t.verification.plan.selection_check for t in journal.turns):
+        return state, disputed
+    state = State()
+    for turn in journal.turns:
+        if turn.status == "cancelled":
+            state.revision += 1
+            continue
+        if turn.verification and turn.question_check != "withdrawn":
+            try:
+                check_display(turn.request, turn.verification.plan, state, replay=True)
+            except QuestionMismatch:
+                disputed.add(turn.request.key)
+        state.advance(turn.request, turn.reply, turn.root)
+        if turn.request.key in disputed or turn.question_check == "withdrawn":
+            state.display = state.displayed_at = None
+    return state, disputed
+
+
 def conversation(
     journal: Journal, version: Version, question: str,
 ) -> list[Message]:
     messages: list[Message] = [{"role": "system", "content": _SYSTEM}]
+    _, disputed = selection_context(journal)
     for previous in journal.turns:
         if previous.status != "committed":
             continue
         request = previous.request
         if request.question:
             messages.append({"role": "user", "content": request.question})
+        if request.key in disputed:
+            messages.append({"role": "assistant", "content": encode({
+                "text": "Выбор источника не подтверждён.", "request_coverage": "unresolved",
+                "gaps": ["unconfirmed_request"],
+            })})
+            continue
         # Previous results provide context only. Reissue references on each turn.
         context: Message = {"text": previous.reply.text, "gaps": previous.reply.gaps}
         if previous.verification:

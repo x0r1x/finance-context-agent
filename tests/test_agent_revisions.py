@@ -174,6 +174,7 @@ async def test_invalid_draft_key_never_enters_saved_coverage(example, key):
 
 async def test_rendered_order_and_unknown_sheet_recovery(example):
     memory, book, req, saver, books = example
+    req = req.model_copy(update={"question": "Покажи сборы за 2048 и 2047 в этом порядке."})
     model = script(
         ("find_rows", dict(sheet="Y")),
         ("find_rows", dict(sheet="Я")),
@@ -191,6 +192,19 @@ async def test_rendered_order_and_unknown_sheet_recovery(example):
     m = script(read("2047"), CALC, ("plan_claims", dict(claims=[RESULT])),
                ("finish", dict(drafts=[draft("c1", 41000000)])))
     await run_analysis(memory, next_req, book, m)
+    assert (await restart(saver, books).history()).restore().display is None
+
+
+async def test_free_proposal_cannot_show_a_different_year_as_the_answer(example):
+    memory, book, req, saver, books = example
+    model = script(
+        ("read_rows", dict(row_keys=["inflow"], periods=["2047", "2048"])),
+        ("plan_claims", dict(claims=[dict(key="later", left="s2"), SOURCE])),
+        ("finish", dict(drafts=[draft("s2", 19000000, "later"), draft("s1", 23000000)])),
+        ("stop", dict(reason="insufficient_data")),
+    )
+    result = await run_analysis(memory, req, book, model)
+    assert not result.reply.evidence and "19000000" not in result.reply.text
     assert (await restart(saver, books).history()).restore().display is None
 
 

@@ -2,15 +2,87 @@
 
 from typing import Literal
 
-from finance_context_agent.agent.domain import Request
-from finance_context_agent.agent.verify.claims import Plan, Report
-from finance_context_agent.agent.verify.question import check_selection, missing_quotes
+from finance_context_agent.agent.domain import Request, Requirement
+from finance_context_agent.agent.memory.scenario import State
+from finance_context_agent.agent.tools.book import Book
+from finance_context_agent.agent.verify.claims import Plan, Report, SelectionCheck
+from finance_context_agent.agent.verify.question import (
+    check_selection,
+    direct_positions,
+    displayed,
+    literal_scope,
+    missing_quotes,
+)
 
 type Coverage = Literal["unassessed", "unresolved", "partial", "contract_met"]
 
 
 class QuestionMismatch(ValueError):
     """A structurally sound plan failed the newer check against the user's words."""
+
+
+def _check_direct(request: Request, plan: Plan) -> None:
+    """A free proposal does not establish coverage, but may not contradict a locator."""
+    records = {s.key: s for s in plan.sources}
+    direct = [records[c.left] for c in plan.claims
+              if c.operation == "value" and c.left in records]
+    if len(direct) != len(plan.claims):
+        return
+    kinds = ("source",) * len(direct)
+    for index, source in enumerate(direct):
+        check_selection(
+            request.question, kinds, Requirement(key=source.key, kind="source"),
+            (source,), index=index, bound=True, catalogue=plan.sources,
+        )
+
+
+def check_display(
+    request: Request, plan: Plan, state: State, *, replay: bool = False,
+) -> None:
+    """Use the state immediately before this receipt, never today's last display."""
+    if not plan.selection_check and not replay:
+        return
+    try:
+        prior = displayed(request.question, state)
+        if plan.selection_check and plan.selection_check.prior != prior:
+            raise ValueError("changed display evidence")
+        if prior is not None and (
+            direct_positions(plan) != (prior,) or len(plan.claims) != 1
+        ):
+            raise ValueError("wrong displayed position")
+        if not plan.selection_check:
+            _check_direct(request, plan)
+            scope = literal_scope(request.question)
+            points = direct_positions(plan)
+            if points and scope.incomplete(points) and not plan.stopped:
+                raise ValueError("incomplete prior selection")
+    except ValueError as exc:
+        raise QuestionMismatch(str(exc)) from exc
+
+
+def prepare_selection(request: Request, plan: Plan, state: State, book: Book) -> Plan:
+    """Capture relevant exclusions from this exact, authorized catalogue."""
+    points = direct_positions(plan)
+    scope = literal_scope(request.question)
+    missing = ()
+    if points and scope.incomplete(points):
+        rows = {p.row_key for p in points}
+        missing = tuple(
+            m for m in book.missing if (
+                (m.row_key in rows or (m.sheet.casefold(), m.cell) in scope.cells)
+                and (not scope.years or m.period is None or m.period in scope.years)
+                and (not scope.cells or any(
+                    m.cell == cell and (not sheet or m.sheet.casefold() == sheet)
+                    for sheet, cell in scope.cells
+                ))
+            )
+        )
+    snapshot = SelectionCheck(prior=displayed(request.question, state), missing=missing)
+    if plan.selection_check is not None and plan.selection_check != snapshot:
+        raise QuestionMismatch("selection evidence changed")
+    checked = plan.model_copy(update={"selection_check": snapshot})
+    check_display(request, checked, state)
+    return checked
 
 
 def check_plan(request: Request, plan: Plan, *, final: bool = False) -> None:
@@ -21,6 +93,8 @@ def check_plan(request: Request, plan: Plan, *, final: bool = False) -> None:
         or required.keys() != {c.key for c in plan.claims}
     ):
         raise ValueError("cover every requested key exactly once")
+    if final and not required and plan.selection_check:
+        _check_direct(request, plan)
     if not required and not request.excluded_rows:
         return
     records = {s.key: s for s in plan.sources}
@@ -49,7 +123,7 @@ def check_plan(request: Request, plan: Plan, *, final: bool = False) -> None:
             check_selection(
                 request.question, kinds, item, tuple(records[k] for k in inputs),
                 index=index, execution=runs.get(claim.left), bound=True,
-                catalogue=plan.sources,
+                catalogue=plan.sources, literals=plan.selection_check is not None,
             )
         except ValueError as exc:
             # Finish checking every original obligation first. A changed source,

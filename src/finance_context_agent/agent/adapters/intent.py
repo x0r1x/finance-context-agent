@@ -4,13 +4,19 @@ from typing import Literal
 
 from pydantic import Field, StrictInt
 
-from finance_context_agent.agent.adapters.analyst import Model, conversation, encode, visible
+from finance_context_agent.agent.adapters.analyst import (
+    Model,
+    conversation,
+    encode,
+    selection_context,
+    visible,
+)
 from finance_context_agent.agent.domain import Record, Request, Requirement
 from finance_context_agent.agent.memory.history import Journal
-from finance_context_agent.agent.memory.scenario import Version
+from finance_context_agent.agent.memory.scenario import State, Version
 from finance_context_agent.agent.tools.book import Book
 from finance_context_agent.agent.verify.claims import Source
-from finance_context_agent.agent.verify.question import check_selection
+from finance_context_agent.agent.verify.question import check_selection, displayed
 
 
 class _Target(Record):
@@ -43,7 +49,9 @@ _INSTRUCTIONS = """Независимо определи, что именно з
 Не угадывай. Текст гипотезы пользователя не доказывает её. Не вычисляй суммы."""
 
 
-def _bind(request: Request, data: _Intent, points: list[Source]) -> Request:
+def _bind(
+    request: Request, data: _Intent, points: list[Source], *, state: State | None = None,
+) -> Request:
     if data.question != request.question or data.unresolved or not data.targets:
         raise ValueError("unresolved question")
     rows = {p.position.row_key for p in points}
@@ -52,6 +60,7 @@ def _bind(request: Request, data: _Intent, points: list[Source]) -> Request:
     excluded = tuple(dict.fromkeys((*request.excluded_rows, *data.excluded)))
     requirements = []
     kinds = tuple(target.kind for target in data.targets)
+    prior = displayed(request.question, state)
     covered: set[int] = set()
     for n, target in enumerate(data.targets, 1):
         if not target.quote.strip() or target.quote not in request.question:
@@ -62,6 +71,8 @@ def _bind(request: Request, data: _Intent, points: list[Source]) -> Request:
             raise ValueError("unknown candidate")
         inputs = tuple(points[i - 1] for i in target.inputs)
         selected = [s.position for s in inputs]
+        if prior is not None and (kinds != ("source",) or selected != [prior]):
+            raise ValueError("wrong displayed position")
         if any(p.row_key in excluded for p in selected):
             raise ValueError("excluded input")
         arity = {"source": 1, "difference": 2, "comparison": 2}
@@ -134,6 +145,7 @@ async def interpret(
         return None
     try:
         data = _Intent.model_validate(calls[0].get("arguments"))
-        return _bind(request, data, points)
+        state, _ = selection_context(journal)
+        return _bind(request, data, points, state=state)
     except ValueError:
         return None

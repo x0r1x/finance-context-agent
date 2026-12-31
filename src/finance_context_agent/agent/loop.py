@@ -16,13 +16,14 @@ from finance_context_agent.agent.adapters.analyst import (
     assistant,
     conversation,
     encode,
+    selection_context,
     visible,
 )
 from finance_context_agent.agent.adapters.intent import interpret
 from finance_context_agent.agent.adapters.tool_schema import provider_tools, retry_options
 from finance_context_agent.agent.domain import Reply, Request
 from finance_context_agent.agent.memory.checkpoint import FALLBACK, ScenarioMemory
-from finance_context_agent.agent.memory.history import Turn
+from finance_context_agent.agent.memory.history import Journal, Turn
 from finance_context_agent.agent.memory.scenario import Conflict
 from finance_context_agent.agent.tools.book import Book
 from finance_context_agent.agent.tools.investigation import Investigation
@@ -36,7 +37,12 @@ from finance_context_agent.agent.tools.operations import (
     parse,
 )
 from finance_context_agent.agent.tools.progress import observation
-from finance_context_agent.agent.verify.question import missing_quotes
+from finance_context_agent.agent.verify.obligations import QuestionMismatch, check_display
+from finance_context_agent.agent.verify.question import (
+    direct_positions,
+    literal_scope,
+    missing_quotes,
+)
 
 
 @dataclass(frozen=True)
@@ -243,12 +249,27 @@ async def run_analysis(
                 for code, text in FALLBACK.items()
             ):
                 raise Conflict("not an analytical receipt")
-            await turn.check_replay(previous, book)
+            try:
+                await turn.check_replay(previous, book)
+                # Also protect readers of earlier journals. Their historical
+                # rendering is retained, never upgraded to a new confirmation.
+                if previous.verification and previous.question_check != "withdrawn":
+                    before = Journal(turns=journal.turns[:request.expected_revision])
+                    prior, _ = selection_context(before)
+                    check_display(request, previous.verification.plan, prior, replay=True)
+            except QuestionMismatch:
+                if trace is not None:
+                    trace.outcome = "ambiguous"
+                    trace.request_coverage = "unresolved"
+                return previous.model_copy(update={
+                    "reply": Reply(text=FALLBACK["ambiguous"], gaps=("unconfirmed_request",)),
+                    "verification": None, "question_check": "withdrawn",
+                })
             if trace is not None:
                 trace.outcome = "replayed"
                 trace.request_coverage = previous.request_coverage
             return previous.for_replay()
-        state = journal.restore()
+        state, _ = selection_context(journal)
         state.check_parent(request)
         selected = state.version(state.viewed)
         if book.publication is None or book.publication != selected.publication:
@@ -272,7 +293,7 @@ async def run_analysis(
                     request, Reply(text=FALLBACK["ambiguous"], gaps=("ambiguous",)),
                 )
             request = bound
-        run = Investigation(turn, request, book, selected)
+        run = Investigation(turn, request, book, selected, state=state)
         messages = conversation(journal, selected, request.question)
         if request.requirements:
             messages[0]["content"] += "\nОбязательные результаты запроса " + encode(
@@ -285,8 +306,12 @@ async def run_analysis(
             })
         reason = await _investigate(run, model, messages, trace)
         if run.plan is not None and run.accepted and not run.disputed:
-            if (reason == "claims_verified" and request.requirements
-                    and missing_quotes(request.question, run.plan)):
+            direct = direct_positions(run.plan)
+            if reason == "claims_verified" and (
+                request.requirements and missing_quotes(request.question, run.plan)
+                or len(direct) == len(run.plan.claims)
+                and literal_scope(request.question).incomplete(direct)
+            ):
                 # Preserve the proven part under the ordinary partial-answer
                 # contract. A valid computation is not a separate quotation.
                 reason = "insufficient_data"

@@ -43,10 +43,21 @@ class Row(_Header):
         return self
 
 
+class MissingPoint(Record):
+    """A located exclusion, not a fact and never a calculation input."""
+
+    row_key: Name
+    sheet: Name
+    cell: Name
+    period: Name | None
+    reason: Name
+
+
 class Book(Record):
     publication: Publication | None
     rows: tuple[Row, ...]
     gaps: tuple[Name, ...] = ()
+    missing: tuple[MissingPoint, ...] = Field(default=(), exclude_if=lambda x: not x)
 
     @model_validator(mode="after")
     def check_catalogue(self) -> Book:
