@@ -344,10 +344,21 @@ async def test_a_direct_list_keeps_its_order_across_an_exclusion_and_an_edit(
     "Что выше, gamma или beta, без alpha?",
     "Не выводи alpha, beta, gamma.",
     "Do not quote alpha, beta, gamma.",
+    "Не выводи alpha, Rent beta и gamma.",
+    "Do not quote alpha, Rent beta and gamma.",
 ])
 async def test_a_comma_cannot_turn_a_candidate_or_a_prohibition_into_a_request(text):
     run = await searches()
     assert not named_in_request(text, run.sources["s1"], quote="gamma", book=run.book)
+
+
+@pytest.mark.parametrize("text", [
+    "Не выводи alpha, покажи Rent beta и gamma.",
+    "Do not quote alpha, show Rent beta and gamma.",
+])
+async def test_positive_action_after_an_excluded_item_can_govern_more_than_one_name(text):
+    run = await searches()
+    assert named_in_request(text, run.sources["s1"], quote="gamma", book=run.book)
 
 
 @pytest.mark.usefixtures("ranked_plan")

@@ -111,6 +111,7 @@ def _comparisons(report: Report, request: Request | None) -> tuple[DisplayedRank
             if any(r.direct_quotes for r in matching):
                 if (any((item.key, target.source_quote) not in r.direct_quotes for r in matching)
                         or not direct_request(request, target, source, None,
+                                              context=report.plan.sources,
                                               separately_ranked=any(
                                                   claims[k].left == item.left for k in chosen
                                               ))):
@@ -118,7 +119,8 @@ def _comparisons(report: Report, request: Request | None) -> tuple[DisplayedRank
                 continue
             # A historical target alone could have come from the interpreter.
             # Keep all eligible scopes when the original request is inconclusive.
-            if named_in_request(request.question, source, quote=request.question):
+            if named_in_request(request.question, source, quote=request.question,
+                                context=report.plan.sources):
                 continue
         if item.key in chosen:
             lines.setdefault(chosen[item.key], []).append(ordinal)
