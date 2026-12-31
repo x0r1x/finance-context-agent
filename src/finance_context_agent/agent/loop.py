@@ -246,7 +246,7 @@ async def run_analysis(
             if trace is not None:
                 trace.outcome = "replayed"
                 trace.request_coverage = previous.request_coverage
-            return previous
+            return previous.for_replay()
         state = journal.restore()
         state.check_parent(request)
         selected = state.version(state.viewed)

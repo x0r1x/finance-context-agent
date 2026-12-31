@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Literal
 from uuid import uuid4
 
+import finance_context_agent.agent.verify.obligations as obligations
 from finance_context_agent.agent.domain import Amend, Fact, Open, Record, Reply, Request
 from finance_context_agent.agent.memory.scenario import Conflict, State
 from finance_context_agent.agent.verify.claims import Report
@@ -17,6 +18,7 @@ class Turn(Record):
     request: Request
     job_id: str | None
     request_id: str | None = None
+    question_check: Literal["current", "withdrawn"] = "current"
     reply: Reply
     verification: Report | None = None
     root: tuple[Fact, ...] = ()
@@ -25,7 +27,30 @@ class Turn(Record):
 
     @property
     def request_coverage(self) -> Coverage:
+        if self.question_check == "withdrawn":
+            return "unresolved"
         return coverage(self.request, self.verification)
+
+    def for_replay(self) -> Turn:
+        """The journal retains the evidence, but the caller must not receive a stale answer."""
+        if self.question_check == "withdrawn":
+            return self.model_copy(update={"verification": None})
+        return self
+
+
+_WITHDRAWN = Reply(
+    text="Прежний ответ не подтверждает условия вопроса. Задайте вопрос заново.",
+    gaps=("unconfirmed_request",),
+)
+
+
+def _withdraw(turn: Turn) -> bool:
+    if turn.verification is not None and turn.request.requirements:
+        try:
+            obligations.check_plan(turn.request, turn.verification.plan)
+        except obligations.QuestionMismatch:
+            return True
+    return False
 
 
 class Pending(Record):
@@ -52,6 +77,17 @@ class Journal(Record):
         turns = []
         for turn in journal.turns:
             report = turn.verification
+            if turn.question_check == "withdrawn":
+                turns.append(turn)
+                continue
+            if (report and "question_check" not in turn.model_fields_set and _withdraw(turn)
+                    and turn.reply == render(report)):
+                # Keep the complete report which exactly reproduced the original text.
+                # No rewrite of the source checkpoint, substitution of facts or recalculation.
+                turns.append(turn.model_copy(update={
+                    "question_check": "withdrawn", "reply": _WITHDRAWN,
+                }))
+                continue
             if (report and turn.request.requirements
                     and "excluded_rows" not in turn.request.model_fields_set
                     and turn.reply == render(report)):
@@ -78,6 +114,10 @@ class Journal(Record):
             action = request.action
             if isinstance(action, Open) and action.publication.job_id != turn.job_id:
                 raise ValueError("wrong book in history")
+            if turn.question_check == "withdrawn" and (
+                turn.reply != _WITHDRAWN or not _withdraw(turn)
+            ):
+                raise ValueError("invalid withdrawn receipt")
             if report := turn.verification:
                 origin = report.plan.origin
                 if (action is not None or turn.status != "committed"
@@ -85,13 +125,17 @@ class Journal(Record):
                         or origin.publication.job_id != turn.job_id):
                     raise ValueError("wrong verified turn")
                 report.validate_saved(state.version(state.viewed))
-                if render(report, request=request) != turn.reply:
+                if (turn.question_check != "withdrawn"
+                        and render(report, request=request) != turn.reply):
                     raise ValueError("verified reply changed")
             if turn.status == "cancelled":
                 state.check_parent(request)
                 state.revision += 1
             else:
                 state.advance(request, turn.reply, turn.root)
+                if turn.question_check == "withdrawn":
+                    # Neither the rejected selection nor an older display may be reused.
+                    state.display = state.displayed_at = None
         if self.pending:
             if (
                 not isinstance(self.pending.request.action, Open)
@@ -102,6 +146,8 @@ class Journal(Record):
         return state
 
     def append(self, turn: Turn, proposed: tuple[Fact, ...] | None = None) -> Journal:
+        if turn.question_check != "current":
+            raise Conflict("cannot publish a withdrawn answer")
         if self.pending and self.pending.request != turn.request:
             raise Conflict("publication change pending")
         updated = Journal(turns=(*self.turns, turn))

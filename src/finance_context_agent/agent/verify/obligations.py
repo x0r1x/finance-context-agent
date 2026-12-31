@@ -9,6 +9,10 @@ from finance_context_agent.agent.verify.question import check_selection
 type Coverage = Literal["unassessed", "unresolved", "partial", "contract_met"]
 
 
+class QuestionMismatch(ValueError):
+    """A structurally sound plan failed the newer check against the user's words."""
+
+
 def check_plan(request: Request, plan: Plan) -> None:
     """Check the same obligations before adopting, publishing or reusing a plan."""
     required = {item.key: item for item in request.requirements}
@@ -20,6 +24,7 @@ def check_plan(request: Request, plan: Plan) -> None:
     if not required and not request.excluded_rows:
         return
     records = {s.key: s for s in plan.sources}
+    mismatch = None
     sources = {s.key: s.position for s in plan.sources}
     runs = {e.execution_id: e for e in plan.executions}
     for index, claim in enumerate(plan.claims):
@@ -39,10 +44,15 @@ def check_plan(request: Request, plan: Plan) -> None:
         if not required:
             continue
         item = required[claim.key]
-        check_selection(
-            request.question, len(required), item, tuple(records[k] for k in inputs),
-            index=index, execution=runs.get(claim.left), bound=True,
-        )
+        try:
+            check_selection(
+                request.question, len(required), item, tuple(records[k] for k in inputs),
+                index=index, execution=runs.get(claim.left), bound=True,
+            )
+        except ValueError as exc:
+            # Finish checking every original obligation first. A changed source,
+            # type, period or reference is never a recoverable legacy mismatch.
+            mismatch = exc
         if claim.operation == "value":
             kind = "source" if claim.left in sources else "calculation"
         else:
@@ -73,6 +83,8 @@ def check_plan(request: Request, plan: Plan) -> None:
             raise ValueError("wrong operand roles for requested key")
         if len(item.periods) > 1 and item.periods != (left.period, right.period):
             raise ValueError("wrong operand periods for requested key")
+    if mismatch is not None:
+        raise QuestionMismatch(str(mismatch)) from mismatch
 
 
 def coverage(request: Request, report: Report | None) -> Coverage:

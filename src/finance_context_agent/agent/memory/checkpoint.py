@@ -516,7 +516,7 @@ class AnalysisTurn:
             if not previous.verification or previous.verification.plan != plan:
                 raise Conflict("verification plan changed")
             await self.check_replay(previous, book)
-            return await self._finish(previous)
+            return (await self._finish(previous)).for_replay()
         if self._journal.pending:
             raise Conflict("expected read-only turn")
         state = self._journal.restore()
