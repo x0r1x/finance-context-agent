@@ -70,15 +70,18 @@ async def test_interpret_once_before_wrong_choice_then_correct_and_replay(case):
                            book, script())
 
 
-@pytest.mark.parametrize("bad", [
-    {"question": "А другой год?"}, {"unresolved": ["basis"]}, {"excluded": ["rebates"]},
-    {"targets": [{"quote": "скидки", "kind": "source", "inputs": [2]}]},
-    {"targets": [{"quote": "Sales", "kind": "source", "inputs": [2]}]},
-    {"targets": [{"quote": "Какие скидки за 2043?", "kind": "source", "inputs": [True]}]},
+@pytest.mark.parametrize("bad, retry", [
+    ({"question": "А другой год?"}, False), ({"unresolved": ["basis"]}, False),
+    ({"excluded": ["rebates"]}, True),
+    ({"targets": [{"quote": "скидки", "kind": "source", "inputs": [2]}]}, True),
+    ({"targets": [{"quote": "Sales", "kind": "source", "inputs": [2]}]}, True),
+    ({"targets": [{"quote": "Какие скидки за 2043?", "kind": "source", "inputs": [True]}]}, False),
 ])
-async def test_unsupported_or_truncated_question_is_not_an_answer(case, bad):
+async def test_unsupported_or_truncated_question_is_not_an_answer(case, bad, retry):
     memory, book, req, _, _ = case
     model = script(bind(req, 2, **bad))
+    if retry:
+        model.push_tools([{"name": "stop", "arguments": {"reason": "ambiguous"}}])
     turn = await run_question(memory, req, book, model)
     assert not turn.verification and turn.reply.gaps == ("ambiguous",)
     assert not turn.reply.evidence and not model.queue

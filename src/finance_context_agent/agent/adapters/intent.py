@@ -1,11 +1,13 @@
 """Independent source selection for an unstructured question on a supplied book slice."""
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field, StrictInt
 
 from finance_context_agent.agent.adapters.analyst import (
+    Message,
     Model,
+    assistant,
     conversation,
     encode,
     selection_context,
@@ -15,11 +17,12 @@ from finance_context_agent.agent.domain import Record, Request, Requirement
 from finance_context_agent.agent.memory.history import Journal
 from finance_context_agent.agent.memory.scenario import State, Version
 from finance_context_agent.agent.tools.book import Book
-from finance_context_agent.agent.verify.claims import Source
+from finance_context_agent.agent.verify.claims import Draft, Source
 from finance_context_agent.agent.verify.question import (
     LocatorMismatch,
     check_selection,
     displayed,
+    named_row,
     separate_scopes,
 )
 
@@ -124,41 +127,115 @@ def _bind(
     })
 
 
-async def interpret(
-    model: Model, journal: Journal, version: Version, book: Book, request: Request,
-) -> Request | None:
-    """Show scoped metadata and prior turns, but no current draft or current amounts."""
-    messages = conversation(journal, version, request.question)
-    candidates = []
-    points = []
-    active = {fact.source for fact in version.facts}
-    for row in book.rows:
-        for fact in row.facts:
-            point = fact.source
-            if point not in active:
-                continue
-            points.append(Source(key=str(len(points) + 1), position=point, label=row.label))
-            info = point.model_dump(mode="json", exclude={"raw_literal"})
-            candidates.append({"id": len(points), "label": row.label, "path": row.path,
-                               "point": visible(info), "gaps": row.gaps})
-    if not points or request.unresolved_conditions:
-        return None
-    messages[0]["content"] = _INSTRUCTIONS + "\n" + encode({
-        "branch": version.branch, "version": version.number,
-        "catalogue": candidates, "gaps": book.gaps, "excluded": request.excluded_rows,
-    })
-    reply = await model.complete(messages=messages, tools=[{
+def binding_tool() -> Message:
+    return {
         "type": "function", "function": {
             "name": "bind_question", "description": "Map the request to the supplied slice.",
             "parameters": _Intent.model_json_schema(),
         },
-    }])
-    calls = reply.get("tool_calls") or []
-    if len(calls) != 1 or calls[0].get("name") != "bind_question" or calls[0].get("error"):
-        return None
-    try:
-        data = _Intent.model_validate(calls[0].get("arguments"))
-        state, _ = selection_context(journal)
-        return _bind(request, data, points, state=state)
-    except ValueError:
-        return None
+    }
+
+
+RETRY = (
+    "Check the original question and evidence. Read more if needed. "
+    "To change the selection call bind_question alone with the entire question, "
+    "all targets and catalogue IDs, then plan_claims and finish again. Otherwise stop."
+)
+
+
+class Selection:
+    """One immutable input and catalogue for the interpreter and the investigating model."""
+
+    def __init__(self, journal: Journal, version: Version, book: Book, request: Request):
+        self.original = request
+        self.state, _ = selection_context(journal)
+        self.points: list[Source] = []
+        candidates = []
+        active = {fact.source for fact in version.facts}
+        for row in book.rows:
+            for fact in row.facts:
+                point = fact.source
+                if point not in active:
+                    continue
+                index = len(self.points) + 1
+                self.points.append(Source(key=str(index), position=point, label=row.label))
+                info = point.model_dump(mode="json", exclude={"raw_literal"})
+                candidates.append({"id": index, "label": row.label, "path": row.path,
+                                   "point": visible(info), "gaps": row.gaps})
+        self.catalogue = encode({
+            "branch": version.branch, "version": version.number,
+            "catalogue": candidates, "gaps": book.gaps, "excluded": request.excluded_rows,
+        })
+        self.request = request
+        self.named = named_row(request.question, tuple(self.points))
+        self.seen: set[tuple] = set()
+
+    def propose(self, arguments: Any, accepted: tuple[Draft, ...] = ()) -> Request:
+        data = _Intent.model_validate(arguments)
+        candidate = _bind(self.request, data, self.points, state=self.state)
+        # Revisiting a proposal with a different quotation or exclusion order
+        # is not a new search. Original exclusions also survive a correction.
+        identity = tuple((t.kind, t.inputs, t.comparator, t.role) for t in data.targets)
+        if identity in self.seen:
+            raise ValueError("repeated binding")
+        if len(candidate.requirements) < len(self.request.requirements):
+            raise ValueError("cannot drop an existing target")
+        current = tuple(r.kind for r in self.request.requirements)
+        proposed = tuple(r.kind for r in candidate.requirements)
+        if self.named and ("source",) in (current, proposed):
+            positions = [self.points[i - 1].position for t in data.targets for i in t.inputs]
+            if not any((p.sheet, p.row_key) == self.named for p in positions):
+                raise ValueError("selection omits the named source")
+        # A new proposal may expand a partial answer but may not repurpose
+        # a checked target. Compare obligations, not their ordinal keys.
+        protected = {d.key for d in accepted}
+        remaining = [item.model_copy(update={"key": "_"}) for item in candidate.requirements]
+        for item in self.request.requirements:
+            if item.key in protected:
+                old = item.model_copy(update={"key": "_"})
+                if old not in remaining:
+                    raise ValueError("cannot replace a checked target")
+                remaining.remove(old)
+        self.seen.add(identity)
+        self.request = candidate
+        return candidate
+
+    async def start(
+        self, model: Model, journal: Journal, version: Version, messages: list[Message],
+    ) -> bool:
+        """Interpret separately, without current amounts or the investigating model's draft."""
+        if not self.points or self.original.unresolved_conditions:
+            return False
+        initial = conversation(journal, version, self.original.question)
+        initial[0]["content"] = _INSTRUCTIONS + "\n" + self.catalogue
+        reply = await model.complete(messages=initial, tools=[binding_tool()])
+        calls = reply.get("tool_calls") or []
+        if len(calls) != 1 or calls[0].get("name") != "bind_question" or calls[0].get("error"):
+            return False
+        call = calls[0]
+        try:
+            data = _Intent.model_validate(call.get("arguments"))
+        except ValueError:
+            return False
+        if (data.question != self.original.question or data.unresolved or not data.targets
+                or not set(data.excluded) <= {s.position.row_key for s in self.points}):
+            return False
+        self.request = self.original.model_copy(update={"excluded_rows": data.excluded})
+        try:
+            self.propose(data)
+        except ValueError as exc:
+            messages.extend([assistant(calls), {
+                "role": "tool", "tool_call_id": call["id"],
+                "content": encode({"error": str(exc), "retry": RETRY}),
+            }])
+        messages[0]["content"] += (
+            "\nНачальная привязка — гипотеза. Проверь её по исходному вопросу и данным. "
+            "Если привязка не принята или ошибочна, можно продолжать поиск и чтение. "
+            "До плана предложи исправление отдельным вызовом bind_question. "
+            "Скопируй question дословно. В targets сохрани все результаты, точные цитаты "
+            "и порядок. В inputs укажи числа id из catalogue, не ссылки s или c. "
+            "Успешная смена заменяет предыдущую привязку и сбрасывает план и черновик. "
+            "Ссылки на чтения и расчёты сохраняются. Повтори plan_claims и finish. "
+            "При отсутствии доказательств остановись через stop.\n" + self.catalogue
+        )
+        return True

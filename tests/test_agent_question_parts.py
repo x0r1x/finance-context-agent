@@ -113,6 +113,7 @@ async def test_literal_formula_does_not_hide_a_trailing_quote(
         ("calculate", dict(expression=" - ".join(variables),
                            bindings={variables[0]: "s1", variables[1]: "s2"})),
         ("plan_claims", dict(claims=claims)), ("finish", dict(drafts=drafts)),
+        ("stop", {"reason": "insufficient_data"}),
     )
     answer = await run_question(memory, request, book, model)
     assert answer.request_coverage == ("contract_met" if include_quote else "partial")
@@ -176,6 +177,7 @@ async def test_one_named_value_is_not_a_list(charges, question, both):
     model = script(
         bind(req, 1, targets=targets), ("read_rows", dict(row_keys=["insurance", "lease"])),
         ("plan_claims", dict(claims=claims)), ("finish", dict(drafts=drafts)),
+        ("stop", {"reason": "insufficient_data"}),
     )
     answer = await run_question(memory, req, book, model)
     assert answer.request_coverage == ("contract_met" if both else "partial")
@@ -269,6 +271,7 @@ async def test_each_separate_quote_must_be_answered_even_with_one_full_quote(eng
     model = script(
         bind(req, 1, targets=targets), ("read_rows", dict(row_keys=keys)),
         ("plan_claims", dict(claims=claims)), ("finish", dict(drafts=drafts)),
+        ("stop", {"reason": "insufficient_data"}),
     )
     answer = await run_question(memory, req, book, model)
     assert answer.request_coverage == ("contract_met" if count == 2 else "partial")

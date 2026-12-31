@@ -135,6 +135,14 @@ def _mentions(text: str, source: Source) -> bool:
     return _first_mention(_normal(text), source) is not None
 
 
+def named_row(question: str, catalogue: tuple[Source, ...]) -> tuple[str, str] | None:
+    """Return an unambiguous affirmative row mention, never an inferred synonym."""
+    positive = [p for p in _CLAUSE.split(question) if not _NEGATION.search(p)]
+    rows = {(s.position.sheet, s.position.row_key) for s in catalogue
+            if any(_mentions(part, s) for part in positive)}
+    return next(iter(rows)) if len(rows) == 1 else None
+
+
 def _check_excluded_list(
     question: str, inputs: tuple[Source, ...], catalogue: tuple[Source, ...],
 ) -> None:
@@ -263,6 +271,30 @@ def _addressed_sum(terms: list[str]) -> bool:
             ) for p in terms[1:]))
 
 
+def _sum_terms(question: str) -> tuple[str, ...]:
+    """Only the arguments of a single additive instruction, with no trailing request."""
+    clauses = [s.strip() for s in _SENTENCE.split(question) if _words(s)]
+    if len(clauses) != 1 or not (verb := _ADD.match(clauses[0])):
+        return ()
+    terms = _LIST.split(clauses[0][verb.end():].strip())
+    if len(terms) < 2:
+        return ()
+    # Period membership is checked independently, against each operand.
+    return tuple(_normal(re.sub(r"\s+(?:за|for|in)\s+\d{4}(?:\s+год)?$", "", t, flags=re.I))
+                 for t in terms)
+
+
+def _names_addend(term: str, source: Source) -> bool:
+    label = _normal(source.label)
+    if term in {label, _normal(source.position.row_key)}:
+        return True
+    # A multi-word caption can have an accusative head. Require the entire
+    # remaining phrase verbatim, not merely a shared word or prefix.
+    head, _, tail = label.partition(" ")
+    ending = {"а": "у", "я": "ю"}.get(head[-1:])
+    return bool(ending and tail and term == head[:-1] + ending + " " + tail)
+
+
 def separate_scopes(question: str, kinds: tuple[str, ...]) -> tuple[Locators, ...]:
     """Only split a mixed answer if every clause independently locates its own input."""
     if "source" not in kinds or "calculation" not in kinds or _SYMBOL.search(question):
@@ -353,16 +385,28 @@ def missing_quotes(question: str, plan: Plan) -> bool:
         return False
     operation = _SYMBOL.search(question)
     if plan.selection_check and not direct and len(plan.claims) == 1 and not operation:
-        # A single sum of explicit cells is one answer. Never consume another
-        # request merely because it also mentions a cell.
+        # A single sum of explicitly identified terms is one answer. Never
+        # consume a separate request just because it mentions an operand.
         terms = [p for p in parts if not _NEGATION.search(p)]
-        if _addressed_sum(terms):
+        names = _sum_terms(question)
+        addressed = _addressed_sum(terms)
+        if addressed or names:
             run = next((e for e in plan.executions if e.execution_id == plan.claims[0].left), None)
             if not run:
                 return True
             positions = tuple(sources[b.source].position for b in run.inputs)
             scope = literal_scope(question)
-            return len(set(positions)) != len(terms) or scope.incomplete(positions)
+            if len(set(positions)) != len(terms) or scope.incomplete(positions):
+                return True
+            if addressed:
+                return False
+            # Match the actual expression order, not sorted binding names.
+            variables, _ = _parse(run.expression)
+            by_name = {b.name: sources[b.source] for b in run.inputs}
+            return len(variables) != len(names) or any(
+                not _names_addend(term, by_name[var])
+                for term, var in zip(names, variables, strict=True)
+            )
     requests = []
     fixed = False
     for part in parts:
@@ -477,6 +521,11 @@ def check_selection(
                 if distinct < 2 or distinct != len(inputs) or (scope.count == 2 and distinct != 2):
                     raise LocatorMismatch("wrong number of addends")
                 parts = [p for p in _LIST.split(task) if not _NEGATION.search(p)]
+                if not bound and (names := _sum_terms(task)) and len(names) == len(inputs):
+                    for term, source in zip(names, inputs, strict=True):
+                        if (not _names_addend(term, source)
+                                and any(_names_addend(term, other) for other in catalogue)):
+                            raise LocatorMismatch("wrong named addend")
                 if len(parts) == len(inputs) and all(Locators.read(p).years for p in parts):
                     for part, source in zip(parts, inputs, strict=True):
                         if (not _mentions(part, source)

@@ -37,6 +37,7 @@ class Investigation:
     ):
         self.state = state
         self.turn = turn
+        self.original = request
         self.request = request
         self.book = book
         self.version = version
@@ -50,6 +51,35 @@ class Investigation:
         self.disputed = False
         self._accepted: dict[str, Draft] = {}
         self.submission: tuple[Draft, ...] = ()
+        self._partial: tuple[Request, Plan, tuple[Draft, ...]] | None = None
+        self._scope: dict[str, tuple[bool, bool]] = {}
+
+    def reselect(self, request: Request) -> None:
+        """Keep evidence handles from this turn but never reuse approval of another plan."""
+        if self.plan:
+            self._scope.update({
+                c.key: (c.require_full_scope, c.cross_period) for c in self.plan.claims
+            })
+            if (not self.disputed and self.accepted
+                    and len(self.accepted) == len(self.plan.claims)):
+                self._partial = self.request, self.plan, self.accepted
+        if self._partial:
+            previous = self._partial[0]
+            if (request.excluded_rows != previous.excluded_rows
+                    or request.requirements[:len(previous.requirements)] != previous.requirements):
+                self._partial = None
+        self.request = request
+        self.plan = None
+        self._rejected_proposal = False
+        self.disputed = False
+        self._accepted.clear()
+        self.submission = ()
+
+    def retain_partial(self) -> None:
+        """An unfinished extension can still report the original checked prefix as partial."""
+        if self._partial and not self.disputed and not self.submission:
+            self.request, self.plan, self.submission = self._partial
+            self._accepted = {d.key: d for d in self.submission}
 
     def _register(self, item: Evidence) -> dict[str, Any]:
         pos = item.fact.source
@@ -99,7 +129,7 @@ class Investigation:
                 method_version=_LOCAL_METHOD, evaluator_version=EVALUATOR_VERSION, inputs=inputs,
             )
             calc = await calculate_for_turn(
-                self.turn, self.request, self.book, version=self.version.number,
+                self.turn, self.original, self.book, version=self.version.number,
                 expression=invocation.expression, execution_id=invocation.execution_id,
                 method_version=invocation.method_version, expected_periods=expected_periods,
                 positions={name: (pos.row_key, pos.period) for name, pos in positions.items()},
@@ -117,6 +147,10 @@ class Investigation:
     ) -> None:
         """Keep the request fixed. Revisions replace a proposal, never a committed report."""
         old = self.plan
+        for c in claims:
+            if (c.key in self._scope
+                    and self._scope[c.key] != (c.require_full_scope, c.cross_period)):
+                raise ValueError("retain the original coverage and period conditions")
         if old and revision is None and old.claims == claims:
             if self.disputed:
                 raise ValueError("unresolved change of plan; revise_claims or stop")
@@ -154,7 +188,7 @@ class Investigation:
         runs = tuple(e for k, e in self.executions.items() if k in refs)
         refs.update(b.source for e in runs for b in e.inputs)
         proposal = Plan(
-            origin=self.turn.origin(self.request, self.version), claims=claims,
+            origin=self.turn.origin(self.original, self.version), claims=claims,
             sources=tuple(s for k, s in self.sources.items() if k in refs), executions=runs,
             revisions=previous, render_version=2,
         )
@@ -172,6 +206,7 @@ class Investigation:
 
     def withdraw(self, arguments: object) -> None:
         """An invalid batch cannot validate new data or revive a disputed value."""
+        self._partial = None
         if not self._accepted:
             return
         drafts = arguments.get("drafts") if isinstance(arguments, dict) else None

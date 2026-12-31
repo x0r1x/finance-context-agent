@@ -19,7 +19,7 @@ from finance_context_agent.agent.adapters.analyst import (
     selection_context,
     visible,
 )
-from finance_context_agent.agent.adapters.intent import interpret
+from finance_context_agent.agent.adapters.intent import RETRY, Selection, binding_tool
 from finance_context_agent.agent.adapters.tool_schema import provider_tools, retry_options
 from finance_context_agent.agent.domain import Reply, Request
 from finance_context_agent.agent.memory.checkpoint import FALLBACK, ScenarioMemory
@@ -114,6 +114,8 @@ class _Progress:
                     signals.add(_digest(("row", row.get("sheet"), row["row_key"], identities)))
             elif "observation" in result:
                 signals.add(_digest(result["observation"]))
+            elif "requirements" in result:
+                signals.add(_digest(("selection", result["requirements"])))
             elif "planned" in result:
                 signals.add(_digest(("plan", result["bindings"])))
             else:
@@ -128,30 +130,63 @@ class _Progress:
         return False
 
 
+def _incomplete(run: Investigation) -> bool:
+    if run.plan is None:
+        return False
+    direct = direct_positions(run.plan)
+    return bool(
+        run.request.requirements and missing_quotes(run.request.question, run.plan)
+        or len(direct) == len(run.plan.claims)
+        and literal_scope(run.request.question).incomplete(direct)
+    )
+
+
+def _requirements(request: Request) -> list[Message]:
+    return [visible(r.model_dump(mode="json")) for r in request.requirements]
+
+
 async def _step(
     run: Investigation, call: Message, single: bool, trace: Trace | None,
+    selection: Selection | None,
 ) -> tuple[Message, str | None]:
     start = time.monotonic()
     name = call["name"]
     outcome = None
     arguments = call.get("arguments")
+    tool = None
     try:
         if call.get("error"):
             raise ValueError("invalid tool arguments")
-        tool = parse(name, arguments)
-        if not single and name in {"plan_claims", "revise_claims", "finish", "stop"}:
+        if not single and name in {
+            "bind_question", "plan_claims", "revise_claims", "finish", "stop",
+        }:
             raise ValueError("call planning, finish or stop in a separate message")
-        arguments = tool.model_dump(mode="json")
-        result = await execute(run, tool)
-        if isinstance(tool, Finish) and not result["problems"]:
-            outcome = "claims_verified"
-        if isinstance(tool, Stop):
-            outcome = tool.reason
+        if selection and name == "bind_question":
+            run.reselect(selection.propose(arguments, run.accepted))
+            result = {"requirements": _requirements(run.request),
+                      "excluded_rows": run.request.excluded_rows, "plan_reset": True}
+        else:
+            if (selection and not run.request.requirements
+                    and name in {"plan_claims", "revise_claims", "finish"}):
+                raise ValueError("bind_question required before planning")
+            tool = parse(name, arguments)
+            arguments = tool.model_dump(mode="json")
+            result = await execute(run, tool)
+            if isinstance(tool, Finish) and not result["problems"]:
+                if selection and _incomplete(run):
+                    result["error"] = "incomplete selection or missing part of the question"
+                else:
+                    outcome = "claims_verified"
+            if isinstance(tool, Stop):
+                outcome = tool.reason
     except ValidationError:
         result = {"error": "invalid or duplicate references"}
     except ValueError as exc:
         result = {"error": str(exc)}
     retry_options(run, name, result)
+    if (selection and name in {"bind_question", "plan_claims", "revise_claims", "finish"}
+            and ("error" in result or result.get("problems"))):
+        result["retry"] = RETRY
     if trace is not None:
         trace.events.append(ToolEvent(
             name, run.version.number, _digest(arguments), _digest(result), _elapsed(start),
@@ -172,8 +207,11 @@ async def _step(
 
 async def _investigate(
     run: Investigation, model: Model, messages: list[Message], trace: Trace | None,
+    selection: Selection | None,
 ) -> str:
     tools = provider_tools()
+    if selection:
+        tools.append(binding_tool())
     progress = _Progress()
     while True:
         # Check the lease and current permission again before exposing more data.
@@ -203,7 +241,7 @@ async def _investigate(
         messages.append(assistant(calls))
         results = []
         for call in calls:
-            result, outcome = await _step(run, call, len(calls) == 1, trace)
+            result, outcome = await _step(run, call, len(calls) == 1, trace, selection)
             if outcome is not None:
                 return outcome
             results.append(result.pop("_progress", result))
@@ -242,7 +280,7 @@ async def run_analysis(
         if intent_model is not None:
             if request.requirements or request.excluded_rows or request.unresolved_conditions:
                 raise Conflict("cannot replace caller-supplied requirements")
-            # Recover the exact contract chosen before investigating. Never reuse
+            # Recover the exact contract sealed at publication. Never reuse
             # a free, unassessed amount as a checked answer after a restart.
             existing = next((t for t in journal.turns if t.request.key == request.key), None)
             if existing:
@@ -294,41 +332,46 @@ async def run_analysis(
         if book.publication is None or book.publication != selected.publication:
             raise Conflict("wrong or unbound publication")
         turn.check_catalogue(book)
+        run = Investigation(turn, request, book, selected, state=state)
+        messages = conversation(journal, selected, request.question)
+        selection = None
         if intent_model is not None:
+            turn.origin(request, selected)
+            selection = Selection(journal, selected, book, request)
             start = time.monotonic()
             if trace is not None:
                 trace.intent_calls += 1
                 trace.model_calls += 1
             try:
-                bound = await interpret(intent_model, journal, selected, book, request)
+                ready = await selection.start(intent_model, journal, selected, messages)
             finally:
                 if trace is not None:
                     trace.model_ms += _elapsed(start)
             await turn.history()
-            if bound is None:
+            if not ready:
                 if trace is not None:
                     trace.outcome = "ambiguous"
                 return await turn.commit(request, _fallback(request, book, state, "ambiguous"))
-            request = bound
-        run = Investigation(turn, request, book, selected, state=state)
-        messages = conversation(journal, selected, request.question)
-        if request.requirements:
-            messages[0]["content"] += "\nОбязательные результаты запроса " + encode(
-                [visible(r.model_dump(mode="json")) for r in request.requirements]
-            )
-        if request.excluded_rows or request.unresolved_conditions:
+            run.reselect(selection.request)
+        if run.request.requirements:
+            label = ("Начальная привязка результатов" if selection
+                     else "Обязательные результаты запроса")
+            messages[0]["content"] += "\n" + label + " " + encode(_requirements(run.request))
+        if run.request.excluded_rows or run.request.unresolved_conditions:
             messages[0]["content"] += "\nОграничения запроса " + encode({
-                "excluded_rows": request.excluded_rows,
-                "unresolved_conditions": request.unresolved_conditions,
+                "excluded_rows": run.request.excluded_rows,
+                "unresolved_conditions": run.request.unresolved_conditions,
             })
-        reason = await _investigate(run, model, messages, trace)
+        reason = await _investigate(run, model, messages, trace, selection)
+        if reason != "claims_verified":
+            run.retain_partial()
+        request = run.request
+        if selection:
+            if not request.requirements and reason != "no_progress":
+                reason = "ambiguous"
+            turn._seal_question(run.original, request)
         if run.plan is not None and run.accepted and not run.disputed:
-            direct = direct_positions(run.plan)
-            if reason == "claims_verified" and (
-                request.requirements and missing_quotes(request.question, run.plan)
-                or len(direct) == len(run.plan.claims)
-                and literal_scope(request.question).incomplete(direct)
-            ):
+            if reason == "claims_verified" and _incomplete(run):
                 # Preserve the proven part under the ordinary partial-answer
                 # contract. A valid computation is not a separate quotation.
                 reason = "insufficient_data"

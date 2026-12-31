@@ -41,7 +41,7 @@ async def test_two_source_quotes_cannot_erase_an_operator(charges, left, right, 
     model = script(bind(question, 2, targets=[
         dict(quote=left, kind="source", inputs=[2]),
         dict(quote=right, kind="source", inputs=[1]),
-    ]))
+    ]), ("stop", {"reason": "ambiguous"}))
     withheld = await run_question(memory, question, book, model)
     assert withheld.reply.gaps == ("ambiguous",)
     assert not withheld.verification and not withheld.reply.evidence
@@ -60,7 +60,8 @@ async def test_two_source_quotes_cannot_erase_an_operator(charges, left, right, 
 async def test_full_quote_does_not_prove_the_operation_or_an_unknown_role(charges, text, proposal):
     memory, request, book, cold = charges
     question = request.model_copy(update={"question": text})
-    model = script(bind(question, 2, targets=[dict(quote=text, **proposal)]))
+    model = script(bind(question, 2, targets=[dict(quote=text, **proposal)]),
+                   ("stop", {"reason": "ambiguous"}))
     answer = await run_question(memory, question, book, model)
     assert answer.reply.gaps == ("ambiguous",) and not answer.verification
     assert await run_question(cold, question, book, script()) == answer
@@ -111,7 +112,7 @@ async def test_separate_quote_cannot_mask_a_bad_selection(charges, text, source,
     model = script(bind(question, 2, targets=[
         dict(quote=text, kind="source", inputs=[source]),
         dict(quote=text, kind="difference", inputs=operands),
-    ]))
+    ]), ("stop", {"reason": "ambiguous"}))
     result = await run_question(memory, question, book, model)
     assert not result.verification and result.reply.gaps == ("ambiguous",)
 

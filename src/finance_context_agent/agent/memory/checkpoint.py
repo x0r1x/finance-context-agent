@@ -441,6 +441,17 @@ class AnalysisTurn:
         if self._request is not None and request != self._request:
             raise Conflict("another intent in analysis turn")
 
+    def _seal_question(self, original: Request, selected: Request) -> None:
+        """Attach the final interpretation once, after exploring under the raw question."""
+        self._check_request(original)
+        if (self._request != original or original.requirements or original.excluded_rows
+                or original.unresolved_conditions
+                or self._journal.find(original)
+                or selected.model_copy(update={"requirements": (), "excluded_rows": ()})
+                != original):
+            raise Conflict("another intent in analysis turn")
+        self._request = selected
+
     def check_catalogue(self, book: Book) -> None:
         """Before the first model call, check labels and scope as well as the pin."""
         self._check()
