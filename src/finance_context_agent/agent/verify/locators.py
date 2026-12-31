@@ -1,6 +1,7 @@
 """Read literal selectors from the request, independently of any proposed fact."""
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from finance_context_agent.agent.domain import Position
@@ -9,11 +10,54 @@ _CELL = re.compile(
     r"(?<!\w)(?:(?:'([^']+)'|([\w.]+))!)?\$?([a-z]{1,3})\$?([1-9]\d{0,6})(?!\w)", re.I,
 )
 _YEAR = re.compile(r"(?:(?<!\w)|(?<=\bFY))((?:19|20|21)\d{2})(?!\d)", re.I)
-# Explicit currency codes, not arbitrary uppercase financial abbreviations.
+# Monetary labels only. A code does not establish an exchange rate or validate
+# the publisher's unit. Keep common English homographs out of prose.
+_CODES = frozenset((
+    "AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL "
+    "BSD BTN BWP BYN BZD CAD CDF CHF CLP CNH CNY COP CRC CUP CVE CZK DJF DKK DOP DZD "
+    "EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS "
+    "INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD "
+    "LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK "
+    "NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK "
+    "SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH "
+    "UGX USD UYU UZS VES VND VUV WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG"
+).split())
+_NAMES = {
+    "RUB": r"руб(?:л(?:ь|я|ей|ях|ями|ю|ем))?|rur|r(?:ou|u)bles?",
+    "USD": r"доллар(?:а|ов|ах|ами|ы)?\s+США|US\s+dollars?",
+    "EUR": r"евро|euros?",
+    "GBP": r"фунт(?:а|ов|ах|ы)?\s+стерлингов|pounds?\s+sterling",
+    "THB": r"бат(?:а|ов|ах|ы)?|baht",
+    "CNY": r"юан(?:ь|я|ей|ях|и)|yuan",
+    "JPY": r"[ий]ен(?:а|ы|ах)?|yen",
+    # Never equate dollars of an unspecified country to USD.
+    "unknown": r"доллар(?:а|ов|ах|ами|ы)?|dollars?|фунт(?:а|ов|ах|ы)?|pounds?",
+}
 _UNIT = re.compile(
-    r"\b(?:USD|EUR|RUB|GBP|CNY|JPY|CHF|CAD|AUD|KZT|BYN|UAH|TRY|INR|AED|HKD|UZS|AMD|"
-    r"GEL|AZN|KRW|SEK|NOK|PLN|CZK|BRL|SGD|ZAR|MXN|NZD|DKK)\b", re.I,
+    r"(?<!\w)(?:" + "|".join(f"(?P<{key}>{pattern})" for key, pattern in _NAMES.items())
+    + r"|(?P<code>[a-z]{3}))(?!\w|!)|[₽€]|(?<!\w)\$(?![a-z]{1,3}\$?\d)", re.I,
 )
+_DENOMINATION = re.compile(r"\b(?:в|in|into|currency|валют\w*)\s+$", re.I)
+
+
+def _unit_tokens(text: str) -> Iterator[tuple[re.Match[str], str]]:
+    for m in _UNIT.finditer(text):
+        if not m.lastgroup:
+            yield m, {"₽": "RUB", "€": "EUR", "$": "unknown"}[m[0]]
+        elif m.lastgroup != "code":
+            yield m, m.lastgroup
+        else:
+            code = m[0].upper()
+            slot = _DENOMINATION.search(text, max(0, m.start() - 32), m.start())
+            if code in {"ALL", "TOP", "MAD", "TRY", "CUP", "PEN", "GEL", "MOP", "IRR"}:
+                if not slot or not m[0].isupper():
+                    continue
+            if code in _CODES:
+                yield m, code
+            elif slot and m[0].isupper() and code not in {"VAT", "FCF", "NPV"}:
+                yield m, "unknown"
+
+
 _ITEM = (
     r"(?=\s+(?:позици\w*|строк\w*|значени\w*|оплат\w*|сумм\w*|"
     r"items?|rows?|amounts?|values?|payments?)\b)"
@@ -81,14 +125,19 @@ def _order_field(text: str) -> str | None:
     # question still applies to every member, e.g. 'both in 2048, USD first'.
     after = text[order.end():]
     before = text[:order.start()]
-    for name, pattern in (("cell", _CELL), ("year", _YEAR), ("unit", _UNIT)):
-        match = pattern.search(after)
+    def matches(name: str, value: str) -> Iterator[re.Match[str]]:
+        if name == "unit":
+            return (m for m, _ in _unit_tokens(value))
+        return (_YEAR if name == "year" else _CELL).finditer(value)
+
+    for name in ("cell", "year", "unit"):
+        match = next(matches(name, after), None)
         if match and re.fullmatch(
             r"\s*(?:(?:в|за|из|in|from|for)\s+)?", after[:match.start()], re.I,
         ):
             return name
         if order[0].casefold() == "first" and any(
-            not before[m.end():].strip() for m in pattern.finditer(before)
+            not before[m.end():].strip() for m in matches(name, before)
         ):
             return name
     return None
@@ -114,7 +163,15 @@ class Locators:
     def read(cls, text: str) -> "Locators":
         cells = _cells(text)
         years = tuple(_YEAR.findall(text))
-        units = tuple(s.upper() for s in _UNIT.findall(text) if s.upper() != "TRY" or s == "TRY")
+        tokens = tuple(_unit_tokens(text))
+        units = tuple(unit for _, unit in tokens)
+        # Converting one denomination to another requires separate exchange
+        # evidence. A quote in either unit is not a conversion.
+        if any(
+            a != b and re.fullmatch(r"\s*(?:в|to|into|→)\s*", text[x.end():y.start()], re.I)
+            for (x, a), (y, b) in zip(tokens, tokens[1:], strict=False)
+        ):
+            units = ("unknown",)
         count = 2 if _BOTH.search(text) else 1 if _ONE.search(text) else None
         return cls(cells, years, units, count, _order_field(text))
 
@@ -129,7 +186,7 @@ class Locators:
         ):
             raise ValueError("wrong cell in question")
         units = _ordered(self.units, index, size, self.order_field == "unit")
-        if units and point.unit.upper() not in units:
+        if "unknown" in units or (units and point.unit.upper() not in units):
             raise ValueError("wrong unit in question")
 
     def matches(self, point: Position) -> bool:

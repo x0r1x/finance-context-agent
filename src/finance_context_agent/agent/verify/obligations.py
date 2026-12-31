@@ -34,6 +34,8 @@ def slice_gap(
     Issuing or replaying it also requires the version and its authorized catalogue.
     """
     scope = literal_scope(request.question)
+    if "unknown" in scope.units:
+        return None
     if (request.action is not None or not (scope.years or scope.cells)
             or len(scope.years) > 1 or len(scope.cells) > 1):
         return None

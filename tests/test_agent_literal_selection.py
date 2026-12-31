@@ -46,6 +46,15 @@ async def ask(memory, book, question, ids, *, bind=True, key="test"):
     ("Show lease from South!S29 in CAD for 2058", False),
     ("Покажи аренду за 2058 в CAD из T29", False),
     ("Show lease in GBP for 2058", False),
+    ("Покажи аренду S29 за 2058 в рублях.", False),
+    ("Покажи аренду S29 за 2058 в долларах США.", False),
+    ("Show lease S29 in Thai baht", False),
+    ("Show lease S29 in ZMW", False),
+    ("Show lease S29 in XYZ", False),
+    ("Show lease S29 in $", False),
+    ("Переведи аренду из CAD в RUB.", False),
+    ("Convert the amount from CAD to USD.", False),
+    ("Try lease from $S$29 in CAD.", True),
     ("Покажи аренду в CAD за 2059", False),
     ("Аренда, без T29", True),
     ("Аренда, без S29", False),
@@ -145,11 +154,32 @@ async def test_missing_member_does_not_hide_the_other_or_affect_a_direct_request
 @pytest.mark.parametrize("question", [
     "Покажи первый транш за первый квартал.", "Try the first quarter Q1",
     "Норма 1,3 и коэффициент 2,5", "Баланс за 12 месяцев", "Show debt at a rate of 2%",
+    "Try all EBITDA, IRR, VAT and FCF", "Покажи НДС в EBITDA", "VAT in FCF",
 ])
 def test_non_selectors_are_not_cells_counts_or_display_references(question):
     assert ordinal(question) is None
     scope = Locators.read(question)
     assert not scope.cells and not scope.units and scope.count is None
+
+
+@pytest.mark.parametrize("text,code", [
+    ("в рублях", "RUB"), ("в руб.", "RUB"), ("in rubles", "RUB"), ("в ₽", "RUB"),
+    ("в долларах США", "USD"), ("in US dollars", "USD"), ("в евро", "EUR"),
+    ("in THB", "THB"), ("в ZMW", "ZMW"), ("in TRY", "TRY"),
+])
+def test_currency_names_require_the_corresponding_unit(text, code):
+    scope = Locators.read(text)
+    assert scope.units == (code,)
+    point = series([1], first=2059, unit=code)[0].source
+    scope.check(point)
+    with pytest.raises(ValueError, match="unit"):
+        scope.check(point.model_copy(update={"unit": "NZD"}))
+
+
+@pytest.mark.parametrize("text", ["in $", "в долларах", "in dollars", "in XYZ"])
+def test_ambiguous_or_unknown_currency_is_not_usd(text):
+    with pytest.raises(ValueError, match="unit"):
+        Locators.read(text).check(series([1], first=2059, unit="USD")[0].source)
 
 
 async def test_archive_keeps_the_question_but_cannot_seed_a_wrong_display(rent):
@@ -229,6 +259,8 @@ async def compute(rent, text, index, *, bind, mixed=False):
     ("Double the amount in T29.", 1, False),
     ("Double the amount in T29.", 2, True),
     ("Удвой сумму в GBP.", 1, False),
+    ("Удвой сумму в рублях.", 1, False),
+    ("Double the amount in THB.", 1, False),
     ("Double the amount in CAD.", 1, True),
 ])
 async def test_literal_constraints_govern_calculation_inputs(rent, bind, text, index, allowed):
