@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, Self
 
@@ -51,9 +51,9 @@ class PositionVerifier(Protocol):
     ) -> Report: ...
 
 
-def _publication(pin: Assignment) -> Publication:
+def _publication(pin: Assignment, *, cancelled: bool = False) -> Publication:
     route = pin.route
-    if not pin.producer_version:
+    if not pin.producer_version and not cancelled:
         raise ValueError("unbound producer")
     # A domain without the full identity must reject this rather than drop fields.
     return Publication.model_validate({
@@ -138,6 +138,29 @@ class PinnedBook:
         return cls(gate, book)
 
 
+@dataclass(frozen=True)
+class Recovery:
+    """Explicit refreshes that displaced an edition before any scenario preview."""
+
+    reader: PinnedPositions
+    cursor: Assignment
+    receipts: tuple[tuple[Assignment, str], ...]
+
+    async def recheck(self) -> None:
+        if await self.reader.superseded(self.cursor) != self.receipts:
+            raise PermissionError("changed refresh confirmations")
+
+    def cancellations(self, state: State) -> Iterator[tuple[Request, Assignment]]:
+        # These are server receipts. Never invent a user question, a preview or a producer.
+        for revision, (pin, key) in enumerate(self.receipts, state.revision):
+            yield Request(
+                key=f"superseded:{key}", expected_revision=revision, parent=state.active,
+                question="", action=Open(
+                    publication=_publication(pin, cancelled=True), branch=pin.route.branch,
+                ),
+            ), pin
+
+
 class PositionBooks:
     """One dialogue. Supply every retained publication explicitly on restart."""
 
@@ -160,6 +183,39 @@ class PositionBooks:
 
     def _pins(self) -> dict[Publication, Assignment]:
         return {ref: item.gate.reader.assignment for ref, item in self._items.items()}
+
+    async def recovery(self, journal: Journal) -> Recovery | None:
+        """A known pending preview always needs its own explicit decision."""
+        if journal.pending:
+            return None
+        last = next((t for t in reversed(journal.turns)
+                     if isinstance(t.request.action, Open)), None)
+        if not last:
+            return None
+        cursor = last.opening_pin or self._pins().get(last.request.action.publication)
+        if cursor is None:
+            return None  # No inferred revision for an older receipt.
+        targets = [
+            item.gate.reader for item in self._items.values()
+            if not item.gate.reader.historical and item.gate.reader.assignment.route == cursor.route
+            and item.gate.reader.assignment.revision > cursor.revision + 1
+        ]
+        if not targets:
+            return None
+        # Revision order only selects the candidate. Its live head, original parent
+        # and every intervening receipt must be established by the registry.
+        reader = max(targets, key=lambda r: r.assignment.revision)
+        return Recovery(reader, cursor, await reader.superseded(cursor))
+
+    def check_recovery(self, recovery: Recovery, journal: Journal) -> None:
+        """Apply the normal provenance gate to the entire proposed sequence."""
+        state = journal.restore()
+        pin = recovery.reader.assignment
+        probe = Request(
+            key="check-recovery", expected_revision=state.revision, parent=state.active,
+            question="", action=Open(publication=_publication(pin), branch=pin.route.branch),
+        )
+        self.opening(probe, state, journal, pin)
 
     def opening(
         self, request: Request, state: State, journal: Journal,

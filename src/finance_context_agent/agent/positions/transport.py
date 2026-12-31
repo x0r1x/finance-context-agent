@@ -167,15 +167,40 @@ class PinnedPositions:
     def assignment(self) -> Assignment:
         return self._pin
 
+    @property
+    def historical(self) -> bool:
+        return getattr(self._registry, "historical", False)
+
     async def authorize(self) -> None:
         await _check(self._registry, self._pin.route, self._pin, self._now)
         _check_route(self._http, self._pin.endpoint_sha256)
 
     async def authorize_open(self) -> None:
         """Historical receipts allow rereading, never activation as a new root."""
-        if getattr(self._registry, "historical", False):
+        if self.historical:
             raise PublicationUnavailable("historical publication cannot be activated")
         await self.authorize()
+
+    async def superseded(self, parent: Assignment) -> tuple[tuple[Assignment, str], ...]:
+        """Only the active registry may attest intermediate, explicitly replaced pins."""
+        await self.authorize_open()
+        pin = self.assignment
+        recover = getattr(self._registry, "superseded", None)
+        if (recover is None or parent.route != pin.route
+                or parent.endpoint_sha256 != pin.endpoint_sha256
+                or pin.revision <= parent.revision + 1):
+            raise PublicationUnavailable("no confirmed refresh chain")
+        receipts = await recover(parent, pin)
+        if (len(receipts) != pin.revision - parent.revision - 1
+                or len({key for _, key in receipts}) != len(receipts)):
+            raise PublicationUnavailable("incomplete refresh chain")
+        for index, (item, key) in enumerate(receipts, parent.revision + 1):
+            if (item.revision != index or item.route != pin.route
+                    or item.endpoint_sha256 != pin.endpoint_sha256
+                    or not re.fullmatch(r"[a-f0-9]{64}", key)):
+                raise PublicationUnavailable("invalid refresh receipt")
+        await self.authorize_open()
+        return receipts
 
     async def _page(
         self, query: Query, offset: int, limit: int, traversal: _Traversal,

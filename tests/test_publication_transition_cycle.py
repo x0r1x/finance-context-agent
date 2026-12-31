@@ -16,13 +16,14 @@ from finance_context_agent.agent.memory.checkpoint import ScenarioMemory
 from finance_context_agent.agent.memory.scenario import Conflict
 from finance_context_agent.agent.positions.reading import Assignment
 from finance_context_agent.agent.positions.schema import PositionQuery
-from finance_context_agent.agent.positions.transport import PinnedPositions
+from finance_context_agent.agent.positions.transport import PinnedPositions, PublicationUnavailable
 from finance_context_agent.agent.verify.position_operations import Policy
 from finance_context_agent.agent.verify.positions import Dimension
 from tests.agent_cases import OWNER, command
 from tests.positions_cases import QUERY, ROUTE, UNITS, Store, document, position
 from tests.test_agent_loop import script
 from tests.test_chat_engines import _app, _send
+from tests.test_redis_checkpoint import redis_url as redis_url
 
 SCOPE = OWNER.model_copy(update={"job_id": ROUTE.job_id})
 ROUTING = ROUTE.model_copy(update={**SCOPE.model_dump(), "sheet_order": ("Реестр",)})
@@ -49,6 +50,143 @@ async def seed():
     app, _ = _app("v2", store)
     assert (await _send(app, job_id=SCOPE.job_id)).status_code == 200
     return store
+
+
+async def test_only_the_live_reader_may_return_a_complete_chain_of_replacements():
+    first, second, third, current = map(assignment, range(1, 5))
+    store = Store()
+    store.pin = current
+    async with httpx.AsyncClient(base_url="https://example.invalid/") as http:
+        reader = PinnedPositions(http, store, current, now=lambda: 100)
+        with pytest.raises(PublicationUnavailable):
+            await reader.superseded(first)
+        chain = ((second, "a" * 64), (third, "b" * 64))
+
+        async def recover(parent, target):
+            assert (parent, target) == (first, current)
+            return receipts
+
+        store.superseded = recover
+        receipts = chain
+        assert await reader.superseded(first) == chain
+        foreign = third.model_copy(update={"route": ROUTING.model_copy(update={"thread": "x"})})
+        for invalid in (
+            chain[:1], chain[::-1], (chain[0], (third, chain[0][1])),
+            (chain[0], (foreign, chain[1][1])), (chain[0], (third, "")),
+        ):
+            receipts = invalid
+            with pytest.raises(PublicationUnavailable):
+                await reader.superseded(first)
+        receipts = chain
+        store.revoked = True
+        with pytest.raises(PermissionError):
+            await reader.superseded(first)
+        store.revoked, store.historical = False, True
+        with pytest.raises(PublicationUnavailable):
+            await reader.superseded(first)
+
+
+@pytest.mark.parametrize("before_get", [False, True])
+async def test_recover_replaced_pin_before_preview_once_even_if_delivery_fails(
+    redis_url, monkeypatch, before_get,
+):
+    registry = pytest.importorskip("tests.test_position_registry")
+    gate = pytest.importorskip("finance_context_agent.agent.verify.position_gate")
+    if not hasattr(domain, "FactReference"):
+        pytest.skip("requires position consumers")
+    authority = registry.Authority(**ROUTING.model_dump(exclude={"expires_at"}))
+    publisher = registry.Publisher()
+    store = await seed()
+    factory = partial(gate.PositionGate, dictionaries=UNITS, policy=Policy(
+        version="v", producer_version="test-v2", concepts=[], perimeters=[], calendars=[],
+        supported=[("value", Dimension(kind="money", numerator=("currency", "USD")))],
+    ))
+
+    async def serve(request):
+        if (before_get and request.method == "GET"
+                and request.headers["FCB-Publication"] == registry.P2):
+            return httpx.Response(503)
+        return await publisher(request)
+
+    async def load(reader):
+        return await PinnedBook.load(
+            reader, {QUERY: frozenset({("axis", 0), ("axis", 1)})}, make_gate=factory,
+        )
+
+    async with registry.worker(redis_url, serve, authority) as (http, reg, _):
+        old = await load(await registry.initial(http, reg, authority))
+        first = old.gate.reader.assignment
+        m = restart(store, PositionBooks(old))
+        start = command((await m.history()).restore(), "first", Open(
+            publication=old.book.publication, branch=first.route.branch,
+        ))
+        await m.commit(start, Reply(text=""), proposed=await m.preview(start))
+        original = await m.history()
+        publisher.current = registry.P2
+        middle = await reg.refresh(http, first, publication_id=registry.P2, request_id="middle")
+        if before_get:
+            with pytest.raises(PublicationUnavailable, match="503"):
+                await load(middle)
+        else:
+            await load(middle)  # Crash before the first preview, even after a valid GET.
+        second = middle.assignment
+        assert (second.producer_version is None) == before_get
+
+    async with registry.worker(redis_url, serve, authority) as (http, reg, _):
+        assert await reg.load(authority.route, revision=2) == second
+        publisher.current = "third"
+        latest = await load(await reg.refresh(
+            http, second, publication_id="third", request_id="latest",
+        ))
+        first_history = await load(await reg.history(http, first))
+        items = [latest, first_history]
+        if not before_get:
+            archived = await load(await reg.history(http, second))
+            items.append(archived)
+            late = command(original.restore(), "late", Open(
+                publication=archived.book.publication, branch="Too late",
+            ))
+            with pytest.raises(PublicationUnavailable, match="historical"):
+                await restart(store, PositionBooks(*items)).preview(late)
+
+        m = restart(store, PositionBooks(*items))
+        save = m._save
+
+        async def revoke(journal):
+            authority.denied.add(registry.P2)
+            await save(journal)
+
+        monkeypatch.setattr(m, "_save", revoke)
+        with pytest.raises(PermissionError):
+            await m.history()
+        assert await restart(store, PositionBooks(first_history)).history() == original
+        authority.denied.clear()
+
+        async def lose(journal):
+            await save(journal)
+            raise ConnectionError("lost cancellation receipt")
+
+        monkeypatch.setattr(m, "_save", lose)
+        with pytest.raises(ConnectionError, match="lost cancellation"):
+            await m.history()
+        session = restart(store, PositionBooks(*reversed(items)))
+        recovered = await session.history()
+        assert recovered == await session.history()
+        assert recovered.turns[:-1] == original.turns and not recovered.pending
+        receipt = recovered.turns[-1]
+        assert receipt.opening_pin == second and receipt.status == "cancelled"
+        assert not receipt.root and not receipt.request.question
+        assert await session.cancel(receipt.request) == receipt
+        assert recovered.restore().current == original.restore().current
+        update = command(recovered.restore(), "accept", Open(
+            publication=latest.book.publication, branch="Актуальная оценка",
+        ))
+        proposal = await session.preview(update)
+        result = await session.commit(update, Reply(text=""), proposed=proposal)
+        assert result == await session.commit(update, Reply(text=""), proposed=proposal)
+        saved = await restart(store, PositionBooks(first_history, latest)).history()
+        assert saved.restore().current.publication == latest.book.publication
+        assert saved.turns == (*original.turns, receipt, result)
 
 
 async def test_interrupted_read_preserves_exact_reservation_and_cancel_needs_no_new_read():

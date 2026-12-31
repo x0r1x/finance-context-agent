@@ -14,7 +14,7 @@ from typing import Any, Protocol
 
 from langgraph.checkpoint.base import get_checkpoint_id
 
-from finance_context_agent.agent.adapters.positions import PinnedBook, PositionBooks
+from finance_context_agent.agent.adapters.positions import PinnedBook, PositionBooks, Recovery
 from finance_context_agent.agent.domain import (
     Calculation,
     Fact,
@@ -219,6 +219,8 @@ class ScenarioMemory:
             # touched, even if another turn has since acquired the same thread.
             for ref in turn._sources:
                 await self._check_access(ref)
+            if turn._recovery:
+                await turn._recovery.recheck()
             turn._check_deadline()
 
     @asynccontextmanager
@@ -260,7 +262,9 @@ class ScenarioMemory:
         await turn._recheck()
 
     async def history(self) -> Journal:
-        async with self._locked() as journal:
+        """Resume the journal, reconciling confirmed replacements before the next intent."""
+        async with self._leased_turn() as turn:
+            journal = turn._journal
             if journal.pending:
                 pending = journal.pending
                 action = pending.request.action
@@ -268,6 +272,19 @@ class ScenarioMemory:
                     raise Conflict("invalid reservation")
                 await self._authorize(action.publication)
                 self._opening(pending.request, journal.restore(), journal, pending.opening_pin)
+            elif isinstance(self._reader, PositionBooks):
+                state = journal.restore()
+                if state.active and (recovery := await self._reader.recovery(journal)):
+                    # The registry persisted each explicit replacement before its first
+                    # GET. Publish only cancellations, never values or a new active root.
+                    for request, pin in recovery.cancellations(state):
+                        journal = journal.append(Turn(
+                            request=request, job_id=self.scope.job_id, reply=Reply(text=""),
+                            status="cancelled", opening_pin=pin,
+                        ))
+                    self._reader.check_recovery(recovery, journal)
+                    turn._recovery = recovery
+                    await self._save(journal)
             return journal
 
     async def preview(self, request: Request) -> tuple[Fact, ...]:
@@ -408,6 +425,7 @@ class AnalysisTurn:
         self._token = token
         self._checkpoint_id = checkpoint_id
         self._sources: set[Publication] = set()
+        self._recovery: Recovery | None = None
         self._owner = asyncio.current_task()
         self._request: Request | None = None
 
@@ -430,6 +448,8 @@ class AnalysisTurn:
         self._check()
         for ref in self._sources:
             await self._memory._authorize(ref)
+        if self._recovery:
+            await self._recovery.recheck()
         self._check()
 
     async def history(self) -> Journal:
