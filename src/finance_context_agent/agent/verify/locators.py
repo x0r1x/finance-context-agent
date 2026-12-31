@@ -105,7 +105,7 @@ class Locators:
                 and point.unit.upper() not in units):
             raise ValueError("wrong unit in question")
 
-    def excludes(self, point: Position) -> bool:
+    def matches(self, point: Position) -> bool:
         if not (self.cells or self.years or self.units):
             return False
         try:

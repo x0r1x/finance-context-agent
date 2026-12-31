@@ -7,6 +7,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from finance_context_agent.agent.adapters.analyst import conversation, selection_context
 from finance_context_agent.agent.loop import run_analysis, run_question
+from finance_context_agent.agent.memory.scenario import Conflict
 from finance_context_agent.agent.tools.book import Book, MissingPoint, Row
 from finance_context_agent.agent.verify.locators import Locators, ordinal
 from tests.agent_cases import A, Books, command, initial, restart, series
@@ -50,6 +51,11 @@ async def ask(memory, book, question, ids, *, bind=True, key="test"):
     ("Аренда, без S29", False),
     ("Show lease, exclude CAD", False),
     ("Show lease, exclude EUR", True),
+    ("Аренда без НДС за 2058 год", True),
+    ("Аренда без НДС за 2059 год", False),
+    ("Show lease without discounts for 2058", True),
+    ("Show lease without discounts for 2059", False),
+    ("Show lease without S29 in CAD", False),
 ])
 async def test_facts_cannot_replace_explicit_conditions(rent, bind, question, accepted):
     memory, book, saver, reader = rent
@@ -137,3 +143,23 @@ async def test_archive_keeps_the_question_but_cannot_seed_a_wrong_display(rent):
     assert answer["request_coverage"] == "unresolved"
     assert "6000000" not in answer["text"] and "display" not in answer
     assert archived.model_dump_json() == raw
+
+
+@pytest.mark.parametrize("question, locator", [
+    ("Сколько за 2062 год?", "за 2062 год"),
+    ("Show the payment from Y87.", "для ячейки Y87"),
+])
+async def test_slice_limit_is_specific_replayable_and_preserves_display(rent, question, locator):
+    memory, book, saver, reader = rent
+    await ask(memory, book, "Show both amounts.", [2, 1], key="show")
+    req, turn = await ask(memory, book, question, [2], key="missing")
+    assert turn.reply.text == f"В просмотренном срезе нет подтверждения {locator}."
+    assert not turn.reply.evidence and turn.reply.display is None
+    again = restart(saver, reader)
+    assert await run_question(again, req, book, script()) == turn
+    assert (await again.history()).restore().shown_point(2).source.cell == "S29"
+    _, following = await ask(again, book, "Where is the second?", [1], key="next")
+    assert following.request_coverage == "contract_met" and "S29" in following.reply.text
+    another = book.publication.model_copy(update={"publisher": "next"})
+    with pytest.raises(Conflict):
+        await run_question(again, req, book.model_copy(update={"publication": another}), script())

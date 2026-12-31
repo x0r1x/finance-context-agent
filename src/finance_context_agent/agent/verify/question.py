@@ -164,9 +164,11 @@ def _check_prohibitions(question: str, inputs: tuple[Source, ...], *, bound: boo
             # A supplied structural contract may translate the positive term.
             # A new free-text binding has no such independent support.
             if any(_mentions(term, source) for term in names) or (
-                names and not bound and not any(
-                    _mentions(p, source) or Locators.read(p).excludes(source.position)
-                    for p in positive
+                names and not bound and not (
+                    any(_mentions(p, source) or Locators.read(p).matches(source.position)
+                        for p in positive)
+                    or _mentions(question, source)
+                    and re.match(r"^(?:без|without)\b", part.strip(), re.I)
                 )
             ):
                 raise ValueError("prohibited or ambiguous source")
@@ -202,9 +204,25 @@ def _parts(question: str, operands: tuple[Source, ...] = ()) -> list[str]:
     return [p.strip() for p in parts if _words(p) or _SYMBOL.search(p)]
 
 
+def _locator_clauses(question: str) -> list[str]:
+    """A nominal modifier ('without discounts') need not govern a following year."""
+    parts = []
+    for clause in _CLAUSE.split(question):
+        if re.match(r"^\s*(?:без|without)\s+", clause, re.I):
+            suffix = re.search(r"\s+(?:за|из|в|на|for|from|in|at)\s+", clause, re.I)
+            if suffix:
+                prefix = clause[:suffix.start()]
+                scope = Locators.read(prefix)
+                if not (scope.years or scope.cells or scope.units or _ROLE.search(prefix)):
+                    parts.append(prefix)
+                    clause = clause[suffix.end():]
+        parts.append(clause)
+    return parts
+
+
 def literal_scope(question: str) -> Locators:
     return Locators.read(" ".join(
-        p for p in _CLAUSE.split(question) if not _NEGATION.search(p)
+        p for p in _locator_clauses(question) if not _NEGATION.search(p)
     ))
 
 
@@ -345,10 +363,10 @@ def check_selection(
     _check_excluded_list(question, inputs, catalogue or inputs)
     _check_prohibitions(question, inputs, bound=bound)
     if literals:
-        for clause in _CLAUSE.split(question):
+        for clause in _locator_clauses(question):
             if _NEGATION.search(clause):
                 forbidden = Locators.read(clause)
-                if any(forbidden.excludes(s.position) for s in inputs):
+                if any(forbidden.matches(s.position) for s in inputs):
                     raise ValueError("excluded position")
         scope = literal_scope(question)
         if not signs and item.kind == "source":

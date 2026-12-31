@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from finance_context_agent.agent.domain import Request, Requirement
+from finance_context_agent.agent.domain import Reply, Request, Requirement
 from finance_context_agent.agent.memory.scenario import State
 from finance_context_agent.agent.tools.book import Book
 from finance_context_agent.agent.verify.claims import Plan, Report, SelectionCheck
@@ -19,6 +19,43 @@ type Coverage = Literal["unassessed", "unresolved", "partial", "contract_met"]
 
 class QuestionMismatch(ValueError):
     """A structurally sound plan failed the newer check against the user's words."""
+
+
+def slice_gap(
+    request: Request, *, book: Book | None = None, state: State | None = None,
+) -> Reply | None:
+    """Render a bounded locator, never a model message or an assertion about the whole book.
+
+    Without the original snapshot only the shape of the receipt can be checked.
+    Issuing or replaying it also requires the version and its authorized catalogue.
+    """
+    scope = literal_scope(request.question)
+    if (request.action is not None or not (scope.years or scope.cells)
+            or len(scope.years) > 1 or len(scope.cells) > 1):
+        return None
+    if book is not None or state is not None:
+        if book is None or state is None:
+            return None
+        version = state.version(state.viewed)
+        if book.publication != version.publication:
+            return None
+        active = {fact.source for fact in version.facts}
+        for row in book.rows:
+            for fact in row.facts:
+                if fact.source not in active:
+                    continue
+                try:
+                    scope.check(fact.source)
+                except ValueError:
+                    continue
+                return None
+    cell = f" для ячейки {scope.cells[0][1]}" if scope.cells else ""
+    year = f" за {scope.years[0]} год" if scope.years else ""
+    unit = f" в {scope.units[0]}" if len(scope.units) == 1 else ""
+    return Reply(
+        text=f"В просмотренном срезе нет подтверждения{cell}{year}{unit}.",
+        gaps=("unconfirmed_in_slice",),
+    )
 
 
 def _check_direct(request: Request, plan: Plan) -> None:

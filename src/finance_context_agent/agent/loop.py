@@ -24,7 +24,7 @@ from finance_context_agent.agent.adapters.tool_schema import provider_tools, ret
 from finance_context_agent.agent.domain import Reply, Request
 from finance_context_agent.agent.memory.checkpoint import FALLBACK, ScenarioMemory
 from finance_context_agent.agent.memory.history import Journal, Turn
-from finance_context_agent.agent.memory.scenario import Conflict
+from finance_context_agent.agent.memory.scenario import Conflict, State
 from finance_context_agent.agent.tools.book import Book
 from finance_context_agent.agent.tools.investigation import Investigation
 from finance_context_agent.agent.tools.operations import (
@@ -37,7 +37,11 @@ from finance_context_agent.agent.tools.operations import (
     parse,
 )
 from finance_context_agent.agent.tools.progress import observation
-from finance_context_agent.agent.verify.obligations import QuestionMismatch, check_display
+from finance_context_agent.agent.verify.obligations import (
+    QuestionMismatch,
+    check_display,
+    slice_gap,
+)
 from finance_context_agent.agent.verify.question import (
     direct_positions,
     literal_scope,
@@ -210,6 +214,16 @@ async def _investigate(
             return "no_progress"
 
 
+def _fallback(request: Request, book: Book, state: State, reason: str) -> Reply:
+    # The older positions checkpoint cannot validate locator-specific receipts.
+    if hasattr(Journal, "check_previous") or (
+        book.publication and book.publication.schema_version != "positions-1"
+    ):
+        if gap := slice_gap(request, book=book, state=state):
+            return gap
+    return Reply(text=FALLBACK[reason], gaps=(reason,))
+
+
 async def run_analysis(
     memory: ScenarioMemory, request: Request, book: Book, model: Model, *,
     trace: Trace | None = None, intent_model: Model | None = None,
@@ -244,6 +258,11 @@ async def run_analysis(
             if previous.verification:
                 if previous.verification.plan.origin.publication != book.publication:
                     raise Conflict("wrong publication for replay")
+            elif previous.reply.gaps == ("unconfirmed_in_slice",):
+                before = Journal(turns=journal.turns[:request.expected_revision])
+                turn.check_catalogue(book)
+                if previous.reply != slice_gap(request, book=book, state=before.restore()):
+                    raise Conflict("unconfirmed slice changed")
             elif not any(
                 previous.reply == Reply(text=text, gaps=(code,))
                 for code, text in FALLBACK.items()
@@ -289,9 +308,7 @@ async def run_analysis(
             if bound is None:
                 if trace is not None:
                     trace.outcome = "ambiguous"
-                return await turn.commit(
-                    request, Reply(text=FALLBACK["ambiguous"], gaps=("ambiguous",)),
-                )
+                return await turn.commit(request, _fallback(request, book, state, "ambiguous"))
             request = bound
         run = Investigation(turn, request, book, selected, state=state)
         messages = conversation(journal, selected, request.question)
@@ -324,7 +341,7 @@ async def run_analysis(
                 calculations=tuple(run.calculations.values()), drafts=run.submission,
             )
         else:
-            saved = await turn.commit(request, Reply(text=FALLBACK[reason], gaps=(reason,)))
+            saved = await turn.commit(request, _fallback(request, book, state, reason))
         if trace is not None:
             trace.outcome = reason
             trace.request_coverage = saved.request_coverage
