@@ -51,6 +51,7 @@ def _bind(request: Request, data: _Intent, points: list[Source]) -> Request:
         raise ValueError("unknown exclusion")
     excluded = tuple(dict.fromkeys((*request.excluded_rows, *data.excluded)))
     requirements = []
+    kinds = tuple(target.kind for target in data.targets)
     covered: set[int] = set()
     for n, target in enumerate(data.targets, 1):
         if not target.quote.strip() or target.quote not in request.question:
@@ -85,7 +86,7 @@ def _bind(request: Request, data: _Intent, points: list[Source]) -> Request:
             source_sets=(tuple(p.row_key for p in selected),),
             periods=tuple(dict.fromkeys(p.period for p in selected)), **exact,
         )
-        check_selection(request.question, len(data.targets), item, inputs, index=n - 1)
+        check_selection(request.question, kinds, item, inputs, index=n - 1)
         requirements.append(item)
     if any(i not in covered and (c.isalnum() or c in "+-−<>=≤≥")
            for i, c in enumerate(request.question)):

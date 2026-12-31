@@ -24,6 +24,7 @@ def check_plan(request: Request, plan: Plan) -> None:
     if not required and not request.excluded_rows:
         return
     records = {s.key: s for s in plan.sources}
+    kinds = tuple(item.kind for item in request.requirements)
     mismatch = None
     sources = {s.key: s.position for s in plan.sources}
     runs = {e.execution_id: e for e in plan.executions}
@@ -46,7 +47,7 @@ def check_plan(request: Request, plan: Plan) -> None:
         item = required[claim.key]
         try:
             check_selection(
-                request.question, len(required), item, tuple(records[k] for k in inputs),
+                request.question, kinds, item, tuple(records[k] for k in inputs),
                 index=index, execution=runs.get(claim.left), bound=True,
             )
         except ValueError as exc:

@@ -62,6 +62,17 @@ def _anchors(source: Source) -> set[str]:
     return _words(f"{source.label} {point.row_key} {point.cell}")
 
 
+def _mentions(text: str, source: Source) -> bool:
+    """A shared adjective alone cannot establish an independent quote."""
+    def normal(value: str) -> str:
+        return " ".join(value.casefold().replace("ё", "е").replace("-", " ").split())
+
+    names = (source.label, source.position.row_key, source.position.cell)
+    clause = normal(text)
+    return any(name and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", clause)
+               for name in map(normal, names))
+
+
 def _ordered(text: str, source: Source, other: Source, *, alias: bool) -> bool:
     """Only distinctive source evidence establishes an operand's side of the sign."""
     words = _words(text)
@@ -89,10 +100,11 @@ def _binary_inputs(run: Execution, sign: str, sources: dict[str, Source]) -> tup
 
 
 def check_selection(
-    question: str, count: int, item: Requirement, inputs: tuple[Source, ...],
+    question: str, kinds: tuple[str, ...], item: Requirement, inputs: tuple[Source, ...],
     *, index: int, execution: Execution | None = None, bound: bool = False,
 ) -> None:
     """Fail closed for a compound expression whose scope cannot be established."""
+    count = len(kinds)
     if "-" in question:
         # Preserve hyphens inside catalogued identifiers and periods.
         names = {name.casefold() for s in inputs
@@ -121,7 +133,22 @@ def check_selection(
             for source in inputs:
                 _check_role(source, required, excluded)
         return
-    if count != 1 or len(signs) != 1 or len(inputs) != 2:
+    if len(signs) != 1 or kinds.count("source") != count - 1:
+        raise ValueError("explicit operator needs one ordered pair of operands")
+    if count > 1:
+        # A separate quote and one operation can coexist. Never let two quotes
+        # discharge the operation or infer the scope of multiple expressions.
+        parts = re.split(r"[;.!?\n]", question)
+        if item.kind == "source":
+            separate = (part for part in parts if not _SYMBOL.search(part))
+            if len(inputs) != 1 or not any(_mentions(s, inputs[0]) for s in separate):
+                raise ValueError("no independent request for this source")
+            if required or excluded:
+                _check_role(inputs[0], required, excluded)
+            return
+        question = next(part for part in parts if _SYMBOL.search(part))
+        signs = list(_SYMBOL.finditer(question))
+    if len(inputs) != 2:
         raise ValueError("explicit operator needs one ordered pair of operands")
     token, = signs
     sign = token.group().casefold()
@@ -141,13 +168,22 @@ def check_selection(
     # labels are in another language). Never grant that latitude to bind_question.
     alias = (bound and verbal and item.kind == "difference"
              and item.source_sets == ((first.position.row_key, second.position.row_key),))
+    left, right = question[:token.start()], question[token.end():]
     if execution and getattr(item, "references", ()):
         # A caller may name the variables in the question. The contract still
         # checks the exact references in expression order, independent of names.
-        alias = bool(re.search(rf"(?<!\w){re.escape(execution.expression)}(?!\w)", question))
-    for text, source, other in (
-        (question[:token.start()], first, second), (question[token.end():], second, first),
-    ):
+        formula = re.search(rf"(?<!\w){re.escape(execution.expression)}(?!\w)", question)
+        alias = bool(formula)
+        if formula:
+            # Both operand names may be listed after the literal expression.
+            # Check their order there as well as the exact ordered references.
+            a, b = _anchors(first), _anchors(second)
+            suffix = question[formula.end():]
+            if _words(suffix) & (a - b) and _words(suffix) & (b - a):
+                cut = next(m.start() for m in re.finditer(r"\w+", suffix) if _words(m[0]) & (b - a))
+                left += " " + suffix[:cut]
+                right = suffix[cut:]
+    for text, source, other in ((left, first, second), (right, second, first)):
         if required or excluded:
             _check_role(source, _roles(text)[0] or required, excluded)
         if not _ordered(text, source, other, alias=alias):

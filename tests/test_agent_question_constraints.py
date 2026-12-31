@@ -69,6 +69,53 @@ async def test_full_quote_does_not_prove_the_operation_or_an_unknown_role(charge
 READ = ("read_rows", dict(row_keys=["lease", "insurance"]))
 
 
+@pytest.mark.parametrize("quote, expression", [
+    ("Отдельно страховые взносы.", "Аренда − Страховые взносы"),
+    ("Quote insurance.", "Lease - Insurance"),
+])
+async def test_one_requested_quote_and_one_operation_survive_replay(charges, quote, expression):
+    memory, request, book, cold = charges
+    question = request.model_copy(update={"question": f"{quote} {expression}"})
+    claim = dict(key="target_2", left="s1", right="s2", operation="difference")
+    model = script(
+        bind(question, 2, targets=[
+            dict(quote=quote, kind="source", inputs=[1]),
+            dict(quote=expression, kind="difference", inputs=[2, 1]),
+        ]),
+        READ, ("plan_claims", dict(claims=[dict(key="target_1", left="s2"), claim])),
+        ("finish", dict(drafts=[
+            value("target_1", "s2", 7000000),
+            dict(claim, value="12000000", unit="RUB", direction="higher"),
+        ])),
+    )
+    result = await run_question(memory, question, book, model)
+    assert result.request_coverage == "contract_met"
+    assert "7000000 RUB" in result.reply.text and "12000000 RUB" in result.reply.text
+    assert await run_question(cold, question, book, script()) == result
+    raw = (await cold.history()).model_dump(mode="json")
+    raw["turns"][-1]["request"]["question"] = quote + " Insurance - Lease"
+    with pytest.raises(ValueError, match="operand order"):
+        Journal.read(json.dumps(raw)).restore()
+
+
+@pytest.mark.parametrize("text, source, operands", [
+    ("Lease - Insurance", 1, [2, 1]),
+    ("Quote insurance. Lease - Insurance", 2, [2, 1]),
+    ("Отдельно членские взносы. Аренда − Страховые взносы", 1, [2, 1]),
+    ("Quote insurance. Lease - Insurance", 1, [1, 2]),
+    ("Quote insurance. Lease + Insurance", 1, [2, 1]),
+])
+async def test_separate_quote_cannot_mask_a_bad_selection(charges, text, source, operands):
+    memory, request, book, _ = charges
+    question = request.model_copy(update={"question": text})
+    model = script(bind(question, 2, targets=[
+        dict(quote=text, kind="source", inputs=[source]),
+        dict(quote=text, kind="difference", inputs=operands),
+    ]))
+    result = await run_question(memory, question, book, model)
+    assert not result.verification and result.reply.gaps == ("ambiguous",)
+
+
 @pytest.mark.parametrize("text, operation", [
     ("Аренда − Страховые взносы", "difference"),
     ("Lease - Insurance", "difference"),
