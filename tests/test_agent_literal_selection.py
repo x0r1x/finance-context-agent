@@ -289,6 +289,18 @@ async def test_correct_operation_and_separate_quote_are_both_displayed(rent):
 
 
 @pytest.mark.parametrize("bind", [False, True])
+@pytest.mark.parametrize("verb,allowed", [("Add", False), ("Сложи", False), ("Show", True)])
+async def test_two_direct_claims_cannot_discharge_a_sum(rent, bind, verb, allowed):
+    memory, book, saver, reader = rent
+    question = "Сложи S29 и T29." if verb == "Сложи" else f"{verb} S29 and T29."
+    req, turn = await ask(memory, book, question, [1, 2], bind=bind)
+    assert bool(turn.reply.evidence) is allowed
+    assert (turn.request_coverage == "contract_met") == (bind and allowed)
+    runner = run_question if bind else run_analysis
+    assert await runner(restart(saver, reader), req, book, script()) == turn
+
+
+@pytest.mark.parametrize("bind", [False, True])
 @pytest.mark.parametrize("question,index,allowed", [
     ("Сложи обе суммы за 2058 год.", 2, True),
     ("Сложи обе суммы за 2058 год.", 3, False),
@@ -297,6 +309,11 @@ async def test_correct_operation_and_separate_quote_are_both_displayed(rent):
     ("Add S29 for 2058 and T31 for 2059.", 3, True),
     ("Add S29 for 2058 and T31 for 2059.", 2, False),
     ("Сложи только S29 и S31.", 2, True),
+    ("Сложи только S29 и S31.", 1, False),
+    ("Нужна сумма S29 и S31.", 1, False),
+    ("Add S29 and S31 for 2058.", 1, False),
+    ("Add S29 and S31 for 2058.", 0, False),
+    ("Add S29 and S31. Show S44.", 2, True),
     ("Сложи только S29 и S31.", 4, False),
     ("Sum both amounts for 2058 only.", 4, False),
     ("Аренда + Топливо, обе за 2058 год.", 3, False),
@@ -319,26 +336,36 @@ async def test_all_operands_must_respect_the_shared_period(bind, question, index
     ])
     req = command((await memory.history()).restore(), "sum", question=question)
     claim = dict(key="target_1", left="c1")
-    ids = [1, 2, 4] if index == 4 else [1, index]
+    ids = [1, 2, 4] if index == 4 else [1, index] if index > 1 else [1]
     target = dict(quote=question, kind="calculation", inputs=ids)
-    steps = [("bind_question", dict(question=question, targets=[target]))] if bind else []
-    total = {2: "12000000", 3: "15000000", 4: "17000000"}[index]
+    targets = [target]
+    total = ("16000000", "8000000", "12000000", "15000000", "17000000")[index]
+    claims = [claim]
+    drafts = [dict(**claim, value=total, unit="CAD")]
+    if "Show S44" in question:
+        targets.append(dict(quote=question, kind="source", inputs=[4]))
+        claims.append(dict(key="target_2", left="s4"))
+        drafts.append(dict(**claims[-1], value="5000000", unit="CAD"))
+    steps = [("bind_question", dict(question=question, targets=targets))] if bind else []
     # First-use order differs from lexicographic order of variable names.
     calc = dict(expression="y+x", bindings={"x": f"s{index}", "y": "s1"},
                 expected_periods={"y": "2058", "x": "2059" if index == 3 else "2058"})
     if index == 4:
         calc = dict(expression="y+x+z", bindings={"y": "s1", "x": "s2", "z": "s4"})
+    if index < 2:
+        calc = dict(expression="y" if index else "y+y", bindings={"y": "s1"})
     model = script(
         *steps, ("read_rows", dict(row_keys=["rent", "fuel", "tax"])),
         ("calculate", calc),
-        ("plan_claims", dict(claims=[claim])),
-        ("finish", dict(drafts=[dict(**claim, value=total, unit="CAD")])),
+        ("plan_claims", dict(claims=claims)),
+        ("finish", dict(drafts=drafts)),
         ("stop", dict(reason="insufficient_data")),
     )
     runner = run_question if bind else run_analysis
     turn = await runner(memory, req, book, model)
     assert bool(turn.reply.evidence) is allowed
     assert (f"{total} CAD" in turn.reply.text) is allowed
+    assert ("5000000 CAD" in turn.reply.text and "S44" in turn.reply.text) == (len(claims) == 2)
     assert (turn.request_coverage == "contract_met") == (bind and allowed)
     assert await runner(restart(saver, reader), req, book, script()) == turn
 

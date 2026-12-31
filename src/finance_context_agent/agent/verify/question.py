@@ -14,7 +14,8 @@ _SYMBOL = re.compile(r"<=|>=|[+−<>=≤≥-]|\b(?:минус|плюс|minus|plu
 _HYPHENATED = re.compile(r"\w+(?:-\w+)+")
 _DATE = re.compile(r"(?:\d{4}-\d{2}(?:-\d{2})?|\d{2}-\d{2}-\d{4})")
 _VARIANCE = re.compile(r"\b(?:отклонени[ея]|variance)\b", re.I)
-_ADD = re.compile(r"\b(?:сложи(?:те|ть)?|суммиру\w*|add|sum|total)\b", re.I)
+_ADD = re.compile(r"\b(?:сложи(?:те|ть)?|суммиру\w*|add|sum|total\s+of)\b", re.I)
+_SUM_NOUN = re.compile(r"\b(?:сумм[ау]|total)\b", re.I)
 _SHARED = re.compile(
     r"(?:both|об[ае])\s+(?:(?:only|только)\s+)?(?:for|in|за|в)\s+"
     r"(?:\d{4}|[A-Z]{3})(?:\s+год)?(?:\s+(?:only|только))?", re.I,
@@ -251,12 +252,23 @@ class LocatorMismatch(ValueError):
     """The input set does not support the literal selection for this result."""
 
 
+def _addressed_sum(terms: list[str]) -> bool:
+    """A cell serving as an addend is not a second request for a quote."""
+    return (len(terms) > 1 and bool(_ADD.search(terms[0]) or _SUM_NOUN.search(terms[0]))
+            and all(len(Locators.read(p).cells) == 1 for p in terms)
+            and all(re.fullmatch(
+                r"(?:(?:из|from)\s+)?(?:(?:'[^']+'|[\w.]+)!)?\$?[a-z]{1,3}\$?\d+"
+                r"(?:\s+(?:за|for|в|in)\s+(?:\d{4}|[a-z]{3})(?:\s+год)?)?",
+                p.strip(), re.I,
+            ) for p in terms[1:]))
+
+
 def separate_scopes(question: str, kinds: tuple[str, ...]) -> tuple[Locators, ...]:
     """Only split a mixed answer if every clause independently locates its own input."""
     if "source" not in kinds or "calculation" not in kinds or _SYMBOL.search(question):
         return ()
     clauses = [s for s in _SENTENCE.split(question) if _words(s)]
-    if any(len(_LIST.split(s)) != 1 for s in clauses):
+    if any(len(terms := _LIST.split(s)) != 1 and not _addressed_sum(terms) for s in clauses):
         return ()
     scopes = tuple(literal_scope(s) for s in clauses)
     if len(scopes) != len(kinds) or not all(s.cells or s.years or s.units for s in scopes):
@@ -268,17 +280,19 @@ def _series_identity(point: Position) -> tuple[str, ...]:
     return point.sheet, point.row_key, point.owner, point.axis, point.basis, point.unit
 
 
-def check_inputs(scope: Locators, inputs: tuple[Source, ...], index: int, count: int) -> None:
+def check_inputs(
+    scope: Locators, inputs: tuple[Source, ...], index: int, count: int, *, whole: bool = True,
+) -> None:
     """Require coverage of the targets AND adherence of every operand to shared filters."""
     points = tuple(s.position for s in inputs)
     try:
+        if whole and len(scope.cells) > 1 and len(scope.cells) != len(points):
+            raise ValueError("wrong operand count for the addressed list")
         if len(points) == 1:
             scope.check(points[0], index, count)
             return
         if replace(scope, count=None).incomplete(points):
             raise ValueError("missing requested operand")
-        if len(scope.cells) > 1 and len(scope.cells) != len(points):
-            raise ValueError("unexpected operand outside the addressed list")
         # One address names one operand. Years and denominations constrain all
         # inputs unless distinct locators were given for individual operands.
         if len(scope.cells) == 1 and len(scope.years) <= 1 and len(scope.units) <= 1:
@@ -338,20 +352,17 @@ def missing_quotes(question: str, plan: Plan) -> bool:
     if len(parts) <= 1:
         return False
     operation = _SYMBOL.search(question)
-    if (plan.selection_check and not direct and len(plan.claims) == 1
-            and plan.claims[0].left in {e.execution_id for e in plan.executions}
-            and _ADD.search(question) and not operation):
+    if plan.selection_check and not direct and len(plan.claims) == 1 and not operation:
         # A single sum of explicit cells is one answer. Never consume another
         # request merely because it also mentions a cell.
         terms = [p for p in parts if not _NEGATION.search(p)]
-        if (len(terms) > 1 and _ADD.search(terms[0])
-                and all(len(Locators.read(p).cells) == 1 for p in terms)
-                and all(re.fullmatch(
-                    r"(?:(?:из|from)\s+)?(?:(?:'[^']+'|[\w.]+)!)?\$?[a-z]{1,3}\$?\d+"
-                    r"(?:\s+(?:за|for|в|in)\s+(?:\d{4}|[a-z]{3})(?:\s+год)?)?",
-                    p, re.I,
-                ) for p in terms[1:])):
-            return False
+        if _addressed_sum(terms):
+            run = next((e for e in plan.executions if e.execution_id == plan.claims[0].left), None)
+            if not run:
+                return True
+            positions = tuple(sources[b.source].position for b in run.inputs)
+            scope = literal_scope(question)
+            return len(set(positions)) != len(terms) or scope.incomplete(positions)
     requests = []
     fixed = False
     for part in parts:
@@ -455,13 +466,17 @@ def check_selection(
                 raise ValueError("too many requested results")
             scopes = separate_scopes(question, kinds)
             scope = scopes[index] if scopes else scope
-            if item.kind == "calculation" and not signs and _ADD.search(question):
+            task = question
+            if scopes:
+                task = [s for s in _SENTENCE.split(question) if _words(s)][index]
+            if not signs and (_ADD.search(task) or _addressed_sum(_LIST.split(task.rstrip(".!?")))):
+                if item.kind != "calculation":
+                    raise ValueError("the requested sum needs a calculation")
                 scope = replace(scope, prior_period=False)
-                if scope.count == 2 and (
-                    len(inputs) != 2 or len({s.position for s in inputs}) != 2
-                ):
+                distinct = len({s.position for s in inputs})
+                if distinct < 2 or distinct != len(inputs) or (scope.count == 2 and distinct != 2):
                     raise LocatorMismatch("wrong number of addends")
-                parts = [p for p in _LIST.split(question) if not _NEGATION.search(p)]
+                parts = [p for p in _LIST.split(task) if not _NEGATION.search(p)]
                 if len(parts) == len(inputs) and all(Locators.read(p).years for p in parts):
                     for part, source in zip(parts, inputs, strict=True):
                         if (not _mentions(part, source)
@@ -469,7 +484,7 @@ def check_selection(
                             raise LocatorMismatch("wrong operand for the specified period")
                 if execution is not None:
                     names, program = _parse(execution.expression)
-                    if (len(program) != 2 * len(names) - 1
+                    if (len(names) < 2 or len(program) != 2 * len(names) - 1
                             or not all(isinstance(p, str | ast.Add) for p in program)):
                         raise ValueError("wrong addition")
             if (free and not signs and execution and len(inputs) == 2 and not scope.count
@@ -481,7 +496,7 @@ def check_selection(
                 _, program = _parse(execution.expression)
                 if len(program) == 3 and isinstance(program[-1], ast.Sub):
                     scope = replace(scope, prior_period=True)
-            check_inputs(scope, inputs, index, count)
+            check_inputs(scope, inputs, index, count, whole=item.kind != "source")
     required, excluded = _roles(question)
     if not signs and required == ("actual", "plan") and _VARIANCE.search(question):
         if count != 1 or item.kind != "calculation" or len(inputs) != 2:
