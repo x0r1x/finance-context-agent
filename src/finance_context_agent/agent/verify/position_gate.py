@@ -12,8 +12,16 @@ from decimal import Decimal
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from finance_context_agent.agent.domain import Amend, Calculation, Fact, Open, Position
-from finance_context_agent.agent.positions.reading import Reading, Reference
+from finance_context_agent.agent.domain import (
+    Amend,
+    Calculation,
+    Fact,
+    Open,
+    Position,
+    Publication,
+    Request,
+)
+from finance_context_agent.agent.positions.reading import Assignment, Reading, Reference
 from finance_context_agent.agent.positions.schema import Position as PublishedPosition
 from finance_context_agent.agent.positions.schema import PositionQuery
 from finance_context_agent.agent.tools.book import Book
@@ -30,6 +38,7 @@ from finance_context_agent.agent.verify.position_proof import (
     accepted_rankings,
     capture,
     check_origin,
+    check_publication,
     project,
     scope_digest,
 )
@@ -313,8 +322,69 @@ class PositionGate:
                 return reading, point
         raise ValueError("missing original position selection")
 
+    def check_opening(
+        self, request: Request, state: State, journal: Journal,
+        pins: Mapping[Publication, Assignment],
+    ) -> None:
+        """Check the registry lineage independently of names chosen for scenarios.
+
+        A refresh is final in the registry. A declined preview advances its cursor
+        without changing the scenario. Only actual cancellations can bridge a gap.
+        Never use decisions made after the opening under verification.
+        """
+        pin = self.reader.assignment
+        action = request.action
+        if (not isinstance(action, Open) or request.expected_revision > len(journal.turns)
+                or pins.get(action.publication, pin) != pin):
+            raise ValueError("missing publication intent")
+        check_publication(pin, action.publication)
+        if request.parent is None:
+            if action.branch != pin.route.branch:
+                raise ValueError("wrong original branch")
+            return
+
+        parent = state.version(request.parent)
+        root, _ = _lineage(journal, state, parent)
+
+        def recorded(turn: Turn) -> Assignment:
+            opened = turn.request.action
+            if not isinstance(opened, Open):
+                raise ValueError("missing registry intent")
+            # Older checkpoints require a fresh reader for the exact publication.
+            loaded = pins.get(opened.publication)
+            saved = getattr(turn, "opening_pin", None)
+            prior = saved or loaded
+            if (prior is None or loaded is not None and loaded != prior
+                    or prior.route != pin.route or prior.endpoint_sha256 != pin.endpoint_sha256):
+                raise ValueError("wrong registry parent")
+            check_publication(prior, opened.publication)
+            return prior
+
+        start = recorded(root)
+        if start.publication_id == pin.publication_id or pin.revision <= start.revision:
+            raise ValueError("not a successor")
+        cursor = start
+        for turn in journal.turns[root.request.expected_revision + 1:request.expected_revision]:
+            prior = turn.request
+            if not isinstance(prior.action, Open):
+                continue
+            if turn.status != "cancelled":
+                raise ValueError("superseded registry parent")
+            if (prior.parent is None
+                    or state.version(prior.parent).publication != parent.publication):
+                raise ValueError("wrong cancellation parent")
+            declined = recorded(turn)
+            if declined == cursor and cursor != start:
+                continue  # A new intent may decline the same still-active pin.
+            if declined.revision != cursor.revision + 1:
+                raise ValueError("out-of-order cancelled publication")
+            cursor = declined
+        if pin != cursor and pin.revision != cursor.revision + 1:
+            raise ValueError("unconfirmed registry gap")
+
     async def verify(
         self, report: Report, *, journal: Journal, book: Book, replay: bool = False,
+        pins: Mapping[Publication, Assignment] | None = None,
     ) -> Report:
         await self.reader.authorize()
         pin = self.reader.assignment
@@ -334,8 +404,9 @@ class PositionGate:
         ):
             raise ValueError("wrong book or publication")
         root, path = _lineage(journal, state, version)
-        if root.request.action.branch != pin.route.branch:
-            raise ValueError("wrong original branch")
+        if getattr(root, "opening_pin", None) not in (None, pin):
+            raise ValueError("wrong recorded assignment")
+        self.check_opening(root.request, state, journal, pins or {})
         dictionary = self.dictionaries.get(pin.producer_version)
         if dictionary is None or pin.producer_version != self.policy.producer_version:
             raise ValueError("unsupported producer or operation policy")

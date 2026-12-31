@@ -104,10 +104,15 @@ def capture(pin: Assignment, point: PublishedPosition, binding_id: str | None) -
 
 def check_origin(pin: Assignment, origin: Origin) -> None:
     route = pin.route
-    pub = origin.publication
+    if origin.dialog_id != dialog_key(route.client, route.user_id, route.thread):
+        raise ValueError("wrong position proof origin")
+    check_publication(pin, origin.publication)
+
+
+def check_publication(pin: Assignment, pub: domain.Publication) -> None:
+    route = pin.route
     if (
-        origin.dialog_id != dialog_key(route.client, route.user_id, route.thread)
-        or (pub.publisher, pub.job_id, pub.publication_id, pub.schema_version)
+        (pub.publisher, pub.job_id, pub.publication_id, pub.schema_version)
         != (route.publisher, route.job_id, pin.publication_id, pin.schema_version)
         or (pub.file_id, pub.expires_at) != (route.source_sha256, route.expires_at)
         or getattr(pub, "session", route.session) != route.session
