@@ -81,6 +81,10 @@ def _bind(request: Request, data: _Intent, points: list[Source]) -> Request:
             if not all(refs) or "references" not in Requirement.model_fields:
                 raise ValueError("incomplete positions")
             exact["references"] = refs
+            # A binding chosen by the interpreter is not a caller-supplied
+            # list. Preserve its original fragment for the selection check.
+            if target.kind == "source" and "source_quote" in Requirement.model_fields:
+                exact["source_quote"] = target.quote
         item = Requirement(
             key=f"target_{n}", kind=target.kind, comparator=target.comparator,
             source_sets=(tuple(p.row_key for p in selected),),

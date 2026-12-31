@@ -29,7 +29,10 @@ class Turn(Record):
     def request_coverage(self) -> Coverage:
         if self.question_check == "withdrawn":
             return "unresolved"
-        return coverage(self.request, self.verification)
+        status = coverage(self.request, self.verification)
+        if status == "contract_met" and "ambiguous_ranking" in self.reply.gaps:
+            return "partial"
+        return status
 
     def for_replay(self) -> Turn:
         """The journal retains the evidence, but the caller must not receive a stale answer."""

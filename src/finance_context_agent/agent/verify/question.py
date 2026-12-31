@@ -30,6 +30,10 @@ _CLAUSE = re.compile(
 )
 _SENTENCE = re.compile(r"[;.!?\n]+")
 _LIST = re.compile(r"(?<!\d),(?!\d)|\s+\b(?:и|and|а также)\b\s+", re.I)
+_LIST_REFERENCE = re.compile(
+    r"(?:\w+\s+)?(?:этот|эту|том же|this|that|the same)\s+(?:\w+\s+)?"
+    r"(?:список|порядок|порядке|последовательность|list|order|sequence)", re.I,
+)
 
 
 def _roles(text: str) -> tuple[tuple[str, ...], set[str]]:
@@ -83,28 +87,36 @@ def _check_prohibitions(question: str, inputs: tuple[Source, ...], *, bound: boo
         # A negative instruction alone never requests its complement.
         if not positive or _SYMBOL.search(part):
             raise ValueError("prohibited action")
-        if _ROLE.search(part):
-            continue
+        # The role only qualifies its own item. A coordinated exclusion
+        # may name another row irrespective of that row's role.
+        names = [term for term in _LIST.split(part) if not _ROLE.search(term)]
         for source in inputs:
             # A supplied structural contract may translate the positive term.
             # A new free-text binding has no such independent support.
-            if _mentions(part, source) or (
-                not bound and not any(_mentions(p, source) for p in positive)
+            if any(_mentions(term, source) for term in names) or (
+                names and not bound and not any(_mentions(p, source) for p in positive)
             ):
                 raise ValueError("prohibited or ambiguous source")
 
 
-def _parts(question: str, expressions: tuple[str, ...] = ()) -> list[str]:
+def _parts(question: str, operands: tuple[Source, ...] = ()) -> list[str]:
     """Split coordinated requests, keeping an expression's operand list intact."""
     parts = []
     for sentence in _SENTENCE.split(question):
         sign = _SYMBOL.search(sentence)
-        if sign and any(e in sentence for e in expressions):
-            # A literal expression may be followed by an ordered definition
-            # of its variables ('a-b on rent and tax').
-            prefix = _LIST.split(sentence[:sign.start()])
-            parts.extend(prefix[:-1])
-            parts.append(prefix[-1] + sentence[sign.start():])
+        if sign and len(operands) == 2:
+            # Join an operand definition ('a-b on rent and tax') only if
+            # both operands are named after the formula. Variable names in
+            # an analyst's execution cannot consume the next request.
+            items = _LIST.split(sentence)
+            for i, item in enumerate(items[:-1]):
+                if op := _SYMBOL.search(item):
+                    tail = re.sub(r"^\s*\w+", "", item[op.end():], count=1)
+                    if any(_mentions(tail, source) and _mentions(items[i + 1], other)
+                           for source, other in (operands, operands[::-1])):
+                        items[i:i + 2] = [f"{item} {items[i + 1]}"]
+                    break
+            parts.extend(items)
         elif _NEGATION.search(sentence) and not sign:
             # Separate the excluded clause before counting the affirmative
             # list. An exclusion qualifies a single item, not a second quote.
@@ -126,11 +138,13 @@ def missing_quotes(question: str, plan: Plan) -> bool:
     sources = {s.key: s for s in plan.sources}
     direct = [sources[c.left] for c in plan.claims
               if c.operation == "value" and c.left in sources]
-    parts = _parts(question, tuple(e.expression for e in plan.executions))
+    operands = tuple(sources[b.source] for e in plan.executions for b in e.inputs)
+    parts = _parts(question, operands)
     if len(parts) <= 1:
         return False
     operation = _SYMBOL.search(question)
     requests = []
+    fixed = False
     for part in parts:
         if _SYMBOL.search(part):
             continue
@@ -141,22 +155,33 @@ def missing_quotes(question: str, plan: Plan) -> bool:
             continue
         # A stand-alone role qualifies a selection. A proposed numerical
         # answer to the operation is not a second request for a source.
-        if _ROLE.search(part) and len(_words(_ROLE.sub("", part)) - {"the"}) <= 1:
-            continue
+        if role := _ROLE.search(part):
+            prefix = _words(part[:role.start()]) - {"the"}
+            if role.end() == len(part) and (not prefix or (
+                len(prefix) == 1 and any(part == s.strip() for s in _SENTENCE.split(question))
+            )):
+                continue
         if (re.match(r"^(?:is (?:that|it|this)|это|верно)\b", part, re.I)
                 and re.search(r"\d", part)):
+            continue
+        # A reference back to the list constrains its membership and order.
+        # It cannot prove a new fact or excuse a missing member.
+        if len(requests) >= 2 and _LIST_REFERENCE.fullmatch(part):
+            fixed = True
             continue
         requests.append(part)
     if not operation and len(requests) <= 1:
         return False
     remaining = list(direct)
+    if fixed and len(remaining) != len(requests):
+        return True
     for part in requests:
         matches = [s for s in remaining if _mentions(part, s)]
         if not matches and not operation:
             # A short caption in a list may be part of a longer row label.
             # Require every word, including modifiers, in the same source.
             matches = [s for s in remaining if _words(part) <= _words(s.label)]
-        if not matches:
+        if not matches or (fixed and remaining[0] not in matches):
             return True
         remaining.remove(matches[0])
     return False
@@ -226,7 +251,7 @@ def check_selection(
     if len(signs) != 1 or kinds.count("source") != count - 1:
         raise ValueError("explicit operator needs one ordered pair of operands")
     # Isolate the operation even if the interpreter supplied just one target.
-    parts = _parts(question, (execution.expression,) if execution else ())
+    parts = _parts(question, inputs)
     if item.kind == "source":
         separate = (p for p in parts if not _SYMBOL.search(p) and not _NEGATION.search(p))
         if len(inputs) != 1 or not any(_mentions(s, inputs[0]) for s in separate):

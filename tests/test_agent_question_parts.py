@@ -45,6 +45,81 @@ async def test_prohibition_scope_is_independent_of_action_word(charges, text, ex
         check_plan(request, plan(prohibited))
 
 
+@pytest.mark.parametrize("text, expected", [
+    ("Укажи факт «Аренда» и факт «Страховые взносы». Без прогноза.", 2),
+    ("Quote actual lease and actual insurance. No forecast.", 2),
+    ("Покажи «Аренда». Не выводи прогноз и «Страховые взносы».", 1),
+    ("Quote lease. Exclude insurance and forecast.", 1),
+])
+@pytest.mark.parametrize("count", [1, 2])
+async def test_role_constraints_do_not_replace_names_in_a_list(charges, text, expected, count):
+    memory, req, book, _ = charges
+    origin = memory.origin(req, (await memory.history()).restore().current)
+    sources = [_source(row, "actual") for row in book.rows[::-1][:count]]
+    targets = tuple(Requirement(key=s.key, kind="source", source_sets=((s.key,),))
+                    for s in sources)
+    request = req.model_copy(update={"question": text, "requirements": targets})
+    plan = Plan(origin=origin, sources=sources, claims=[Claim(key=s.key, left=s.key)
+                                                      for s in sources])
+    if count == expected:
+        check_plan(request, plan, final=True)
+    else:
+        with pytest.raises(ValueError):
+            check_plan(request, plan, final=True)
+
+
+@pytest.mark.parametrize("text", [
+    "Аренда, страховые взносы. Сохрани эту последовательность.",
+    "Lease and insurance. Keep the same order.",
+])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_an_order_instruction_is_checked_against_the_list(charges, text, reverse):
+    memory, req, book, _ = charges
+    origin = memory.origin(req, (await memory.history()).restore().current)
+    sources = [_source(row, "actual") for row in book.rows]
+    targets = tuple(Requirement(key=s.key, kind="source", source_sets=((s.key,),))
+                    for s in sources)
+    request = req.model_copy(update={"question": text, "requirements": targets})
+    order = sources if reverse else sources[::-1]
+    plan = Plan(origin=origin, sources=sources,
+                claims=[Claim(key=s.key, left=s.key) for s in order])
+    if reverse:
+        with pytest.raises(ValueError):
+            check_plan(request, plan, final=True)
+    else:
+        check_plan(request, plan, final=True)
+
+
+@pytest.mark.parametrize("text", [
+    "Вычисли lease - insurance и отдельно укажи «Аренда».",
+    "Calculate lease - insurance and quote lease separately.",
+])
+@pytest.mark.parametrize("variables", [("lease", "insurance"), ("a", "b")])
+@pytest.mark.parametrize("include_quote", [False, True])
+async def test_literal_formula_does_not_hide_a_trailing_quote(
+    charges, text, variables, include_quote,
+):
+    memory, req, book, cold = charges
+    request = req.model_copy(update={"question": text})
+    targets = [dict(quote=text, kind="calculation", inputs=[2, 1])]
+    claims = [dict(key="target_1", left="c1")]
+    drafts = [value("target_1", "c1", 12000000)]
+    if include_quote:
+        targets.append(dict(quote=text, kind="source", inputs=[2]))
+        claims.append(dict(key="target_2", left="s1"))
+        drafts.append(value("target_2", "s1", 19000000))
+    model = script(
+        bind(request, 2, targets=targets), ("read_rows", dict(row_keys=["lease", "insurance"])),
+        ("calculate", dict(expression=" - ".join(variables),
+                           bindings={variables[0]: "s1", variables[1]: "s2"})),
+        ("plan_claims", dict(claims=claims)), ("finish", dict(drafts=drafts)),
+    )
+    answer = await run_question(memory, request, book, model)
+    assert answer.request_coverage == ("contract_met" if include_quote else "partial")
+    assert "12000000 RUB" in answer.reply.text
+    assert await run_question(cold, request, book, script()) == answer
+
+
 @pytest.mark.parametrize("question", [
     "Не показывай аренду.", "Do not quote lease.", "Аренда не нужна.",
     "Не показывай фактическую аренду.", "Do not display budgeted rent.",
