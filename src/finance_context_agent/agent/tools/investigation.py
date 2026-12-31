@@ -10,6 +10,7 @@ from finance_context_agent.agent.memory.checkpoint import AnalysisTurn
 from finance_context_agent.agent.memory.scenario import State, Version
 from finance_context_agent.agent.tools.book import Book, Reading
 from finance_context_agent.agent.tools.calculate import EVALUATOR_VERSION
+from finance_context_agent.agent.verify import question
 from finance_context_agent.agent.verify.arithmetic import base_value
 from finance_context_agent.agent.verify.claims import (
     Binding,
@@ -51,7 +52,7 @@ class Investigation:
         self.disputed = False
         self._accepted: dict[str, Draft] = {}
         self.submission: tuple[Draft, ...] = ()
-        self._partial: tuple[Request, Plan, tuple[Draft, ...]] | None = None
+        self._partial: tuple[Request, Plan, dict[str, str]] | None = None
         self._scope: dict[str, tuple[bool, bool]] = {}
 
     def reselect(self, request: Request) -> None:
@@ -60,25 +61,37 @@ class Investigation:
             self._scope.update({
                 c.key: (c.require_full_scope, c.cross_period) for c in self.plan.claims
             })
-            if (not self.disputed and self.accepted
-                    and len(self.accepted) == len(self.plan.claims)):
-                self._partial = self.request, self.plan, self.accepted
+            if not self.disputed and self.accepted:
+                self._partial = self.request, self.plan, {d.key: d.key for d in self.accepted}
+        # Ordinals can move when an omitted result is inserted. Match by
+        # obligation (including exact references, role and periods) instead.
+        moved = question.retained_keys(self.request, request)
+        self._scope = {moved.get(k, k): scope for k, scope in self._scope.items()}
         if self._partial:
-            previous = self._partial[0]
-            if (request.excluded_rows != previous.excluded_rows
-                    or request.requirements[:len(previous.requirements)] != previous.requirements):
+            previous, plan, keys = self._partial
+            if request.excluded_rows != previous.excluded_rows:
                 self._partial = None
+            else:
+                self._partial = previous, plan, {
+                    moved[k]: keys[k] for k in self._accepted if k in moved
+                }
+        self._accepted = {
+            moved[k]: d.model_copy(update={"key": moved[k]})
+            for k, d in self._accepted.items() if self._partial and k in moved
+        }
         self.request = request
         self.plan = None
         self._rejected_proposal = False
         self.disputed = False
-        self._accepted.clear()
         self.submission = ()
 
     def retain_partial(self) -> None:
-        """An unfinished extension can still report the original checked prefix as partial."""
-        if self._partial and not self.disputed and not self.submission:
-            self.request, self.plan, self.submission = self._partial
+        """If no new plan arrived, recheck undisputed drafts against their original plan."""
+        if self._partial and self.plan is None and self.accepted:
+            self.request, self.plan, keys = self._partial
+            self.submission = tuple(
+                d.model_copy(update={"key": keys[d.key]}) for d in self.accepted
+            )
             self._accepted = {d.key: d for d in self.submission}
 
     def _register(self, item: Evidence) -> dict[str, Any]:
@@ -156,7 +169,11 @@ class Investigation:
                 raise ValueError("unresolved change of plan; revise_claims or stop")
             return
         if old:
-            self.disputed = True
+            # A rejected alternate hypothesis cannot invalidate the first
+            # checked plan before a single draft exists. Once any draft has
+            # been submitted the normal withdrawal rules always apply.
+            if self.original == self.request or self.submission:
+                self.disputed = True
             if revision is None or reason is None:
                 raise ValueError("commitment already recorded; use revise_claims with all keys")
             if revision != len(old.revisions) + 1:
@@ -201,12 +218,17 @@ class Investigation:
         self._rejected_proposal = False
         self.plan = proposal
         self.disputed = False
+        retained = self.accepted if self._partial else ()
+        self._partial = None
         self._accepted.clear()
         self.submission = ()
+        if retained:
+            # A moved draft is only a candidate. Recheck references, scope,
+            # calculation and proof against this plan before carrying it on.
+            self.check(retained)
 
     def withdraw(self, arguments: object) -> None:
         """An invalid batch cannot validate new data or revive a disputed value."""
-        self._partial = None
         if not self._accepted:
             return
         drafts = arguments.get("drafts") if isinstance(arguments, dict) else None

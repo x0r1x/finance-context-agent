@@ -162,9 +162,12 @@ async def _step(
         }:
             raise ValueError("call planning, finish or stop in a separate message")
         if selection and name == "bind_question":
-            run.reselect(selection.propose(arguments, run.accepted))
+            candidate = selection.propose(arguments, run.accepted, observations=len(run.sources))
+            changed = candidate != run.request
+            if changed:
+                run.reselect(candidate)
             result = {"requirements": _requirements(run.request),
-                      "excluded_rows": run.request.excluded_rows, "plan_reset": True}
+                      "excluded_rows": run.request.excluded_rows, "plan_reset": changed}
         else:
             if (selection and not run.request.requirements
                     and name in {"plan_claims", "revise_claims", "finish"}):

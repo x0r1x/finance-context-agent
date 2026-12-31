@@ -186,6 +186,128 @@ async def test_late_objection_cannot_replace_an_explicitly_named_source(case, te
     assert "error" in json.loads(model.seen[4]["messages"][-1]["content"])
 
 
+@pytest.mark.parametrize("text", [
+    "Нужна исключительно сумма из B33 за 2043.", "Quote only B33 for 2043.",
+    "Скидки за 2043 год", "Show rebates in 2043",
+])
+@pytest.mark.parametrize("wrong", ["double", "sum", "replacement", "extra"])
+async def test_wrong_method_cannot_cancel_or_reinterpret_the_verified_source(case, text, wrong):
+    memory, book, req, saver, reader = case
+    req = req.model_copy(update={"question": text})
+    target = dict(quote=text, kind="calculation", inputs=[2])
+    targets = [target]
+    calc = ("calculate", dict(expression="a*2", bindings=dict(a="s2")))
+    tail = [calc, plan("c1"), finish("c1", 22)]
+    if wrong == "sum":
+        target["inputs"] = [1, 2]
+        tail = [("calculate", dict(expression="a+b", bindings=dict(a="s1", b="s2"))),
+                plan("c1"), finish("c1", 94)]
+    elif wrong == "replacement":
+        targets = [dict(quote=text, kind="source", inputs=[1])]
+        tail = [plan("s1"), finish("s1", 83)]
+    elif wrong == "extra":
+        targets.insert(0, dict(quote=text, kind="source", inputs=[2]))
+    agent = script(bind(req, 2), READ, plan("s2"), bind(req, 2, targets=targets),
+                   *tail, finish("s2", 11), STOP)
+    answer = await run_question(memory, req, book, agent)
+    assert "error" in json.loads(agent.seen[4]["messages"][-1]["content"])
+    assert answer.request_coverage == "contract_met"
+    assert not answer.reply.calculations and "11000000 RUB" in answer.reply.text
+    assert [p.fact.source.cell for p in answer.reply.evidence] == ["B33"]
+    assert await run_question(restart(saver, reader), req, book, script()) == answer
+
+
+@pytest.mark.parametrize("text, add", [
+    ("Сложи B17 и B33.", True), ("Add B17 and B33.", True),
+    ("Нужно значение B33.", False), ("Report the value at B33.", False),
+])
+async def test_correct_result_kind_is_determined_by_question_not_first_guess(case, text, add):
+    memory, book, req, saver, reader = case
+    req = req.model_copy(update={"question": text})
+    total = bind(req, 1, targets=[dict(quote=text, kind="calculation", inputs=[1, 2])])
+    source = bind(req, 2)
+    wrong, right = (source, total) if add else (total, source)
+    final = [("calculate", dict(expression="a+b", bindings=dict(a="s1", b="s2"))),
+             plan("c1"), finish("c1", 94)] if add else [plan("s2"), finish("s2", 11)]
+    answer = await run_question(memory, req, book, script(wrong, READ, right, *final, STOP))
+    assert answer.request_coverage == "contract_met" and bool(answer.reply.calculations) == add
+    assert ("94000000 RUB" if add else "11000000 RUB") in answer.reply.text
+    assert await run_question(restart(saver, reader), req, book, script()) == answer
+
+
+@pytest.mark.parametrize("text", ["Покажи B33", "Quote rebates for 2043"])
+async def test_unrequested_method_from_the_initial_interpreter_is_not_authority(case, text):
+    memory, book, req, saver, reader = case
+    req = req.model_copy(update={"question": text})
+    wrong = bind(req, 2, targets=[dict(quote=text, kind="calculation", inputs=[2])])
+    agent = script(wrong, READ, ("calculate", dict(expression="a*2", bindings=dict(a="s2"))),
+                   plan("c1"), finish("c1", 22), STOP)
+    saved = await run_question(memory, req, book, agent)
+    assert not saved.reply.evidence and not saved.reply.calculations
+    assert "22000000" not in saved.reply.text and saved.request_coverage != "contract_met"
+    assert await run_question(restart(saver, reader), req, book, script()) == saved
+
+
+async def test_return_to_an_earlier_hypothesis_requires_new_observations(case):
+    memory, book, req, saver, reader = case
+    req = req.model_copy(update={"question": "Show the charge for 2043."})
+    agent = script(
+        bind(req, 1), bind(req, 2), bind(req, 1), READ, bind(req, 1), plan("s1"),
+        bind(req, 1), finish("s1", 83), STOP,
+    )
+    saved = await run_question(memory, req, book, agent)
+    assert "without new observations" in agent.seen[3]["messages"][-1]["content"]
+    assert json.loads(agent.seen[5]["messages"][-1]["content"])["plan_reset"]
+    assert not json.loads(agent.seen[7]["messages"][-1]["content"])["plan_reset"]
+    assert saved.request_coverage == "contract_met" and "83000000 RUB" in saved.reply.text
+    assert await run_question(restart(saver, reader), req, book, script()) == saved
+
+
+@pytest.mark.parametrize("dispute", [False, True])
+async def test_late_invalid_reselection_respects_partial_and_withdrawal(case, dispute):
+    memory, book, req, saver, reader = case
+    req = req.model_copy(update={"question": "Show both B17 and B33."})
+    wrong = bind(req, 2, targets=[dict(quote=req.question, kind="calculation", inputs=[1, 2])])
+    last = [finish("s1", 999)] if dispute else []
+    agent = script(bind(req, 1), READ, plan("s1"), finish("s1", 83), wrong, *last, STOP)
+    saved = await run_question(memory, req, book, agent)
+    assert bool(saved.reply.evidence) != dispute
+    assert ("83000000 RUB" in saved.reply.text) != dispute
+    assert saved.request_coverage != "contract_met" and "999000000" not in saved.reply.text
+    assert await run_question(restart(saver, reader), req, book, script()) == saved
+
+
+@pytest.mark.parametrize("text", ["Обе суммы B17 и B33", "Show both B17 and B33"])
+@pytest.mark.parametrize("first", [1, 2])
+@pytest.mark.parametrize("mode", ["stop", "wrong_other", "withdraw", "complete"])
+async def test_preserve_only_undisputed_results_by_identity(case, text, first, mode):
+    memory, book, req, saver, reader = case
+    req = req.model_copy(update={"question": text})
+    values = {1: 83, 2: 11}
+    other = 3 - first
+    steps = [
+        bind(req, first), READ, plan(f"s{first}"), finish(f"s{first}", values[first]),
+        pair(req, 1, 2),
+    ]
+    if mode != "stop":
+        key = first if mode == "withdraw" else other
+        draft = BOTH[1][1]["drafts"][key - 1]
+        if mode != "complete":
+            draft = dict(draft, value="999")
+        steps.extend([BOTH[0], ("finish", dict(drafts=[draft]))])
+    saved = await run_question(memory, req, book, script(*steps, STOP))
+    shown = {e.fact.source.cell for e in saved.reply.evidence}
+    if mode == "complete":
+        assert shown == {"B17", "B33"} and saved.request_coverage == "contract_met"
+    elif mode == "withdraw":
+        assert not shown and not saved.verification
+    else:
+        assert shown == ({"B17"} if first == 1 else {"B33"})
+        assert saved.request_coverage == "partial" and saved.reply.gaps
+    assert "999" not in saved.reply.text
+    assert await run_question(restart(saver, reader), req, book, script()) == saved
+
+
 async def test_raw_protocol_has_no_rebinding_tool(case):
     memory, book, req, _, _ = case
     agent = script(bind(req, 1), STOP)
@@ -193,6 +315,37 @@ async def test_raw_protocol_has_no_rebinding_tool(case):
     assert "unknown tool" in agent.seen[1]["messages"][-1]["content"]
     assert "bind_question" not in {t["function"]["name"] for t in agent.seen[0]["tools"]}
     assert not saved.request.requirements and not saved.verification
+
+
+@pytest.mark.parametrize("text", ["Только скидки за 2043 год", "Show only rebates in 2043"])
+async def test_extension_cannot_report_unrequested_rows_or_hide_the_original(case, text):
+    memory, book, req, saver, reader = case
+    req = req.model_copy(update={"question": text})
+    agent = script(
+        bind(req, 2), READ, plan("s2"), pair(req, 2, 1),
+        ("read_rows", {"row_keys": ["s"]}), pair(req, 1, 3), finish("s2", 11), STOP,
+    )
+    answer = await run_question(memory, req, book, agent)
+    assert answer.request_coverage == "contract_met"
+    assert [e.fact.source.row_key for e in answer.reply.evidence] == ["rebates"]
+    assert await run_question(restart(saver, reader), req, book, script()) == answer
+
+
+@pytest.mark.parametrize("text", ["Сложи продажи до скидок и скидки", "Add sales and rebates"])
+async def test_extra_operand_is_not_a_partial_sum(case, text):
+    memory, book, req, saver, reader = case
+    req = req.model_copy(update={"question": text})
+    target = dict(quote=text, kind="calculation", inputs=[1, 2])
+    agent = script(
+        bind(req, 1, targets=[target]), READ, ("read_rows", {"row_keys": ["s"]}),
+        bind(req, 1, targets=[dict(target, inputs=[1, 2, 3])]),
+        ("calculate", dict(expression="a+b+c", bindings={"a": "s1", "b": "s2", "c": "s3"})),
+        plan("c1"), finish("c1", 177), STOP,
+    )
+    saved = await run_question(memory, req, book, agent)
+    assert not saved.reply.evidence and "177000000" not in saved.reply.text
+    assert not saved.reply.calculations
+    assert await run_question(restart(saver, reader), req, book, script()) == saved
 
 
 async def test_seal_requires_the_original_unbound_request_after_origin_check(case):

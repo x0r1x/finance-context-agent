@@ -4,7 +4,7 @@ import ast
 import re
 from dataclasses import replace
 
-from finance_context_agent.agent.domain import Position, Requirement
+from finance_context_agent.agent.domain import Position, Request, Requirement
 from finance_context_agent.agent.memory.scenario import State
 from finance_context_agent.agent.verify.arithmetic import _parse
 from finance_context_agent.agent.verify.claims import Execution, Plan, Source
@@ -14,6 +14,7 @@ _SYMBOL = re.compile(r"<=|>=|[+−<>=≤≥-]|\b(?:минус|плюс|minus|plu
 _HYPHENATED = re.compile(r"\w+(?:-\w+)+")
 _DATE = re.compile(r"(?:\d{4}-\d{2}(?:-\d{2})?|\d{2}-\d{2}-\d{4})")
 _VARIANCE = re.compile(r"\b(?:отклонени[ея]|variance)\b", re.I)
+_DOUBLE = re.compile(r"^(?:удвой(?:те)?|double)\b", re.I)
 _ADD = re.compile(r"\b(?:сложи(?:те|ть)?|суммиру\w*|add|sum|total\s+of)\b", re.I)
 _SUM_NOUN = re.compile(r"\b(?:сумм[ау]|total)\b", re.I)
 _SHARED = re.compile(
@@ -141,6 +142,24 @@ def named_row(question: str, catalogue: tuple[Source, ...]) -> tuple[str, str] |
     rows = {(s.position.sheet, s.position.row_key) for s in catalogue
             if any(_mentions(part, s) for part in positive)}
     return next(iter(rows)) if len(rows) == 1 else None
+
+
+def check_named_list(
+    question: str, catalogue: tuple[Source, ...], selected: tuple[Source, ...],
+) -> None:
+    """A fully named list constrains every point, including later extensions."""
+    if len(selected) < 2:
+        return
+    parts = [p for p in _parts(question) if not _NEGATION.search(p)]
+    if not parts:
+        return
+    rows = [named_row(part, catalogue) for part in parts]
+    if None in rows:
+        return
+    if any((s.position.sheet, s.position.row_key) not in rows for s in selected):
+        raise ValueError("unexpected source outside requested list")
+    if len({s.position for s in selected}) != len(selected):
+        raise ValueError("repeated source in requested list")
 
 
 def _check_excluded_list(
@@ -306,6 +325,50 @@ def separate_scopes(question: str, kinds: tuple[str, ...]) -> tuple[Locators, ..
     if len(scopes) != len(kinds) or not all(s.cells or s.years or s.units for s in scopes):
         return ()
     return scopes
+
+
+def retained_keys(before: Request, after: Request) -> dict[str, str]:
+    """Match each old obligation at most once, independently of its display ordinal."""
+    moved = {}
+    remaining = list(after.requirements)
+    for old in before.requirements:
+        for item in remaining:
+            if item.model_copy(update={"key": old.key}) == old:
+                moved[old.key] = item.key
+                remaining.remove(item)
+                break
+    return moved
+
+
+def check_result_kinds(
+    question: str, kinds: tuple[str, ...], *, previous: tuple[str, ...] = (), named: bool = False,
+) -> None:
+    """A source inside a calculation does not answer a request for that source.
+
+    Apply this to interpreted questions, never infer a new method for a caller-
+    supplied contract. Symbols, sums and role deltas have separate operand checks.
+    """
+    scopes = separate_scopes(question, kinds)
+    clauses = [s.strip() for s in _SENTENCE.split(question) if _words(s)]
+    for index, kind in enumerate(kinds):
+        task = clauses[index] if scopes else question.strip()
+        if _DOUBLE.match(task):
+            if kind != "calculation":
+                raise ValueError("requested operation requires a calculation")
+            continue
+        if kind == "source":
+            continue
+        positive = [p for p in _CLAUSE.split(task) if not _NEGATION.search(p)]
+        if (any(_SYMBOL.search(p) or _ADD.search(p) for p in positive)
+                or _addressed_sum(_LIST.split(task.rstrip(".!?")))
+                or _roles(task)[0] == ("actual", "plan") and _VARIANCE.search(task)):
+            continue
+        # The first interpretation may propose an implicit method for an open
+        # analytical question. It cannot turn a literal lookup into arithmetic,
+        # or add a method to an existing selection without independent support.
+        additional = previous and kinds.count(kind) > previous.count(kind)
+        if named or literal_scope(task).cells or additional:
+            raise ValueError("the requested operation is not established by the question")
 
 
 def _series_identity(point: Position) -> tuple[str, ...]:
@@ -521,7 +584,9 @@ def check_selection(
                 if distinct < 2 or distinct != len(inputs) or (scope.count == 2 and distinct != 2):
                     raise LocatorMismatch("wrong number of addends")
                 parts = [p for p in _LIST.split(task) if not _NEGATION.search(p)]
-                if not bound and (names := _sum_terms(task)) and len(names) == len(inputs):
+                if not bound and (names := _sum_terms(task)):
+                    if len(names) != len(inputs):
+                        raise LocatorMismatch("wrong number of named addends")
                     for term, source in zip(names, inputs, strict=True):
                         if (not _names_addend(term, source)
                                 and any(_names_addend(term, other) for other in catalogue)):

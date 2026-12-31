@@ -20,9 +20,12 @@ from finance_context_agent.agent.tools.book import Book
 from finance_context_agent.agent.verify.claims import Draft, Source
 from finance_context_agent.agent.verify.question import (
     LocatorMismatch,
+    check_named_list,
+    check_result_kinds,
     check_selection,
     displayed,
     named_row,
+    retained_keys,
     separate_scopes,
 )
 
@@ -168,35 +171,41 @@ class Selection:
         })
         self.request = request
         self.named = named_row(request.question, tuple(self.points))
-        self.seen: set[tuple] = set()
+        self.seen: dict[tuple, int] = {}
 
-    def propose(self, arguments: Any, accepted: tuple[Draft, ...] = ()) -> Request:
+    def propose(
+        self, arguments: Any, accepted: tuple[Draft, ...] = (), *, observations: int = 0,
+    ) -> Request:
         data = _Intent.model_validate(arguments)
         candidate = _bind(self.request, data, self.points, state=self.state)
         # Revisiting a proposal with a different quotation or exclusion order
         # is not a new search. Original exclusions also survive a correction.
         identity = tuple((t.kind, t.inputs, t.comparator, t.role) for t in data.targets)
-        if identity in self.seen:
-            raise ValueError("repeated binding")
+        if candidate == self.request:
+            return self.request
+        if self.seen.get(identity) == observations:
+            raise ValueError("repeated binding without new observations")
         if len(candidate.requirements) < len(self.request.requirements):
             raise ValueError("cannot drop an existing target")
         current = tuple(r.kind for r in self.request.requirements)
         proposed = tuple(r.kind for r in candidate.requirements)
+        check_result_kinds(
+            self.original.question, proposed, previous=current, named=bool(self.named),
+        )
+        if set(proposed) == {"source"}:
+            check_named_list(
+                self.original.question, tuple(self.points),
+                tuple(self.points[t.inputs[0] - 1] for t in data.targets),
+            )
         if self.named and ("source",) in (current, proposed):
             positions = [self.points[i - 1].position for t in data.targets for i in t.inputs]
             if not any((p.sheet, p.row_key) == self.named for p in positions):
                 raise ValueError("selection omits the named source")
         # A new proposal may expand a partial answer but may not repurpose
         # a checked target. Compare obligations, not their ordinal keys.
-        protected = {d.key for d in accepted}
-        remaining = [item.model_copy(update={"key": "_"}) for item in candidate.requirements]
-        for item in self.request.requirements:
-            if item.key in protected:
-                old = item.model_copy(update={"key": "_"})
-                if old not in remaining:
-                    raise ValueError("cannot replace a checked target")
-                remaining.remove(old)
-        self.seen.add(identity)
+        if accepted and {d.key for d in accepted} - retained_keys(self.request, candidate).keys():
+            raise ValueError("cannot replace a checked target")
+        self.seen[identity] = observations
         self.request = candidate
         return candidate
 
