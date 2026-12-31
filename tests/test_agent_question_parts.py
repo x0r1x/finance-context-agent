@@ -98,6 +98,44 @@ async def test_a_format_restriction_is_not_an_omitted_financial_quote(charges, q
     assert await run_question(cold, req, book, script()) == answer
 
 
+@pytest.mark.parametrize("question", [
+    "Show deposit and lease, do not include service.",
+    "Нужны взнос и аренда, сервис не выводи.",
+    "Without service, show deposit and lease.",
+    "Нужны взнос, аренда, без сервиса.",
+])
+@pytest.mark.parametrize("chosen, status", [
+    ((1,), "partial"), ((1, 2), "contract_met"), ((1, 3), "unassessed"),
+])
+async def test_an_exclusion_cannot_swallow_a_second_request(question, chosen, status):
+    labels = ["Взнос", "Аренда", "Сервис"]
+    keys = ["deposit", "lease", "service"]
+    rows = tuple(
+        Row(sheet="Options", row_key=k, label=label,
+            facts=series([7], row=k, sheet="Options", number=address, first=2062))
+        for k, label, address in zip(keys, labels, [14, 8, 31], strict=True)
+    )
+    book = Book(publication=A, rows=rows)
+    saver = InMemorySaver()
+    reader = Books(tuple(f for row in rows for f in row.facts))
+    memory = await initial(saver, reader)
+    req = command((await memory.history()).restore(), "quote", question=question)
+    targets = [dict(quote=question, kind="source", inputs=[i]) for i in chosen]
+    claims = [dict(key=f"target_{j}", left=f"s{i}") for j, i in enumerate(chosen, 1)]
+    drafts = [value(c["key"], c["left"], 7000000) for c in claims]
+    model = script(
+        bind(req, 1, targets=targets), ("read_rows", dict(row_keys=keys)),
+        ("plan_claims", dict(claims=claims)), ("finish", dict(drafts=drafts)),
+        ("stop", dict(reason="unsupported")),
+    )
+    answer = await run_question(memory, req, book, model)
+    assert answer.request_coverage == status
+    assert ("B8, 2062" in answer.reply.text) == (status == "contract_met")
+    assert ("B14, 2062" in answer.reply.text) == (status != "unassessed")
+    assert "B31, 2062" not in answer.reply.text
+    assert await run_question(restart(saver, reader), req, book, script()) == answer
+
+
 @pytest.mark.parametrize("english", [False, True])
 @pytest.mark.parametrize("count", [0, 1, 2])
 async def test_each_separate_quote_must_be_answered_even_with_one_full_quote(english, count):

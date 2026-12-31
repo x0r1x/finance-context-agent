@@ -106,9 +106,12 @@ def _parts(question: str, expressions: tuple[str, ...] = ()) -> list[str]:
             parts.extend(prefix[:-1])
             parts.append(prefix[-1] + sentence[sign.start():])
         elif _NEGATION.search(sentence) and not sign:
-            # Keep a qualifier and its exclusions together. Punctuation
-            # inside such a sentence need not separate multiple results.
-            parts.append(sentence)
+            # Separate the excluded clause before counting the affirmative
+            # list. An exclusion qualifies a single item, not a second quote.
+            positive = [item for clause in _CLAUSE.split(sentence)
+                        if not _NEGATION.search(clause)
+                        for item in _LIST.split(clause) if _words(item)]
+            parts.extend(positive if len(positive) > 1 else [sentence])
         else:
             parts.extend(_LIST.split(sentence))
     return [p.strip() for p in parts if _words(p) or _SYMBOL.search(p)]
