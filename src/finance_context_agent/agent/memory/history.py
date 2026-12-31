@@ -10,7 +10,7 @@ from finance_context_agent.agent.memory.scenario import Conflict, State
 from finance_context_agent.agent.positions.schema import Position as PublishedPosition
 from finance_context_agent.agent.verify.claims import Report
 from finance_context_agent.agent.verify.obligations import Coverage, coverage
-from finance_context_agent.agent.verify.rendering import render
+from finance_context_agent.agent.verify.rendering import render, upgrade_ranked_reply
 from finance_context_agent.request_id import current_request_id
 
 
@@ -59,6 +59,9 @@ class Journal(Record):
                     and "excluded_rows" not in turn.request.model_fields_set
                     and turn.reply == render(report)):
                 turn = turn.model_copy(update={"reply": render(report, request=turn.request)})
+            if report and getattr(report.plan, "rankings", ()):
+                reply = upgrade_ranked_reply(report, turn.request, turn.reply)
+                turn = turn.model_copy(update={"reply": reply})
             turns.append(turn)
         return journal.model_copy(update={"turns": tuple(turns)})
 

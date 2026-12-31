@@ -299,6 +299,9 @@ class Ranking(Record):
     split_tie: StrictBool = False
     gaps: tuple[Name, ...]
     complete: StrictBool
+    # Claim keys explicitly bound to this result before verification. Older
+    # proofs hash the ranking without this field, including on replay.
+    bound_claims: tuple[Name, ...] | None = Field(default=None, exclude_if=lambda x: x is None)
 
     @model_validator(mode="after")
     def members(self) -> Ranking:
@@ -333,12 +336,32 @@ class Selection(Record):
     ranking: Ranking | None = None
 
 
+class DisplayedRanking(Record):
+    """One checked comparison and the answer lines it supports."""
+
+    ranking: Ranking
+    lines: tuple[Annotated[int, Field(gt=0, strict=True)], ...] = Field(min_length=1)
+
+
 class Display(Record):
     selection: Selection
     shown: tuple[Name, ...]
     last_row: Name
     shown_references: tuple[FactReference, ...] = ()
     hidden_references: tuple[FactReference, ...] = ()
+    # Separate scopes are never combined into a fictitious single search.
+    comparisons: tuple[DisplayedRanking, ...] = Field(default=(), exclude_if=lambda x: not x)
+
+    def ranking_for(self, ordinal: int) -> Selection:
+        """Resolve a displayed result for re-evaluation, never guess between searches."""
+        if type(ordinal) is not int or not 1 <= ordinal <= len(self.shown_references):
+            raise ValueError("no such displayed result")
+        if self.selection.ranking:
+            return self.selection
+        ranks = [c.ranking for c in self.comparisons if ordinal in c.lines]
+        if len(ranks) != 1:
+            raise ValueError("missing or ambiguous ranking, specify the comparison")
+        return ranks[0].selection()
 
 
 class Evidence(Record):

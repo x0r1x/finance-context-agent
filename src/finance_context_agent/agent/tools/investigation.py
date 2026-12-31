@@ -43,6 +43,7 @@ class Investigation:
         self.calculations: dict[str, Calculation] = {}
         self._refusals: dict[str, str] = {}
         self._rankings: list[Ranking] = []
+        self._bound_rankings: dict[str, int] = {}
         self.plan: Plan | None = None
         self._rejected_proposal = False
         self.disputed = False
@@ -87,6 +88,7 @@ class Investigation:
         answer = {"observations": points, "gaps": gaps}
         if ranking := reading.ranking:
             answer["ranking"] = {
+                "id": len(self._rankings),
                 "candidates": len(ranking.scope), "complete_for_filter": ranking.complete,
                 "ties": ranking.ties, "limited": ranking.limit < len(ranking.scope),
                 "split_tie": ranking.split_tie,
@@ -149,11 +151,13 @@ class Investigation:
 
     def bind(
         self, claims: tuple[Claim, ...], *, revision: int | None = None,
-        reason: RevisionReason | None = None,
+        reason: RevisionReason | None = None, ranking_ids: dict[str, int] | None = None,
     ) -> None:
         """Keep the request fixed. Revisions replace a proposal, never a committed report."""
         old = self.plan
-        if old and revision is None and old.claims == claims:
+        ranking_ids = ranking_ids or {}
+        if (old and revision is None and old.claims == claims
+                and self._bound_rankings == ranking_ids):
             if self.disputed:
                 raise ValueError("unresolved change of plan; revise_claims or stop")
             return
@@ -168,7 +172,8 @@ class Investigation:
                 new = revised.get(c.key)
                 if (not new or new.operation != c.operation or new.gaps != c.gaps
                         or new.require_full_scope != c.require_full_scope
-                        or new.cross_period != c.cross_period):
+                        or new.cross_period != c.cross_period
+                        or self._bound_rankings.get(c.key) != ranking_ids.get(c.key)):
                     raise ValueError("retain every obligation and its operation and scope")
             if any(
                 {c.key: c for c in rev.claims} == revised
@@ -190,8 +195,28 @@ class Investigation:
         runs = tuple(e for k, e in self.executions.items() if k in refs)
         refs.update(b.source for e in runs for b in e.inputs)
         points = {s.position.reference for k, s in self.sources.items() if k in refs}
+        # An s-handle identifies a fact, not which comparison returned it.
+        # Bind the chosen result to the claim, retaining all overlapping
+        # searches for the verifier, including observations beyond the limit.
+        linked: dict[int, list[str]] = {}
+        if ranking_ids.keys() - {c.key for c in claims}:
+            raise ValueError("ranking without a claim")
+        for claim in claims:
+            if claim.key not in ranking_ids:
+                continue
+            index = ranking_ids[claim.key]
+            source = self.sources.get(claim.left)
+            if type(index) is not int or not 1 <= index <= len(self._rankings):
+                raise ValueError("unknown ranking for this turn")
+            selected = self._rankings[index - 1].selection()
+            if (claim.operation != "value" or not source
+                    or source.position.reference not in selected.references):
+                raise ValueError("expected a result returned by this ranking")
+            linked.setdefault(index, []).append(claim.key)
         rankings = tuple(
-            rank for rank in self._rankings if points.intersection(rank.selection().references)
+            rank.model_copy(update={"bound_claims": tuple(linked.get(index, ()))})
+            for index, rank in enumerate(self._rankings, 1)
+            if points.intersection(rank.selection().references)
         )
         if rankings and "rankings" not in Plan.model_fields:
             raise ValueError("ranking verification unavailable")
@@ -207,6 +232,7 @@ class Investigation:
         check_plan(self.request, proposal)
         self._rejected_proposal = False
         self.plan = proposal
+        self._bound_rankings = dict(ranking_ids)
         self.disputed = False
         self._accepted.clear()
         self.submission = ()

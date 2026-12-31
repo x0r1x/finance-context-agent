@@ -84,6 +84,9 @@ class Intent(Statement):
     key: Key
     require_full_scope: StrictBool = False
     cross_period: StrictBool = False
+    ranking_id: Positive | None = Field(
+        default=None, description="Для value из rank_rows передай ranking.id его выборки.",
+    )
 
 
 class Commitments(Record):
@@ -173,11 +176,12 @@ async def execute(run: Investigation, tool: Record) -> dict[str, Any]:
     if isinstance(tool, Calculate):
         return await run.calculate(**tool.model_dump())
     if isinstance(tool, Commitments):
-        claims = tuple(Claim(**item.model_dump()) for item in tool.claims)
-        if isinstance(tool, RevisionRequest):
-            run.bind(claims, revision=tool.revision, reason=tool.reason)
-        else:
-            run.bind(claims)
+        claims = tuple(Claim(**item.model_dump(exclude={"ranking_id"})) for item in tool.claims)
+        run.bind(
+            claims, ranking_ids={c.key: c.ranking_id for c in tool.claims if c.ranking_id},
+            revision=tool.revision if isinstance(tool, RevisionRequest) else None,
+            reason=tool.reason if isinstance(tool, RevisionRequest) else None,
+        )
         assert run.plan is not None
         return {"planned": [c.key for c in claims], "revision": len(run.plan.revisions) + 1}
     if isinstance(tool, Finish):

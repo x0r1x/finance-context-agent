@@ -242,7 +242,23 @@ class State:
             current = target.reuse(selected)
             if tuple(f.source for f in current) != tuple(f.source for f in original):
                 raise ValueError("changed selection source")
-            displayed = view.shown_references + view.hidden_references
+            displayed = view.shown_references
+            if view.comparisons:
+                if selected.predicate or selected.ranking or view.hidden_references:
+                    raise ValueError("inconsistent display of separate comparisons")
+                for result in view.comparisons:
+                    result.ranking.check(origin)
+                    allowed = set(result.ranking.selection().references)
+                    if (any(not 1 <= i <= len(displayed) for i in result.lines)
+                            or not {displayed[i - 1] for i in result.lines} <= allowed):
+                        raise ValueError("display outside ranking")
+                if len(displayed) != len(set(displayed)):
+                    # Duplicate lines are meaningful only for distinct filters.
+                    pairs = {(ref, view.ranking_for(i)) for i, ref in enumerate(displayed, 1)}
+                    if len(pairs) != len(displayed):
+                        raise ValueError("repeated ranking result")
+                    displayed = tuple(dict.fromkeys(displayed))
+            displayed += view.hidden_references
             if (len(displayed) != len(set(displayed))
                     or not set(displayed).issubset(selected.references)):
                 raise ValueError("display outside selection")
@@ -253,7 +269,7 @@ class State:
                 raise ValueError("unknown display order or labels")
         else:
             if (selected.references or selected.scope
-                    or view.shown_references or view.hidden_references):
+                    or view.shown_references or view.hidden_references or view.comparisons):
                 raise ValueError("unbound display references")
             for periods in (selected.periods, view.shown):
                 if len(periods) != len(set(periods)):

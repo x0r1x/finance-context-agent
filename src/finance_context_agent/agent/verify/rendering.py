@@ -1,9 +1,16 @@
 """Render only checked data. Free-form financial commentary is outside this contract."""
 
 import ast
+from collections import Counter
 from decimal import Decimal
 
-from finance_context_agent.agent.domain import Display, Reply, Request, Selection
+from finance_context_agent.agent.domain import (
+    Display,
+    DisplayedRanking,
+    Reply,
+    Request,
+    Selection,
+)
 from finance_context_agent.agent.verify.arithmetic import base_value
 from finance_context_agent.agent.verify.claims import Draft, Report
 from finance_context_agent.agent.verify.obligations import coverage
@@ -56,7 +63,126 @@ def _expression(expression: str, labels: dict[str, str]) -> str:
     return show(ast.parse(expression.strip(), mode="eval").body)
 
 
+def _comparisons(report: Report) -> tuple[DisplayedRanking, ...]:
+    """Keep each verified scope separate even when the same fact won several searches."""
+    ranks = tuple(dict.fromkeys(getattr(report.plan, "rankings", ())))
+    if not ranks:
+        return ()
+    sources = {s.key: s.position.reference for s in report.plan.sources}
+    claims = {c.key: c for c in report.plan.claims}
+    chosen = {}
+    possible = {}
+    for index, rank in enumerate(ranks):
+        returned = rank.selection().references
+        for key in rank.bound_claims or ():
+            claim = claims.get(key)
+            if (key in chosen or not claim or claim.operation != "value"
+                    or sources.get(claim.left) not in returned):
+                raise ValueError("invalid ranking binding")
+            chosen[key] = index
+        for ref in returned:
+            possible.setdefault(ref, []).append(index)
+    inputs = {run.execution_id: tuple(b.source for b in run.inputs)
+              for run in report.plan.executions}
+    lines: dict[int, list[int]] = {}
+    for ordinal, item in enumerate(report.accepted, 1):
+        if item.key in chosen:
+            lines.setdefault(chosen[item.key], []).append(ordinal)
+            continue
+        # Older plans have only fact handles. Never use the last request or
+        # the amount to break an ambiguity, including inside a calculation.
+        for index in dict.fromkeys(
+            index for key in (item.left, item.right) if key
+            for operand in inputs.get(key, (key,))
+            for index in possible.get(sources.get(operand), ())
+        ):
+            lines.setdefault(index, []).append(ordinal)
+    return tuple(DisplayedRanking(ranking=ranks[i], lines=ids) for i, ids in lines.items())
+
+
+def _describe(result: DisplayedRanking, lines: list[str], *, common: bool) -> None:
+    ranking = result.ranking
+    if not common:
+        places = ", ".join(map(str, result.lines))
+        noun = "строки" if len(result.lines) == 1 else "строк"
+        lines.append(f"Выборка для {noun} ответа {places}.")
+    if not common or ranking.bound_claims is not None:
+        direction = "убыванию" if ranking.descending else "возрастанию"
+        lines.append(f"Сортировка по {direction}. Лимит выдачи — {ranking.limit}.")
+    addresses = ", ".join(f"{sheet}!{cell}" for sheet, cell in ranking.addresses)
+    lines.append(f"Сравнивались только {addresses}.")
+    if ranking.split_tie:
+        lines.append("При равенстве показаны первые позиции в порядке отбора.")
+    if not ranking.complete:
+        lines.append("Охват неполный.")
+
+
+def _presentation(
+    report: Report, lines: list[str], *, historical: bool,
+) -> tuple[Display | None, bool]:
+    sources = {link.key: link.citation.evidence.fact.source for link in report.links}
+    points = [sources[c.left] for c in report.accepted
+              if c.operation == "value" and c.left in sources]
+    shown = tuple(p.period for p in points)
+    refs = tuple(p.reference for p in points if p.reference)
+    direct = len(refs) == len(report.accepted)
+    if historical:
+        # Before ranking IDs only a single common match was disclosed.
+        ranks = [r for r in getattr(report.plan, "rankings", ())
+                 if set(refs).issubset(r.selection().references)]
+        comparisons = ()
+        if direct and len(set(refs)) == len(refs) and len(ranks) == 1:
+            comparisons = (DisplayedRanking(ranking=ranks[0], lines=range(1, len(refs) + 1)),)
+    else:
+        comparisons = _comparisons(report)
+    common = direct and len(comparisons) == 1 and len(comparisons[0].lines) == len(refs)
+    covered = Counter(i for result in comparisons for i in result.lines)
+    ambiguous = any(count > 1 for count in covered.values())
+    for result in comparisons:
+        _describe(result, lines, common=common)
+    if ambiguous:
+        lines.append("Уточните, какую из выборок применить заново.")
+    display = None
+    # The same fact can be shown once per distinct comparison. The list
+    # of facts remains unique. Keep the actual line order separately.
+    members = dict(zip(refs, shown, strict=True)) if direct else {}
+    if direct and (len(members) == len(refs) or (
+        not ambiguous and len(covered) == len(refs)
+        and all(len({refs[i - 1] for i in r.lines}) == len(r.lines) for r in comparisons)
+    )):
+        selection = comparisons[0].ranking.selection() if common else Selection(
+            version=report.plan.origin.version, periods=tuple(members.values()),
+            references=tuple(members),
+        )
+        display = Display(
+            selection=selection,
+            shown=shown, shown_references=refs, last_row=points[-1].row_key,
+            comparisons=() if common else comparisons,
+        )
+    elif (not refs and len(points) == len(report.accepted)
+            and len({p.row_key for p in points}) == 1 and len(set(shown)) == len(shown)):
+        display = Display(
+            selection=Selection(version=report.plan.origin.version, periods=shown),
+            shown=shown, last_row=points[0].row_key,
+        )
+    return display, ambiguous
+
+
+def upgrade_ranked_reply(report: Report, request: Request, reply: Reply) -> Reply:
+    """Only an exact pre-binding receipt can acquire the missing scope warning."""
+    ranks = getattr(report.plan, "rankings", ())
+    if not ranks or any(r.bound_claims is not None for r in ranks):
+        return reply
+    if reply != _render(report, request, historical=True):
+        return reply
+    return render(report, request=request)
+
+
 def render(report: Report, *, request: Request | None = None) -> Reply:
+    return _render(report, request, historical=False)
+
+
+def _render(report: Report, request: Request | None, *, historical: bool) -> Reply:
     labels = {}
     amounts = {}
     for link in report.links:
@@ -84,45 +210,15 @@ def render(report: Report, *, request: Request | None = None) -> Reply:
         lines.insert(0, f"Версия сценария {report.plan.origin.version}")
     current = report.plan.render_version == 2
     display = None
+    ambiguous = False
     if current and report.accepted:
-        sources = {link.key: link.citation.evidence.fact.source for link in report.links}
-        points = [sources[c.left] for c in report.accepted
-                  if c.operation == "value" and c.left in sources]
-        shown = tuple(p.period for p in points)
-        refs = tuple(p.reference for p in points if p.reference)
-        # Only the checked direct values are an unambiguous ordered list. Use the
-        # actual rendered line order, not the link, binding or catalogue order.
-        if (refs and len(refs) == len(report.accepted) and len(set(refs)) == len(refs)):
-            selection = Selection(
-                version=report.plan.origin.version, periods=shown, references=refs,
-            )
-            ranks = [r for r in getattr(report.plan, "rankings", ())
-                     if set(refs).issubset(r.selection().references)]
-            # Never invent a ranking from a direct lookup or guess which of
-            # several searches was intended. All searches remain in the plan.
-            if len(ranks) == 1:
-                ranking = ranks[0]
-                selection = ranking.selection()
-                addresses = ", ".join(f"{sheet}!{cell}" for sheet, cell in ranking.addresses)
-                lines.append(f"Сравнивались только {addresses}.")
-                if ranking.split_tie:
-                    lines.append("При равенстве показаны первые позиции в порядке отбора.")
-                if not ranking.complete:
-                    lines.append("Охват неполный.")
-            display = Display(
-                selection=selection,
-                shown=shown, shown_references=refs, last_row=points[-1].row_key,
-            )
-        elif (not refs and len(points) == len(report.accepted)
-                and len({p.row_key for p in points}) == 1 and len(set(shown)) == len(shown)):
-            display = Display(
-                selection=Selection(version=report.plan.origin.version, periods=shown),
-                shown=shown, last_row=points[0].row_key,
-            )
+        display, ambiguous = _presentation(report, lines, historical=historical)
     gaps = tuple(
         f"{i if current else d.key}: {reason}" for i, d in enumerate(report.decisions, 1)
         for reason in (*d.binding, *d.value, *d.coverage)
     )
+    if ambiguous:
+        gaps += ("ambiguous_ranking",)
     if report.plan.stopped:
         gaps += (report.plan.stopped,)
         lines.append("Частичный ответ. Не все условия подтверждены.")
