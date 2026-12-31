@@ -1,9 +1,10 @@
-"""Apply the caller's contract to the proposed evidence, without interpreting prose."""
+"""Apply the caller's contract and the question's explicit constraints to the evidence."""
 
 from typing import Literal
 
 from finance_context_agent.agent.domain import Request
 from finance_context_agent.agent.verify.claims import Plan, Report
+from finance_context_agent.agent.verify.question import check_selection
 
 type Coverage = Literal["unassessed", "unresolved", "partial", "contract_met"]
 
@@ -18,18 +19,19 @@ def check_plan(request: Request, plan: Plan) -> None:
         raise ValueError("cover every requested key exactly once")
     if not required and not request.excluded_rows:
         return
+    records = {s.key: s for s in plan.sources}
     sources = {s.key: s.position for s in plan.sources}
     runs = {e.execution_id: e for e in plan.executions}
-    for claim in plan.claims:
-        inputs = set()
+    for index, claim in enumerate(plan.claims):
+        inputs = []
         for ref in (claim.left, claim.right):
             if ref is None:
                 continue
             if ref in runs:
-                inputs.update(b.source for b in runs[ref].inputs)
+                inputs.extend(b.source for b in runs[ref].inputs)
             else:
-                inputs.add(ref)
-        if not inputs or not inputs <= sources.keys():
+                inputs.append(ref)
+        if not inputs or not set(inputs) <= sources.keys():
             raise ValueError("unresolved source for requested key")
         rows = {sources[key].row_key for key in inputs}
         if rows.intersection(request.excluded_rows):
@@ -37,6 +39,10 @@ def check_plan(request: Request, plan: Plan) -> None:
         if not required:
             continue
         item = required[claim.key]
+        check_selection(
+            request.question, len(required), item, tuple(records[k] for k in inputs),
+            index=index, execution=runs.get(claim.left), bound=True,
+        )
         if claim.operation == "value":
             kind = "source" if claim.left in sources else "calculation"
         else:

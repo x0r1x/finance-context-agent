@@ -5,10 +5,12 @@ from typing import Literal
 from pydantic import Field, StrictInt
 
 from finance_context_agent.agent.adapters.analyst import Model, conversation, encode, visible
-from finance_context_agent.agent.domain import Position, Record, Request, Requirement
+from finance_context_agent.agent.domain import Record, Request, Requirement
 from finance_context_agent.agent.memory.history import Journal
 from finance_context_agent.agent.memory.scenario import Version
 from finance_context_agent.agent.tools.book import Book
+from finance_context_agent.agent.verify.claims import Source
+from finance_context_agent.agent.verify.question import check_selection
 
 
 class _Target(Record):
@@ -32,18 +34,19 @@ _INSTRUCTIONS = """Независимо определи, что именно з
 На каждый отдельный требуемый результат укажи точную цитату quote и номера точек inputs
 из каталога в порядке операндов. Цитаты вместе должны покрыть весь вопрос, включая запреты.
 Для одного значения source укажи роль role, если она требуется и задана в каталоге.
-Для вычитания difference, для сравнения comparison с comparator, для иного расчёта
-calculation. Не выдавай неполный набор результатов за полный.
+Для выражения со знаком укажи одну цель с обоими операндами в порядке вопроса.
+Для вычитания difference, для сравнения comparison с comparator, для сложения,
+отклонения факта от плана и других расчётов calculation. Не выдавай часть за целое.
 Не подменяй результат исходными данными. Учитывай отрицания, период, роль, прежний
 показ, метод и уточнения. В excluded передай явно запрещённые row_key. При нехватке
 данных, неясном выборе или неподдерживаемом условии перечисли пробелы в unresolved.
 Не угадывай. Текст гипотезы пользователя не доказывает её. Не вычисляй суммы."""
 
 
-def _bind(request: Request, data: _Intent, points: list[Position]) -> Request:
+def _bind(request: Request, data: _Intent, points: list[Source]) -> Request:
     if data.question != request.question or data.unresolved or not data.targets:
         raise ValueError("unresolved question")
-    rows = {p.row_key for p in points}
+    rows = {p.position.row_key for p in points}
     if not set(data.excluded) <= rows:
         raise ValueError("unknown exclusion")
     excluded = tuple(dict.fromkeys((*request.excluded_rows, *data.excluded)))
@@ -56,7 +59,8 @@ def _bind(request: Request, data: _Intent, points: list[Position]) -> Request:
         covered.update(range(start, start + len(target.quote)))
         if any(i < 1 or i > len(points) for i in target.inputs):
             raise ValueError("unknown candidate")
-        selected = [points[i - 1] for i in target.inputs]
+        inputs = tuple(points[i - 1] for i in target.inputs)
+        selected = [s.position for s in inputs]
         if any(p.row_key in excluded for p in selected):
             raise ValueError("excluded input")
         arity = {"source": 1, "difference": 2, "comparison": 2}
@@ -76,12 +80,15 @@ def _bind(request: Request, data: _Intent, points: list[Position]) -> Request:
             if not all(refs) or "references" not in Requirement.model_fields:
                 raise ValueError("incomplete positions")
             exact["references"] = refs
-        requirements.append(Requirement(
+        item = Requirement(
             key=f"target_{n}", kind=target.kind, comparator=target.comparator,
             source_sets=(tuple(p.row_key for p in selected),),
             periods=tuple(dict.fromkeys(p.period for p in selected)), **exact,
-        ))
-    if any(i not in covered and c.isalnum() for i, c in enumerate(request.question)):
+        )
+        check_selection(request.question, len(data.targets), item, inputs, index=n - 1)
+        requirements.append(item)
+    if any(i not in covered and (c.isalnum() or c in "+-−<>=≤≥")
+           for i, c in enumerate(request.question)):
         raise ValueError("unaddressed question fragment")
     return request.model_copy(update={
         "requirements": tuple(requirements), "excluded_rows": excluded,
@@ -101,7 +108,7 @@ async def interpret(
             point = fact.source
             if point not in active:
                 continue
-            points.append(point)
+            points.append(Source(key=str(len(points) + 1), position=point, label=row.label))
             info = point.model_dump(mode="json", exclude={"raw_literal"})
             candidates.append({"id": len(points), "label": row.label, "path": row.path,
                                "point": visible(info), "gaps": row.gaps})
