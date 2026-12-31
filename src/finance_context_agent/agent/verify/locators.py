@@ -10,6 +10,11 @@ _CELL = re.compile(
     r"(?<!\w)(?:(?:'([^']+)'|([\w.]+))!)?\$?([a-z]{1,3})\$?([1-9]\d{0,6})(?!\w)", re.I,
 )
 _YEAR = re.compile(r"(?:(?<!\w)|(?<=\bFY))((?:19|20|21)\d{2})(?!\d)", re.I)
+_PERIOD_CHANGE = re.compile(
+    r"\b(?:рост\w*|прирост\w*|изменени\w*|предыдущ\w*|прошл\w*|"
+    r"growth|change|previous|prior|yoy|year over year)\b", re.I,
+)
+_ONLY = re.compile(r"\b(?:только|исключительно|only|exclusively)\b", re.I)
 # Monetary labels only. A code does not establish an exchange rate or validate
 # the publisher's unit. Keep common English homographs out of prose.
 _CODES = frozenset((
@@ -158,6 +163,7 @@ class Locators:
     units: tuple[str, ...]
     count: int | None
     order_field: str | None
+    prior_period: bool = False
 
     @classmethod
     def read(cls, text: str) -> "Locators":
@@ -173,7 +179,8 @@ class Locators:
         ):
             units = ("unknown",)
         count = 2 if _BOTH.search(text) else 1 if _ONE.search(text) else None
-        return cls(cells, years, units, count, _order_field(text))
+        prior = bool(_PERIOD_CHANGE.search(text) and not _ONLY.search(text))
+        return cls(cells, years, units, count, _order_field(text), prior)
 
     def check(self, point: Position, index: int = 0, size: int = 1) -> None:
         years = _ordered(self.years, index, size, self.order_field == "year")

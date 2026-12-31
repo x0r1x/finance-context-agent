@@ -2,6 +2,7 @@
 
 import ast
 import re
+from dataclasses import replace
 
 from finance_context_agent.agent.domain import Position, Requirement
 from finance_context_agent.agent.memory.scenario import State
@@ -13,6 +14,11 @@ _SYMBOL = re.compile(r"<=|>=|[+−<>=≤≥-]|\b(?:минус|плюс|minus|plu
 _HYPHENATED = re.compile(r"\w+(?:-\w+)+")
 _DATE = re.compile(r"(?:\d{4}-\d{2}(?:-\d{2})?|\d{2}-\d{2}-\d{4})")
 _VARIANCE = re.compile(r"\b(?:отклонени[ея]|variance)\b", re.I)
+_ADD = re.compile(r"\b(?:сложи(?:те|ть)?|суммиру\w*|add|sum|total)\b", re.I)
+_SHARED = re.compile(
+    r"(?:both|об[ае])\s+(?:(?:only|только)\s+)?(?:for|in|за|в)\s+"
+    r"(?:\d{4}|[A-Z]{3})(?:\s+год)?(?:\s+(?:only|только))?", re.I,
+)
 _PREDICATE = {"<": "lt", "<=": "le", "≤": "le", "=": "eq", ">": "gt", ">=": "ge", "≥": "ge"}
 
 # Only the semantic roles defined by the publisher. Labels and row keys are not
@@ -258,18 +264,39 @@ def separate_scopes(question: str, kinds: tuple[str, ...]) -> tuple[Locators, ..
     return scopes
 
 
+def _series_identity(point: Position) -> tuple[str, ...]:
+    return point.sheet, point.row_key, point.owner, point.axis, point.basis, point.unit
+
+
 def check_inputs(scope: Locators, inputs: tuple[Source, ...], index: int, count: int) -> None:
-    """A comparison may need a preceding period. The target must still be present."""
+    """Require coverage of the targets AND adherence of every operand to shared filters."""
     points = tuple(s.position for s in inputs)
     try:
         if len(points) == 1:
             scope.check(points[0], index, count)
-        elif any(len(v) > 1 for v in (scope.cells, scope.units, scope.years)):
-            if scope.incomplete(points):
-                raise ValueError("missing requested operand")
-        elif scope.cells or scope.units or scope.years:
+            return
+        if replace(scope, count=None).incomplete(points):
+            raise ValueError("missing requested operand")
+        if len(scope.cells) > 1 and len(scope.cells) != len(points):
+            raise ValueError("unexpected operand outside the addressed list")
+        # One address names one operand. Years and denominations constrain all
+        # inputs unless distinct locators were given for individual operands.
+        if len(scope.cells) == 1 and len(scope.years) <= 1 and len(scope.units) <= 1:
             if not any(scope.matches(point) for point in points):
-                raise ValueError("no operand satisfies the requested selection")
+                raise ValueError("wrong qualifiers for the addressed operand")
+        shared = replace(scope, cells=scope.cells if len(scope.cells) > 1 else (), order_field=None)
+        for i, point in enumerate(points):
+            # An explicitly temporal comparison can read the immediately
+            # preceding year of the same series, never an arbitrary neighbour.
+            if (scope.prior_period and len(scope.years) == 1
+                    and point.period == str(int(scope.years[0]) - 1)
+                    and any(
+                        other.period == scope.years[0]
+                        and _series_identity(other) == _series_identity(point) for other in points
+                    )):
+                replace(shared, years=()).check(point, i, len(points))
+            else:
+                shared.check(point, i, len(points))
     except ValueError as exc:
         raise LocatorMismatch(str(exc)) from exc
 
@@ -311,10 +338,26 @@ def missing_quotes(question: str, plan: Plan) -> bool:
     if len(parts) <= 1:
         return False
     operation = _SYMBOL.search(question)
+    if (plan.selection_check and not direct and len(plan.claims) == 1
+            and plan.claims[0].left in {e.execution_id for e in plan.executions}
+            and _ADD.search(question) and not operation):
+        # A single sum of explicit cells is one answer. Never consume another
+        # request merely because it also mentions a cell.
+        terms = [p for p in parts if not _NEGATION.search(p)]
+        if (len(terms) > 1 and _ADD.search(terms[0])
+                and all(len(Locators.read(p).cells) == 1 for p in terms)
+                and all(re.fullmatch(
+                    r"(?:(?:из|from)\s+)?(?:(?:'[^']+'|[\w.]+)!)?\$?[a-z]{1,3}\$?\d+"
+                    r"(?:\s+(?:за|for|в|in)\s+(?:\d{4}|[a-z]{3})(?:\s+год)?)?",
+                    p, re.I,
+                ) for p in terms[1:])):
+            return False
     requests = []
     fixed = False
     for part in parts:
         if _SYMBOL.search(part):
+            continue
+        if operation and plan.selection_check and _SHARED.fullmatch(part):
             continue
         if _NEGATION.search(part):
             if operation:
@@ -407,15 +450,38 @@ def check_selection(
                 if any(forbidden.matches(s.position) for s in inputs):
                     raise ValueError("excluded position")
         scope = literal_scope(question)
-        if not signs or free:
+        if not signs or count == 1 or free:
             if item.kind == "source" and scope.count and kinds.count("source") > scope.count:
                 raise ValueError("too many requested results")
             scopes = separate_scopes(question, kinds)
-            check_inputs(scopes[index] if scopes else scope, inputs, index, count)
-            if signs and free:
-                # Free execution is unassessed, not a caller-supplied method.
-                # The literal selection still applies to every quoted result.
-                return
+            scope = scopes[index] if scopes else scope
+            if item.kind == "calculation" and not signs and _ADD.search(question):
+                scope = replace(scope, prior_period=False)
+                if scope.count == 2 and (
+                    len(inputs) != 2 or len({s.position for s in inputs}) != 2
+                ):
+                    raise LocatorMismatch("wrong number of addends")
+                parts = [p for p in _LIST.split(question) if not _NEGATION.search(p)]
+                if len(parts) == len(inputs) and all(Locators.read(p).years for p in parts):
+                    for part, source in zip(parts, inputs, strict=True):
+                        if (not _mentions(part, source)
+                                and any(_mentions(part, other) for other in inputs)):
+                            raise LocatorMismatch("wrong operand for the specified period")
+                if execution is not None:
+                    names, program = _parse(execution.expression)
+                    if (len(program) != 2 * len(names) - 1
+                            or not all(isinstance(p, str | ast.Add) for p in program)):
+                        raise ValueError("wrong addition")
+            if (free and not signs and execution and len(inputs) == 2 and not scope.count
+                    and not _ADD.search(question)
+                    and not re.search(r"\b(?:только|исключительно|only|exclusively)\b", question,
+                                      re.I)):
+                # Unassessed period deltas have two roles, even if only the
+                # target year was named. This is not a licence to add years.
+                _, program = _parse(execution.expression)
+                if len(program) == 3 and isinstance(program[-1], ast.Sub):
+                    scope = replace(scope, prior_period=True)
+            check_inputs(scope, inputs, index, count)
     required, excluded = _roles(question)
     if not signs and required == ("actual", "plan") and _VARIANCE.search(question):
         if count != 1 or item.kind != "calculation" or len(inputs) != 2:
@@ -446,6 +512,8 @@ def check_selection(
             _check_role(inputs[0], required, excluded)
         return
     question = next(part for part in parts if _SYMBOL.search(part))
+    if literals and count > 1:
+        check_inputs(literal_scope(question), inputs, 0, 1)
     signs = list(_SYMBOL.finditer(question))
     if len(inputs) != 2:
         raise ValueError("explicit operator needs one ordered pair of operands")
@@ -487,5 +555,5 @@ def check_selection(
             Locators.read(text).check(source.position)
         if required or excluded:
             _check_role(source, _roles(text)[0] or required, excluded)
-        if not _ordered(text, source, other, alias=alias):
+        if not _ordered(text, source, other, alias=alias or free):
             raise ValueError("wrong operand order or ambiguous question")

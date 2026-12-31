@@ -9,7 +9,9 @@ from finance_context_agent.agent.adapters.analyst import conversation, selection
 from finance_context_agent.agent.loop import run_analysis, run_question
 from finance_context_agent.agent.memory.scenario import Conflict
 from finance_context_agent.agent.tools.book import Book, MissingPoint, Row
+from finance_context_agent.agent.verify.claims import Source
 from finance_context_agent.agent.verify.locators import Locators, ordinal
+from finance_context_agent.agent.verify.question import LocatorMismatch, check_inputs
 from tests.agent_cases import A, Books, command, initial, restart, series
 from tests.test_agent_loop import script
 
@@ -284,6 +286,81 @@ async def test_correct_operation_and_separate_quote_are_both_displayed(rent):
     assert turn.request_coverage == "contract_met"
     assert "12000000 CAD" in turn.reply.text and "6000000 CAD" in turn.reply.text
     assert len(turn.reply.evidence) == 2
+
+
+@pytest.mark.parametrize("bind", [False, True])
+@pytest.mark.parametrize("question,index,allowed", [
+    ("Сложи обе суммы за 2058 год.", 2, True),
+    ("Сложи обе суммы за 2058 год.", 3, False),
+    ("Sum both amounts for 2058 only.", 2, True),
+    ("Sum both amounts for 2058 only.", 3, False),
+    ("Add S29 for 2058 and T31 for 2059.", 3, True),
+    ("Add S29 for 2058 and T31 for 2059.", 2, False),
+    ("Сложи только S29 и S31.", 2, True),
+    ("Сложи только S29 и S31.", 4, False),
+    ("Sum both amounts for 2058 only.", 4, False),
+    ("Аренда + Топливо, обе за 2058 год.", 3, False),
+    ("Only for 2058, rent + fuel.", 3, False),
+    ("Rent 2058 + fuel 2059.", 3, True),
+    ("Топливо за 2058 + Аренда за 2059.", 3, False),
+    ("Сложи Топливо за 2058 и Аренду за 2059.", 3, False),
+])
+async def test_all_operands_must_respect_the_shared_period(bind, question, index, allowed):
+    first = series([8], row="rent", first=2058, number=29, col="S", unit="CAD")
+    other = series([4, 7], row="fuel", first=2058, number=31, col="S", unit="CAD")
+    saver = InMemorySaver()
+    extra = series([5], row="tax", first=2058, number=44, col="S", unit="CAD")
+    reader = Books(first + other + extra)
+    memory = await initial(saver, reader)
+    book = Book(publication=A, rows=[
+        Row(sheet="Прогноз", row_key="rent", label="Аренда", facts=first),
+        Row(sheet="Прогноз", row_key="fuel", label="Топливо", facts=other),
+        Row(sheet="Прогноз", row_key="tax", label="Налог", facts=extra),
+    ])
+    req = command((await memory.history()).restore(), "sum", question=question)
+    claim = dict(key="target_1", left="c1")
+    ids = [1, 2, 4] if index == 4 else [1, index]
+    target = dict(quote=question, kind="calculation", inputs=ids)
+    steps = [("bind_question", dict(question=question, targets=[target]))] if bind else []
+    total = {2: "12000000", 3: "15000000", 4: "17000000"}[index]
+    # First-use order differs from lexicographic order of variable names.
+    calc = dict(expression="y+x", bindings={"x": f"s{index}", "y": "s1"},
+                expected_periods={"y": "2058", "x": "2059" if index == 3 else "2058"})
+    if index == 4:
+        calc = dict(expression="y+x+z", bindings={"y": "s1", "x": "s2", "z": "s4"})
+    model = script(
+        *steps, ("read_rows", dict(row_keys=["rent", "fuel", "tax"])),
+        ("calculate", calc),
+        ("plan_claims", dict(claims=[claim])),
+        ("finish", dict(drafts=[dict(**claim, value=total, unit="CAD")])),
+        ("stop", dict(reason="insufficient_data")),
+    )
+    runner = run_question if bind else run_analysis
+    turn = await runner(memory, req, book, model)
+    assert bool(turn.reply.evidence) is allowed
+    assert (f"{total} CAD" in turn.reply.text) is allowed
+    assert (turn.request_coverage == "contract_met") == (bind and allowed)
+    assert await runner(restart(saver, reader), req, book, script()) == turn
+
+
+def test_period_comparison_allows_only_an_appropriate_prior_and_shared_unit():
+    past, current = [
+        Source(key=f"s{i}", position=f.source, label="Lease")
+        for i, f in enumerate(series([4, 7], row="rent", first=2058, unit="CAD"), 1)
+    ]
+    scope = Locators.read("Growth in CAD for 2059")
+    check_inputs(scope, (current, past), 0, 1)
+    for updates in ({"row_key": "tax"}, {"unit": "GBP"}, {"period": "2057"}):
+        wrong = past.model_copy(update={"position": past.position.model_copy(update=updates)})
+        with pytest.raises(LocatorMismatch):
+            check_inputs(scope, (current, wrong), 0, 1)
+    for scope in (Locators.read("Рост только за 2059"), Locators.read("Total in CAD for 2059")):
+        with pytest.raises(LocatorMismatch):
+            check_inputs(scope, (current, past), 0, 1)
+    other = past.model_copy(update={"position": past.position.model_copy(update={"unit": "GBP"})})
+    with pytest.raises(LocatorMismatch):
+        check_inputs(Locators.read("Both in CAD"), (current, other), 0, 1)
+    check_inputs(Locators.read("One ratio from these inputs"), (current, past), 0, 1)
 
 
 @pytest.mark.parametrize("collision", ["none", "missing", "active"])

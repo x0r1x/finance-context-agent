@@ -6,7 +6,14 @@ from typing import Literal
 from finance_context_agent.agent.domain import Reply, Request, Requirement
 from finance_context_agent.agent.memory.scenario import State
 from finance_context_agent.agent.tools.book import Book
-from finance_context_agent.agent.verify.claims import Plan, Report, SelectionCheck, Source
+from finance_context_agent.agent.verify.arithmetic import operand_names
+from finance_context_agent.agent.verify.claims import (
+    Execution,
+    Plan,
+    Report,
+    SelectionCheck,
+    Source,
+)
 from finance_context_agent.agent.verify.question import (
     LocatorMismatch,
     check_inputs,
@@ -64,6 +71,15 @@ def slice_gap(
     )
 
 
+def _operand_keys(run: Execution) -> tuple[str, ...]:
+    """Tools serialize bindings by name. The expression defines operand roles."""
+    bindings = {b.name: b.source for b in run.inputs}
+    names = operand_names(run.expression)
+    if set(names) != bindings.keys() or len(bindings) != len(run.inputs):
+        raise ValueError("unresolved expression inputs")
+    return tuple(bindings[name] for name in names)
+
+
 def _proposals(plan: Plan) -> tuple[tuple[str, tuple[Source, ...]], ...]:
     """Resolve the actual tool inputs, including both sides of a binary statement."""
     records = {s.key: s for s in plan.sources}
@@ -73,12 +89,15 @@ def _proposals(plan: Plan) -> tuple[tuple[str, tuple[Source, ...]], ...]:
         keys = []
         for ref in (claim.left, claim.right):
             if ref in runs:
-                keys.extend(b.source for b in runs[ref].inputs)
+                keys.extend(_operand_keys(runs[ref]))
             elif ref is not None:
                 keys.append(ref)
         if not keys or not set(keys) <= records.keys():
             raise ValueError("unresolved inputs")
-        kind = "source" if claim.operation == "value" and claim.left in records else "calculation"
+        if claim.operation == "value":
+            kind = "source" if claim.left in records else "calculation"
+        else:
+            kind = "difference" if claim.operation == "difference" else "comparison"
         proposals.append((kind, tuple(records[k] for k in keys)))
     return tuple(proposals)
 
@@ -105,10 +124,11 @@ def _check_free(request: Request, plan: Plan) -> None:
     for index, (claim, (kind, inputs)) in enumerate(zip(plan.claims, proposals, strict=True)):
         if plan.selection_check and claim.key in plan.selection_check.blocked:
             continue
+        comparator = {"<": "lt", "<=": "le", "=": "eq", ">=": "ge", ">": "gt"}.get(claim.operation)
         check_selection(
-            request.question, kinds, Requirement(key=claim.key, kind=kind),
+            request.question, kinds, Requirement(key=claim.key, kind=kind, comparator=comparator),
             inputs, index=index, bound=True, catalogue=plan.sources,
-            execution=runs.get(claim.left), free=kind == "calculation",
+            execution=runs.get(claim.left), free=kind != "source",
         )
 
 
@@ -195,7 +215,7 @@ def check_plan(request: Request, plan: Plan, *, final: bool = False) -> None:
             if ref is None:
                 continue
             if ref in runs:
-                inputs.extend(b.source for b in runs[ref].inputs)
+                inputs.extend(_operand_keys(runs[ref]))
             else:
                 inputs.append(ref)
         if not inputs or not set(inputs) <= sources.keys():
